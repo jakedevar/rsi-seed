@@ -342,7 +342,8 @@ fn personal_vs_project_isolation_and_contamination_guard() {
 #[test]
 fn immutable_launch_provenance_r1_passage_check_and_r6_expiry() {
     let scratch = disk_scratch();
-    let mut one = Instance::start(scratch.path(), "provenance-r1-r6");
+    // #1647: short instance name keeps canary socket path well below macOS SUN_LEN.
+    let mut one = Instance::start(scratch.path(), "prov-r1");
     one.install_provider(CLAUDE_MEMORY_STUB);
     write_master_login(&one);
 
@@ -734,7 +735,7 @@ fn immutable_launch_provenance_r1_passage_check_and_r6_expiry() {
 fn bounded_recall_supersession_operator_only_delete_and_l13_additive_upgrade() {
     let scratch = scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
-    let root = base.join("l13-upgrade-and-r3-r5");
+    let root = base.join("l13-upg");
     let home = root.join("seed-home");
     let work = root.join("work");
     let bin = root.join("bin");
@@ -783,7 +784,7 @@ fn bounded_recall_supersession_operator_only_delete_and_l13_additive_upgrade() {
 
     // Boot `seedd` directly on the L13 home: must upgrade additively to 40 tables
     // while keeping `SEED_SCHEMA_BASELINE_VERSION == 1` and preserving the existing project.
-    let mut one = Instance::start(&base, "l13-upgrade-and-r3-r5");
+    let mut one = Instance::start(&base, "l13-upg");
     {
         let conn = Connection::open(&db_path).expect("open upgraded seed.db");
         let uv: i32 = conn
@@ -1080,10 +1081,10 @@ fn bounded_recall_supersession_operator_only_delete_and_l13_additive_upgrade() {
 fn worker_scope_peer_cannot_mutate_or_delete_memory() {
     let scratch = disk_scratch();
     let root = scratch.path().canonicalize().expect("canonical scratch");
-    fs::create_dir(root.join("worker-scope")).expect("mkdir worker-scope");
-    let peer_cgroup = root.join("worker-scope/peer-cgroup");
+    fs::create_dir(root.join("w-scope")).expect("mkdir w-scope");
+    let peer_cgroup = root.join("w-scope/peer-cgroup");
     fs::write(&peer_cgroup, "0::/").expect("init unrestricted peer cgroup");
-    let mut one = Instance::start(&root, "worker-scope");
+    let mut one = Instance::start(&root, "w-scope");
 
     // Seed one personal item as the unrestricted operator first.
     let mut op = one.client();

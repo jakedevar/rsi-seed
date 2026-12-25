@@ -15,7 +15,7 @@ use rsi_common::rpc::{
     INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, RpcError, RpcRequest, RpcResponse, STORE_BUSY,
 };
 use rsid_core::error::DaemonError;
-use rsid_leaf::rpc_peer_scope::{PeerClass, PeerScope, read_rpc_frame};
+use rsid_leaf::rpc_peer_scope::{PeerClass, PeerScope, read_rpc_frame_for_peer};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -45,6 +45,9 @@ const READ_DEADLINE: Duration = Duration::from_secs(8);
 /// How long a clean stop waits for connections to finish the request they
 /// are answering.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+// #9621: Cap idle frame buffer capacity per connection (8 KiB restricted, 64 KiB unrestricted).
+const MAX_RETAINED_FRAME_CAPACITY_RESTRICTED: usize = 8 * 1024;
+const MAX_RETAINED_FRAME_CAPACITY_UNRESTRICTED: usize = 64 * 1024;
 
 type Handled = rsid_core::error::Result<serde_json::Value>;
 
@@ -236,6 +239,19 @@ async fn socket_io<T>(
     }
 }
 
+// #9621: Clear frame buffer and release excess capacity above the peer retention cap.
+fn reset_frame_buffer(frame: &mut Vec<u8>, peer: PeerScope) {
+    let max_retained = if peer == PeerScope::Unrestricted {
+        MAX_RETAINED_FRAME_CAPACITY_UNRESTRICTED
+    } else {
+        MAX_RETAINED_FRAME_CAPACITY_RESTRICTED
+    };
+    frame.clear();
+    if frame.capacity() > max_retained {
+        frame.shrink_to(max_retained);
+    }
+}
+
 async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerScope) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -252,12 +268,13 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerSco
         if buffered.is_none_or(|len| len == 0) {
             break;
         }
-        // Includes the frame reader's own too_large refusal.
-        let read = read_rpc_frame(&mut reader, &mut writer, &mut frame);
+        // #9621: Enforce per-peer wire frame cap (32 MiB unrestricted, 256 KiB restricted).
+        let read = read_rpc_frame_for_peer(peer, &mut reader, &mut writer, &mut frame);
         let Some(Some(line)) = socket_io(&daemon, FRAME_TIMEOUT, read).await else {
             break;
         };
         if line.trim().is_empty() {
+            reset_frame_buffer(&mut frame, peer);
             continue;
         }
         let mut subscription = None;
@@ -279,6 +296,8 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerSco
         {
             break;
         }
+        // #9621: Clear and cap retained frame capacity after writing each response.
+        reset_frame_buffer(&mut frame, peer);
         if let Some(subscription) = subscription {
             subscription.stream(&daemon, &mut reader, &mut writer).await;
             break;
@@ -286,9 +305,10 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerSco
     }
 }
 
-/// Accept until a termination signal, then stop: no new connection, each open
-/// connection finishes the request it is answering, and the caller removes
-/// the socket.
+/// #9621: Accept until a termination signal, then stop accepting new
+/// #9621: connections, cancel blocked socket I/O, and give open handlers up to
+/// #9621: `STOP_GRACE` to finish and flush ready replies before the caller
+/// #9621: removes the socket.
 pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Res<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -308,13 +328,15 @@ pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Res<()> {
             accepted = listener.accept(), if unrestricted.len() < MAX_UNRESTRICTED => match accepted {
                 Ok((stream, _)) => {
                     let peer = peer_scope(&stream);
-                    let connection = serve_connection(Arc::clone(&daemon), stream, peer);
+                    // #9621: Reject over-capacity restricted peers before cloning Arc<Daemon> or building serve_connection.
                     if peer != PeerScope::Unrestricted {
                         if restricted.len() >= MAX_RESTRICTED {
                             continue;
                         }
+                        let connection = serve_connection(Arc::clone(&daemon), stream, peer);
                         restricted.spawn(tokio::time::timeout(RESTRICTED_LIFETIME, connection));
                     } else {
+                        let connection = serve_connection(Arc::clone(&daemon), stream, peer);
                         unrestricted.spawn(connection);
                     }
                 }

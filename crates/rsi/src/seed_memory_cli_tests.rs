@@ -202,7 +202,7 @@ fn the_four_subcommands_parse_and_anything_else_is_refused_in_a_sentence() {
     );
     assert_eq!(
         parse_error(&["memory", "correct", "1111aaaa"]),
-        "`seed memory correct` needs `--text TEXT`"
+        "`seed memory correct` needs `--text <TEXT|->`"
     );
     assert_eq!(
         parse_error(&["memory", "correct", "--text", "x"]),
@@ -877,11 +877,11 @@ fn note_parses_its_scope_its_kind_and_its_text_and_refuses_the_rest_in_a_sentenc
 
     assert_eq!(
         parse_error(&["memory", "note"]),
-        "`seed memory note` needs `--text TEXT`"
+        "`seed memory note` needs `--text <TEXT|->`"
     );
     assert_eq!(
         parse_error(&["memory", "note", "--personal", "--kind", "fact"]),
-        "`seed memory note` needs `--text TEXT`"
+        "`seed memory note` needs `--text <TEXT|->`"
     );
     assert_eq!(
         parse_error(&["memory", "note", "--text"]),

@@ -4,6 +4,7 @@
 //! does not fit ends with `…`, and the selected item's text is wrapped whole
 //! and scrolls. Nothing is cut without a mark.
 
+use crate::input_surface::InputSurface;
 use crate::overlay::seed_memory::SHOWN_ITEMS;
 use crate::seed_memory::{
     DELETE_QUESTION, KnownProject, field_lines, first_line, scope_label, short_id, state_label,
@@ -277,6 +278,37 @@ fn draw_row(frame: &mut Frame, content: Rect, y: u16, text: String, style: Style
     );
 }
 
+/// The last row of a form: its keys in `hints`, or, while the `/`, `?` or `:`
+/// line of its text box is open, that line as it is typed. A line longer than
+/// the row is cut at the row's right edge.
+fn draw_keys_or_open_line(
+    frame: &mut Frame,
+    content: Rect,
+    y: u16,
+    text_box: Option<&InputSurface>,
+    hints: &[Hint],
+) {
+    let open_line = text_box
+        .filter(|surface| surface.cmdline_open())
+        .and_then(|surface| {
+            crate::ui::session::cmdline_line(&surface.vim_state, theme::overlay_bg())
+        });
+    let Some(line) = open_line else {
+        draw_row(
+            frame,
+            content,
+            y,
+            hints_that_fit(hints, usize::from(content.width)),
+            Style::default().fg(theme::overlay_hint()),
+        );
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(theme::overlay_bg())),
+        Rect::new(content.x, y, content.width, 1),
+    );
+}
+
 /// How many items the list shows in `body` rows that it shares with the
 /// selected item: two fifths of them, and one item at least.
 fn cards_shown(items: usize, body: u16) -> u16 {
@@ -435,13 +467,7 @@ fn draw_correction(
         (5, "Ctrl-S save"),
         (4, "Esc cancel"),
     ];
-    draw_row(
-        frame,
-        content,
-        hints_y,
-        hints_that_fit(&hints, width),
-        Style::default().fg(theme::overlay_hint()),
-    );
+    draw_keys_or_open_line(frame, content, hints_y, form.field.surface(), &hints);
 }
 
 /// What the new-note form says on its first row.
@@ -489,6 +515,31 @@ fn kind_choices(form: &SeedMemoryNoteForm) -> String {
     choices(&["fact", "decision", "obligation"], chosen)
 }
 
+/// The name the Scope row writes in brackets: the pop-up's project when the
+/// note is for it, otherwise personal.
+fn chosen_scope<'a>(form: &SeedMemoryNoteForm, project: Option<&'a str>) -> &'a str {
+    match project {
+        Some(project) if form.for_project => project,
+        _ => "personal",
+    }
+}
+
+/// A Scope or Kind row in at most `width` cells, behind its two-cell
+/// `marker`. It is `whole`, the row with every choice, when that shows the
+/// `[` of the `chosen` choice and the first character of its name. When the
+/// cut hides them the row leaves out the choices that are not chosen, and
+/// when that hides them too it leaves out its `word` as well.
+fn choice_row(whole: &str, marker: &str, word: &str, chosen: &str, width: usize) -> String {
+    let bracket = format!("[{chosen}]");
+    let shown: String = bracket.chars().take(2).collect();
+    let shortest = fit(&format!("{marker}{bracket}"), width);
+    [whole.to_string(), format!("{marker}{word}{bracket}")]
+        .into_iter()
+        .map(|row| fit(&row, width))
+        .find(|row| row.contains(&shown))
+        .unwrap_or(shortest)
+}
+
 /// The keys of the new-note form for the row that has the focus.
 fn note_hints(form: &SeedMemoryNoteForm) -> [Hint; 4] {
     let first = match form.focus {
@@ -515,28 +566,31 @@ fn draw_note(frame: &mut Frame, content: Rect, form: &SeedMemoryNoteForm, projec
     let rows = [
         (
             SeedMemoryNoteRow::Scope,
-            format!("Scope  {}", scope_choices(form, project)),
+            "Scope  ",
+            scope_choices(form, project),
+            Some(chosen_scope(form, project)),
         ),
         (
             SeedMemoryNoteRow::Kind,
-            format!("Kind   {}", kind_choices(form)),
+            "Kind   ",
+            kind_choices(form),
+            Some(form.kind.as_str()),
         ),
-        (SeedMemoryNoteRow::Text, "Text".to_string()),
+        (SeedMemoryNoteRow::Text, "Text", String::new(), None),
     ];
-    for (offset, (row, words)) in rows.into_iter().enumerate() {
+    for (offset, (row, word, every_choice, chosen)) in rows.into_iter().enumerate() {
         let (marker, style) = if row == form.focus {
             ("▸ ", bold)
         } else {
             ("  ", plain)
         };
         let y = content.y + 1 + offset as u16;
-        draw_row(
-            frame,
-            content,
-            y,
-            fit(&format!("{marker}{words}"), width),
-            style,
-        );
+        let whole = format!("{marker}{word}{every_choice}");
+        let drawn = match chosen {
+            Some(chosen) => choice_row(&whole, marker, word, chosen, width),
+            None => fit(&whole, width),
+        };
+        draw_row(frame, content, y, drawn, style);
     }
 
     let field_y = content.y + 4;
@@ -554,8 +608,8 @@ fn draw_note(frame: &mut Frame, content: Rect, form: &SeedMemoryNoteForm, projec
         1 => 1,
         more => more - 1,
     };
+    let on_text = form.focus == SeedMemoryNoteRow::Text;
     if room > 0 {
-        let on_text = form.focus == SeedMemoryNoteRow::Text;
         let field = Field {
             label: String::new(),
             label_style: plain,
@@ -575,12 +629,12 @@ fn draw_note(frame: &mut Frame, content: Rect, form: &SeedMemoryNoteForm, projec
     for (offset, row) in notice.into_iter().enumerate() {
         draw_row(frame, content, notice_y + offset as u16, row, bold);
     }
-    draw_row(
+    draw_keys_or_open_line(
         frame,
         content,
         hints_y,
-        hints_that_fit(&note_hints(form), width),
-        Style::default().fg(theme::overlay_hint()),
+        form.field.surface().filter(|_| on_text),
+        &note_hints(form),
     );
 }
 
@@ -875,6 +929,235 @@ mod tests {
 
                 assert_eq!(rows[0], short[0], "{case}");
                 assert_eq!(rows[2..], short[2..], "{case}");
+            }
+        }
+    }
+
+    /// Screen widths that give the pop-up each content width from 8 to 31
+    /// cells, each with that width. A screen under 20 columns is the pop-up
+    /// itself (4 cells more than its content), 20 columns give the pop-up of
+    /// 20 that no wider screen goes below until 25, and from 25 columns the
+    /// content is 8 cells less than the screen.
+    fn narrow_screens() -> Vec<(u16, usize)> {
+        (12..=19)
+            .map(|screen: u16| (screen, usize::from(screen) - 4))
+            .chain([(20, 16)])
+            .chain((25..=39).map(|screen: u16| (screen, usize::from(screen) - 8)))
+            .collect()
+    }
+
+    /// A pop-up with the new-note form open: in the project `name` or in
+    /// none, with the scope, the kind and the focus given.
+    fn choosing(
+        name: Option<&str>,
+        for_project: bool,
+        kind: SeedMemoryKind,
+        focus: SeedMemoryNoteRow,
+    ) -> SeedMemoryInspector {
+        let mut form = note("The hub builds.", None);
+        form.for_project = for_project;
+        form.kind = kind;
+        form.focus = focus;
+        SeedMemoryInspector {
+            project: name.map(|name| (uuid::Uuid::nil(), name.to_string())),
+            noting: Some(form),
+            ..SeedMemoryInspector::default()
+        }
+    }
+
+    /// The Scope row with every choice, as it is written on a screen wide
+    /// enough for it, and the name it has in brackets.
+    fn scope_row(mark: &str, name: Option<&str>, for_project: bool) -> (String, String) {
+        match (name, for_project) {
+            (None, _) => (
+                format!("{mark}Scope  [personal]  (no current project: personal only)"),
+                "personal".to_string(),
+            ),
+            (Some(name), false) => (
+                format!("{mark}Scope  [personal]  {name} "),
+                "personal".to_string(),
+            ),
+            (Some(name), true) => (
+                format!("{mark}Scope   personal  [{name}]"),
+                name.to_string(),
+            ),
+        }
+    }
+
+    /// The Kind row with every choice, and the name it has in brackets.
+    fn kind_row(mark: &str, kind: SeedMemoryKind) -> (String, String) {
+        let choices = match kind {
+            SeedMemoryKind::Fact => "[fact]  decision   obligation ",
+            SeedMemoryKind::Decision => " fact  [decision]  obligation ",
+            SeedMemoryKind::Obligation => " fact   decision  [obligation]",
+        };
+        (format!("{mark}Kind   {choices}"), kind.as_str().to_string())
+    }
+
+    /// The mark of `row` in a form whose focus is on `focus`.
+    fn mark_of(row: SeedMemoryNoteRow, focus: SeedMemoryNoteRow) -> &'static str {
+        if row == focus { "▸ " } else { "  " }
+    }
+
+    /// What holds of a Scope or Kind row drawn in `width` cells: it is no
+    /// wider, it keeps its two-cell `mark`, it shows the `[` of the `chosen`
+    /// choice and the first character of its name, it is one of its three
+    /// forms whole or cut with `…`, and it is the row with every choice
+    /// (`whole`, cut as every row is) wherever that shows the choice.
+    fn assert_the_chosen_is_on_screen(
+        cells: &str,
+        width: usize,
+        (mark, word): (&str, &str),
+        (whole, chosen): (&str, &str),
+        case: &str,
+    ) {
+        let row = drawn_text(cells);
+        assert!(cells.chars().count() <= width, "{case}: {cells:?}");
+        assert!(
+            navigator_layout::display_width(&row) <= width,
+            "{case}: {row:?}"
+        );
+        assert!(row.starts_with(mark), "{case}: the mark: {row:?}");
+        let bracket = format!("[{chosen}]");
+        let shown: String = bracket.chars().take(2).collect();
+        assert!(
+            row.contains(&shown),
+            "{case}: the chosen choice's bracket and first character: {row:?}"
+        );
+        let forms = [
+            whole.to_string(),
+            format!("{mark}{word}{bracket}"),
+            format!("{mark}{bracket}"),
+        ];
+        let cut = row.strip_suffix('…');
+        assert!(
+            forms.iter().any(
+                |form| form.trim_end() == row || cut.is_some_and(|kept| form.starts_with(kept))
+            ),
+            "{case}: whole, or cut with its mark: {row:?}"
+        );
+        let with_every_choice = fit(whole, width);
+        if !with_every_choice.contains(&shown) {
+            return;
+        }
+        assert_eq!(
+            row,
+            with_every_choice.trim_end(),
+            "{case}: the row with every choice shows the chosen one and is kept"
+        );
+    }
+
+    #[test]
+    fn at_every_content_width_from_8_to_31_the_scope_and_kind_rows_keep_the_chosen_choice_on_screen()
+     {
+        let plain = "seedling-".repeat(8);
+        let wide = "東京都港区".repeat(8);
+        let names = [
+            None,
+            Some("seedling"),
+            Some(plain.as_str()),
+            Some(wide.as_str()),
+        ];
+        let kinds = [
+            (SeedMemoryKind::Fact, SeedMemoryNoteRow::Scope),
+            (SeedMemoryKind::Decision, SeedMemoryNoteRow::Kind),
+            (SeedMemoryKind::Obligation, SeedMemoryNoteRow::Text),
+        ];
+        for (screen, width) in narrow_screens() {
+            for (name, for_project) in names
+                .into_iter()
+                .flat_map(|name| [(name, false), (name, true)])
+            {
+                for (kind, focus) in kinds {
+                    let case = format!(
+                        "{name:?}, for the project: {for_project}, {kind:?}, focus on {focus:?}, \
+                         {width} cells on a screen of {screen}"
+                    );
+                    let mut inspector = choosing(name, for_project, kind, focus);
+                    let rows = rows_of(&mut inspector, (screen, 10));
+                    assert_eq!(rows.len(), 6, "{case}: {rows:?}");
+                    assert_eq!(
+                        rows[0].chars().count(),
+                        width,
+                        "{case}: the title is cut to the content's width: {rows:?}"
+                    );
+
+                    let mark = mark_of(SeedMemoryNoteRow::Scope, focus);
+                    let (whole, chosen) = scope_row(mark, name, for_project);
+                    assert_the_chosen_is_on_screen(
+                        &rows[1],
+                        width,
+                        (mark, "Scope  "),
+                        (whole.as_str(), chosen.as_str()),
+                        &case,
+                    );
+                    let mark = mark_of(SeedMemoryNoteRow::Kind, focus);
+                    let (whole, chosen) = kind_row(mark, kind);
+                    assert_the_chosen_is_on_screen(
+                        &rows[2],
+                        width,
+                        (mark, "Kind   "),
+                        (whole.as_str(), chosen.as_str()),
+                        &case,
+                    );
+                    assert_eq!(
+                        rows[3],
+                        format!("{}Text", mark_of(SeedMemoryNoteRow::Text, focus)),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_8_16_and_21_cells_the_scope_and_kind_rows_drop_the_other_choices_and_then_their_word() {
+        let drawn = [
+            (
+                (12, 8),
+                ["  [pers…", "  [seed…", "  [pers…"],
+                ["  [fact]", "  [deci…", "  [obli…"],
+            ),
+            (
+                (20, 16),
+                ["  Scope  [perso…", "  Scope  [seedl…", "  Scope  [perso…"],
+                ["  Kind   [fact]…", "  Kind   [decis…", "  Kind   [oblig…"],
+            ),
+            (
+                (29, 21),
+                [
+                    "  Scope  [personal] …",
+                    "  Scope  [seedling]",
+                    "  Scope  [personal] …",
+                ],
+                [
+                    "  Kind   [fact]  dec…",
+                    "  Kind    fact  [dec…",
+                    "  Kind   [obligation]",
+                ],
+            ),
+        ];
+        let scopes = [
+            (Some("seedling"), false),
+            (Some("seedling"), true),
+            (None, false),
+        ];
+        let kinds = [
+            SeedMemoryKind::Fact,
+            SeedMemoryKind::Decision,
+            SeedMemoryKind::Obligation,
+        ];
+        for ((screen, width), scope_rows, kind_rows) in drawn {
+            for ((name, for_project), kind, scope, kind_drawn) in
+                (0..3).map(|at| (scopes[at], kinds[at], scope_rows[at], kind_rows[at]))
+            {
+                let mut inspector = choosing(name, for_project, kind, SeedMemoryNoteRow::Text);
+                let rows = rows_of(&mut inspector, (screen, 10));
+                assert_eq!(
+                    rows[1..3],
+                    [scope, kind_drawn],
+                    "{width} cells on a screen of {screen}: {rows:?}"
+                );
             }
         }
     }

@@ -48,10 +48,12 @@ pub const SLICE_BUILD: &str = "rsi-build.slice";
 pub const WORKER_UNIT_PREFIX: &str = "rsi-worker-";
 pub const JOB_UNIT_PREFIX: &str = "rsi-job-";
 pub const LANDER_UNIT_PREFIX: &str = "rsi-lander-";
-pub const TOOL_SERVICE_PREFIXES: [&str; 4] = [
+// #9621: Include the fallback test service prefix alongside the other tool services.
+pub const TOOL_SERVICE_PREFIXES: [&str; 5] = [
     "rsi-scoped-test-",
     "rsi-target-pool-",
     "rsi-canary-runner-",
+    "rsi-test-fallback-",
     "repo-guard-detach-",
 ];
 

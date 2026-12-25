@@ -518,7 +518,9 @@ fn with_peer_cgroup(root: &std::path::Path) -> (Instance, std::path::PathBuf) {
 #[cfg(target_os = "linux")]
 #[test]
 fn old_harness_worker_shares_the_restricted_pool_only() {
-    use rsi_common::identity::old_harness::{SLICE_WORKERS, WORKER_UNIT_PREFIX};
+    use rsi_common::identity::old_harness::{
+        DAEMON_UNIT, SLICE_STEM, SLICE_WORKERS, WORKER_UNIT_PREFIX,
+    };
 
     let tmp = disk_scratch();
     let (mut instance, view) = with_peer_cgroup(tmp.path());
@@ -534,10 +536,26 @@ fn old_harness_worker_shares_the_restricted_pool_only() {
             .starts_with("worker_scope_operator_rpc_denied")
     );
 
-    // Exactly seven more seed workers fit, even with every operator slot free.
+    // #9621: Verify old-harness DAEMON_UNIT is also admitted into the restricted pool only.
+    let old_daemon = format!("0::/{SLICE_STEM}.slice/{DAEMON_UNIT}\n");
+    std::fs::write(&view, old_daemon).unwrap();
+    let mut old_daemon_peer = support::Client::keyless(&instance.socket);
+    old_daemon_peer
+        .call("GetDaemonCapabilities", Value::Null)
+        .unwrap();
+    let daemon_refusal = old_daemon_peer
+        .call("GetDaemonInfo", Value::Null)
+        .unwrap_err();
+    assert!(
+        daemon_refusal
+            .message
+            .starts_with("worker_scope_operator_rpc_denied")
+    );
+
+    // #9621: Exactly six more seed workers fit (1 old worker + 1 old daemon + 6 seed workers = 8).
     std::fs::write(&view, "0::/seed-workers.slice/worker.scope").unwrap();
     let mut held = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..6 {
         let mut peer = support::Client::keyless(&instance.socket);
         peer.call("GetDaemonCapabilities", Value::Null).unwrap();
         held.push(peer);
@@ -555,6 +573,9 @@ fn old_harness_worker_shares_the_restricted_pool_only() {
         held.push(operator);
     }
     worker.call("GetDaemonCapabilities", Value::Null).unwrap();
+    old_daemon_peer
+        .call("GetDaemonCapabilities", Value::Null)
+        .unwrap();
     assert!(instance.stop().success());
 }
 
@@ -808,6 +829,8 @@ fn old_harness_unit_with_key_refused() {
             old::SLICE_BUILD,
             old::JOB_UNIT_PREFIX
         ),
+        // #9621: Old-harness DAEMON_UNIT carrying operator key is refused as agent scope.
+        format!("0::/{}.slice/{}", old::SLICE_STEM, old::DAEMON_UNIT),
     ] {
         std::fs::write(&view, group).unwrap();
         let mut client = instance.client();
@@ -884,4 +907,65 @@ fn key_and_token_refused() {
             );
         }
     }
+}
+
+// #9621: Linux live socket test proving restricted peers hit too_large + EOF above MAX_RESTRICTED_RPC_FRAME while operators succeed.
+#[cfg(target_os = "linux")]
+#[test]
+fn restricted_peer_frame_cap_refuses_too_large_while_operator_succeeds() {
+    use rsid_leaf::rpc_peer_scope::MAX_RESTRICTED_RPC_FRAME;
+
+    let tmp = disk_scratch();
+    let (mut instance, view) = with_peer_cgroup(tmp.path());
+
+    // #9621: Restricted peer at exact cap succeeds; one byte over cap receives too_large and EOF.
+    std::fs::write(&view, "0::/seed-workers.slice/worker.scope").unwrap();
+    let mut at_cap_reader = large_exchange(&instance, MAX_RESTRICTED_RPC_FRAME);
+    let mut ok_reply = String::new();
+    assert!(at_cap_reader.read_line(&mut ok_reply).unwrap() > MAX_RESTRICTED_RPC_FRAME);
+    assert!(
+        serde_json::from_str::<RpcResponse>(&ok_reply)
+            .unwrap()
+            .result
+            .is_some()
+    );
+    drop(at_cap_reader);
+
+    let mut over_cap_reader = large_exchange(&instance, MAX_RESTRICTED_RPC_FRAME + 1);
+    let mut err_reply = String::new();
+    assert!(over_cap_reader.read_line(&mut err_reply).unwrap() > 0);
+    let response: RpcResponse = serde_json::from_str(&err_reply).unwrap();
+    let error = response.error.expect("too_large error response");
+    assert_eq!(error.code, INVALID_PARAMS);
+    assert_eq!(error.message, "too_large");
+    assert_eq!(error.data.unwrap()["code"], "too_large");
+    assert!(
+        over_cap_reader.fill_buf().unwrap().is_empty(),
+        "expected EOF after too_large refusal"
+    );
+
+    // #9621: Unrestricted operator client still succeeds above MAX_RESTRICTED_RPC_FRAME.
+    std::fs::write(&view, "0::/").unwrap();
+    let mut op_stream = UnixStream::connect(&instance.socket).unwrap();
+    op_stream
+        .set_write_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    op_stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    let mut op_req = instance.operator_request("GetDaemonInfo", Value::Null);
+    op_req.id = Some(json!("x".repeat(MAX_RESTRICTED_RPC_FRAME + 1024)));
+    let op_wire = format!("{}\n", serde_json::to_string(&op_req).unwrap());
+    assert!(op_wire.len() > MAX_RESTRICTED_RPC_FRAME);
+    op_stream.write_all(op_wire.as_bytes()).unwrap();
+    let mut op_reader = BufReader::new(op_stream);
+    let mut op_reply = String::new();
+    assert!(op_reader.read_line(&mut op_reply).unwrap() > MAX_RESTRICTED_RPC_FRAME);
+    let op_response: RpcResponse = serde_json::from_str(&op_reply).unwrap();
+    assert!(
+        op_response.result.is_some(),
+        "operator frame above restricted cap failed: {op_reply}"
+    );
+
+    assert!(instance.stop().success());
 }

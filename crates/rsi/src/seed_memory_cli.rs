@@ -131,7 +131,7 @@ fn parse_correct(args: &[String]) -> Result<MemoryCommand, String> {
         }
     }
     let id = id.ok_or("`seed memory correct` needs an id")?;
-    let text = text.ok_or("`seed memory correct` needs `--text TEXT`")?;
+    let text = text.ok_or("`seed memory correct` needs `--text <TEXT|->`")?;
     Ok(MemoryCommand::Correct { id, text })
 }
 
@@ -173,7 +173,7 @@ fn parse_note(args: &[String]) -> Result<MemoryCommand, String> {
             extra => return Err(format!("unexpected argument `{extra}`")),
         }
     }
-    let text = text.ok_or("`seed memory note` needs `--text TEXT`")?;
+    let text = text.ok_or("`seed memory note` needs `--text <TEXT|->`")?;
     let kind = kind.unwrap_or(SeedMemoryKind::Fact);
     Ok(MemoryCommand::Note {
         project,

@@ -74,22 +74,38 @@ use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_RPC_FRAME: usize = 32 * 1024 * 1024;
+// #9621: Bound restricted-peer frames to 256 KiB (<= 2 MiB across 8 concurrent restricted peers).
+pub const MAX_RESTRICTED_RPC_FRAME: usize = 256 * 1024;
 
 pub async fn read_rpc_frame<'a>(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     frame: &'a mut Vec<u8>,
 ) -> io::Result<Option<&'a str>> {
+    read_rpc_frame_for_peer(PeerScope::Unrestricted, reader, writer, frame).await
+}
+
+// #9621: Read one JSON-RPC line frame capped at 32 MiB for Unrestricted peers and 256 KiB for Worker/Job peers.
+pub async fn read_rpc_frame_for_peer<'a>(
+    peer: PeerScope,
+    reader: &mut (impl AsyncBufRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &'a mut Vec<u8>,
+) -> io::Result<Option<&'a str>> {
+    let limit = match peer {
+        PeerScope::Unrestricted => MAX_RPC_FRAME,
+        PeerScope::Worker | PeerScope::Job => MAX_RESTRICTED_RPC_FRAME,
+    };
     frame.clear();
     if reader
-        .take((MAX_RPC_FRAME + 1) as u64)
+        .take((limit + 1) as u64)
         .read_until(b'\n', frame)
         .await?
         == 0
     {
         return Ok(None);
     }
-    if frame.len() > MAX_RPC_FRAME {
+    if frame.len() > limit {
         let response = RpcResponse::error(
             None,
             RpcError {
@@ -102,6 +118,7 @@ pub async fn read_rpc_frame<'a>(
             .write_all(serde_json::to_string(&response)?.as_bytes())
             .await?;
         writer.write_all(b"\n").await?;
+        writer.flush().await?;
         return Ok(None);
     }
     let line =
@@ -202,7 +219,8 @@ impl PeerClass {
                 Self::Scope(PeerScope::Worker)
             };
         };
-        if peer.is_empty() {
+        // #9621: Reject NUL or CR before str::lines() strips trailing "\r\n" from malformed records.
+        if peer.is_empty() || peer.contains(['\0', '\r']) {
             return Self::Scope(PeerScope::Worker);
         }
         let mut foreign_worker = false;
@@ -214,6 +232,8 @@ impl PeerClass {
             foreign_worker |= path.split('/').any(|name| {
                 matches!(name, old_harness::SLICE_WORKERS | old_harness::SLICE_BUILD)
                     || old_harness_unit(name)
+                    // #9621: Restrict every old-harness service unit while keeping concrete_unit on old_harness_unit.
+                    || (name.ends_with(".service") && old_harness::owns_unit(name))
             });
             if let Some((_, unit)) = path.rsplit_once('/') {
                 concrete_unit |= old_harness_unit(unit)
@@ -450,7 +470,14 @@ pub fn in_worker_scope(cgroup: &str) -> bool {
     cgroup
         .lines()
         .filter_map(|line| line.splitn(3, ':').nth(2))
-        .any(|path| path.split('/').any(|component| component == WORKER_SLICE))
+        .any(|path| {
+            path.split('/').any(|component| {
+                // #9621: Recognize standalone seed-worker-*.scope units symmetrically with concrete_unit.
+                component == WORKER_SLICE
+                    || (component.starts_with(identity::WORKER_UNIT_PREFIX)
+                        && component.ends_with(".scope"))
+            })
+        })
 }
 
 /// The cgroup of the peer of `socket`, whose `SO_PEERCRED` pid is `pid`, read
@@ -579,6 +606,59 @@ mod tests {
         assert_eq!(error.data.unwrap()["code"], "too_large");
     }
 
+    // #9621: Verify read_rpc_frame_for_peer enforces MAX_RESTRICTED_RPC_FRAME on Worker/Job while Unrestricted accepts larger frames.
+    #[tokio::test]
+    async fn read_rpc_frame_for_peer_caps_restricted_peers_and_allows_unrestricted() {
+        assert_eq!(MAX_RESTRICTED_RPC_FRAME, 256 * 1024);
+
+        let mut at_cap = vec![b' '; MAX_RESTRICTED_RPC_FRAME];
+        at_cap[MAX_RESTRICTED_RPC_FRAME - 1] = b'\n';
+
+        let mut over_cap = vec![b' '; MAX_RESTRICTED_RPC_FRAME + 1];
+        over_cap[MAX_RESTRICTED_RPC_FRAME] = b'\n';
+
+        for peer in [PeerScope::Worker, PeerScope::Job] {
+            let mut frame = Vec::new();
+            let mut reply = Vec::new();
+            let line =
+                read_rpc_frame_for_peer(peer, &mut at_cap.as_slice(), &mut reply, &mut frame)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(line.len(), MAX_RESTRICTED_RPC_FRAME);
+            assert!(line.ends_with('\n'));
+            assert!(reply.is_empty());
+
+            assert!(
+                read_rpc_frame_for_peer(peer, &mut over_cap.as_slice(), &mut reply, &mut frame)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(reply.ends_with(b"\n"));
+            let response: RpcResponse = serde_json::from_slice(&reply).unwrap();
+            let error = response.error.unwrap();
+            assert_eq!(error.code, INVALID_PARAMS);
+            assert_eq!(error.message, "too_large");
+            assert_eq!(error.data.unwrap()["code"], "too_large");
+        }
+
+        let mut frame = Vec::new();
+        let mut reply = Vec::new();
+        let line = read_rpc_frame_for_peer(
+            PeerScope::Unrestricted,
+            &mut over_cap.as_slice(),
+            &mut reply,
+            &mut frame,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(line.len(), MAX_RESTRICTED_RPC_FRAME + 1);
+        assert!(line.ends_with('\n'));
+        assert!(reply.is_empty());
+    }
+
     #[test]
     fn canvas_frame_refuses_duplicates_and_excess_wire_bytes_before_rpc_decode() {
         let payload = r#"{"idempotency_key":"5d73c05d-1040-49f7-92ab-0123456789ab","title":"Canvas","kind":"html","content":"text"}"#;
@@ -644,8 +724,13 @@ mod tests {
 
     #[test]
     fn old_workers_jobs_and_tools_are_workers() {
+        // #9621: Pin TOOL_SERVICE_PREFIXES entries including fallback test and repo-guard detach.
+        let fallback_prefix = format!("{OLD}-test-fallback-");
+        assert!(old_harness::TOOL_SERVICE_PREFIXES.contains(&fallback_prefix.as_str()));
+        assert!(old_harness::TOOL_SERVICE_PREFIXES.contains(&"repo-guard-detach-"));
+
         let build = format!("{USER_MANAGER}/{OLD}.slice/{OLD}-build.slice");
-        for peer in [
+        let mut peers = vec![
             old_worker(),
             old_job(),
             format!("{USER_MANAGER}/{OLD}.slice/{OLD}-workers.slice/other.scope/child\n"),
@@ -659,9 +744,24 @@ mod tests {
             ),
             format!("{USER_MANAGER}/app.slice/{OLD}-target-pool-54767c1d6148-42.service\n"),
             format!("{USER_MANAGER}/app.slice/{OLD}-canary-runner-1798128000-42.service\n"),
+            // #9621: Pin fallback test service, repo-guard detach, old daemon unit, and auxiliary old services.
+            format!("{USER_MANAGER}/app.slice/{OLD}-test-fallback-42.service\n"),
+            format!("{USER_MANAGER}/app.slice/repo-guard-detach-42.service\n"),
+            format!("{USER_MANAGER}/{OLD}.slice/{}\n", old_harness::DAEMON_UNIT),
+            format!("{USER_MANAGER}/app.slice/{}\n", old_harness::DAEMON_UNIT),
+            format!("{USER_MANAGER}/app.slice/{OLD}-backup.service\n"),
+            format!("{USER_MANAGER}/app.slice/{OLD}-searxng.service\n"),
+            format!("{USER_MANAGER}/app.slice/{OLD}-satellite.service\n"),
+            format!("{USER_MANAGER}/app.slice/{OLD}d-install-1.service\n"),
+            format!("{USER_MANAGER}/app.slice/{OLD}d-recover-1.service\n"),
+            format!("{USER_MANAGER}/app.slice/{OLD}d-satellite-1.service\n"),
             format!("12:cpu,cpuacct:/\n1:name=systemd:/{OLD}.slice/{OLD}-workers.slice/a.scope\n"),
             format!("{build}/seed-job-{JOB_ID}.service\n"),
-        ] {
+        ];
+        for prefix in old_harness::TOOL_SERVICE_PREFIXES {
+            peers.push(format!("{USER_MANAGER}/app.slice/{prefix}99.service\n"));
+        }
+        for peer in peers {
             for own in [Some(DAEMON), None] {
                 assert_eq!(
                     PeerClass::from_cgroups(Some(&peer), own),
@@ -732,9 +832,30 @@ mod tests {
         }
         for prefix in old_harness::TOOL_SERVICE_PREFIXES {
             let service = format!("{USER_MANAGER}/app.slice/{prefix}42.service\n");
+            // #9621: Tool services keep exact-unit test self-driving while staying Worker at any other daemon.
+            assert_eq!(
+                PeerScope::from_cgroups(Some(&service), Some(&service)),
+                PeerScope::Unrestricted
+            );
             assert_eq!(
                 PeerScope::from_cgroups(Some(&service), Some(&job)),
                 PeerScope::Worker
+            );
+            assert_eq!(
+                PeerScope::from_cgroups(Some(&service), Some(DAEMON)),
+                PeerScope::Worker
+            );
+        }
+        // #9621: Non-tool old-harness service units are never self-exempted via concrete_unit.
+        for non_tool_service in [
+            format!("{USER_MANAGER}/{OLD}.slice/{}\n", old_harness::DAEMON_UNIT),
+            format!("{USER_MANAGER}/app.slice/{OLD}-backup.service\n"),
+            format!("{USER_MANAGER}/app.slice/{OLD}d-install-1.service\n"),
+        ] {
+            assert_eq!(
+                PeerScope::from_cgroups(Some(&non_tool_service), Some(&non_tool_service)),
+                PeerScope::Worker,
+                "{non_tool_service:?}"
             );
         }
     }
@@ -778,6 +899,10 @@ mod tests {
             "0::/ok\nbroken\n",
             "broken\n0::/ok\n",
             "0::/seed-job-7.service\nbad\n",
+            // #9621: CR/LF and NUL in peer cgroup records must fail closed before str::lines() strips "\r\n".
+            "0::/session-2.scope\r\n",
+            "0::/session-2.scope\r",
+            "0::/session-2.scope\0\n",
         ] {
             for own in [None, Some(DAEMON), Some(peer)] {
                 assert_eq!(
@@ -950,9 +1075,30 @@ mod tests {
         assert!(in_worker_scope(
             "12:pids:/x\n1:name=systemd:/user.slice/seed.slice/seed-workers.slice/a.scope\n"
         ));
+        // #9621: Standalone seed-worker-*.scope units match symmetrically outside seed-workers.slice.
+        let standalone_worker = "0::/user.slice/app.slice/seed-worker-0b1c-3.scope\n";
+        assert!(in_worker_scope(standalone_worker));
+        assert!(in_worker_scope(
+            "0::/user.slice/app.slice/seed-worker-0b1c-3.scope/child\n"
+        ));
+        assert_eq!(
+            PeerScope::from_cgroups(Some(standalone_worker), Some(DAEMON)),
+            PeerScope::Worker
+        );
+        assert_eq!(
+            PeerScope::from_cgroups(Some(standalone_worker), Some(standalone_worker)),
+            PeerScope::Unrestricted
+        );
+        assert_eq!(
+            PeerScope::from_cgroups(None, Some(standalone_worker)),
+            PeerScope::Unrestricted
+        );
         for near in [
             "0::/user.slice/seed.slice/seed-workers.slice.d/x\n",
             "0::/user.slice/seed.slice/not-seed-workers.slice/x\n",
+            "0::/user.slice/app.slice/not-seed-worker-0b1c-3.scope\n",
+            "0::/user.slice/app.slice/seed-worker-0b1c-3.scope.d/x\n",
+            "0::/user.slice/app.slice/seed-worker-0b1c-3.service\n",
             "seed-workers.slice\n",
             "",
         ] {

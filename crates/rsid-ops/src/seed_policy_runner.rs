@@ -105,20 +105,14 @@ impl SeedPolicyManifestV1 {
 }
 
 /// #9603: Typed fail-closed error returned by [`prepare_turn_policy`] and [`evaluate_turn_policy`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeedPolicyRunError {
-    #[error("{ERR_POLICY_INTEGRITY_REFUSED}: {0}")]
     IntegrityRefused(String),
-    #[error("{ERR_POLICY_TIMEOUT}: {0}")]
     TimedOut(String),
-    #[error("{ERR_POLICY_OUTPUT_TOO_LARGE}: {0}")]
     OutputTooLarge(String),
-    #[error("{ERR_POLICY_EXECUTION_FAILED}: {0}")]
     ExecutionFailed(String),
-    #[error("{ERR_POLICY_PLAN_INVALID}: {0}")]
     PlanDecodeFailed(String),
-    #[error("{0}")]
-    PlanValidation(#[from] SeedPolicyError),
+    PlanValidation(SeedPolicyError),
 }
 
 impl SeedPolicyRunError {
@@ -133,6 +127,44 @@ impl SeedPolicyRunError {
             Self::PlanDecodeFailed(_) => ERR_POLICY_PLAN_INVALID,
             Self::PlanValidation(err) => err.code(),
         }
+    }
+
+    // #9621: Return the unprefixed human detail so StructuredRpc formats "{code}: {detail}" once.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        match self {
+            Self::IntegrityRefused(detail)
+            | Self::TimedOut(detail)
+            | Self::OutputTooLarge(detail)
+            | Self::ExecutionFailed(detail)
+            | Self::PlanDecodeFailed(detail) => detail.clone(),
+            Self::PlanValidation(err) => err.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for SeedPolicyRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code(), self.detail())
+    }
+}
+
+impl std::error::Error for SeedPolicyRunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PlanValidation(err) => Some(err),
+            Self::IntegrityRefused(_)
+            | Self::TimedOut(_)
+            | Self::OutputTooLarge(_)
+            | Self::ExecutionFailed(_)
+            | Self::PlanDecodeFailed(_) => None,
+        }
+    }
+}
+
+impl From<SeedPolicyError> for SeedPolicyRunError {
+    fn from(err: SeedPolicyError) -> Self {
+        Self::PlanValidation(err)
     }
 }
 
@@ -2002,5 +2034,81 @@ printf '{{"schema_version":1,"tail_guidance":"UNIX_DENIED=[%s] TCP_DENIED=[%s]",
                 "seccomp filter must deny socket syscalls with EPERM: {guidance}"
             );
         }
+    }
+
+    // #9621: Verify detail() is unprefixed while Display prefixes code() once across all 6 variants.
+    #[test]
+    fn seed_policy_run_error_detail_is_unprefixed_and_display_prefixes_once() {
+        let cases: Vec<(SeedPolicyRunError, &str, &str)> = vec![
+            (
+                SeedPolicyRunError::IntegrityRefused(
+                    "bin/seed-policy SHA-256 digest disagrees with manifest.json".into(),
+                ),
+                ERR_POLICY_INTEGRITY_REFUSED,
+                "bin/seed-policy SHA-256 digest disagrees with manifest.json",
+            ),
+            (
+                SeedPolicyRunError::TimedOut("seed-policy timed out after 150 ms".into()),
+                ERR_POLICY_TIMEOUT,
+                "seed-policy timed out after 150 ms",
+            ),
+            (
+                SeedPolicyRunError::OutputTooLarge(
+                    "seed-policy stdout exceeded 65536-byte limit".into(),
+                ),
+                ERR_POLICY_OUTPUT_TOO_LARGE,
+                "seed-policy stdout exceeded 65536-byte limit",
+            ),
+            (
+                SeedPolicyRunError::ExecutionFailed(
+                    "seed-policy exited unsuccessfully (exit status: 1)".into(),
+                ),
+                ERR_POLICY_EXECUTION_FAILED,
+                "seed-policy exited unsuccessfully (exit status: 1)",
+            ),
+            (
+                SeedPolicyRunError::PlanDecodeFailed(
+                    "invalid SeedPolicyPlanV1 JSON: EOF while parsing a value".into(),
+                ),
+                ERR_POLICY_PLAN_INVALID,
+                "invalid SeedPolicyPlanV1 JSON: EOF while parsing a value",
+            ),
+            (
+                SeedPolicyRunError::PlanValidation(SeedPolicyError::ModelPinnedByOperator),
+                ERR_POLICY_PINNED_OVERRIDE_REFUSED,
+                "policy plan cannot override operator-pinned `recommended_model`",
+            ),
+            (
+                SeedPolicyRunError::PlanValidation(SeedPolicyError::InvalidRecallLimit(9)),
+                ERR_POLICY_PLAN_INVALID,
+                "policy plan `recall_limit` (9) must be in 1..=8",
+            ),
+        ];
+
+        for (err, expected_code, expected_detail) in cases {
+            assert_eq!(err.code(), expected_code);
+            let detail = err.detail();
+            assert_eq!(detail, expected_detail);
+            assert!(
+                !detail.starts_with(&format!("{expected_code}:")),
+                "detail must not carry refusal code prefix: {detail:?}"
+            );
+            let rendered = err.to_string();
+            assert_eq!(rendered, format!("{expected_code}: {expected_detail}"));
+            assert!(
+                !rendered.starts_with(&format!("{expected_code}: {expected_code}:")),
+                "Display must not double-prefix refusal code: {rendered:?}"
+            );
+        }
+
+        assert!(
+            std::error::Error::source(&SeedPolicyRunError::PlanValidation(
+                SeedPolicyError::ModelPinnedByOperator
+            ))
+            .is_some()
+        );
+        assert!(
+            std::error::Error::source(&SeedPolicyRunError::IntegrityRefused("x".into())).is_none()
+        );
     }
 }

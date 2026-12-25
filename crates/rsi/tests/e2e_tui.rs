@@ -491,7 +491,7 @@ fn require_prebuilt_siblings(bin_dir: &Path) -> E2eResult<()> {
 /// Escape out of any overlay or insert state, then run the real `:q` command.
 /// Every e2e test that ends its TUI goes through this one helper.
 ///
-/// An overlay that owns every key and closes on `q` (the graph review) is left
+/// A view that owns every key and closes only on `q` is left
 /// with a second attempt that presses `q` first. A TUI that still has not
 /// exited afterwards is killed so a teardown never waits on it forever, and the
 /// helper then reports failure: a terminal that ignored `:q` is not a pass.

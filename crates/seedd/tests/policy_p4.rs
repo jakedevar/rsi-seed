@@ -32,8 +32,9 @@ use std::time::{Duration, Instant};
 use rsi_common::rpc::{ConversationBatchResponse, INVALID_PARAMS, RpcError};
 use rsi_common::seed_memory::SEED_MEMORY_RECALL_HEADER;
 use rsi_common::seed_policy::{
-    ERR_POLICY_INTEGRITY_REFUSED, ERR_POLICY_OUTPUT_TOO_LARGE, ERR_POLICY_PINNED_OVERRIDE_REFUSED,
-    ERR_POLICY_TIMEOUT, SEED_POLICY_SCHEMA_VERSION, SEED_POLICY_TAIL_END, SEED_POLICY_TAIL_START,
+    ERR_POLICY_EXECUTION_FAILED, ERR_POLICY_INTEGRITY_REFUSED, ERR_POLICY_OUTPUT_TOO_LARGE,
+    ERR_POLICY_PINNED_OVERRIDE_REFUSED, ERR_POLICY_PLAN_INVALID, ERR_POLICY_TIMEOUT,
+    SEED_POLICY_SCHEMA_VERSION, SEED_POLICY_TAIL_END, SEED_POLICY_TAIL_START,
 };
 use rsi_common::types::{
     ConversationEvent, EventType, Project, Role, Session, SessionProvider, SessionStatus,
@@ -120,6 +121,36 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
         .as_ref()
         .and_then(|data| data.get("code"))
         .and_then(Value::as_str)
+}
+
+// #9621: Assert policy StructuredRpc refusal carries single "{code}: " message prefix and unprefixed data["detail"].
+fn assert_policy_refusal(err: &RpcError, expected_code: &str) {
+    assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
+    assert_eq!(refusal_code(err), Some(expected_code), "{err:?}");
+    let single_prefix = format!("{expected_code}: ");
+    let doubled_prefix = format!("{expected_code}: {expected_code}: ");
+    assert!(
+        err.message.starts_with(&single_prefix),
+        "expected single prefix `{single_prefix}` in message: {:?}",
+        err.message
+    );
+    assert!(
+        !err.message.starts_with(&doubled_prefix),
+        "unexpected doubled prefix `{doubled_prefix}` in message: {:?}",
+        err.message
+    );
+    let detail = err
+        .data
+        .as_ref()
+        .and_then(|data| data.get("detail"))
+        .and_then(Value::as_str)
+        .expect("refusal data.detail string");
+    assert!(!detail.is_empty(), "empty data.detail in {err:?}");
+    assert!(
+        !detail.starts_with(&format!("{expected_code}:")),
+        "data.detail must not start with `{expected_code}:`: {detail:?}"
+    );
+    assert_eq!(err.message, format!("{expected_code}: {detail}"));
 }
 
 fn wait_for_status(client: &mut Client, session_id: Uuid, target: SessionStatus) -> Session {
@@ -215,7 +246,8 @@ fn absent_and_disabled_policy_leaves_launch_byte_identical() {
     }
     let scratch = scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
-    let mut one = Instance::start(&base, "p4-absent-disabled");
+    // #9621: Keep Instance::start name short so macOS canary socket paths stay under SUN_LEN (103 bytes).
+    let mut one = Instance::start(&base, "p4-off");
     one.install_provider(CLAUDE_POLICY_STUB);
     let mut client = one.client();
     run_unfenced(&mut client);
@@ -295,9 +327,10 @@ fn verified_policy_clean_env_immutable_provenance_recall_p6_tail_and_clean_event
     }
     let scratch = disk_scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
+    // #9621: Keep Instance::start_with_env name short so macOS canary socket paths stay under SUN_LEN (103 bytes).
     let mut one = Instance::start_with_env(
         &base,
-        "p4-verified-e2e",
+        "p4-e2e",
         vec![
             (
                 "ANTHROPIC_API_KEY".to_string(),
@@ -755,7 +788,8 @@ fn unpinned_invalid_provider_model_and_effort_are_not_applied() {
     }
     let scratch = scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
-    let mut one = Instance::start(&base, "p4-invalid-model");
+    // #9621: Keep Instance::start name short so macOS canary socket paths stay under SUN_LEN (103 bytes).
+    let mut one = Instance::start(&base, "p4-model");
     one.install_provider(CLAUDE_POLICY_STUB);
     let mut client = one.client();
     run_unfenced(&mut client);
@@ -803,7 +837,8 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
     }
     let scratch = scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
-    let mut one = Instance::start(&base, "p4-fail-closed");
+    // #9621: Keep Instance::start name short so macOS canary socket paths stay under SUN_LEN (103 bytes).
+    let mut one = Instance::start(&base, "p4-deny");
     one.install_provider(CLAUDE_POLICY_STUB);
     let mut client = one.client();
     run_unfenced(&mut client);
@@ -830,8 +865,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         .expect("tamper exe");
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err("tampered digest must fail closed");
-        assert_eq!(err.code, INVALID_PARAMS);
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_INTEGRITY_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -845,7 +879,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         std::os::unix::fs::symlink(&outside, &exe).expect("symlink exe");
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err("symlinked binary must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_INTEGRITY_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -857,7 +891,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         std::os::unix::fs::symlink(&outside_manifest, &manifest).expect("symlink manifest");
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err("symlinked manifest must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_INTEGRITY_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -867,7 +901,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err("0644 manifest must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_INTEGRITY_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
         assert_eq!(provider_calls(&one), 0);
         fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
@@ -875,14 +909,14 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o750)).expect("chmod 0750");
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err("0750 policy dir must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_INTEGRITY_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
         assert_eq!(provider_calls(&one), 0);
         fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o720)).expect("chmod 0720");
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err("group-writable binary must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_INTEGRITY_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -898,7 +932,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
             "timeout took too long: {:?}",
             started.elapsed()
         );
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_TIMEOUT));
+        assert_policy_refusal(&err, ERR_POLICY_TIMEOUT);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -909,7 +943,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         install_policy(&one.home, flood_script, true, Some(2000));
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err(">64 KiB stdout must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_OUTPUT_TOO_LARGE));
+        assert_policy_refusal(&err, ERR_POLICY_OUTPUT_TOO_LARGE);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -919,7 +953,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         install_policy(&one.home, override_model, true, Some(2000));
         let err = launch_session(&mut client, base_launch(Some("claude-opus-5-5"), None))
             .expect_err("pinned model override must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_PINNED_OVERRIDE_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -933,7 +967,24 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
             base_launch(Some("claude-sonnet-5"), Some("high")),
         )
         .expect_err("pinned effort override must fail closed");
-        assert_eq!(refusal_code(&err), Some(ERR_POLICY_PINNED_OVERRIDE_REFUSED));
+        assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
+        assert_eq!(provider_calls(&one), 0);
+    }
+
+    // #9621: 8b. Non-zero policy exit and invalid JSON plan carry single-prefix refusal details.
+    {
+        let fail_script = "#!/bin/sh\necho 'boom' >&2\nexit 17\n";
+        install_policy(&one.home, fail_script, true, Some(2000));
+        let err = launch_session(&mut client, base_launch(None, None))
+            .expect_err("non-zero policy exit must fail closed");
+        assert_policy_refusal(&err, ERR_POLICY_EXECUTION_FAILED);
+        assert_eq!(provider_calls(&one), 0);
+
+        let bad_json_script = "#!/bin/sh\nprintf 'not-json\\n'\n";
+        install_policy(&one.home, bad_json_script, true, Some(2000));
+        let err = launch_session(&mut client, base_launch(None, None))
+            .expect_err("invalid JSON policy plan must fail closed");
+        assert_policy_refusal(&err, ERR_POLICY_PLAN_INVALID);
         assert_eq!(provider_calls(&one), 0);
     }
 
@@ -966,7 +1017,7 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
             }),
         )
         .expect_err("tampered policy must block ContinueSession before spawn");
-    assert_eq!(refusal_code(&err), Some(ERR_POLICY_INTEGRITY_REFUSED));
+    assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
     assert_eq!(
         provider_calls(&one),
         1,

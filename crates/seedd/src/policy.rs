@@ -98,7 +98,8 @@ pub(super) struct EvaluatedTurnPolicy {
 }
 
 fn map_policy_error(error: SeedPolicyRunError) -> DaemonError {
-    refusal(error.code(), error.to_string())
+    // #9621: Pass unprefixed detail so refusal() formats "{code}: {detail}" once.
+    refusal(error.code(), error.detail())
 }
 
 /// #9603: Evaluate `<daemon.home>/grown/policy` for one turn before provider spawn.

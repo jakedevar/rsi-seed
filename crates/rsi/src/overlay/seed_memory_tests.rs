@@ -2207,3 +2207,415 @@ async fn the_help_is_the_new_notes_own_route_while_the_form_is_open() {
         "the route has a close key"
     );
 }
+
+/// A form of the pop-up that has a text box.
+#[derive(Clone, Copy, Debug)]
+enum TextForm {
+    Note,
+    Correction,
+}
+
+const BOTH_FORMS: [TextForm; 2] = [TextForm::Note, TextForm::Correction];
+
+/// The screens the open command line is drawn on: the pop-up's content is 72
+/// cells by 20 rows on the first and 32 cells by 6 rows on the second.
+const LINE_SIZES: [(u16, u16); 2] = [(80, 24), (40, 10)];
+
+/// Opens `form` from the list. The new note gets the text `alpha beta`; the
+/// correction starts with the item's `alpha beta gamma`.
+async fn open_form(app: &mut App, form: TextForm) {
+    match form {
+        TextForm::Note => {
+            press_char(app, 'a').await;
+            type_text(app, "alpha beta").await;
+        }
+        TextForm::Correction => press_char(app, 'c').await,
+    }
+}
+
+fn form_is_open(app: &App, form: TextForm) -> bool {
+    match form {
+        TextForm::Note => inspector(app).noting.is_some(),
+        TextForm::Correction => inspector(app).correcting.is_some(),
+    }
+}
+
+/// The text `form` holds.
+fn form_text(app: &App, form: TextForm) -> String {
+    match form {
+        TextForm::Note => note_form(app).text.clone(),
+        TextForm::Correction => inspector(app)
+            .correcting
+            .as_ref()
+            .expect("the correction form is open")
+            .text
+            .clone(),
+    }
+}
+
+/// The last row the pop-up draws between its borders on a screen of `size`:
+/// what it says without the blanks at its end, and which of its cells, counted
+/// from its first, are drawn reversed.
+fn last_row(app: &mut App, size: (u16, u16)) -> (String, Vec<usize>) {
+    use ratatui::style::Modifier;
+    let [(_, left), (bottom, right)] = corners(app, size);
+    let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).expect("terminal");
+    terminal
+        .draw(|frame| crate::ui::render(frame, app))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let cells: Vec<_> = (left + 2..right - 1)
+        .map(|x| &buffer[(x as u16, (bottom - 1) as u16)])
+        .collect();
+    let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+    let reversed = cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| cell.modifier.contains(Modifier::REVERSED))
+        .map(|(at, _)| at)
+        .collect();
+    (text.trim_end().to_string(), reversed)
+}
+
+/// With the text box of `form` at rest in normal mode: each of `:` and `/`
+/// opens a line that takes the form's last row, with the cursor's cell
+/// reversed, and moves no other row; Esc closes the line and the form is
+/// drawn as it was at rest, still open. `?` opens no line: the text box of a
+/// form has no backward search (`VimSurface::Form`).
+async fn the_open_line_takes_only_the_last_row(
+    app: &mut App,
+    form: TextForm,
+    size: (u16, u16),
+) -> Vec<String> {
+    let case = format!("{form:?} on {size:?}");
+    let at_rest = view(app, size);
+    let last = at_rest.len() - 1;
+    assert!(
+        at_rest[last].ends_with("Ctrl-S save  ·  Esc cancel"),
+        "{case}: {at_rest:?}"
+    );
+    assert_eq!(
+        last_row(app, size),
+        (at_rest[last].clone(), Vec::new()),
+        "{case}: no cell of the keys is reversed"
+    );
+    for (opener, typed) in [(':', "noh"), ('/', "be")] {
+        let line = format!("{opener}{typed}");
+        press_char(app, opener).await;
+        type_text(app, typed).await;
+        let open = view(app, size);
+        assert_eq!(open[last], line, "{case}: the last row is the line");
+        assert_eq!(open[..last], at_rest[..last], "{case}: no other row moves");
+        assert_eq!(
+            last_row(app, size),
+            (line.clone(), vec![line.len()]),
+            "{case}: the cell after the last character is the cursor"
+        );
+        press(app, KeyCode::Left).await;
+        assert_eq!(
+            last_row(app, size),
+            (line.clone(), vec![line.len() - 1]),
+            "{case}: Left moves the cursor onto the last character"
+        );
+
+        press(app, KeyCode::Esc).await;
+        assert_eq!(
+            view(app, size),
+            at_rest,
+            "{case}: Esc closes the line and the keys are back"
+        );
+        assert!(form_is_open(app, form), "{case}: the form is still open");
+    }
+    press_char(app, '?').await;
+    assert_eq!(
+        last_row(app, size),
+        (at_rest[last].clone(), Vec::new()),
+        "{case}: `?` opens no line and the keys stay"
+    );
+    assert!(form_is_open(app, form), "{case}: the form is still open");
+    at_rest
+}
+
+#[tokio::test]
+async fn in_vim_mode_the_open_command_line_takes_the_last_row_of_both_memory_forms_until_esc_closes_it()
+ {
+    for (form, size) in BOTH_FORMS
+        .into_iter()
+        .flat_map(|form| LINE_SIZES.map(|size| (form, size)))
+    {
+        crate::vim_textarea::reset_search_state();
+        let (stub, mut app) = opened_in("vim").await;
+        open_form(&mut app, form).await;
+        press(&mut app, KeyCode::Esc).await;
+        let text = form_text(&app, form);
+
+        let at_rest = the_open_line_takes_only_the_last_row(&mut app, form, size).await;
+        let keys = match (form, size) {
+            (TextForm::Note, (80, _)) => "NORMAL  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel",
+            (TextForm::Correction, (80, _)) => "NORMAL  ·  Ctrl-S save  ·  Esc cancel",
+            _ => "Ctrl-S save  ·  Esc cancel",
+        };
+        assert_eq!(
+            at_rest.last().map(String::as_str),
+            Some(keys),
+            "{form:?} on {size:?}"
+        );
+        assert_eq!(
+            form_text(&app, form),
+            text,
+            "no key of a line went into the text"
+        );
+        assert_eq!(notes(&stub), Vec::<Value>::new());
+        assert_eq!(writes(&stub), Vec::<Value>::new());
+        assert_eq!(list_requests(&stub).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn what_the_last_save_said_stays_on_its_rows_while_the_command_line_of_a_memory_form_is_open()
+{
+    for (form, size) in BOTH_FORMS
+        .into_iter()
+        .flat_map(|form| LINE_SIZES.map(|size| (form, size)))
+    {
+        crate::vim_textarea::reset_search_state();
+        let (stub, mut app) = opened_in("vim").await;
+        stub.script(&[Write::Refused(
+            "memory_text_invalid",
+            "memory text must not contain NUL bytes",
+        )]);
+        open_form(&mut app, form).await;
+        ctrl(&mut app, 's').await;
+        press(&mut app, KeyCode::Esc).await;
+        let said = "memory_text_invalid: memory text must not contain NUL bytes";
+        assert_eq!(
+            view(&mut app, (80, 24))[18],
+            said,
+            "{form:?}: the row above the keys says what the last save said"
+        );
+
+        let at_rest = the_open_line_takes_only_the_last_row(&mut app, form, size).await;
+        assert_eq!(
+            view(&mut app, (80, 24))[18],
+            said,
+            "{form:?}: and still does"
+        );
+        assert_eq!(
+            at_rest.len(),
+            usize::from(size.1) - 4,
+            "{form:?} on {size:?}"
+        );
+        assert_eq!(notes(&stub).len() + writes(&stub).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn in_standard_mode_the_keys_that_open_a_line_in_vim_are_typed_into_the_text_of_both_memory_forms()
+ {
+    for (form, size) in BOTH_FORMS
+        .into_iter()
+        .flat_map(|form| LINE_SIZES.map(|size| (form, size)))
+    {
+        let (stub, mut app) = opened_in("standard").await;
+        open_form(&mut app, form).await;
+        let before = form_text(&app, form);
+        let keys = view(&mut app, size)
+            .last()
+            .cloned()
+            .expect("the form has rows");
+        let wide_keys = match form {
+            TextForm::Note => STANDARD_NOTE_HINTS,
+            TextForm::Correction => STANDARD_FORM_HINTS,
+        };
+        let expected = match size {
+            (80, _) => wide_keys,
+            _ => "Ctrl-S save  ·  Esc cancel",
+        };
+        assert_eq!(keys, expected, "{form:?} on {size:?}");
+
+        type_text(&mut app, ":noh/be?be").await;
+        assert_eq!(
+            form_text(&app, form),
+            format!("{before}:noh/be?be"),
+            "{form:?}"
+        );
+        assert_eq!(
+            last_row(&mut app, size),
+            (keys, Vec::new()),
+            "{form:?} on {size:?}: the keys stay on the last row"
+        );
+        assert!(
+            view(&mut app, (80, 24)).contains(&format!("{before}:noh/be?be")),
+            "{form:?}: what was typed is drawn in the text"
+        );
+        assert!(form_is_open(&app, form));
+        assert_eq!(notes(&stub), Vec::<Value>::new());
+        assert_eq!(writes(&stub), Vec::<Value>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_command_line_longer_than_the_last_row_of_a_memory_form_is_cut_at_the_rows_edge() {
+    let size = (40, 10);
+    let wide = "東京都港区".repeat(8);
+    for form in BOTH_FORMS {
+        crate::vim_textarea::reset_search_state();
+        let (_stub, mut app) = opened_in("vim").await;
+        open_form(&mut app, form).await;
+        press(&mut app, KeyCode::Esc).await;
+        let at_rest = view(&mut app, size);
+        let last = at_rest.len() - 1;
+        let stood = corners(&mut app, size);
+
+        press_char(&mut app, ':').await;
+        type_text(&mut app, &"x".repeat(40)).await;
+        let open = view(&mut app, size);
+        assert_eq!(
+            open[last],
+            format!(":{}", "x".repeat(31)),
+            "{form:?}: the first 32 cells of the line"
+        );
+        assert_eq!(open[..last], at_rest[..last], "{form:?}");
+        assert_eq!(
+            corners(&mut app, size),
+            stood,
+            "{form:?}: the border is whole"
+        );
+        assert_eq!(
+            last_row(&mut app, size).1,
+            Vec::<usize>::new(),
+            "{form:?}: the cursor is past the row's edge and is not drawn"
+        );
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Left).await;
+        }
+        assert_eq!(
+            last_row(&mut app, size).1,
+            [31],
+            "{form:?}: moved back ten characters it is in the row's last cell"
+        );
+        press(&mut app, KeyCode::Esc).await;
+        assert_eq!(view(&mut app, size), at_rest, "{form:?}");
+
+        press_char(&mut app, '/').await;
+        type_text(&mut app, &wide).await;
+        let open = view(&mut app, size);
+        assert!(open[last].starts_with("/東"), "{form:?}: {open:?}");
+        assert!(open[last].chars().count() <= 32, "{form:?}: {open:?}");
+        assert_eq!(open[..last], at_rest[..last], "{form:?}");
+        assert_eq!(
+            corners(&mut app, size),
+            stood,
+            "{form:?}: the border is whole"
+        );
+        press(&mut app, KeyCode::Esc).await;
+        assert_eq!(view(&mut app, size), at_rest, "{form:?}");
+        assert!(form_is_open(&app, form));
+    }
+}
+
+/// The rows the pop-up draws between its borders on a screen of `size`, the
+/// pop-up alone on an empty screen: read as [`view`] reads them.
+fn pop_up_alone(app: &mut App, (width, height): (u16, u16)) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal
+        .draw(|frame| crate::ui::overlay::render_overlay(frame, frame.area(), app))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<Vec<char>> = (0..height)
+        .map(|y| {
+            (0..width)
+                .flat_map(|x| buffer[(x, y)].symbol().chars())
+                .collect()
+        })
+        .collect();
+    let (top, left) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(y, row)| row.iter().position(|cell| *cell == '┌').map(|x| (y, x)))
+        .expect("the pop-up is drawn");
+    let right = rows[top]
+        .iter()
+        .rposition(|cell| *cell == '┐')
+        .expect("the pop-up's corner");
+    rows[top + 1..]
+        .iter()
+        .take_while(|row| row[left] == '│')
+        .map(|row| {
+            let inside: String = row[left + 2..right].iter().collect();
+            inside.trim_end().to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn on_a_narrow_screen_left_and_right_choose_as_on_a_wide_one_and_the_chosen_choice_is_on_screen()
+ {
+    use crate::types::SeedMemoryNoteRow;
+    let narrow = (24, 10);
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_in_the_project(&stub).await;
+    press_char(&mut app, 'a').await;
+    assert_eq!(
+        pop_up_alone(&mut app, narrow),
+        [
+            "New note: Ctrl-…",
+            "  Scope  [perso…",
+            "  Kind   [fact]…",
+            "▸ Text",
+            "",
+            "Ctrl-S save",
+        ],
+        "16 cells of content"
+    );
+
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(pop_up_alone(&mut app, narrow)[1], "▸ Scope  [perso…");
+    press(&mut app, KeyCode::Right).await;
+    assert!(note_form(&app).for_project);
+    assert_eq!(pop_up_alone(&mut app, narrow)[1], "▸ Scope  [seedl…");
+    assert_eq!(
+        view(&mut app, (80, 24))[1],
+        "▸ Scope   personal  [seedling]",
+        "the same choice on a wide screen"
+    );
+    press(&mut app, KeyCode::Left).await;
+    assert!(!note_form(&app).for_project);
+    assert_eq!(pop_up_alone(&mut app, narrow)[1], "▸ Scope  [perso…");
+    press(&mut app, KeyCode::Right).await;
+
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(note_form(&app).focus, SeedMemoryNoteRow::Kind);
+    let kinds = [
+        (KeyCode::Right, SeedMemoryKind::Decision, "▸ Kind   [decis…"),
+        (
+            KeyCode::Right,
+            SeedMemoryKind::Obligation,
+            "▸ Kind   [oblig…",
+        ),
+        (KeyCode::Right, SeedMemoryKind::Fact, "▸ Kind   [fact]…"),
+        (
+            KeyCode::Left,
+            SeedMemoryKind::Obligation,
+            "▸ Kind   [oblig…",
+        ),
+        (KeyCode::Left, SeedMemoryKind::Decision, "▸ Kind   [decis…"),
+    ];
+    for (key, kind, row) in kinds {
+        press(&mut app, key).await;
+        assert_eq!(note_form(&app).kind, kind);
+        let drawn = pop_up_alone(&mut app, narrow);
+        assert_eq!(drawn[2], row);
+        assert_eq!(drawn[1], "  Scope  [seedl…");
+    }
+    assert_eq!(
+        view(&mut app, (80, 24))[1..3],
+        [
+            "  Scope   personal  [seedling]",
+            "▸ Kind    fact  [decision]  obligation",
+        ],
+        "the same choices on a wide screen"
+    );
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+    assert_eq!(list_requests(&stub).len(), 1);
+}
