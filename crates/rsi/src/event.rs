@@ -1445,10 +1445,6 @@ pub async fn run_event_loop(
     }
     app.terminal_rx = None;
 
-    // Emergency graph draft save — dirty drafts written to ~/.flywheel/graph-drafts/
-    // so they survive daemon loss, crashes, or normal restarts.
-    crate::state::emergency_drafts::save(app.active_graph_draft_id, &app.graph_drafts);
-
     // Save dev state for hot-reload (catches all exit paths: Ctrl+C, :q, ZQ, SIGTERM, EOF)
     crate::state::DevState::capture(app).save();
     // Save persisted state for restart persistence

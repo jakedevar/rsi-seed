@@ -33,7 +33,6 @@ doc = false
 
 [dependencies]
 rsi-common = { path = "../rsi-common" }
-rsi-graph = { path = "../rsi-graph" }
 rsi-tui-base = { path = "../rsi-tui-base" }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
@@ -82,7 +81,7 @@ unicode-segmentation = "1.12"
 rustix = { workspace = true, features = ["event", "stdio", "termios"] }
 
 [dev-dependencies]
-# #1380 step 4: a test build gets the private test home, never the user's (as the core's rsi-graph does, #9516).
+# #1380 step 4: a test build gets the private test home, never the user's.
 rsi-common = { path = "../rsi-common", features = ["test-seam"] }
 rsi-tui-base = { path = "../rsi-tui-base", features = ["test-support"] }
 tokio = { workspace = true }

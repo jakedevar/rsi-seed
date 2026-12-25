@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 # Internal to the TUI: never published. The modules of `rsi` that reach no
 # `App` or view state (#4228 slice 1); `rsi` re-exports each at its old path.
-# Depends only on `rsi-common`, `rsi-graph` (a leaf) and third-party crates,
+# Depends only on `rsi-common` and third-party crates,
 # never on `rsi`.
 publish = false
 
@@ -17,7 +17,6 @@ test-support = []
 
 [dependencies]
 rsi-common = { path = "../rsi-common" }
-rsi-graph = { path = "../rsi-graph" }
 arboard = { workspace = true }
 chrono = { workspace = true }
 crossterm = { workspace = true }
@@ -51,7 +50,7 @@ libc = "0.2"
 libc = "0.2"
 
 [dev-dependencies]
-# #1380 step 4: a test build gets the private test home, never the user's (as the core's rsi-graph does, #9516).
+# #1380 step 4: a test build gets the private test home, never the user's.
 rsi-common = { path = "../rsi-common", features = ["test-seam"] }
 tempfile = "3"
 tokio = { workspace = true }

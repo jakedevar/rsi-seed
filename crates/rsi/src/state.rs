@@ -26,7 +26,6 @@ pub use unreadable::{KeptAside, LoadedState, ParseStop, UnreadableStateFile, Why
 enum StateFile {
     Persisted,
     Dev,
-    EmergencyDrafts,
     UnconfirmedSends,
 }
 
@@ -35,10 +34,6 @@ impl StateFile {
         match self {
             Self::Persisted => rsi_common::identity::data_path("state.json", "state.json"),
             Self::Dev => rsi_common::identity::data_path("dev-state.json", "dev-state.json"),
-            Self::EmergencyDrafts => rsi_common::identity::data_path(
-                "graph-drafts/emergency-drafts.json",
-                "emergency-drafts.json",
-            ),
             Self::UnconfirmedSends => {
                 rsi_common::identity::data_path("unconfirmed-sends.json", "unconfirmed-sends.json")
             }
@@ -49,7 +44,6 @@ impl StateFile {
         match self {
             Self::Persisted => "state.json",
             Self::Dev => "dev-state.json",
-            Self::EmergencyDrafts => "graph-drafts/emergency-drafts.json",
             Self::UnconfirmedSends => "unconfirmed-sends.json",
         }
     }
@@ -661,13 +655,6 @@ pub struct DevState {
     #[serde(default)]
     pub settings: UserSettings,
 
-    /// Graph editor drafts preserved across hot-reload.
-    #[serde(default)]
-    pub graph_drafts: Vec<crate::types::GraphDraft>,
-    /// Most recently active graph draft.
-    #[serde(default)]
-    pub active_graph_draft_id: Option<Uuid>,
-
     /// Auto-drafted state of the unified entity-creation modal preserved
     /// across hot-reload (locked decision §B7).
     #[serde(default)]
@@ -742,8 +729,6 @@ impl DevState {
             sort_order: app.settings.sort_order,
             theme_flavor: Some(theme::active_theme_key().to_string()),
             settings: app.settings.clone(),
-            graph_drafts: app.graph_drafts.values().cloned().collect(),
-            active_graph_draft_id: app.active_graph_draft_id,
             create_entity_draft: app.create_entity_draft.clone(),
         }
     }
@@ -781,158 +766,6 @@ impl DevState {
     }
 }
 
-/// Emergency graph draft persistence for crash recovery and daemon loss.
-///
-/// Unlike DevState (10-second hot-reload window), emergency drafts survive
-/// indefinitely and are loaded on startup when no fresh DevState is available.
-pub mod emergency_drafts {
-    use crate::types::{GraphDraft, GraphDraftPersistenceState};
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use uuid::Uuid;
-
-    #[derive(Debug, Default)]
-    pub struct LoadedEmergencyDrafts {
-        pub active_graph_draft_id: Option<Uuid>,
-        pub drafts: HashMap<Uuid, GraphDraft>,
-    }
-
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct EmergencyDraftEnvelope {
-        #[serde(default)]
-        active_graph_draft_id: Option<Uuid>,
-        #[serde(default)]
-        drafts: Vec<GraphDraft>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct LegacyGraphDraftKey {
-        #[serde(default)]
-        workflow_id: Option<Uuid>,
-        #[serde(default)]
-        project_id: Option<Uuid>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct LegacyGraphDraft {
-        key: LegacyGraphDraftKey,
-        workflow: rsi_graph::format::WorkflowDefinition,
-        #[serde(default)]
-        dirty: bool,
-        #[serde(default)]
-        last_execution_id: Option<Uuid>,
-    }
-
-    fn drafts_path() -> PathBuf {
-        super::state_file_path(super::StateFile::EmergencyDrafts)
-    }
-
-    /// Save all dirty graph drafts to `~/.flywheel/graph-drafts/emergency-drafts.json`.
-    ///
-    /// Called at TUI shutdown. Only persists drafts that are not currently clean.
-    /// If no drafts are dirty, removes any stale emergency file.
-    pub fn save(active_graph_draft_id: Option<Uuid>, drafts: &HashMap<Uuid, GraphDraft>) {
-        let dirty: Vec<GraphDraft> = drafts
-            .values()
-            .filter(|draft| draft.persistence_state.needs_emergency_save())
-            .cloned()
-            .collect();
-        let path = drafts_path();
-
-        if dirty.is_empty() {
-            // No dirty drafts — clean up stale emergency file
-            let _ = std::fs::remove_file(&path);
-            return;
-        }
-
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let payload = EmergencyDraftEnvelope {
-            active_graph_draft_id: active_graph_draft_id
-                .filter(|draft_id| dirty.iter().any(|draft| draft.draft_id == *draft_id)),
-            drafts: dirty,
-        };
-        if let Ok(content) = serde_json::to_string_pretty(&payload) {
-            let _ = std::fs::write(&path, content);
-        }
-    }
-
-    /// Load emergency graph drafts from `~/.flywheel/graph-drafts/emergency-drafts.json`.
-    ///
-    /// Returns drafts keyed by their identity. Removes the emergency file after
-    /// successful load so drafts are not restored twice.
-    pub fn load() -> LoadedEmergencyDrafts {
-        let path = drafts_path();
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => return LoadedEmergencyDrafts::default(),
-        };
-
-        let loaded = serde_json::from_str::<EmergencyDraftEnvelope>(&content)
-            .map(|payload| LoadedEmergencyDrafts {
-                active_graph_draft_id: payload.active_graph_draft_id,
-                drafts: payload
-                    .drafts
-                    .into_iter()
-                    .map(GraphDraft::normalize_after_restore)
-                    .map(|draft| (draft.draft_id, draft))
-                    .collect(),
-            })
-            .or_else(|_| {
-                serde_json::from_str::<Vec<GraphDraft>>(&content).map(|drafts| {
-                    LoadedEmergencyDrafts {
-                        active_graph_draft_id: None,
-                        drafts: drafts
-                            .into_iter()
-                            .map(GraphDraft::normalize_after_restore)
-                            .map(|draft| (draft.draft_id, draft))
-                            .collect(),
-                    }
-                })
-            })
-            .or_else(|_| {
-                serde_json::from_str::<Vec<LegacyGraphDraft>>(&content).map(|drafts| {
-                    let drafts = drafts
-                        .into_iter()
-                        .map(|legacy| {
-                            let mut draft = GraphDraft::new(
-                                legacy.workflow,
-                                legacy.key.workflow_id,
-                                legacy.key.project_id,
-                            )
-                            .with_persistence_state(if legacy.dirty {
-                                GraphDraftPersistenceState::Dirty
-                            } else {
-                                GraphDraftPersistenceState::Clean
-                            });
-                            draft.last_execution_id = legacy.last_execution_id;
-                            (draft.draft_id, draft)
-                        })
-                        .collect();
-                    LoadedEmergencyDrafts {
-                        active_graph_draft_id: None,
-                        drafts,
-                    }
-                })
-            });
-
-        let Ok(mut loaded) = loaded else {
-            return LoadedEmergencyDrafts::default();
-        };
-
-        // Successfully loaded — remove the file so we don't restore stale drafts next time.
-        let _ = std::fs::remove_file(&path);
-
-        loaded.active_graph_draft_id = loaded
-            .active_graph_draft_id
-            .filter(|draft_id| loaded.drafts.contains_key(draft_id))
-            .or_else(|| loaded.drafts.keys().next().copied());
-
-        loaded
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,11 +781,8 @@ mod tests {
             rsi_common::identity::data_path("dev-state.json", "dev-state.json")
         );
         assert_eq!(
-            StateFile::EmergencyDrafts.production_path(),
-            rsi_common::identity::data_path(
-                "graph-drafts/emergency-drafts.json",
-                "emergency-drafts.json"
-            )
+            StateFile::UnconfirmedSends.production_path(),
+            rsi_common::identity::data_path("unconfirmed-sends.json", "unconfirmed-sends.json")
         );
     }
 
@@ -968,7 +798,6 @@ mod tests {
 
     #[test]
     fn state_namespaces_are_thread_local_and_reclaimed() {
-        use crate::types::{GraphDraft, GraphDraftPersistenceState};
         use std::sync::{Arc, Barrier, mpsc};
 
         let barrier = Arc::new(Barrier::new(2));
@@ -980,25 +809,18 @@ mod tests {
             workers.push(std::thread::spawn(move || {
                 let persisted = PersistedState::state_path();
                 let dev = DevState::state_path();
-                let emergency = state_file_path(StateFile::EmergencyDrafts);
-                for path in [&persisted, &dev, &emergency] {
+                let sends = state_file_path(StateFile::UnconfirmedSends);
+                for path in [&persisted, &dev, &sends] {
                     std::fs::create_dir_all(path.parent().expect("state file has parent")).unwrap();
                 }
                 std::fs::write(&persisted, label).unwrap();
                 std::fs::write(&dev, label).unwrap();
-                let draft = GraphDraft::new(
-                    rsi_graph::format::WorkflowDefinition::new(label),
-                    None,
-                    None,
-                )
-                .with_persistence_state(GraphDraftPersistenceState::Dirty);
-                let draft_id = draft.draft_id;
-                emergency_drafts::save(None, &HashMap::from([(draft_id, draft)]));
+                std::fs::write(&sends, label).unwrap();
                 barrier.wait();
                 assert_eq!(std::fs::read_to_string(&persisted).unwrap(), label);
                 assert_eq!(std::fs::read_to_string(&dev).unwrap(), label);
-                assert!(emergency_drafts::load().drafts.contains_key(&draft_id));
-                sender.send((persisted, dev, emergency)).unwrap();
+                assert_eq!(std::fs::read_to_string(&sends).unwrap(), label);
+                sender.send((persisted, dev, sends)).unwrap();
             }));
         }
         drop(sender);
@@ -1007,7 +829,7 @@ mod tests {
             worker.join().expect("state isolation worker panicked");
         }
         assert_ne!(paths[0].0.parent(), paths[1].0.parent());
-        for (persisted, dev, emergency) in paths {
+        for (persisted, dev, sends) in paths {
             assert!(
                 !persisted.exists(),
                 "persisted file survived: {}",
@@ -1015,9 +837,9 @@ mod tests {
             );
             assert!(!dev.exists(), "dev file survived: {}", dev.display());
             assert!(
-                !emergency.exists(),
-                "draft file survived: {}",
-                emergency.display()
+                !sends.exists(),
+                "unconfirmed-sends file survived: {}",
+                sends.display()
             );
             assert!(
                 !persisted.parent().expect("namespace parent").exists(),
@@ -1087,12 +909,135 @@ mod tests {
     fn state_namespace_is_stable_for_one_thread() {
         let first = state_file_path(StateFile::Persisted);
         let second = state_file_path(StateFile::Dev);
-        let third = state_file_path(StateFile::EmergencyDrafts);
+        let third = state_file_path(StateFile::UnconfirmedSends);
         assert_eq!(first.parent(), second.parent());
-        assert_eq!(
-            first.parent(),
-            third.parent().and_then(std::path::Path::parent)
-        );
+        assert_eq!(first.parent(), third.parent());
+    }
+
+    /// Safety: a file at this path in a seed's home is not the terminal's. A
+    /// start and the saves of the exit leave its bytes as they are.
+    #[test]
+    fn a_graph_drafts_file_in_the_seeds_home_is_left_as_it_is_by_a_start_and_by_the_two_saves() {
+        fn start() -> crate::app::App {
+            let socket = PathBuf::from("/nonexistent/graph-drafts-file-test.sock");
+            crate::app::App::new(crate::client::DaemonClient::new(socket))
+        }
+
+        let home = PersistedState::state_path()
+            .parent()
+            .expect("the state directory")
+            .to_path_buf();
+        let directory = home.join("graph-drafts");
+        let path = directory.join("emergency-drafts.json");
+        let bytes = br#"{
+  "active_graph_draft_id": "00000000-0000-0000-0000-00000000000a",
+  "drafts": [
+    {
+      "draft_id": "00000000-0000-0000-0000-00000000000a",
+      "workflow_id": null,
+      "project_id": null,
+      "workflow": {
+        "version": "1.0",
+        "name": "kept",
+        "description": "",
+        "nodes": [],
+        "edges": [],
+        "metadata": {}
+      },
+      "persistence_state": "dirty",
+      "last_execution_id": null,
+      "view_origin": "authored_workflow"
+    }
+  ]
+}"#;
+        std::fs::create_dir_all(&directory).expect("the drafts directory");
+        std::fs::write(&path, bytes).expect("the drafts file");
+
+        assert!(DevState::load().is_none(), "no snapshot: a cold start");
+        let app = start();
+        assert_eq!(std::fs::read(&path).expect("still there"), bytes);
+
+        // The two saves the exit runs.
+        DevState::capture(&app).save();
+        PersistedState::capture(&app).save();
+        assert_eq!(std::fs::read(&path).expect("still there"), bytes);
+
+        assert!(DevState::load().is_some(), "a snapshot: a hot start");
+        drop(start());
+        assert_eq!(std::fs::read(&path).expect("still there"), bytes);
+        let beside: Vec<_> = std::fs::read_dir(&directory)
+            .expect("the drafts directory is read")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(beside, ["emergency-drafts.json"], "and nothing beside it");
+    }
+
+    #[test]
+    fn a_snapshot_of_an_older_build_that_names_graph_drafts_restores_everything_else() {
+        let first = Uuid::from_u128(7);
+        let second = Uuid::from_u128(8);
+        let text = r#"{
+  "saved_at": SAVED_AT,
+  "tabs": [],
+  "active_tab": 0,
+  "next_pane_id": 41,
+  "session_views": {},
+  "last_viewed_session": "00000000-0000-0000-0000-000000000008",
+  "selected_model": "kept-model",
+  "selected_provider": "Codex",
+  "selected_effort": "kept-effort",
+  "current_project_id": null,
+  "session_jumplist": [
+    "00000000-0000-0000-0000-000000000007",
+    "00000000-0000-0000-0000-000000000008"
+  ],
+  "jumplist_cursor": 1,
+  "graph_drafts": [
+    {
+      "draft_id": "00000000-0000-0000-0000-00000000000a",
+      "workflow_id": null,
+      "project_id": null,
+      "workflow": {
+        "version": "1.0",
+        "name": "left behind",
+        "description": "",
+        "nodes": [],
+        "edges": [],
+        "metadata": {}
+      },
+      "persistence_state": "dirty",
+      "last_execution_id": null,
+      "view_origin": "authored_workflow"
+    }
+  ],
+  "active_graph_draft_id": "00000000-0000-0000-0000-00000000000a",
+  "create_entity_draft": null
+}"#
+        .replace("SAVED_AT", &chrono::Utc::now().timestamp().to_string());
+        let path = DevState::state_path();
+        std::fs::create_dir_all(path.parent().expect("the state directory"))
+            .expect("the state directory is made");
+        std::fs::write(&path, &text).expect("the snapshot");
+
+        let snapshot = DevState::load().expect("the older snapshot reads");
+        assert_eq!(snapshot.selected_model.as_deref(), Some("kept-model"));
+        assert_eq!(snapshot.session_jumplist, [first, second]);
+
+        let socket = PathBuf::from("/nonexistent/older-snapshot-test.sock");
+        let app = crate::app::App::new(crate::client::DaemonClient::new(socket));
+        assert_eq!(app.selected_model.as_deref(), Some("kept-model"));
+        assert_eq!(app.selected_provider, SessionProvider::Codex);
+        assert_eq!(app.selected_effort.as_deref(), Some("kept-effort"));
+        assert_eq!(app.last_viewed_session, Some(second));
+        assert_eq!(app.session_jumplist, [first, second]);
+        assert_eq!(app.jumplist_cursor, 1);
+        assert_eq!(app.next_pane_id, 41);
+
+        let written = serde_json::to_value(DevState::capture(&app)).expect("the new snapshot");
+        let fields = written.as_object().expect("a snapshot is an object");
+        assert_eq!(fields["selected_model"], "kept-model");
+        assert_eq!(fields.get("graph_drafts"), None);
+        assert_eq!(fields.get("active_graph_draft_id"), None);
     }
 
     #[test]
@@ -1326,8 +1271,6 @@ mod tests {
             sort_order: SortOrder::FreshestFirst,
             theme_flavor: Some("macchiato".to_string()),
             settings: UserSettings::default(),
-            graph_drafts: Vec::new(),
-            active_graph_draft_id: None,
             create_entity_draft: None,
         };
 
@@ -1369,8 +1312,6 @@ mod tests {
             sort_order: SortOrder::default(),
             theme_flavor: Some("mocha".to_string()),
             settings: UserSettings::default(),
-            graph_drafts: Vec::new(),
-            active_graph_draft_id: None,
             create_entity_draft: None,
         };
 

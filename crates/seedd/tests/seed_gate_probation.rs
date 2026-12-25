@@ -670,7 +670,16 @@ fn store_open_with_cache_kib_wal_no_ckpt_on_close_and_non_utf8_unix_path_hardeni
 
     // #9604: prove non-UTF-8 Unix paths open and refuse without lossy mistargeting.
     let raw_dir = scratch.path().join(OsStr::from_bytes(b"prob-\xff-dir"));
-    fs::create_dir(&raw_dir).expect("mkdir non-utf8 dir");
+    // #1643: APFS rejects invalid-UTF-8 directory names with EILSEQ; skip only the non-UTF-8 filesystem segment cleanly.
+    if let Err(err) = fs::create_dir(&raw_dir) {
+        if err.raw_os_error() == Some(nix::libc::EILSEQ) {
+            eprintln!(
+                "skipping non-UTF-8 segment of store_open_with_cache_kib_wal_no_ckpt_on_close_and_non_utf8_unix_path_hardening: filesystem rejected non-UTF-8 fixture with EILSEQ ({err})"
+            );
+            return;
+        }
+        panic!("mkdir non-utf8 dir: {err}");
+    }
     let lossy_twin = raw_dir.join("db-\u{FFFD}.sqlite");
     {
         let poisoned = Store::open_seed(&lossy_twin).expect("init lossy twin");

@@ -230,15 +230,7 @@ pub const fn chapter_for_overlay_class(class: OverlayHelpClass) -> &'static str 
         | C::LaunchPrompt
         | C::LaunchSettings
         | C::ContinuePrompt => "lifecycle",
-        C::GraphNavigate
-        | C::GraphEmpty
-        | C::GraphDetail
-        | C::GraphEditField
-        | C::GraphPicker
-        | C::TodoPopup
-        | C::Diagnostics
-        | C::MemorySearch
-        | C::Dialectic => "tools",
+        C::TodoPopup | C::Diagnostics | C::MemorySearch | C::Dialectic => "tools",
         C::ThemePicker | C::TextAreaBgEditor => "theming",
         C::ProviderForm
         | C::DaemonTextEditor

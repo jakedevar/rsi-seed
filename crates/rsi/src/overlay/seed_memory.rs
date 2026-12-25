@@ -467,6 +467,23 @@ async fn save_the_correction(app: &mut App) {
     }
 }
 
+/// The text box of the open correction form. `None` while no form is open:
+/// the list and the delete question have no text box.
+pub(crate) fn correction_surface(
+    inspector: &SeedMemoryInspector,
+) -> Option<&crate::input_surface::InputSurface> {
+    inspector.correcting.as_ref()?.field.surface()
+}
+
+/// Sets the editing mode the terminal is in on the open form's text box, so
+/// that a change of the mode reaches the form before its next key.
+pub(crate) fn sync_the_correction(inspector: &mut SeedMemoryInspector, standard: bool) {
+    let Some(form) = inspector.correcting.as_mut() else {
+        return;
+    };
+    form.field.load(0, &form.text, CORRECTION_FIELD, standard);
+}
+
 /// A key while the form is open: Ctrl-S saves, Esc at rest cancels, and every
 /// other key edits the text.
 async fn correction_key(app: &mut App, key: KeyEvent) {

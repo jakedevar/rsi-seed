@@ -3,13 +3,12 @@ mod support;
 use rsi::app::App;
 use rsi::client::DaemonClient;
 use rsi::settings_registry::SettingsSection;
-use rsi::state::{DevState, PersistedState, emergency_drafts, enable_test_state_isolation};
+use rsi::state::{DevState, PersistedState, enable_test_state_isolation};
 use rsi::types::{
     FileViewerState, InputMode, ModelDropdownState, OverlayState, Pane, PaneId, SessionState,
     SettingsFocus, SplitDirection, SplitNode, Tab,
 };
 use rsi_tui_base::textarea_cursor::CursorPos;
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -19,7 +18,6 @@ fn test_app() -> App {
     let client = DaemonClient::new(PathBuf::from("/tmp/nonexistent.sock"));
     DevState::clear();
     PersistedState::default().save();
-    emergency_drafts::save(None, &HashMap::new());
     let mut app = App::new(client);
     // The operator to-do panel (#1747) is open by default and takes a 41-column
     // strip off wide session details; these tests pin the detail geometry

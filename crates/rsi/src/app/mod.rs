@@ -70,7 +70,7 @@ use crate::profiling::CacheCounters;
 use crate::settings::UserSettings;
 use crate::state::{DevState, PersistedState};
 use crate::types::{
-    GraphDraft, InputMode, OverlayState, Pane, PaneId, SearchTarget, SessionState, SplitNode, Tab,
+    InputMode, OverlayState, Pane, PaneId, SearchTarget, SessionState, SplitNode, Tab,
 };
 use crate::ui::theme;
 use rsi_common::rpc::ProviderRateLimitSnapshot;
@@ -319,12 +319,6 @@ pub struct App {
     /// Held scheduled wakes by job id, refreshed when the schedule browser opens (#794 S3).
     pub schedule_holds:
         std::collections::HashMap<uuid::Uuid, rsi_common::child_autonomy::ScheduledJobHoldV1>,
-    /// Graph editor drafts keyed by primary draft identity.
-    pub graph_drafts: HashMap<Uuid, GraphDraft>,
-    /// Most recently active graph draft. Reopened by `gv` until an explicit open/clone flow exists.
-    pub active_graph_draft_id: Option<Uuid>,
-    /// Active and recent workflow execution snapshots keyed by execution ID.
-    pub graph_executions: HashMap<Uuid, rsi_common::types::WorkflowExecutionSnapshot>,
 
     /// Tab/split layout
     pub tabs: Vec<Tab>,
@@ -1127,8 +1121,6 @@ impl App {
             jumplist_cursor,
             settings,
             theme_name,
-            active_graph_draft_id,
-            restored_graph_drafts,
             restored_create_entity_draft,
         ) = if let Some(ds) = dev_state {
             DevState::clear();
@@ -1161,18 +1153,9 @@ impl App {
                 ds.jumplist_cursor,
                 settings,
                 ds.theme_flavor.or(persisted.theme_flavor.clone()),
-                ds.active_graph_draft_id,
-                ds.graph_drafts
-                    .into_iter()
-                    .map(|draft| {
-                        let draft = draft.normalize_after_restore();
-                        (draft.draft_id, draft)
-                    })
-                    .collect::<HashMap<_, _>>(),
                 ds.create_entity_draft,
             )
         } else {
-            let restored = crate::state::emergency_drafts::load();
             let tabs = if persisted.tabs.is_empty() {
                 vec![initial_tab]
             } else {
@@ -1206,16 +1189,9 @@ impl App {
                     .min(persisted.session_jumplist.len().saturating_sub(1)),
                 settings,
                 persisted.theme_flavor.clone(),
-                restored.active_graph_draft_id,
-                // Cold start — check for emergency graph drafts from a previous crash/exit
-                restored.drafts,
                 None,
             )
         };
-
-        let active_graph_draft_id = active_graph_draft_id
-            .filter(|draft_id| restored_graph_drafts.contains_key(draft_id))
-            .or_else(|| restored_graph_drafts.keys().next().copied());
 
         // Sanitize: replace any persisted Settings panes with SessionList fallback.
         let tabs = sanitize_tabs(tabs);
@@ -1282,9 +1258,6 @@ impl App {
             workflows: HashMap::new(),
             schedule_include_history: false,
             schedule_holds: std::collections::HashMap::new(),
-            graph_drafts: restored_graph_drafts,
-            active_graph_draft_id,
-            graph_executions: HashMap::new(),
             tabs,
             active_tab,
             next_pane_id,
@@ -2083,7 +2056,6 @@ impl App {
             OverlayState::QuestionModal { .. } => "QuestionModal",
             OverlayState::AiCommand { .. } => "AiCommand",
             OverlayState::AiChat { .. } => "AiChat",
-            OverlayState::GraphReview { .. } => "GraphReview",
             OverlayState::Telescope { .. } => "Telescope",
             OverlayState::CommandPalette { .. } => "CommandPalette",
             OverlayState::Dialectic { .. } => "Dialectic",

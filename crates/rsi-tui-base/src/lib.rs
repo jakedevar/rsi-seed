@@ -79,8 +79,4 @@ pub mod ui {
     pub mod theme;
     pub mod theme_roles;
     pub mod tool_projection;
-
-    pub mod overlay {
-        pub mod graph_layout;
-    }
 }

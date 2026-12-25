@@ -787,7 +787,6 @@ fn render_regular_overlay_inner(frame: &mut Frame, area: Rect, app: &mut App) {
         | OverlayState::ManagerTree(..)
         | OverlayState::HarnessManagerV2(..)
         | OverlayState::HarnessManagerScope(..)
-        | OverlayState::GraphReview { .. }
         | OverlayState::TopologyExperiments(..)
         | OverlayState::SourceWorktreeSettlement(..)
         | OverlayState::SatelliteRegistry(..)

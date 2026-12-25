@@ -176,6 +176,223 @@ SEED_HOME="$DEMO/home" SEED_DAEMON_SOCKET_PATH="$DEMO/home/daemon.sock" \
 The four commands are refused inside an agent session: the memory is yours.
 The terminal cannot write a new note yet.
 
+## Grown instructions
+
+Optional local instructions live outside every repository and worker grant
+under `$DEMO/home/grown/instructions` (`0700` directories, `0600` regular
+files, symlinks refused). Slots are split by scope:
+
+- Personal: `$DEMO/home/grown/instructions/personal/<slot>.md`
+- Project: `$DEMO/home/grown/instructions/projects/<project_id>/<slot>.md`
+
+Each scope allows up to four fixed slot files, rendered in canonical order
+(`personal`, then `project`) and prepended ahead of any explicit system
+prompt: `base_rules.md`, `tool_guidance.md`, `guardrails.md` and
+`verifiers.md`. Each scope is capped at `2048` bytes total across its four
+files, must be valid UTF-8 with no NUL bytes, and may hold no other files.
+Personal slot writes refuse registered project identifiers (names, paths,
+basenames, remote identifiers and ticket prefixes). When no grown slots are
+present, the system prompt stays byte-for-byte unchanged.
+
+Every audited edit, clear or revert writes an immutable `0600` snapshot under
+`$DEMO/home/grown/revisions/<change_id>.json` and appends one JSON line to
+`$DEMO/home/grown/ledger.jsonl` (`0600`) with:
+
+- `change_id` (UUID), `timestamp` (RFC 3339 UTC) and `operation` (`edit`,
+  `clear` or `revert`)
+- `scope` (`{"kind":"personal"}` or `{"kind":"project","project_id":"<uuid>"}`)
+  and `slot` (`base_rules`, `tool_guidance`, `guardrails` or `verifiers`)
+- `reason` (non-empty) and optional `motivation`
+- optional `before_digest` and `after_digest` (`sha256:<64-lower-hex>`) and
+  optional `reverted_change_id` (on `revert`)
+
+Before every turn launches, the daemon hashes each slot in `personal` and the
+session's `projects/<project_id>` scope and verifies it against the latest
+`after_digest` in `ledger.jsonl`. Any unlogged on-disk edit or deletion,
+unexpected file, missing or corrupt ledger, symlink, non-regular file, invalid
+UTF-8, NUL byte or scope over `2048` bytes fails closed before provider launch
+(`instruction_ledger_integrity_mismatch`, `instruction_store_corrupt`,
+`instruction_symlink_refused`, `instruction_not_regular_file`,
+`instruction_not_utf8`, `instruction_invalid_content`,
+`instruction_scope_cap_exceeded`).
+
+Reverts are strictly LIFO per `(scope, slot)` and verify both exact
+revision-to-ledger agreement and that the current on-disk slot digest still
+matches the target change's `after_digest`. A double-revert or any intervening
+change on the same `(scope, slot)` (even one restoring the earlier text) fails
+closed with `instruction_revert_conflict`. Each revert appends a new `revert`
+entry and snapshot rather than rewriting history.
+
+## Turn policy
+
+An optional local turn-policy hook lives under `$DEMO/home/grown/policy`.
+When the directory or `manifest.json` is absent, or `"enabled": false`, the
+daemon skips it with zero staging and no subprocess spawn.
+
+All policy paths must be owned by your user and carry no symlinks
+(`O_NOFOLLOW`):
+
+- `$DEMO/home` and `$DEMO/home/grown`: not group- or world-writable
+- `$DEMO/home/grown/policy` and `$DEMO/home/grown/policy/bin`: exact mode `0700`
+- `$DEMO/home/grown/policy/manifest.json`: regular file, exact mode `0600`,
+  UTF-8, at most `64 KiB`, strict JSON with no unknown fields
+- `$DEMO/home/grown/policy/bin/seed-policy`: regular file (`1` byte to
+  `16 MiB`), owner-executable, not group- or world-writable, no SUID/SGID
+  bits (use mode `0700`)
+
+`manifest.json` pins the fixed executable `bin/seed-policy` by SHA-256 digest
+(unknown fields are refused):
+
+```
+{
+  "schema_version": 1,
+  "enabled": true,
+  "executable_sha256": "sha256:<64-lower-hex>",
+  "timeout_ms": 2000
+}
+```
+
+`timeout_ms` is optional; it defaults to `2000` ms and is clamped to
+`100..=5000` ms. Compute the hex digest with `sha256sum` on Linux or
+`shasum -a 256` on macOS.
+
+Before every turn, `seedd` verifies permissions, copies `bin/seed-policy` into
+a private single-link `0500` file inside a `0500` per-run directory under
+`$DEMO/home/grown/.policy-runtime/`, and verifies the SHA-256 digest of the
+copied bytes against `executable_sha256` before closing write descriptors and
+spawning. Any digest mismatch, symlink, loose mode or malformed manifest fails
+closed with `policy_integrity_refused` before the provider starts.
+
+The staged executable runs confined in its own process group, with a fresh
+`0700` working directory cleaned on exit, all extra file descriptors (`>= 3`)
+closed on exec, a stripped environment (`LANG=C.UTF-8` and `TZ=UTC` only),
+and a `64 KiB` cap on `stdin`, `stdout` and `stderr`. Network and Unix sockets
+are denied: Linux enforces Landlock (read-only system paths, read/execute
+staged directory, read/write private working directory) plus a seccomp-BPF
+socket filter (or Landlock ABI 9+); macOS enforces Seatbelt with zero socket
+or network grants. The process cannot read `seed.db`, `daemon.operator-key`
+or `daemon.sock`.
+
+On `stdin`, the subprocess receives one credential-free `SeedPolicySnapshotV1`
+JSON line (`schema_version`, `session_id`, `launch_project_id`, `turn_number`,
+`is_resume`, `provider`, `requested_model`, `requested_effort`,
+`model_pinned_by_operator`, `effort_pinned_by_operator`,
+`grown_instructions_digest`, `query_byte_len`, and `query_preview` up to
+`4096` UTF-8 bytes). On `stdout`, it emits one `SeedPolicyPlanV1` JSON object
+(unknown fields refused):
+
+- required: `schema_version` (`1`)
+- optional: `recommended_model` (<= 256 bytes), `recommended_effort`
+  (<= 64 bytes), `recall_query` (<= 512 bytes), `recall_limit` (`1..=8`),
+  `include_personal_recall` (boolean), `tail_guidance` (<= 2048 bytes; `\n`
+  and `\t` allowed, other control characters refused) and `reason`
+  (<= 1024 bytes)
+
+Valid unpinned `recommended_model` and `recommended_effort` choices apply to
+the turn; attempting to override an operator-pinned model or effort fails
+closed with `policy_pinned_override_refused`. When recall is requested,
+`seedd` runs bounded read-only memory recall scoped strictly to the session's
+immutable launch project provenance, then appends recalled notes and
+`tail_guidance` strictly after the user's turn text inside
+`[seed-policy-tail]` ... `[/seed-policy-tail]`, leaving the system prompt,
+grown instructions prefix and stored user message untouched. Timeout
+(`policy_timeout`), stdio over `64 KiB` (`policy_output_too_large`), non-zero
+exit or confinement failure (`policy_execution_failed`), or invalid plan JSON
+(`policy_plan_invalid`) all fail closed before provider spawn.
+
+## Probation gate
+
+Before switching to a newly built `seedd`, run the currently trusted `seedd`
+in `--probation-gate` mode against the candidate binary and your seed home:
+
+```
+/var/tmp/seed-demo/bin-<current>/seedd --probation-gate \
+    --home "$DEMO/home" \
+    --candidate /path/to/candidate/seedd
+```
+
+`--probation-gate` requires `--candidate <path>` and cannot be combined with
+`--check`. `--home <dir>` binds the source home (else `SEED_HOME`, or the
+default seed home; old-harness directories are refused with exit code `78`).
+The candidate must be an executable regular file with no symlinks, no
+group/world write bits and no SUID/SGID bits; any sibling `seed-turn-shim` or
+`seed-agent-mcp` beside it is validated and staged read-only alongside it.
+
+The gate runs entirely inside a private `0700` disk-backed scratch directory
+and leaves live `$DEMO/home/seed.db` untouched:
+
+1. **Isolated DB+WAL snapshot**: fingerprints live `seed.db` and `-wal` via a
+   lock-preserving forked copy (plus `lstat`-only check of `-shm`) and writes
+   an isolated `0600` SQLite copy into scratch (`source_db_mode` is
+   `copied_from_home`, or `initialized_clean_baseline` when no `seed.db`
+   exists yet).
+2. **Boot 1 working turn**: stages immutable `0500` copies of the candidate,
+   any sibling helpers and a local stand-in `claude` into a `0500` directory
+   and starts the candidate in scratch isolation: on **Linux**,
+   `--probation-gate` runs the candidate inside `CandidateLandlockFence`
+   (requiring Landlock ABI 1+ for filesystem isolation and denying pathname
+   UNIX-socket connect to live `daemon.sock` on Landlock ABI 9+, alongside
+   `uid`/`nlink == 1`/`(dev, ino)` socket-alias checks); on **macOS**, run
+   `--probation-gate` from an unconfined shell (`!already_confined()`, since
+   XNU forbids nested Seatbelt profiles) so the gate launches the candidate
+   directly in scratch isolation while candidate `seedd` enforces its own
+   inner `daemon_git`, `seed-policy`, and `worker_fs_isolation = enforce`
+   Seatbelt boundaries. The gate then checks `GetHealthStatus` and
+   `GetDaemonInfo`, runs a canary turn in a scratch Git repo, and verifies the
+   session completes with the persisted reply (`startup_ok`,
+   `working_turn_ok`).
+3. **SIGKILL and Boot 2 recovery**: starts a second held turn, waits until it
+   is `Running`, sends `SIGKILL` to the candidate's process group, starts the
+   candidate a second time against the same scratch home, verifies the canary
+   session reconciles to `Interrupted` with Turn 1 history intact
+   (`restart_recovery_ok`), then stops it cleanly with `SIGTERM` and confirms
+   the scratch socket is removed (`operator_shutdown_ok`).
+4. **Backward compatibility and live-DB check**: checks SQLite integrity and
+   foreign keys, verifies `PRAGMA user_version`,
+   `seed_schema_baseline_version`, baseline tables, columns, triggers and
+   pre-existing core rows (`projects`, `sessions`, `conversation_events`,
+   `seed_memory_items`, `issues`, `operator_todos`) remain intact, reopens the
+   post-canary copy with the known-good `seedd` store and runs a rolled-back
+   write probe (`backward_compatibility_ok`), and re-verifies the pinned-fd
+   (`O_DIRECTORY | O_NOFOLLOW`) live home directory and
+   `seed.db`/`-wal`/`-shm` fingerprint (`source_db_untouched`).
+
+The command prints a `seed.probation_receipt/v1` JSON receipt on `stdout`
+(diagnostic failures go to `stderr`) and exits `0` only when `passed` is
+`true`, or non-zero otherwise (`1` on gate failure, `2` on invalid arguments,
+`78` on refused home). Check `passed`, `failure_code`, `failure_detail`,
+`candidate_sha256`, `source_db_mode`, `source_db_untouched`, the five `*_ok`
+stage booleans and `compatibility_report` in the receipt.
+
+## Standalone export rehearsal
+
+To rehearse a clean standalone source export from tracked `HEAD` using only
+Bash and POSIX tools (Linux or macOS), run from the checkout root:
+
+```
+scripts/seed/rehearse-export.sh --check-only
+```
+
+To materialize the verified tree as a fresh single-commit orphan Git
+repository on branch `main` (zero parents, zero remotes, zero hooks and no
+attribution footers), pass a new or empty target directory:
+
+```
+scripts/seed/rehearse-export.sh --out /var/tmp/seed-export
+```
+
+`rehearse-export.sh` reads `scripts/seed/export-allowlist.txt` (override with
+`--allowlist <file>` or `--repo <dir>`), strips excluded workspace members
+from the staged `Cargo.toml` and `Cargo.lock`, refuses symlinks, unlisted or
+forbidden paths, private keys, secret tokens, hardcoded personal home paths
+and local harness state references, and checks offline `cargo metadata` for
+all five Seed binaries (`seed`, `seedd`, `seed-agent-mcp`, `seed-rpc`,
+`seed-turn-shim`) before touching `--out`. Add `--verify-cargo-check` to run
+offline locked `cargo check` for all five binaries, or combine `--check-only
+--out <dir>` to re-validate an exported directory in place. On success it
+prints `rehearse-export: clean (<N> files, tree <sha>)`; on failure it exits
+non-zero without creating `--out` or leaving `.git` history.
+
 ## What runs
 
 Use Linux with Bash 5.1+, Git, jq, util-linux, procps and disk-backed `/var/tmp`,

@@ -582,7 +582,7 @@ impl ActionContextFromApp for ActionContext {
                 return context;
             }
             Some(overlay) => {
-                context.origin = match overlay_help_routing(app, overlay) {
+                context.origin = match overlay_help_routing(overlay) {
                     HelpRouting::Routed(class) => HelpOrigin::OverlayClass(class),
                     HelpRouting::Exempt(exemption) => HelpOrigin::OverlayExempt(exemption),
                 };
@@ -799,21 +799,9 @@ const fn manager_routing(
     }
 }
 
-/// The help class of a graph review overlay by its mode.
-fn graph_help_class(mode: crate::types::GraphMode, empty: bool) -> OverlayHelpClass {
-    use crate::types::GraphMode;
-    match mode {
-        GraphMode::EditField { .. } => OverlayHelpClass::GraphEditField,
-        GraphMode::Picker { .. } => OverlayHelpClass::GraphPicker,
-        _ if empty => OverlayHelpClass::GraphEmpty,
-        mode if mode.shows_detail_panel() => OverlayHelpClass::GraphDetail,
-        _ => OverlayHelpClass::GraphNavigate,
-    }
-}
-
 /// Total help routing for an overlay state.
 #[allow(clippy::too_many_lines)] // One arm per `OverlayState` variant, no wildcard.
-pub fn overlay_help_routing(app: &App, overlay: &OverlayState) -> HelpRouting {
+pub fn overlay_help_routing(overlay: &OverlayState) -> HelpRouting {
     use HelpRouting::{Exempt, Routed};
     use OverlayHelpClass as C;
     use OverlayHelpExemption as X;
@@ -883,12 +871,6 @@ pub fn overlay_help_routing(app: &App, overlay: &OverlayState) -> HelpRouting {
         OverlayState::GlobalDashboard(..) => Routed(C::GlobalDashboard),
         OverlayState::OperatorNotices(..) => Routed(C::OperatorNotices),
         OverlayState::TopologyExperiments(..) => Routed(C::TopologyExperiments),
-        OverlayState::GraphReview { mode, draft_id, .. } => Routed(graph_help_class(
-            *mode,
-            app.graph_drafts
-                .get(draft_id)
-                .is_none_or(|draft| draft.workflow.nodes.is_empty()),
-        )),
         OverlayState::ProjectForm { .. } => Routed(C::ProjectForm),
         OverlayState::ProviderForm { .. } => Routed(C::ProviderForm),
         OverlayState::ProviderCredentialForm { .. } => Routed(C::ProviderCredentialForm),
@@ -2518,7 +2500,6 @@ mod tests {
             OverlayState::InputModal { .. } => "InputModal",
             OverlayState::AiChat { .. } => "AiChat",
             OverlayState::AiCommand { .. } => "AiCommand",
-            OverlayState::GraphReview { .. } => "GraphReview",
             OverlayState::Telescope { .. } => "Telescope",
             OverlayState::Dialectic { .. } => "Dialectic",
             OverlayState::ScheduleBrowser { .. } => "ScheduleBrowser",
@@ -2551,14 +2532,13 @@ mod tests {
 
     fn state_fixture(
         label: &'static str,
-        app: &App,
         overlay: &OverlayState,
         expected: HelpRouting,
     ) -> OverlayFixture {
         OverlayFixture {
             label,
             variant: Some(variant_name(overlay)),
-            routing: overlay_help_routing(app, overlay),
+            routing: overlay_help_routing(overlay),
             expected,
         }
     }
@@ -2682,47 +2662,45 @@ mod tests {
         let app = fixture_app();
         let session_id = app.selected_session_id().expect("fixture session");
         let mut fixtures = Vec::new();
-        overlay_fixture_part_01(&app, session_id, &mut fixtures);
-        overlay_fixture_part_02(&app, session_id, &mut fixtures);
-        overlay_fixture_part_03(&app, session_id, &mut fixtures);
-        overlay_fixture_part_04(&app, session_id, &mut fixtures);
-        overlay_fixture_part_05(&app, session_id, &mut fixtures);
-        Box::pin(overlay_fixture_part_06(&app, session_id, &mut fixtures)).await;
-        Box::pin(overlay_fixture_part_07(&app, session_id, &mut fixtures)).await;
-        overlay_fixture_part_08(&app, session_id, &mut fixtures);
-        overlay_fixture_part_09(&app, session_id, &mut fixtures);
-        overlay_fixture_part_10(&app, session_id, &mut fixtures);
-        overlay_fixture_part_11(&app, session_id, &mut fixtures);
-        overlay_fixture_part_12(&app, session_id, &mut fixtures);
-        overlay_fixture_part_13(&app, session_id, &mut fixtures);
-        overlay_fixture_part_14(&app, session_id, &mut fixtures);
-        overlay_fixture_part_15(&app, session_id, &mut fixtures);
-        overlay_fixture_part_16(&app, session_id, &mut fixtures);
-        overlay_fixture_part_17(&app, session_id, &mut fixtures);
-        overlay_fixture_part_18(&app, session_id, &mut fixtures);
-        overlay_fixture_part_19(&app, session_id, &mut fixtures);
-        overlay_fixture_part_20(&app, session_id, &mut fixtures);
+        overlay_fixture_part_01(session_id, &mut fixtures);
+        overlay_fixture_part_02(session_id, &mut fixtures);
+        overlay_fixture_part_03(session_id, &mut fixtures);
+        overlay_fixture_part_04(session_id, &mut fixtures);
+        overlay_fixture_part_05(session_id, &mut fixtures);
+        Box::pin(overlay_fixture_part_07(session_id, &mut fixtures)).await;
+        overlay_fixture_part_08(session_id, &mut fixtures);
+        overlay_fixture_part_09(session_id, &mut fixtures);
+        overlay_fixture_part_10(session_id, &mut fixtures);
+        overlay_fixture_part_11(session_id, &mut fixtures);
+        overlay_fixture_part_12(session_id, &mut fixtures);
+        overlay_fixture_part_13(session_id, &mut fixtures);
+        overlay_fixture_part_14(session_id, &mut fixtures);
+        overlay_fixture_part_15(session_id, &mut fixtures);
+        overlay_fixture_part_16(session_id, &mut fixtures);
+        overlay_fixture_part_17(session_id, &mut fixtures);
+        overlay_fixture_part_18(session_id, &mut fixtures);
+        overlay_fixture_part_19(session_id, &mut fixtures);
+        overlay_fixture_part_20(session_id, &mut fixtures);
         fixtures
     }
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_01(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_01(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         // N5 catch-all states, each now a named exemption.
-        push("None (N5)", &app, OverlayState::None, Exempt(X::NoOverlay));
+        push("None (N5)", OverlayState::None, Exempt(X::NoOverlay));
         push(
             "ScheduleBrowser (N5)",
-            &app,
             OverlayState::ScheduleBrowser {
                 jobs: Vec::new(),
                 selected_index: 0,
@@ -2738,7 +2716,6 @@ mod tests {
             let overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
             push(
                 "ThemeRoleEditor (N5)",
-                &app,
                 overlay,
                 Exempt(X::RegistryRoute(RegistryOverlayRoute::ThemeRoleEditor)),
             );
@@ -2747,52 +2724,41 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_02(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_02(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         {
             let mut app = fixture_app();
             crate::overlay::prompt::open_blank_popup(&mut app);
             let overlay = app.input_overlays.pop().expect("blank prompt opens");
-            push("Prompt entry", &app, overlay, Routed(C::LaunchPrompt));
+            push("Prompt entry", overlay, Routed(C::LaunchPrompt));
             crate::overlay::prompt::open_blank_popup(&mut app);
             let mut overlay = app.input_overlays.pop().expect("blank prompt opens");
             if let OverlayState::Prompt { launch, .. } = &mut overlay {
                 launch.open = true;
             }
-            push(
-                "Prompt settings side",
-                &app,
-                overlay,
-                Routed(C::LaunchSettings),
-            );
+            push("Prompt settings side", overlay, Routed(C::LaunchSettings));
             let continued = app.selected_session_id().expect("fixture session");
             crate::overlay::prompt::open_continue_popup(&mut app, continued);
             let overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
-            push("Continue prompt", &app, overlay, Routed(C::ContinuePrompt));
+            push("Continue prompt", overlay, Routed(C::ContinuePrompt));
             crate::overlay::prompt::open_blank_popup(&mut app);
             let mut overlay = app.input_overlays.pop().expect("blank prompt opens");
             if let OverlayState::Prompt { model_dropdown, .. } = &mut overlay {
                 *model_dropdown = open_dropdown(&app);
             }
-            push(
-                "Prompt model dropdown",
-                &app,
-                overlay,
-                Routed(C::ModelPicker),
-            );
+            push("Prompt model dropdown", overlay, Routed(C::ModelPicker));
         }
         push(
             "KeybindingsHelp (N5)",
-            &app,
             OverlayState::KeybindingsHelp {
                 view: crate::overlay::keybindings_help::HelpView::Contextual,
                 scroll_offset: 0,
@@ -2806,33 +2772,30 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_03(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_03(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         // N2: manager sections, text entry and the catalog picker.
         push(
             "HarnessManagerV2 Board",
-            &app,
             manager_overlay(ManagerSection::Board),
             Routed(C::ManagerBoard),
         );
         push(
             "HarnessManagerV2 Decisions",
-            &app,
             manager_overlay(ManagerSection::Decisions),
             Routed(C::ManagerDecisions),
         );
         push(
             "HarnessManagerV2 Inbox",
-            &app,
             manager_overlay(ManagerSection::Inbox),
             Routed(C::ManagerBoard),
         );
@@ -2840,20 +2803,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_04(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_04(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "HarnessManagerV2 Inspect",
-            &app,
             manager_overlay(ManagerSection::Inspect(
                 rsi_common::harness_manager_v2::ManagerInspectSectionV2::Health,
             )),
@@ -2861,7 +2823,6 @@ mod tests {
         );
         push(
             "HarnessManagerV2 Policy",
-            &app,
             manager_overlay(ManagerSection::Policy),
             Routed(C::ManagerPolicy),
         );
@@ -2900,37 +2861,34 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_05(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_05(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         // N3: settlement authorization active / inactive.
         push(
             "SourceWorktreeSettlement browse",
-            &app,
             settlement(false),
             Routed(C::SettlementBrowser),
         );
         push(
             "SourceWorktreeSettlement authorization (N3)",
-            &app,
             settlement(true),
             Exempt(X::SettlementAuthorization),
         );
         push(
             "SatelliteRegistry browser",
-            &app,
             OverlayState::SatelliteRegistry(Box::new(
                 crate::types::SatelliteRegistryOverlayState {
                     placements: Default::default(),
@@ -2953,25 +2911,21 @@ mod tests {
         );
         push(
             "Standing directives",
-            &app,
             OverlayState::StandingDirectives(Box::default()),
             Routed(C::StandingDirectives),
         );
         push(
             "Manager tree",
-            &app,
             OverlayState::ManagerTree(Box::default()),
             Exempt(X::ManagerTree),
         );
         push(
             "Fleet",
-            &app,
             OverlayState::Fleet(Box::default()),
             Routed(C::Fleet),
         );
         push(
             "Fleet groups",
-            &app,
             OverlayState::Fleet(Box::new(rsi_tui_base::overlay::fleet::FleetState {
                 focus_groups: true,
                 ..Default::default()
@@ -2980,7 +2934,6 @@ mod tests {
         );
         push(
             "Fleet filter",
-            &app,
             OverlayState::Fleet(Box::new(rsi_tui_base::overlay::fleet::FleetState {
                 editing: true,
                 ..Default::default()
@@ -2989,7 +2942,6 @@ mod tests {
         );
         push(
             "Fleet sort",
-            &app,
             OverlayState::Fleet(Box::new(rsi_tui_base::overlay::fleet::FleetState {
                 sorting: true,
                 ..Default::default()
@@ -2998,25 +2950,21 @@ mod tests {
         );
         push(
             "Global manager workspace",
-            &app,
             OverlayState::GlobalManagerWorkspace(Box::default()),
             Routed(C::GlobalManagerWorkspace),
         );
         push(
             "Global dashboard",
-            &app,
             OverlayState::GlobalDashboard(Box::default()),
             Routed(C::GlobalDashboard),
         );
         push(
             "Operator notices",
-            &app,
             OverlayState::OperatorNotices(Box::default()),
             Routed(C::OperatorNotices),
         );
         push(
             "Topology experiments",
-            &app,
             OverlayState::TopologyExperiments(Box::default()),
             Routed(C::TopologyExperiments),
         );
@@ -3024,117 +2972,15 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    async fn overlay_fixture_part_06(
-        app: &App,
-        session_id: Uuid,
-        fixtures: &mut Vec<OverlayFixture>,
-    ) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    async fn overlay_fixture_part_07(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
-        };
-
-        // N4 and graph modes.
-        {
-            let mut app = fixture_app();
-            let draft = crate::types::GraphDraft::new(
-                rsi_graph::format::WorkflowDefinition::new("Fixture"),
-                None,
-                None,
-            );
-            let draft_id = draft.draft_id;
-            app.graph_drafts.insert(draft_id, draft);
-            let review = |mode| OverlayState::GraphReview {
-                draft_id,
-                selected_node: 0,
-                viewport: crate::types::GraphViewport::default(),
-                mode,
-                edit_history: Vec::new(),
-                collapsed: Default::default(),
-                edit_buffer: String::new(),
-                selected_edge: 0,
-                picker_list_state: Default::default(),
-                view_origin: Default::default(),
-            };
-            let camera = GraphCamera::FollowSelection;
-            let mut graph_rows = Vec::new();
-            let navigate = review(GraphMode::Navigate { camera });
-            graph_rows.push((
-                "GraphReview empty",
-                overlay_help_routing(&app, &navigate),
-                Routed(C::GraphEmpty),
-            ));
-            app.graph_drafts
-                .get_mut(&draft_id)
-                .expect("draft")
-                .workflow
-                .nodes
-                .push(rsi_graph::format::NodeDef::action("fixture", "Fixture"));
-            graph_rows.push((
-                "GraphReview navigate",
-                overlay_help_routing(&app, &navigate),
-                Routed(C::GraphNavigate),
-            ));
-            let detail = review(GraphMode::Detail { camera });
-            graph_rows.push((
-                "GraphReview detail",
-                overlay_help_routing(&app, &detail),
-                Routed(C::GraphDetail),
-            ));
-            let edit = review(GraphMode::EditField {
-                field: crate::types::GraphEditField::Name,
-                camera,
-            });
-            graph_rows.push((
-                "GraphReview edit field",
-                overlay_help_routing(&app, &edit),
-                Routed(C::GraphEditField),
-            ));
-            let picker = review(GraphMode::Picker {
-                kind: crate::types::GraphPickerKind::Topology,
-                selected_index: 0,
-                previous_mode: crate::types::GraphBrowseMode::Navigate,
-                camera,
-            });
-            graph_rows.push((
-                "GraphReview picker",
-                overlay_help_routing(&app, &picker),
-                Routed(C::GraphPicker),
-            ));
-            for (label, routing, expected) in graph_rows {
-                fixtures.push(OverlayFixture {
-                    label,
-                    variant: Some("GraphReview"),
-                    routing,
-                    expected,
-                });
-            }
-        }
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
-        };
-    }
-
-    #[inline(never)]
-    #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    async fn overlay_fixture_part_07(
-        app: &App,
-        session_id: Uuid,
-        fixtures: &mut Vec<OverlayFixture>,
-    ) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
-        use HelpRouting::{Exempt, Routed};
-        use OverlayHelpClass as C;
-        use OverlayHelpExemption as X;
-        use rsi_tui_base::overlay::manager_v2::ManagerSection;
-
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         // N1 (now unreachable by type) and the create-entity sub-modes.
@@ -3232,20 +3078,18 @@ mod tests {
                 .await;
                 let mut overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
                 mutate(&mut overlay);
-                push(label, &app, overlay, expected);
+                push(label, overlay, expected);
             }
         }
 
         // FileExplorer sub-modes.
         push(
             "FileExplorer viewer focus",
-            &app,
             file_explorer(false, false),
             Routed(C::FileExplorerViewerFocus),
         );
         push(
             "FileExplorer finder",
-            &app,
             file_explorer(true, true),
             Routed(C::FileExplorerFinder),
         );
@@ -3253,20 +3097,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_08(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_08(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "FileExplorer explorer",
-            &app,
             file_explorer(true, false),
             Routed(C::FileExplorer),
         );
@@ -3274,13 +3117,11 @@ mod tests {
         // QuestionModal insert / normal.
         push(
             "QuestionModal insert",
-            &app,
             question(PopupMode::Insert),
             Routed(C::QuestionInsert),
         );
         push(
             "QuestionModal normal",
-            &app,
             question(PopupMode::Normal),
             Routed(C::QuestionNormal),
         );
@@ -3288,15 +3129,15 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_09(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_09(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         // Every remaining variant.
@@ -3304,11 +3145,10 @@ mod tests {
             let mut app = fixture_app();
             crate::overlay::command_palette::open_command_palette(&mut app);
             let overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
-            push("CommandPalette", &app, overlay, Routed(C::CommandPalette));
+            push("CommandPalette", overlay, Routed(C::CommandPalette));
         }
         push(
             "HarnessManagerScope",
-            &app,
             OverlayState::HarnessManagerScope(Box::new(
                 rsi_tui_base::overlay::harness_manager::HarnessManagerScopeState {
                     project_id: Uuid::nil(),
@@ -3332,7 +3172,6 @@ mod tests {
         );
         push(
             "ThemePicker",
-            &app,
             OverlayState::ThemePicker {
                 selected_index: 0,
                 original_index: 0,
@@ -3343,20 +3182,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_10(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_10(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "TextAreaBgEditor",
-            &app,
             OverlayState::TextAreaBgEditor {
                 input: String::new(),
                 error: false,
@@ -3365,7 +3203,6 @@ mod tests {
         );
         push(
             "DaemonTextEditor",
-            &app,
             OverlayState::DaemonTextEditor {
                 field: "build_volume_dir".to_string(),
                 input: String::new(),
@@ -3375,7 +3212,6 @@ mod tests {
         );
         push(
             "ProjectPicker",
-            &app,
             OverlayState::ProjectPicker {
                 filter: String::new(),
                 selected_index: 0,
@@ -3385,7 +3221,6 @@ mod tests {
         );
         push(
             "SortPicker",
-            &app,
             OverlayState::SortPicker { selected_index: 0 },
             Routed(C::SortPicker),
         );
@@ -3393,26 +3228,24 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_11(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_11(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "PromptPreview",
-            &app,
             OverlayState::PromptPreview { scroll_offset: 0 },
             Routed(C::PromptPreview),
         );
         push(
             "TrashBrowser",
-            &app,
             OverlayState::TrashBrowser {
                 sessions: Vec::new(),
                 items: Vec::new(),
@@ -3423,7 +3256,6 @@ mod tests {
         );
         push(
             "NotificationBrowser",
-            &app,
             OverlayState::NotificationBrowser {
                 selected_index: 0,
                 scroll_offset: 0,
@@ -3432,7 +3264,6 @@ mod tests {
         );
         push(
             "RecentCompletions",
-            &app,
             OverlayState::RecentCompletions { selected_index: 0 },
             Routed(C::RecentCompletions),
         );
@@ -3440,20 +3271,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_12(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_12(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "ProjectForm",
-            &app,
             OverlayState::ProjectForm {
                 focused_field: 0,
                 name: String::new(),
@@ -3468,7 +3298,7 @@ mod tests {
             let mut app = fixture_app();
             crate::overlay::provider_form::open_provider_form(&mut app, None);
             let overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
-            push("ProviderForm", &app, overlay, Routed(C::ProviderForm));
+            push("ProviderForm", overlay, Routed(C::ProviderForm));
         }
         {
             let mut app = fixture_app();
@@ -3480,7 +3310,6 @@ mod tests {
             let overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
             push(
                 "ProviderCredentialForm",
-                &app,
                 overlay,
                 Routed(C::ProviderCredentialForm),
             );
@@ -3489,28 +3318,26 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_13(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_13(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         // Built in a plain helper so each fixture App lives in its own frame,
         // not in this async function's (debug stack overflow).
         push(
             "McpServerForm",
-            &app,
             mcp_server_overlay_fixture(false),
             Routed(C::InputModal),
         );
         push(
             "McpServerSecretForm",
-            &app,
             mcp_server_overlay_fixture(true),
             Routed(C::InputModal),
         );
@@ -3518,20 +3345,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_14(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_14(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "HookForm",
-            &app,
             OverlayState::HookForm {
                 focused_field: 0,
                 event_idx: None,
@@ -3549,16 +3375,10 @@ mod tests {
             let mut app = fixture_app();
             crate::overlay::budget_policy_form::open_budget_policy_form(&mut app, None);
             let overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
-            push(
-                "BudgetPolicyForm",
-                &app,
-                overlay,
-                Routed(C::BudgetPolicyForm),
-            );
+            push("BudgetPolicyForm", overlay, Routed(C::BudgetPolicyForm));
         }
         push(
             "HookConflictPrompt",
-            &app,
             OverlayState::HookConflictPrompt {
                 pending: Box::new(crate::claude_config::PendingHookSave {
                     edit: crate::claude_config::HookEdit::Delete {
@@ -3576,7 +3396,6 @@ mod tests {
         );
         push(
             "SkillPreview",
-            &app,
             OverlayState::SkillPreview {
                 name: "skill".into(),
                 content: String::new(),
@@ -3586,7 +3405,6 @@ mod tests {
         );
         push(
             "TodoPopup",
-            &app,
             OverlayState::TodoPopup(crate::todo_panel::TodoPopupState::default()),
             Routed(C::TodoPopup),
         );
@@ -3594,26 +3412,24 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_15(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_15(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "Diagnostics",
-            &app,
             OverlayState::Diagnostics,
             Routed(C::Diagnostics),
         );
         push(
             "MemorySearch",
-            &app,
             OverlayState::MemorySearch {
                 query: String::new(),
                 results: Vec::new(),
@@ -3626,20 +3442,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_16(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_16(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "RenameSession",
-            &app,
             OverlayState::RenameSession {
                 session_id,
                 title: String::new(),
@@ -3650,20 +3465,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_17(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_17(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "InputModal",
-            &app,
             OverlayState::InputModal {
                 overlay_id: Uuid::nil(),
                 surface: crate::input_surface::InputSurface::new_insert(),
@@ -3673,7 +3487,6 @@ mod tests {
         );
         push(
             "AiChat",
-            &app,
             OverlayState::AiChat {
                 messages: Vec::new(),
                 input: String::new(),
@@ -3686,7 +3499,6 @@ mod tests {
         );
         push(
             "AiCommand",
-            &app,
             OverlayState::AiCommand {
                 command: String::new(),
                 source_text: String::new(),
@@ -3699,20 +3511,19 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_18(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_18(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "Telescope",
-            &app,
             OverlayState::Telescope {
                 root: std::path::PathBuf::from("/tmp"),
                 session_id,
@@ -3725,7 +3536,6 @@ mod tests {
         );
         push(
             "Dialectic",
-            &app,
             OverlayState::Dialectic {
                 messages: Vec::new(),
                 sources: Vec::new(),
@@ -3741,32 +3551,26 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_19(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_19(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         {
             let mut app = fixture_app();
             crate::overlay::schedule_form::open_schedule_form_new(&mut app);
             let overlay = std::mem::replace(&mut app.overlay, OverlayState::None);
-            push("ScheduleForm", &app, overlay, Routed(C::ScheduleForm));
+            push("ScheduleForm", overlay, Routed(C::ScheduleForm));
         }
-        push(
-            "Terminal",
-            &app,
-            OverlayState::Terminal,
-            Routed(C::Terminal),
-        );
+        push("Terminal", OverlayState::Terminal, Routed(C::Terminal));
         push(
             "RatingOverlay",
-            &app,
             OverlayState::RatingOverlay {
                 session_id,
                 selected_rating: None,
@@ -3777,26 +3581,24 @@ mod tests {
 
     #[inline(never)]
     #[allow(unused_imports, unused_mut, unused_variables, clippy::too_many_lines)] // One auditable row per state.
-    fn overlay_fixture_part_20(app: &App, session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
-        use crate::types::{CreateEntityField, GraphCamera, GraphMode, PopupMode};
+    fn overlay_fixture_part_20(session_id: Uuid, fixtures: &mut Vec<OverlayFixture>) {
+        use crate::types::{CreateEntityField, PopupMode};
         use HelpRouting::{Exempt, Routed};
         use OverlayHelpClass as C;
         use OverlayHelpExemption as X;
         use rsi_tui_base::overlay::manager_v2::ManagerSection;
 
-        let mut push = |label, app: &App, overlay: OverlayState, expected| {
-            fixtures.push(state_fixture(label, app, &overlay, expected));
+        let mut push = |label, overlay: OverlayState, expected| {
+            fixtures.push(state_fixture(label, &overlay, expected));
         };
 
         push(
             "SessionInfoPanel",
-            &app,
             OverlayState::SessionInfoPanel { session_id },
             Routed(C::SessionInfo),
         );
         push(
             "ModelSwitch",
-            &app,
             OverlayState::ModelSwitch(Box::new(crate::overlay::model_switch::ModelSwitchState {
                 session_id,
                 options: rsi_common::rpc::SessionModelSwitchOptions {
@@ -3821,7 +3623,6 @@ mod tests {
         );
         push(
             "SandboxDiff",
-            &app,
             OverlayState::SandboxDiff(Box::new(
                 rsi_tui_base::sandbox_diff::SandboxDiffView::reading(
                     rsi_tui_base::sandbox_diff::SandboxDiffRequest {
@@ -3836,13 +3637,11 @@ mod tests {
         );
         push(
             "SeedMemory",
-            &app,
             OverlayState::SeedMemory(Box::default()),
             Routed(C::SeedMemory),
         );
         push(
             "SeedMemory correction",
-            &app,
             OverlayState::SeedMemory(Box::new(crate::types::SeedMemoryInspector {
                 correcting: Some(crate::types::SeedMemoryCorrection::default()),
                 ..Default::default()
@@ -3851,7 +3650,6 @@ mod tests {
         );
         push(
             "ParentPicker",
-            &app,
             OverlayState::ParentPicker {
                 session_id,
                 candidates: Vec::new(),

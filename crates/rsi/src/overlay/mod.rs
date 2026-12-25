@@ -279,7 +279,7 @@ fn handle_text_overlay_prompt_leader(app: &mut App, key: KeyEvent) -> bool {
             return false;
         }
 
-        // Non-text overlays (GraphReview, ThemePicker, SortPicker, etc.):
+        // Non-text overlays (ThemePicker, SortPicker, etc.):
         // Honour Space+N to dismiss the overlay and open a session modal.
         if app.overlay_leader_pending {
             app.overlay_leader_pending = false;
@@ -592,8 +592,7 @@ pub async fn handle_overlay_key(app: &mut App, key: KeyEvent) -> bool {
         | OverlayState::HarnessManagerScope(..) => {
             unreachable!("nothing in this tree opens this overlay")
         }
-        OverlayState::GraphReview { .. }
-        | OverlayState::TopologyExperiments(..)
+        OverlayState::TopologyExperiments(..)
         | OverlayState::SourceWorktreeSettlement(..)
         | OverlayState::SatelliteRegistry(..)
         | OverlayState::StandingDirectives(..)

@@ -63,6 +63,124 @@ pub struct SeedProbationReceiptV1 {
     pub compatibility_report: Option<SeedProbationCompatibilityReport>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HomeEntryFileType {
+    File,
+    Dir,
+    Symlink,
+    Fifo,
+    Socket,
+    CharDevice,
+    BlockDevice,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LiveHomeEntryFingerprint {
+    entry_name: OsString,
+    file_type: HomeEntryFileType,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveHomeDirFingerprint {
+    root_dev: u64,
+    root_ino: u64,
+    root_mode: u32,
+    root_uid: u32,
+    root_mtime_sec: i64,
+    root_mtime_nsec: i64,
+    entries: Vec<LiveHomeEntryFingerprint>,
+}
+
+#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+fn stat_dev(stat: &nix::libc::stat) -> u64 {
+    stat.st_dev as u64
+}
+
+// #1643: open bound.home pinned with O_DIRECTORY|O_NOFOLLOW, fstat the root fd, and fstatat children without opening them.
+fn capture_live_home_fingerprint(home: &Path) -> std::io::Result<Option<LiveHomeDirFingerprint>> {
+    use nix::fcntl::{AtFlags, OFlag, open};
+    use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
+    use rsid_core::directory_stream::DirectoryStream;
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir_fd = match open(
+        home,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            let error = std::io::Error::from(errno);
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    };
+
+    let root_stat = fstat(dir_fd.as_fd()).map_err(std::io::Error::from)?;
+    let mut stream = DirectoryStream::from_fd(dir_fd).map_err(std::io::Error::from)?;
+    let mut entries = Vec::new();
+    let mut names = stream.names();
+    while let Some(entry_res) = names.next() {
+        let c_name = entry_res.map_err(std::io::Error::from)?;
+        let raw = c_name.as_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let stat = fstatat(
+            names.as_fd(),
+            c_name.as_c_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(std::io::Error::from)?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+        let file_type = if kind == SFlag::S_IFLNK {
+            HomeEntryFileType::Symlink
+        } else if kind == SFlag::S_IFREG {
+            HomeEntryFileType::File
+        } else if kind == SFlag::S_IFDIR {
+            HomeEntryFileType::Dir
+        } else if kind == SFlag::S_IFIFO {
+            HomeEntryFileType::Fifo
+        } else if kind == SFlag::S_IFSOCK {
+            HomeEntryFileType::Socket
+        } else if kind == SFlag::S_IFCHR {
+            HomeEntryFileType::CharDevice
+        } else if kind == SFlag::S_IFBLK {
+            HomeEntryFileType::BlockDevice
+        } else {
+            HomeEntryFileType::Other
+        };
+        entries.push(LiveHomeEntryFingerprint {
+            entry_name: OsString::from_vec(c_name.into_bytes()),
+            file_type,
+            dev: stat_dev(&stat),
+            ino: u64::from(stat.st_ino),
+            len: u64::try_from(stat.st_size).unwrap_or(0),
+            mtime_sec: i64::from(stat.st_mtime),
+            mtime_nsec: i64::from(stat.st_mtime_nsec),
+        });
+    }
+    entries.sort();
+    Ok(Some(LiveHomeDirFingerprint {
+        root_dev: stat_dev(&root_stat),
+        root_ino: u64::from(root_stat.st_ino),
+        root_mode: u32::from(root_stat.st_mode) & 0o7777,
+        root_uid: root_stat.st_uid,
+        root_mtime_sec: i64::from(root_stat.st_mtime),
+        root_mtime_nsec: i64::from(root_stat.st_mtime_nsec),
+        entries,
+    }))
+}
+
 #[derive(Debug)]
 struct GateFailure {
     code: &'static str,
@@ -1229,7 +1347,7 @@ impl CandidateLandlockFence {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn build_candidate_fs_policy(
     ctx: &CandidateSpawnContext<'_>,
 ) -> Result<rsi_common::worker_fs_isolation::SessionFsPolicy, GateFailure> {
@@ -1326,21 +1444,14 @@ fn build_confined_candidate_command(
     }
     #[cfg(target_os = "macos")]
     {
-        if !rsi_worker_fence::landlock::available() {
+        // #1643: refuse already-confined callers and omit outer sandbox-exec so candidate seedd enforces its own inner Seatbelt boundaries.
+        if rsi_worker_fence::seatbelt::already_confined() {
             return Err(GateFailure::new(
                 "candidate_confinement_unavailable",
-                "macOS Seatbelt confinement is unavailable or already nested; refusing to spawn candidate unconfined",
+                "macOS Seatbelt is already active in the caller; run seedd --probation-gate from an unconfined host shell so candidate seedd can enforce its own inner Seatbelt boundaries",
             ));
         }
-        let policy = build_candidate_fs_policy(ctx)?;
-        let fence =
-            rsi_worker_fence::landlock::LandlockFence::from_policy(&policy).map_err(|error| {
-                GateFailure::new(
-                    "candidate_confinement_unavailable",
-                    format!("failed to construct macOS Seatbelt fence for candidate: {error}"),
-                )
-            })?;
-        Ok(fence.command(ctx.staged_candidate))
+        Ok(Command::new(ctx.staged_candidate))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -1357,6 +1468,7 @@ fn build_confined_candidate_command(
 
 struct CandidateSpawnContext<'a> {
     staged_candidate: &'a Path,
+    #[cfg(target_os = "linux")]
     probation_bin: &'a Path,
     probation_home: &'a Path,
     probation_repo: &'a Path,
@@ -1401,7 +1513,7 @@ impl CandidateProcess {
             )
         })?;
 
-        // #9604: require mandatory OS confinement (Linux Landlock or macOS Seatbelt) before spawning `--candidate`; never spawn unconfined.
+        // #1643: apply Linux Landlock or verify unconfined macOS Seatbelt eligibility before spawning `--candidate`.
         let mut command = build_confined_candidate_command(ctx)?;
         command
             .env_clear()
@@ -1850,19 +1962,6 @@ fn run_boot1_startup_and_turn(
     receipt.candidate_schema_version = info.get("schema_version").and_then(Value::as_i64);
     receipt.startup_ok = true;
 
-    // #9604: on macOS only, disable inner worker Seatbelt inside the scratch probation home because the outer gate already confines `--candidate` under Seatbelt and Darwin forbids nested profiles.
-    #[cfg(target_os = "macos")]
-    {
-        let _ = client.call(
-            "UpdateDaemonConfig",
-            json!({
-                "field": rsi_common::worker_fs_isolation::FIELD,
-                "value": "off",
-            }),
-            "candidate_startup_failed",
-        )?;
-    }
-
     let canary_session_id =
         run_canary_working_turn(&mut boot1, &mut client, ctx.probation_repo, receipt)?;
     start_and_wait_held_turn(&mut boot1, &mut client, canary_session_id)?;
@@ -2140,115 +2239,123 @@ pub fn run(bound: &identity::Bound, candidate_arg: &Path) -> ExitCode {
             )),
         };
 
-    let (source_before, outcome): (Option<SourceDbFingerprint>, Result<(), GateFailure>) =
-        match source_before_res {
-            Err(failure) => (None, Err(failure)),
-            Ok(before) => {
-                let res = (|| {
-                    let scratch = create_probation_scratch()?;
-                    let probation_home = scratch.path().join("home");
-                    let probation_bin = scratch.path().join("bin");
-                    let probation_repo_dir = scratch.path().join("repo");
-                    let probation_user_home = scratch.path().join("u");
-                    let probation_tmp = scratch.path().join("tmp");
-                    let gate_sync = scratch.path().join("gate-sync");
-                    create_private_dir(&probation_home)?;
-                    create_private_dir(&probation_bin)?;
-                    create_private_dir(&probation_user_home)?;
-                    create_private_dir(&probation_tmp)?;
-                    create_private_dir(&gate_sync)?;
+    // #1643: capture baseline live-home directory entry fingerprint up front so any entry creation, removal, or metadata change fails closed.
+    let home_before_res: Result<Option<LiveHomeDirFingerprint>, GateFailure> =
+        capture_live_home_fingerprint(&bound.home).map_err(|error| {
+            GateFailure::new(
+                "probation_snapshot_failed",
+                format!(
+                    "cannot fingerprint live home {}: {error}",
+                    bound.home.display()
+                ),
+            )
+        });
 
-                    // #9604: stage immutable `0500` copies of `--candidate`, any present sibling helpers, and stand-in `claude` into `<scratch_root>/bin`, then lock `<scratch_root>/bin` to `0500` (restored to `0700` on teardown before scratch removal).
-                    let (candidate_path, staged_candidate, candidate_sha256) =
-                        stage_candidate_executable(candidate_arg, &probation_bin)?;
-                    receipt.candidate_path = candidate_path.display().to_string();
-                    receipt.candidate_sha256 = candidate_sha256;
-                    stage_candidate_sibling_helpers(&candidate_path, &probation_bin)?;
-                    install_standin_claude(&probation_bin, &gate_sync)?;
-                    let _bin_lock = lock_bin_dir_readonly(&probation_bin)?;
+    let (baseline_captured, source_before, home_before, outcome): (
+        bool,
+        Option<SourceDbFingerprint>,
+        Option<Option<LiveHomeDirFingerprint>>,
+        Result<(), GateFailure>,
+    ) = match (source_before_res, home_before_res) {
+        (Err(failure), _) => (false, None, None, Err(failure)),
+        (Ok(before), Err(failure)) => (false, before, None, Err(failure)),
+        (Ok(before), Ok(home_before)) => {
+            let res = (|| {
+                let scratch = create_probation_scratch()?;
+                let probation_home = scratch.path().join("home");
+                let probation_bin = scratch.path().join("bin");
+                let probation_repo_dir = scratch.path().join("repo");
+                let probation_user_home = scratch.path().join("u");
+                let probation_tmp = scratch.path().join("tmp");
+                let gate_sync = scratch.path().join("gate-sync");
+                create_private_dir(&probation_home)?;
+                create_private_dir(&probation_bin)?;
+                create_private_dir(&probation_user_home)?;
+                create_private_dir(&probation_tmp)?;
+                create_private_dir(&gate_sync)?;
 
-                    write_decoy_provider_login(&probation_user_home)?;
-                    let path_env = build_candidate_path_env(&probation_bin, &gate_sync);
-                    let probation_repo =
-                        init_canary_git_repo(&probation_repo_dir, path_env.as_os_str())?;
+                // #9604: stage immutable `0500` copies of `--candidate`, any present sibling helpers, and stand-in `claude` into `<scratch_root>/bin`, then lock `<scratch_root>/bin` to `0500` (restored to `0700` on teardown before scratch removal).
+                let (candidate_path, staged_candidate, candidate_sha256) =
+                    stage_candidate_executable(candidate_arg, &probation_bin)?;
+                receipt.candidate_path = candidate_path.display().to_string();
+                receipt.candidate_sha256 = candidate_sha256;
+                stage_candidate_sibling_helpers(&candidate_path, &probation_bin)?;
+                install_standin_claude(&probation_bin, &gate_sync)?;
+                let _bin_lock = lock_bin_dir_readonly(&probation_bin)?;
 
-                    let probation_db = probation_home.join(identity::DB_FILENAME);
-                    let (source_mode, snapshot) = prepare_probation_database(
-                        &bound.home,
-                        scratch.path(),
-                        &probation_db,
-                        before.as_ref(),
-                    )?;
-                    receipt.source_db_mode = source_mode;
+                write_decoy_provider_login(&probation_user_home)?;
+                let path_env = build_candidate_path_env(&probation_bin, &gate_sync);
+                let probation_repo =
+                    init_canary_git_repo(&probation_repo_dir, path_env.as_os_str())?;
 
+                let probation_db = probation_home.join(identity::DB_FILENAME);
+                let (source_mode, snapshot) = prepare_probation_database(
+                    &bound.home,
+                    scratch.path(),
+                    &probation_db,
+                    before.as_ref(),
+                )?;
+                receipt.source_db_mode = source_mode;
+
+                #[cfg(target_os = "linux")]
+                let live_socket_inodes = collect_live_home_socket_identities(&bound.home);
+                #[cfg(target_os = "linux")]
+                let xdg_runtime_dir =
+                    resolve_validated_xdg_runtime_dir(&bound.home, &live_socket_inodes);
+                let socket = probation_home.join(identity::SOCKET_FILENAME);
+                let spawn_ctx = CandidateSpawnContext {
+                    staged_candidate: &staged_candidate,
                     #[cfg(target_os = "linux")]
-                    let live_socket_inodes = collect_live_home_socket_identities(&bound.home);
+                    probation_bin: &probation_bin,
+                    probation_home: &probation_home,
+                    probation_repo: &probation_repo,
+                    probation_user_home: &probation_user_home,
+                    probation_tmp: &probation_tmp,
+                    gate_sync: &gate_sync,
+                    path_env: path_env.as_os_str(),
+                    scratch_root: scratch.path(),
+                    socket: &socket,
                     #[cfg(target_os = "linux")]
-                    let xdg_runtime_dir =
-                        resolve_validated_xdg_runtime_dir(&bound.home, &live_socket_inodes);
-                    let socket = probation_home.join(identity::SOCKET_FILENAME);
-                    let spawn_ctx = CandidateSpawnContext {
-                        staged_candidate: &staged_candidate,
-                        probation_bin: &probation_bin,
-                        probation_home: &probation_home,
-                        probation_repo: &probation_repo,
-                        probation_user_home: &probation_user_home,
-                        probation_tmp: &probation_tmp,
-                        gate_sync: &gate_sync,
-                        path_env: path_env.as_os_str(),
-                        scratch_root: scratch.path(),
-                        socket: &socket,
-                        #[cfg(target_os = "linux")]
-                        live_home: &bound.home,
-                        #[cfg(target_os = "linux")]
-                        live_socket_inodes: &live_socket_inodes,
-                        #[cfg(target_os = "linux")]
-                        xdg_runtime_dir: xdg_runtime_dir.as_deref(),
-                    };
-                    let canary_session_id = run_boot1_startup_and_turn(&spawn_ctx, &mut receipt)?;
-                    run_boot2_recovery_and_shutdown(&spawn_ctx, canary_session_id, &mut receipt)?;
+                    live_home: &bound.home,
+                    #[cfg(target_os = "linux")]
+                    live_socket_inodes: &live_socket_inodes,
+                    #[cfg(target_os = "linux")]
+                    xdg_runtime_dir: xdg_runtime_dir.as_deref(),
+                };
+                let canary_session_id = run_boot1_startup_and_turn(&spawn_ctx, &mut receipt)?;
+                run_boot2_recovery_and_shutdown(&spawn_ctx, canary_session_id, &mut receipt)?;
 
-                    let report = verify_probation_backward_compatibility(&snapshot, &probation_db)
-                        .map_err(|error| {
-                            GateFailure::new(
-                                probation_error_code(&error)
-                                    .unwrap_or("probation_known_good_reopen_failed"),
-                                error.to_string(),
-                            )
-                        })?;
-                    receipt.backward_compatibility_ok = true;
-                    receipt.compatibility_report = Some(report);
-                    Ok(())
-                })();
-                (before, res)
-            }
-        };
+                let report = verify_probation_backward_compatibility(&snapshot, &probation_db)
+                    .map_err(|error| {
+                        GateFailure::new(
+                            probation_error_code(&error)
+                                .unwrap_or("probation_known_good_reopen_failed"),
+                            error.to_string(),
+                        )
+                    })?;
+                receipt.backward_compatibility_ok = true;
+                receipt.compatibility_report = Some(report);
+                Ok(())
+            })();
+            (true, before, Some(home_before), res)
+        }
+    };
 
     // #9604: ALWAYS verify live `source_db` (+ `-wal` + `-shm`) remained 100% untouched before emitting the final receipt, even on candidate failure.
-    let source_check: Result<(), GateFailure> = match &source_before {
+    let source_db_check: Result<(), GateFailure> = match &source_before {
         Some(before) => match capture_source_db_fingerprint(&source_db_path) {
-            Ok(after) if after == *before => {
-                receipt.source_db_untouched = true;
-                Ok(())
-            }
-            Ok(_) => {
-                receipt.source_db_untouched = false;
-                Err(GateFailure::new(
-                    "source_db_mutated",
-                    "live source seed.db or -wal/-shm changed during probation gate",
-                ))
-            }
-            Err(error) => {
-                receipt.source_db_untouched = false;
-                Err(GateFailure::new(
-                    "source_db_mutated",
-                    format!("cannot verify live source seed.db after probation gate: {error}"),
-                ))
-            }
+            Ok(after) if after == *before => Ok(()),
+            Ok(_) => Err(GateFailure::new(
+                "source_db_mutated",
+                "live source seed.db or -wal/-shm changed during probation gate",
+            )),
+            Err(error) => Err(GateFailure::new(
+                "source_db_mutated",
+                format!("cannot verify live source seed.db after probation gate: {error}"),
+            )),
         },
         None => {
-            receipt.source_db_untouched = std::fs::symlink_metadata(&source_db_path).is_err();
-            if receipt.source_db_untouched {
+            if std::fs::symlink_metadata(&source_db_path).is_err() {
                 Ok(())
             } else {
                 Err(GateFailure::new(
@@ -2259,9 +2366,63 @@ pub fn run(bound: &identity::Bound, candidate_arg: &Path) -> ExitCode {
         }
     };
 
+    // #1643: ALWAYS re-verify the bound.home directory entry fingerprint alongside capture_source_db_fingerprint.
+    let home_dir_check: Result<(), GateFailure> = match &home_before {
+        Some(Some(before)) => match capture_live_home_fingerprint(&bound.home) {
+            Ok(Some(after)) if after == *before => Ok(()),
+            Ok(_) => Err(GateFailure::new(
+                "source_db_mutated",
+                "live bound home directory entries changed during probation gate",
+            )),
+            Err(error) => Err(GateFailure::new(
+                "source_db_mutated",
+                format!(
+                    "cannot verify live bound home {} after probation gate: {error}",
+                    bound.home.display()
+                ),
+            )),
+        },
+        Some(None) => match capture_live_home_fingerprint(&bound.home) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(GateFailure::new(
+                "source_db_mutated",
+                "bound home was unexpectedly created during probation gate",
+            )),
+            Err(error) => Err(GateFailure::new(
+                "source_db_mutated",
+                format!(
+                    "cannot verify absent bound home {} after probation gate: {error}",
+                    bound.home.display()
+                ),
+            )),
+        },
+        None => Ok(()),
+    };
+
+    let source_check: Result<(), GateFailure> = match (source_db_check, home_dir_check) {
+        (Ok(()), Ok(())) => {
+            receipt.source_db_untouched = true;
+            Ok(())
+        }
+        (Err(failure), _) | (Ok(()), Err(failure)) => {
+            receipt.source_db_untouched = false;
+            Err(failure)
+        }
+    };
+
     match (outcome, source_check) {
         (Ok(()), Ok(())) => {
             receipt.passed = true;
+        }
+        (_, Err(failure)) if baseline_captured => {
+            // #1643: any live-home or source-DB mutation fails closed with source_db_mutated even if candidate also exited non-zero.
+            receipt.passed = false;
+            receipt.failure_code = Some(failure.code.to_string());
+            receipt.failure_detail = Some(failure.detail.clone());
+            eprintln!(
+                "seedd probation-gate: FAILED [{}]: {}",
+                failure.code, failure.detail
+            );
         }
         (Err(failure), _) | (Ok(()), Err(failure)) => {
             receipt.passed = false;
@@ -2292,6 +2453,156 @@ pub fn run(bound: &identity::Bound, candidate_arg: &Path) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_home_fingerprint_detects_touch_and_added_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let absent = dir.path().join("absent-home");
+        assert_eq!(
+            capture_live_home_fingerprint(&absent).expect("absent home"),
+            None
+        );
+
+        let home = dir.path().join("live-home");
+        create_private_dir(&home).expect("live home");
+        let seed_db = home.join(identity::DB_FILENAME);
+        std::fs::write(&seed_db, b"baseline-db").expect("write seed.db");
+        // #1643: include a dangling symlink to verify symlink_metadata fingerprints entries without following links.
+        std::os::unix::fs::symlink(
+            "/nonexistent/probation-dangling",
+            home.join("dangling-link"),
+        )
+        .expect("create dangling symlink");
+
+        let fp_initial = capture_live_home_fingerprint(&home)
+            .expect("initial fingerprint")
+            .expect("home exists");
+        let fp_unchanged = capture_live_home_fingerprint(&home)
+            .expect("unchanged fingerprint")
+            .expect("home exists");
+        assert_eq!(
+            fp_initial, fp_unchanged,
+            "unchanged live home must produce an identical fingerprint"
+        );
+
+        let existing_mtime = std::fs::symlink_metadata(&seed_db)
+            .expect("seed.db metadata")
+            .modified()
+            .expect("seed.db mtime");
+        OpenOptions::new()
+            .write(true)
+            .open(&seed_db)
+            .expect("open seed.db for touch")
+            .set_modified(existing_mtime + Duration::from_secs(5))
+            .expect("touch seed.db mtime");
+        let fp_touched = capture_live_home_fingerprint(&home)
+            .expect("touched fingerprint")
+            .expect("home exists");
+        assert_ne!(
+            fp_touched, fp_initial,
+            "touching an existing entry must change the live home fingerprint"
+        );
+        assert_eq!(
+            capture_live_home_fingerprint(&home)
+                .expect("stable touched fingerprint")
+                .expect("home exists"),
+            fp_touched
+        );
+
+        let extra = home.join("extra-entry");
+        std::fs::write(&extra, b"unexpected").expect("add entry");
+        let fp_added = capture_live_home_fingerprint(&home)
+            .expect("added fingerprint")
+            .expect("home exists");
+        assert_ne!(
+            fp_added, fp_touched,
+            "adding an entry must change the live home fingerprint"
+        );
+
+        std::fs::remove_file(&extra).expect("remove added entry");
+        let fp_restored = capture_live_home_fingerprint(&home)
+            .expect("restored fingerprint")
+            .expect("home exists");
+        assert_eq!(
+            fp_restored.entries, fp_touched.entries,
+            "removing the added entry must restore the prior entry list"
+        );
+        assert_eq!(
+            capture_live_home_fingerprint(&home)
+                .expect("stable restored fingerprint")
+                .expect("home exists"),
+            fp_restored
+        );
+    }
+
+    #[test]
+    fn live_home_fingerprint_rejects_symlinked_or_non_dir_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let live_home = dir.path().join("live-home");
+        create_private_dir(&live_home).expect("live home");
+        std::fs::write(live_home.join(identity::DB_FILENAME), b"baseline-db")
+            .expect("write seed.db");
+        assert!(
+            capture_live_home_fingerprint(&live_home)
+                .expect("initial live home")
+                .is_some()
+        );
+
+        // #1643: rename live_home aside and replace with a symlink; O_NOFOLLOW must fail closed with Err.
+        let moved = dir.path().join("live-home.moved");
+        std::fs::rename(&live_home, &moved).expect("rename live home");
+        std::os::unix::fs::symlink(&moved, &live_home).expect("symlink live home");
+        let err = capture_live_home_fingerprint(&live_home)
+            .expect_err("symlinked live_home must fail closed");
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "symlinked live_home must not be treated as absent: {err}"
+        );
+
+        let file_root = dir.path().join("not-a-dir");
+        std::fs::write(&file_root, b"plain").expect("write non-dir file");
+        let file_err = capture_live_home_fingerprint(&file_root)
+            .expect_err("non-directory live_home must fail closed");
+        assert_ne!(
+            file_err.kind(),
+            std::io::ErrorKind::NotFound,
+            "non-directory live_home must not be treated as absent: {file_err}"
+        );
+    }
+
+    #[test]
+    fn live_home_fingerprint_detects_root_inode_replacement_with_identical_children() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let live_home = dir.path().join("live-home");
+        create_private_dir(&live_home).expect("live home");
+        std::fs::write(live_home.join(identity::DB_FILENAME), b"baseline-db")
+            .expect("write seed.db");
+
+        let before = capture_live_home_fingerprint(&live_home)
+            .expect("before fingerprint")
+            .expect("live home exists");
+
+        // #1643: keep the old directory alive so the replacement dir gets a distinct inode holding identical child names.
+        let old_home = dir.path().join("live-home.old");
+        std::fs::rename(&live_home, &old_home).expect("move old live home aside");
+        create_private_dir(&live_home).expect("create replacement live home");
+        std::fs::write(live_home.join(identity::DB_FILENAME), b"baseline-db")
+            .expect("write identical child");
+
+        let after = capture_live_home_fingerprint(&live_home)
+            .expect("after fingerprint")
+            .expect("replacement live home exists");
+        assert_ne!(
+            (before.root_dev, before.root_ino),
+            (after.root_dev, after.root_ino),
+            "replacement directory must have a distinct (root_dev, root_ino)"
+        );
+        assert_ne!(
+            before, after,
+            "replacing live_home with a new directory inode must change the fingerprint"
+        );
+    }
 
     #[test]
     fn stage_candidate_sibling_helpers_copies_valid_and_rejects_unsafe() {

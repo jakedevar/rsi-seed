@@ -1038,3 +1038,264 @@ async fn neither_key_does_anything_while_the_list_is_read_for_the_first_time() {
     assert!(settle(&mut app).await);
     assert_eq!(view(&mut app, (80, 24))[1], "2 items");
 }
+
+const STANDARD_FORM_HINTS: &str = "EDIT  ·  Ctrl-S save  ·  Esc cancel";
+const CTRL_C_HINT: &str = "Ctrl-C does not quit seed. Press Esc, then :q (or ZZ) to quit";
+
+/// Sets the editing mode as the daemon's configuration does when it is read
+/// or changed.
+fn set_editing_mode(app: &mut App, mode: &str) {
+    crate::settings::DaemonFeatureEntry::update_from_json(
+        &mut app.daemon_features,
+        &json!({ "editing_mode": mode }),
+    );
+}
+
+async fn chord(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    crate::event::step_once(app, KeyEvent::new(code, modifiers)).await;
+}
+
+/// An app on a stub that holds the one fact `alpha beta gamma`, in the
+/// editing mode `mode`, with the pop-up opened by `:memory` and its list read.
+async fn opened_in(mode: &str) -> (MemoryStub, App) {
+    let stub = stub_with(vec![item(
+        0x1111 << 112,
+        SeedMemoryKind::Fact,
+        "alpha beta gamma",
+    )])
+    .await;
+    let mut app = app_on(&stub).await;
+    set_editing_mode(&mut app, mode);
+    open(&mut app).await;
+    assert!(settle(&mut app).await);
+    (stub, app)
+}
+
+/// The text box of the open correction form.
+fn form_box(app: &App) -> &crate::input_surface::InputSurface {
+    let OverlayState::SeedMemory(inspector) = &app.overlay else {
+        panic!("the Memory pop-up is open");
+    };
+    super::correction_surface(inspector).expect("the correction form is open")
+}
+
+fn form_cursor(app: &App) -> (usize, usize) {
+    use rsi_tui_base::textarea_cursor::CursorPos;
+    form_box(app).textarea.cursor_pos()
+}
+
+fn form_selection(app: &App) -> Option<String> {
+    crate::input_surface::selected_text(form_box(app))
+}
+
+/// Where the pop-up's box is drawn: the row and column of its top left
+/// corner, then of its bottom right corner.
+fn corners(app: &mut App, size: (u16, u16)) -> [(usize, usize); 2] {
+    let rows = screen(app, size);
+    let title: Vec<char> = "┌ Memory ".chars().collect();
+    let (top, left) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(y, row)| {
+            row.windows(title.len())
+                .position(|cells| cells == title.as_slice())
+                .map(|x| (y, x))
+        })
+        .expect("the pop-up is drawn");
+    let right = rows[top]
+        .iter()
+        .rposition(|cell| *cell == '┐')
+        .expect("the pop-up's top right corner");
+    let bottom = (top + 1..rows.len())
+        .find(|y| rows[*y][left] == '└')
+        .expect("the pop-up's bottom left corner");
+    assert_eq!(rows[bottom][right], '┘', "the pop-up's bottom right corner");
+    [(top, left), (bottom, right)]
+}
+
+/// How far the operator has moved and resized the Memory pop-up: columns,
+/// rows, width, height. `None` when it stands where it is drawn by default.
+fn moved_by(app: &App) -> Option<(i16, i16, i16, i16)> {
+    app.modal_geometries
+        .get("SeedMemory")
+        .map(|moved| (moved.dx, moved.dy, moved.dw, moved.dh))
+}
+
+#[tokio::test]
+async fn standard_ctrl_arrows_move_by_a_word_in_the_form_from_its_first_key_and_move_no_pop_up() {
+    let (_stub, mut app) = opened_in("standard").await;
+    press_char(&mut app, 'c').await;
+    dismiss_the_notices(&mut app);
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[4], "alpha beta gamma");
+    assert_eq!(form[19], STANDARD_FORM_HINTS);
+    let stood = corners(&mut app, (80, 24));
+    assert_eq!(form_cursor(&app), (0, 16), "the form opens at the end");
+
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(
+        form_cursor(&app),
+        (0, 11),
+        "the first key after opening: one word back"
+    );
+    assert_eq!(corners(&mut app, (80, 24)), stood);
+    assert_eq!(moved_by(&app), None);
+
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(form_cursor(&app), (0, 6));
+    chord(&mut app, KeyCode::Right, KeyModifiers::CONTROL).await;
+    assert_eq!(form_cursor(&app), (0, 11), "one word forward");
+    press_char(&mut app, 'X').await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[0], "Correct 11110000  ·  [fact]  ·  personal");
+    assert_eq!(form[4], "alpha beta Xgamma", "typed where the cursor went");
+    assert_eq!(form[19], STANDARD_FORM_HINTS);
+    assert_eq!(corners(&mut app, (80, 24)), stood);
+    assert_eq!(moved_by(&app), None);
+    assert_eq!(helpers::notification_texts(&app), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn standard_ctrl_c_copies_the_forms_selection_and_shows_the_exit_hint_only_with_none() {
+    let (stub, mut app) = opened_in("standard").await;
+    press_char(&mut app, 'c').await;
+    dismiss_the_notices(&mut app);
+    let stood = corners(&mut app, (80, 24));
+
+    chord(
+        &mut app,
+        KeyCode::Left,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+    .await;
+    assert_eq!(
+        form_selection(&app).as_deref(),
+        Some("gamma"),
+        "the first key after opening: Ctrl-Shift-Left selects one word back"
+    );
+    chord(&mut app, KeyCode::Left, KeyModifiers::SHIFT).await;
+    assert_eq!(form_selection(&app).as_deref(), Some(" gamma"));
+    assert_eq!(corners(&mut app, (80, 24)), stood);
+    assert_eq!(moved_by(&app), None);
+
+    ctrl(&mut app, 'c').await;
+    assert_eq!(form_box(&app).textarea.yank_text(), " gamma", "copied");
+    assert_eq!(
+        helpers::notification_texts(&app),
+        Vec::<String>::new(),
+        "a copy raises no notice"
+    );
+    assert_eq!(
+        form_selection(&app).as_deref(),
+        Some(" gamma"),
+        "a copy keeps the selection"
+    );
+    assert_eq!(view(&mut app, (80, 24))[4], "alpha beta gamma");
+
+    chord(&mut app, KeyCode::Right, KeyModifiers::NONE).await;
+    assert_eq!(form_selection(&app), None);
+    ctrl(&mut app, 'c').await;
+    assert_eq!(last_notice(&app), CTRL_C_HINT);
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[4], "alpha beta gamma");
+    assert_eq!(form[19], STANDARD_FORM_HINTS, "the form is still open");
+    assert_eq!(writes(&stub), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn in_standard_mode_ctrl_c_as_the_first_key_in_the_form_shows_the_exit_hint() {
+    let (_stub, mut app) = opened_in("standard").await;
+    press_char(&mut app, 'c').await;
+    ctrl(&mut app, 'c').await;
+    assert_eq!(last_notice(&app), CTRL_C_HINT);
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[4], "alpha beta gamma");
+    assert_eq!(form[19], STANDARD_FORM_HINTS);
+}
+
+#[tokio::test]
+async fn a_change_to_standard_mode_reaches_the_open_form_before_its_next_key() {
+    let (_stub, mut app) = opened_in("vim").await;
+    press_char(&mut app, 'c').await;
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        "NORMAL  ·  Ctrl-S save  ·  Esc cancel"
+    );
+    let stood = corners(&mut app, (80, 24));
+
+    set_editing_mode(&mut app, "standard");
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        STANDARD_FORM_HINTS,
+        "the next frame, before any key"
+    );
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(form_cursor(&app), (0, 11));
+    press_char(&mut app, 'X').await;
+    assert_eq!(view(&mut app, (80, 24))[4], "alpha beta Xgamma");
+    assert_eq!(corners(&mut app, (80, 24)), stood);
+    assert_eq!(moved_by(&app), None);
+
+    set_editing_mode(&mut app, "vim");
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        FORM_HINTS,
+        "and back to Vim the same way"
+    );
+}
+
+#[tokio::test]
+async fn in_vim_mode_ctrl_left_still_moves_the_pop_up_and_ctrl_c_still_shows_the_exit_hint() {
+    let (_stub, mut app) = opened_in("vim").await;
+    press_char(&mut app, 'c').await;
+    assert_eq!(view(&mut app, (80, 24))[19], FORM_HINTS);
+
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(form_cursor(&app), (0, 16), "the cursor stays");
+    assert_eq!(moved_by(&app), Some((-2, 0, 0, 0)), "two columns left");
+    chord(&mut app, KeyCode::Right, KeyModifiers::CONTROL).await;
+    assert_eq!(moved_by(&app), Some((0, 0, 0, 0)), "and back");
+
+    press(&mut app, KeyCode::Esc).await;
+    type_text(&mut app, "vb").await;
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        "VISUAL  ·  Ctrl-S save  ·  Esc cancel"
+    );
+    ctrl(&mut app, 'c').await;
+    assert_eq!(last_notice(&app), CTRL_C_HINT);
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[4], "alpha beta gamma");
+    assert_eq!(form[19], "VISUAL  ·  Ctrl-S save  ·  Esc cancel");
+}
+
+#[tokio::test]
+async fn standard_ctrl_left_and_ctrl_c_are_as_they_were_at_the_list_and_at_the_delete_question() {
+    let (_stub, mut app) = opened_in("standard").await;
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(
+        moved_by(&app),
+        Some((-2, 0, 0, 0)),
+        "at the list Ctrl-Left moves the pop-up"
+    );
+    ctrl(&mut app, 'c').await;
+    assert_eq!(last_notice(&app), CTRL_C_HINT);
+
+    dismiss_the_notices(&mut app);
+    press_char(&mut app, 'd').await;
+    assert_eq!(question(&mut app, (80, 24))[5], "▸ No      Yes");
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(
+        moved_by(&app),
+        Some((-4, 0, 0, 0)),
+        "at the question Ctrl-Left moves the pop-up"
+    );
+    ctrl(&mut app, 'c').await;
+    assert_eq!(last_notice(&app), CTRL_C_HINT);
+    assert_eq!(
+        question(&mut app, (80, 24))[5],
+        "▸ No      Yes",
+        "the question is still asked, with the focus where it was"
+    );
+}

@@ -1831,7 +1831,16 @@ fn non_utf8_unix_paths_preflight_open_and_refuse_without_lossy_mistargeting() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let non_utf8_dir = dir.path().join(OsStr::from_bytes(b"dir-\xff-raw"));
-    std::fs::create_dir(&non_utf8_dir).expect("create non-utf8 dir");
+    // #1643: APFS rejects invalid-UTF-8 directory names with EILSEQ; skip only this filesystem segment cleanly.
+    if let Err(err) = std::fs::create_dir(&non_utf8_dir) {
+        if err.raw_os_error() == Some(nix::libc::EILSEQ) {
+            eprintln!(
+                "skipping non_utf8_unix_paths_preflight_open_and_refuse_without_lossy_mistargeting: filesystem rejected non-UTF-8 fixture with EILSEQ ({err})"
+            );
+            return;
+        }
+        panic!("create non-utf8 dir: {err}");
+    }
 
     // #9604: place a refused v999 database at the lossy UTF-8 twin path so any accidental `to_string_lossy()` URI formatting mistargets it.
     let lossy_twin = non_utf8_dir.join("seed-\u{FFFD}.db");

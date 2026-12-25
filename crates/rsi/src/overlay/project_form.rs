@@ -79,20 +79,37 @@ const PROJECT_FIELD: crate::form_text::FieldSpec = crate::form_text::FieldSpec::
 /// color field). A surface already showing that field's text is kept.
 pub(crate) fn sync_project_text(app: &mut App) {
     let standard = app.standard_editing();
-    if let OverlayState::ProjectForm {
+    sync_text_of(&mut app.overlay, standard);
+}
+
+/// [`sync_project_text`] on the form itself, with the editing mode given.
+pub(crate) fn sync_text_of(overlay: &mut OverlayState, standard: bool) {
+    let OverlayState::ProjectForm {
         focused_field,
         name,
         path,
         text,
         ..
-    } = &mut app.overlay
-    {
-        match *focused_field {
-            0 => text.load(0, name, PROJECT_FIELD, standard),
-            1 => text.load(1, path, PROJECT_FIELD, standard),
-            _ => text.clear(),
-        }
+    } = overlay
+    else {
+        return;
+    };
+    match *focused_field {
+        0 => text.load(0, name, PROJECT_FIELD, standard),
+        1 => text.load(1, path, PROJECT_FIELD, standard),
+        _ => text.clear(),
     }
+}
+
+/// The text box of the form's focused field. `None` on the color field, which
+/// is not text.
+pub(crate) fn focused_surface(
+    overlay: &OverlayState,
+) -> Option<&crate::input_surface::InputSurface> {
+    let OverlayState::ProjectForm { text, .. } = overlay else {
+        return None;
+    };
+    text.surface()
 }
 
 /// Route a key into the focused text field. Returns whether the field took it.
@@ -403,5 +420,123 @@ mod tests {
 
     fn rows_after_esc(app: &mut App) -> Vec<String> {
         rows(app, 120)
+    }
+
+    const CTRL_C_HINT: &str = "Ctrl-C does not quit seed. Press Esc, then :q (or ZZ) to quit";
+
+    /// Sets the editing mode as the daemon's configuration does when it is
+    /// read or changed.
+    fn set_editing_mode(app: &mut App, mode: &str) {
+        crate::settings::DaemonFeatureEntry::update_from_json(
+            &mut app.daemon_features,
+            &serde_json::json!({ "editing_mode": mode }),
+        );
+    }
+
+    /// One key through the path the binary's keys take.
+    async fn chord(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        crate::event::step_once(app, KeyEvent::new(code, modifiers)).await;
+    }
+
+    async fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            chord(app, KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+    }
+
+    /// The new-project form in the editing mode `mode`, opened as the
+    /// operator opens it: Ctrl-N in the project picker.
+    async fn opened_from_the_picker(mode: &str) -> App {
+        let mut app = with_session_list(0);
+        set_editing_mode(&mut app, mode);
+        open_project_picker(&mut app, crate::types::ProjectPickerContext::GlobalFilter);
+        chord(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+        assert_eq!(form(&app), ("", "", 0));
+        app
+    }
+
+    /// The text box of the form's focused field.
+    fn text_box(app: &App) -> &crate::input_surface::InputSurface {
+        focused_surface(&app.overlay).expect("a text field has the focus")
+    }
+
+    fn cursor(app: &App) -> (usize, usize) {
+        use rsi_tui_base::textarea_cursor::CursorPos;
+        text_box(app).textarea.cursor_pos()
+    }
+
+    /// How far the operator has moved and resized the form: columns, rows,
+    /// width, height. `None` when it stands where it is drawn by default.
+    fn moved_by(app: &App) -> Option<(i16, i16, i16, i16)> {
+        app.modal_geometries
+            .get("ProjectForm")
+            .map(|moved| (moved.dx, moved.dy, moved.dw, moved.dh))
+    }
+
+    fn notices(app: &App) -> Vec<String> {
+        crate::app::app_test_helpers::notification_texts(app)
+    }
+
+    #[tokio::test]
+    async fn standard_ctrl_left_moves_by_a_word_in_a_text_field_and_ctrl_c_copies_its_selection() {
+        let mut app = opened_from_the_picker("standard").await;
+        type_text(&mut app, "alpha beta").await;
+        app.notifications.clear();
+
+        chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(cursor(&app), (0, 6), "one word back");
+        assert_eq!(moved_by(&app), None, "the form stays where it was");
+        type_text(&mut app, "X").await;
+        assert_eq!(form(&app), ("alpha Xbeta", "", 0));
+        assert!(
+            rows(&mut app, 120)
+                .iter()
+                .any(|row| row.contains("Name: alpha Xbeta"))
+        );
+
+        chord(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+        chord(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        assert_eq!(text_box(&app).textarea.yank_text(), "alpha Xbeta", "copied");
+        assert_eq!(
+            notices(&app),
+            Vec::<String>::new(),
+            "a copy raises no notice"
+        );
+
+        chord(&mut app, KeyCode::Right, KeyModifiers::NONE).await;
+        chord(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        assert_eq!(notices(&app), [CTRL_C_HINT], "with no selection: the hint");
+        assert_eq!(form(&app), ("alpha Xbeta", "", 0), "the form is still open");
+    }
+
+    #[tokio::test]
+    async fn standard_ctrl_left_as_the_first_key_moves_no_form_and_on_the_color_field_moves_it() {
+        let mut app = opened_from_the_picker("standard").await;
+        chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(moved_by(&app), None, "the first key: the form stays");
+        assert_eq!(cursor(&app), (0, 0));
+
+        chord(&mut app, KeyCode::Tab, KeyModifiers::NONE).await;
+        chord(&mut app, KeyCode::Tab, KeyModifiers::NONE).await;
+        assert_eq!(form(&app).2, 2, "the color field has the focus");
+        chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(
+            moved_by(&app),
+            Some((-2, 0, 0, 0)),
+            "the color field is not text: Ctrl-Left moves the form"
+        );
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_left_still_moves_the_form_and_ctrl_c_still_shows_the_exit_hint() {
+        let mut app = opened_from_the_picker("vim").await;
+        type_text(&mut app, "alpha beta").await;
+        app.notifications.clear();
+        chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(cursor(&app), (0, 10), "the cursor stays");
+        assert_eq!(moved_by(&app), Some((-2, 0, 0, 0)), "two columns left");
+        chord(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        assert_eq!(notices(&app), [CTRL_C_HINT]);
+        assert_eq!(form(&app), ("alpha beta", "", 0));
     }
 }

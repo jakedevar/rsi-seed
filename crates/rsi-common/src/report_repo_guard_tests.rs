@@ -760,3 +760,468 @@ fn a_script_file_the_lexer_cannot_read_is_refused() {
     }
     assert!(report_repo_refusal_in_container("bash hidden.sh").is_none());
 }
+
+// #9527: derive built-in transfer aliases (`O2/R1` for report, `O1/R2` for code)
+// from `default_repo()` and `code_repo()` without embedding extra personal names.
+fn builtin_transfer_aliases() -> (String, String) {
+    let (o1, r1) = default_repo().split_once('/').expect("default_repo slug");
+    let (o2, r2) = code_repo().split_once('/').expect("code_repo slug");
+    (format!("{o2}/{r1}"), format!("{o1}/{r2}"))
+}
+
+// #9527: built-in owner x repo transfer aliases and changed letter case are refused
+// on explicit writes (host and container), while reads still pass and dev-origin
+// slugs (`O1/R1`, `O2/R1`) never enter `names_code_repo`.
+#[test]
+fn redirecting_transfer_aliases_and_changed_case_are_refused() {
+    let cwd = plain_dir();
+    let (report_alias, code_alias) = builtin_transfer_aliases();
+    let report_upper = report_alias.to_ascii_uppercase();
+    let code_upper = code_alias.to_ascii_uppercase();
+    let report_mixed: String = report_alias
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+
+    for slug in [
+        default_repo(),
+        code_repo(),
+        report_alias.as_str(),
+        report_upper.as_str(),
+        report_mixed.as_str(),
+        code_alias.as_str(),
+        code_upper.as_str(),
+    ] {
+        assert!(names_report_repo(slug), "not matched: {slug}");
+        assert!(
+            names_report_repo(&format!("https://github.com/{slug}.git")),
+            "URL not matched: {slug}"
+        );
+        assert!(
+            names_report_repo(&format!("git@github.com:{slug}.git")),
+            "SSH not matched: {slug}"
+        );
+    }
+
+    assert!(!names_code_repo(default_repo()));
+    assert!(!names_code_repo(&report_alias));
+    assert!(!names_code_repo(&report_upper));
+    assert!(names_code_repo(code_repo()));
+    assert!(names_code_repo(&code_alias));
+    assert!(names_code_repo(&code_upper));
+
+    for other in [
+        format!("{report_alias}-fork"),
+        format!("x{report_alias}"),
+        format!("{code_alias}2"),
+    ] {
+        assert!(!names_report_repo(&other), "false positive: {other}");
+        assert!(!names_code_repo(&other), "false positive code: {other}");
+    }
+
+    for alias in [
+        &report_alias,
+        &report_upper,
+        &report_mixed,
+        &code_alias,
+        &code_upper,
+    ] {
+        for command in [
+            format!("gh issue close 5 -R {alias}"),
+            format!("gh issue comment 5 --repo={alias} --body x"),
+            format!("gh issue create -R{alias} -t t -b b"),
+            format!("GH_REPO={alias} gh issue close 5"),
+            format!("gh api -X POST repos/{alias}/issues/5/comments -f body=x"),
+            format!(
+                "curl -X POST https://api.github.com/repos/{alias}/issues -d '{{\"title\":\"t\"}}'"
+            ),
+            format!("gh alias set mk 'issue close -R {alias}'"),
+        ] {
+            assert!(
+                refused(&command, cwd.path()),
+                "not refused on host: {command}"
+            );
+            assert!(
+                report_repo_refusal_in_container(&command).is_some(),
+                "not refused in container: {command}"
+            );
+        }
+        for read_cmd in [
+            format!("gh issue view 5 -R {alias}"),
+            format!("gh pr view 3 --repo {alias}"),
+            format!("curl -sS https://api.github.com/repos/{alias}/issues"),
+        ] {
+            assert!(!refused(&read_cmd, cwd.path()), "read refused: {read_cmd}");
+            assert!(
+                report_repo_refusal_in_container(&read_cmd).is_none(),
+                "read refused in container: {read_cmd}"
+            );
+        }
+    }
+}
+
+// #9527: implicit `gh` writes inside checkouts of `default_repo()` (`O1/R1`),
+// its redirecting transfer alias (`O2/R1`), or `O1/R2` are refused, while
+// `git push` remains allowed in `O1/R1` and `O2/R1` dev checkouts (#7098) and
+// refused in `O1/R2` code-export alias checkouts.
+#[test]
+fn implicit_gh_writes_refuse_in_report_and_redirect_checkouts_while_dev_pushes_pass() {
+    let (report_alias, code_alias) = builtin_transfer_aliases();
+    let report_upper = report_alias.to_ascii_uppercase();
+    for url in [
+        format!("https://github.com/{}.git", default_repo()),
+        format!("git@github.com:{}.git", default_repo()),
+        format!("https://github.com/{report_alias}.git"),
+        format!("git@github.com:{report_alias}.git"),
+        format!("https://github.com/{report_upper}.git"),
+    ] {
+        let dir = repo_with_origin(&url);
+        for allowed in [
+            "git push origin HEAD:refs/heads/seed/x",
+            "git push",
+            "git push -u origin main",
+            "git -C . push origin HEAD:refs/heads/seed/x",
+            "git fetch origin",
+            "gh pr view 5",
+            "gh issue close 5 -R acme/acme-ml",
+        ] {
+            assert!(
+                !refused(allowed, dir.path()),
+                "refused in dev/report checkout ({url}): {allowed}"
+            );
+        }
+        for blocked in [
+            "gh issue close 5",
+            "gh issue comment 5 -b x",
+            "gh issue create -t t -b b",
+            "gh pr create --fill",
+            "gh api -X POST repos/{owner}/{repo}/issues -f title=t",
+            "GH_REPO=\"\" gh issue close 5",
+        ] {
+            let reason = report_repo_refusal_with(blocked, dir.path(), None)
+                .unwrap_or_else(|| panic!("not refused in ({url}): {blocked}"));
+            assert!(
+                reason.contains("whose remotes include the report repository"),
+                "{reason}"
+            );
+        }
+        let via_cd = format!("cd {} && gh issue close 5", dir.path().display());
+        assert!(
+            refused(&via_cd, plain_dir().path()),
+            "not refused: {via_cd}"
+        );
+    }
+
+    // #9527: code-export owner-transfer alias (`O1/R2`) refuses both implicit `gh` writes and `git push`.
+    let code_upper = code_alias.to_ascii_uppercase();
+    for url in [
+        format!("https://github.com/{code_alias}.git"),
+        format!("git@github.com:{code_upper}.git"),
+    ] {
+        let dir = repo_with_origin(&url);
+        assert!(refused("gh issue close 5", dir.path()));
+        assert!(refused("git push", dir.path()));
+        assert!(refused("git push origin HEAD:refs/heads/x", dir.path()));
+        assert!(refused(&format!("git push {url} main"), plain_dir().path()));
+        assert!(
+            report_repo_refusal_in_container(&format!("git push {url} main")).is_some(),
+            "not refused in container: {url}"
+        );
+    }
+}
+
+// #9527: deterministic slice-taking entry points support configured extra report
+// and code-export aliases (bare slugs, HTTPS/SSH URLs, `.git` suffixes, comma or
+// whitespace lists, mixed case) while ignoring malformed entries and keeping
+// dev-origin slugs pushable.
+#[test]
+fn configured_extra_aliases_guard_explicit_implicit_and_code_pushes() {
+    let cwd = plain_dir();
+    let (report_alias, _) = builtin_transfer_aliases();
+    let extra_report = [
+        "legacy-org/report-alias",
+        "https://github.com/Legacy-Org/Https-Alias.git, git@github.com:Legacy-Org/Ssh-Alias.git",
+        "  , not-a-slug, /leading/slash, a/b/c, owner/, /repo, ./.. ",
+    ];
+    let extra_code = [
+        "https://github.com/Legacy-Org/Public-Export.git",
+        "git@github.com:legacy-org/code-mirror.git",
+        // #9527: dev-origin slugs must never enter the git-push blocklist even if listed.
+        default_repo(),
+        report_alias.as_str(),
+    ];
+
+    for alias in [
+        "legacy-org/report-alias",
+        "LEGACY-ORG/REPORT-ALIAS",
+        "legacy-org/https-alias",
+        "LEGACY-ORG/SSH-ALIAS",
+        "legacy-org/public-export",
+        "LEGACY-ORG/CODE-MIRROR",
+    ] {
+        let cmd = format!("gh issue comment 5 -R {alias} -b note");
+        assert!(
+            report_repo_refusal_with_aliases(&cmd, cwd.path(), None, &extra_report, &extra_code)
+                .is_some(),
+            "host did not refuse: {cmd}"
+        );
+        assert!(
+            report_repo_refusal_in_container_with_aliases(&cmd, &extra_report, &extra_code)
+                .is_some(),
+            "container did not refuse: {cmd}"
+        );
+    }
+
+    // Unrelated repos stay allowed despite malformed entries in the alias slices.
+    assert!(
+        report_repo_refusal_with_aliases(
+            "gh issue comment 5 -R acme/acme-ml -b note",
+            cwd.path(),
+            None,
+            &extra_report,
+            &extra_code,
+        )
+        .is_none()
+    );
+    assert!(
+        report_repo_refusal_in_container_with_aliases(
+            "gh issue comment 5 -R acme/acme-ml -b note",
+            &extra_report,
+            &extra_code,
+        )
+        .is_none()
+    );
+
+    // Extra report alias blocks implicit `gh` writes in its checkout, but allows `git push`.
+    let report_dir = repo_with_origin("https://github.com/Legacy-Org/Report-Alias.git");
+    assert!(
+        report_repo_refusal_with_aliases(
+            "gh issue close 5",
+            report_dir.path(),
+            None,
+            &extra_report,
+            &extra_code,
+        )
+        .is_some()
+    );
+    assert!(
+        report_repo_refusal_with_aliases(
+            "git push origin HEAD:refs/heads/seed/x",
+            report_dir.path(),
+            None,
+            &extra_report,
+            &extra_code,
+        )
+        .is_none()
+    );
+
+    // Extra code alias blocks both implicit `gh` writes and `git push` (host + container).
+    let code_dir = repo_with_origin("git@github.com:LEGACY-ORG/PUBLIC-EXPORT.git");
+    assert!(
+        report_repo_refusal_with_aliases(
+            "gh issue close 5",
+            code_dir.path(),
+            None,
+            &extra_report,
+            &extra_code,
+        )
+        .is_some()
+    );
+    assert!(
+        report_repo_refusal_with_aliases(
+            "git push origin main",
+            code_dir.path(),
+            None,
+            &extra_report,
+            &extra_code,
+        )
+        .is_some()
+    );
+    assert!(
+        report_repo_refusal_in_container_with_aliases(
+            "git push https://github.com/LEGACY-ORG/CODE-MIRROR.git main",
+            &extra_report,
+            &extra_code,
+        )
+        .is_some()
+    );
+
+    // Dev-origin checkout remains pushable even when passed in `extra_code_aliases`.
+    let dev_dir = repo_with_origin(&format!("https://github.com/{}.git", default_repo()));
+    assert!(
+        report_repo_refusal_with_aliases(
+            "git push origin HEAD:refs/heads/seed/x",
+            dev_dir.path(),
+            None,
+            &extra_report,
+            &extra_code,
+        )
+        .is_none()
+    );
+}
+
+// #9527: verify `SEED_REPORT_REPO_ALIASES` and `SEED_CODE_REPO_ALIASES` env-var wiring
+// in an isolated subprocess without mutating the parent test process environment.
+#[test]
+fn env_configured_seed_repo_aliases_are_read_via_identity_env_var() {
+    const CHILD_MARKER: &str = "SEED_TEST_REPORT_REPO_ALIASES_CHILD";
+    if crate::identity::env_var_os(CHILD_MARKER).is_none() {
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .env(CHILD_MARKER, "1")
+            .env_remove("GH_REPO")
+            .env(
+                ENV_REPORT_REPO_ALIASES,
+                "https://github.com/Legacy-Org/Env-Report.git, git@github.com:Legacy-Org/Env-Two.git",
+            )
+            .env(ENV_CODE_REPO_ALIASES, "Legacy-Org/Env-Code")
+            .args([
+                "--exact",
+                "report_repo_guard::tests::env_configured_seed_repo_aliases_are_read_via_identity_env_var",
+            ])
+            .status()
+            .expect("spawn child test");
+        assert!(status.success(), "child test exited with {status}");
+        return;
+    }
+
+    let cwd = plain_dir();
+    assert!(names_report_repo("legacy-org/env-report"));
+    assert!(names_report_repo("LEGACY-ORG/ENV-TWO"));
+    assert!(names_report_repo("legacy-org/env-code"));
+    assert!(names_code_repo("LEGACY-ORG/ENV-CODE"));
+    assert!(!names_code_repo("legacy-org/env-report"));
+    assert!(needs_scan("legacy-org/env-report"));
+
+    for cmd in [
+        "gh issue close 5 -R legacy-org/env-report",
+        "gh issue comment 5 -R LEGACY-ORG/ENV-TWO -b x",
+        "gh issue close 5 -R legacy-org/env-code",
+        "curl -X POST https://api.github.com/repos/LEGACY-ORG/ENV-REPORT/issues -d x",
+    ] {
+        assert!(refused(cmd, cwd.path()), "host did not refuse: {cmd}");
+        assert!(
+            report_repo_refusal_in_container(cmd).is_some(),
+            "container did not refuse: {cmd}"
+        );
+    }
+
+    assert!(refused(
+        "git push https://github.com/LEGACY-ORG/ENV-CODE.git main",
+        cwd.path()
+    ));
+    assert!(
+        report_repo_refusal_in_container(
+            "git push https://github.com/LEGACY-ORG/ENV-CODE.git main"
+        )
+        .is_some()
+    );
+    assert!(!refused(
+        "git push https://github.com/legacy-org/env-report.git main",
+        cwd.path()
+    ));
+
+    // Explicit slice entry points remain deterministic and do not inherit env aliases.
+    assert!(
+        report_repo_refusal_with_aliases(
+            "gh issue close 5 -R legacy-org/env-report",
+            cwd.path(),
+            None,
+            &[],
+            &[],
+        )
+        .is_none()
+    );
+    assert!(
+        report_repo_refusal_in_container_with_aliases(
+            "gh issue close 5 -R legacy-org/env-report",
+            &[],
+            &[],
+        )
+        .is_none()
+    );
+}
+
+// #9614: public `*-rsi-seed` repos refuse explicit/implicit `gh` and HTTP API writes while keeping `git push` and reads allowed.
+#[test]
+fn public_seed_repositories_refuse_gh_writes_and_allow_git_push() {
+    let cwd = plain_dir();
+    let (o1, _) = default_repo().split_once('/').expect("default_repo slug");
+    let (o2, _) = code_repo().split_once('/').expect("code_repo slug");
+    assert_eq!(PUBLIC_SEED_REPOS.len(), 5);
+
+    for owner in [o2, o1] {
+        for repo in PUBLIC_SEED_REPOS {
+            let slug = format!("{owner}/{repo}");
+            let upper = slug.to_ascii_uppercase();
+            assert!(
+                names_report_repo(&slug),
+                "not guarded as report repo: {slug}"
+            );
+            assert!(
+                names_report_repo(&upper),
+                "uppercase not guarded as report repo: {upper}"
+            );
+            assert!(
+                !names_code_repo(&slug),
+                "public seed repo must not enter code push blocklist: {slug}"
+            );
+            assert!(
+                !names_report_repo(&format!("{slug}-fork")),
+                "false positive on suffixed repo: {slug}-fork"
+            );
+
+            for blocked in [
+                format!("gh issue create -R {slug} --title t --body b"),
+                format!("gh pr create -R {slug} --title t --body b"),
+                format!("curl -X POST https://api.github.com/repos/{slug}/issues -d x"),
+            ] {
+                assert!(
+                    refused(&blocked, cwd.path()),
+                    "host did not refuse: {blocked}"
+                );
+                assert!(
+                    report_repo_refusal_in_container(&blocked).is_some(),
+                    "container did not refuse: {blocked}"
+                );
+            }
+
+            let read_cmd = format!("gh issue list -R {slug}");
+            assert!(
+                !refused(&read_cmd, cwd.path()),
+                "host refused read: {read_cmd}"
+            );
+            assert!(
+                report_repo_refusal_in_container(&read_cmd).is_none(),
+                "container refused read: {read_cmd}"
+            );
+
+            let dir = repo_with_origin(&format!("git@github.com:{slug}.git"));
+            let reason = report_repo_refusal_with("gh issue close 1", dir.path(), None)
+                .unwrap_or_else(|| panic!("implicit gh write not refused for {slug}"));
+            assert!(
+                reason.contains("whose remotes include the report repository"),
+                "{reason}"
+            );
+            assert!(
+                !refused("git push origin HEAD:refs/heads/rolling", dir.path()),
+                "git push refused in public seed checkout: {slug}"
+            );
+            assert!(
+                report_repo_refusal_in_container("git push origin HEAD:refs/heads/rolling")
+                    .is_none(),
+                "container refused git push for {slug}"
+            );
+            assert!(
+                !refused(&read_cmd, dir.path()),
+                "read refused in public seed checkout: {read_cmd}"
+            );
+        }
+    }
+}
