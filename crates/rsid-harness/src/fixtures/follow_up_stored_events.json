@@ -1,0 +1,328 @@
+[
+  {
+    "id": 2075224,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 1,
+    "event_type": "Message",
+    "role": "User",
+    "content": "fixture content 1",
+    "tool_name": null,
+    "tool_input": null,
+    "created_at": "2026-11-04T18:02:16.339961054+00:00",
+    "offload_id": null,
+    "tool_use_id": null,
+    "metadata": null
+  },
+  {
+    "id": 2075225,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 2,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_search",
+    "tool_input": {
+      "fixture": 2
+    },
+    "created_at": "2026-11-04T18:02:20.727505207+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_9bcb116bc8734436953dc028",
+    "metadata": null
+  },
+  {
+    "id": 2075226,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 3,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 3",
+    "tool_name": "web_search",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:02:21.318182801+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_9bcb116bc8734436953dc028",
+    "metadata": {
+      "is_error": false
+    }
+  },
+  {
+    "id": 2075227,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 4,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_fetch",
+    "tool_input": {
+      "fixture": 4
+    },
+    "created_at": "2026-11-04T18:02:23.321140599+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_34ac133b9f274860948c1722",
+    "metadata": null
+  },
+  {
+    "id": 2075228,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 5,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_fetch",
+    "tool_input": {
+      "fixture": 5
+    },
+    "created_at": "2026-11-04T18:02:23.322737626+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_73a9bdaebed648c9b4c18b59",
+    "metadata": null
+  },
+  {
+    "id": 2075229,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 6,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 6",
+    "tool_name": "web_fetch",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:02:23.844060093+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_34ac133b9f274860948c1722",
+    "metadata": {
+      "is_error": false
+    }
+  },
+  {
+    "id": 2075230,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 7,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 7",
+    "tool_name": "web_fetch",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:02:23.844893823+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_73a9bdaebed648c9b4c18b59",
+    "metadata": {
+      "is_error": true
+    }
+  },
+  {
+    "id": 2075231,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 8,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_search",
+    "tool_input": {
+      "fixture": 8
+    },
+    "created_at": "2026-11-04T18:02:25.324491231+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_f9f1926aba3c4918a47127ed",
+    "metadata": null
+  },
+  {
+    "id": 2075232,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 9,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 9",
+    "tool_name": "web_search",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:02:26.109661867+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_f9f1926aba3c4918a47127ed",
+    "metadata": {
+      "is_error": false
+    }
+  },
+  {
+    "id": 2075233,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 10,
+    "event_type": "Message",
+    "role": "Assistant",
+    "content": "fixture content 10",
+    "tool_name": null,
+    "tool_input": null,
+    "created_at": "2026-11-04T18:02:28.465751364+00:00",
+    "offload_id": null,
+    "tool_use_id": null,
+    "metadata": null
+  },
+  {
+    "id": 2075234,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 11,
+    "event_type": "Message",
+    "role": "User",
+    "content": "fixture content 11",
+    "tool_name": null,
+    "tool_input": null,
+    "created_at": "2026-11-04T18:03:06.166288030+00:00",
+    "offload_id": null,
+    "tool_use_id": null,
+    "metadata": null
+  },
+  {
+    "id": 2075235,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 12,
+    "event_type": "System",
+    "role": null,
+    "content": "fixture content 12",
+    "tool_name": null,
+    "tool_input": null,
+    "created_at": "2026-11-04T18:03:06.695040605+00:00",
+    "offload_id": null,
+    "tool_use_id": null,
+    "metadata": null
+  },
+  {
+    "id": 2075236,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 13,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_search",
+    "tool_input": {
+      "fixture": 13
+    },
+    "created_at": "2026-11-04T18:03:08.178599670+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_192157f24bf04914abf22456",
+    "metadata": null
+  },
+  {
+    "id": 2075237,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 14,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 14",
+    "tool_name": "web_search",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:03:08.867235094+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_192157f24bf04914abf22456",
+    "metadata": {
+      "is_error": false
+    }
+  },
+  {
+    "id": 2075238,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 15,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_fetch",
+    "tool_input": {
+      "fixture": 15
+    },
+    "created_at": "2026-11-04T18:03:11.211883143+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_990713efa67746a1ab4455c5",
+    "metadata": null
+  },
+  {
+    "id": 2075239,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 16,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_fetch",
+    "tool_input": {
+      "fixture": 16
+    },
+    "created_at": "2026-11-04T18:03:11.213127077+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_656ce00df33046bb8cefd366",
+    "metadata": null
+  },
+  {
+    "id": 2075240,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 17,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 17",
+    "tool_name": "web_fetch",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:03:41.213921592+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_990713efa67746a1ab4455c5",
+    "metadata": {
+      "is_error": true
+    }
+  },
+  {
+    "id": 2075241,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 18,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 18",
+    "tool_name": "web_fetch",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:03:41.219592525+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_656ce00df33046bb8cefd366",
+    "metadata": {
+      "is_error": false
+    }
+  },
+  {
+    "id": 2075242,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 19,
+    "event_type": "ToolUse",
+    "role": null,
+    "content": "",
+    "tool_name": "web_fetch",
+    "tool_input": {
+      "fixture": 19
+    },
+    "created_at": "2026-11-04T18:03:42.437479496+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_3088f453623f443996b94321",
+    "metadata": null
+  },
+  {
+    "id": 2075243,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 20,
+    "event_type": "ToolResult",
+    "role": null,
+    "content": "fixture content 20",
+    "tool_name": "web_fetch",
+    "tool_input": null,
+    "created_at": "2026-11-04T18:03:42.652572249+00:00",
+    "offload_id": null,
+    "tool_use_id": "call_3088f453623f443996b94321",
+    "metadata": {
+      "is_error": false
+    }
+  },
+  {
+    "id": 2075244,
+    "session_id": "f41754fa-2325-4a86-a0ec-423556b1432b",
+    "sequence": 21,
+    "event_type": "Message",
+    "role": "Assistant",
+    "content": "fixture content 21",
+    "tool_name": null,
+    "tool_input": null,
+    "created_at": "2026-11-04T18:03:44.377888592+00:00",
+    "offload_id": null,
+    "tool_use_id": null,
+    "metadata": null
+  }
+]

@@ -1,0 +1,7 @@
+data: {"model":"mercury-2.5","choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"web_search","type":"function","function":{"name":"web_","arguments":""}},{"index":1,"id":"web_search","type":"function","function":{"name":"web_","arguments":""}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":null,"function":{"name":"search","arguments":"{\"query\":\"Oslo weather\"}"}},{"index":1,"id":null,"function":{"name":"search","arguments":"{\"query\":\"Lima weather\"}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140}}
+
+data: [DONE]

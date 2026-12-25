@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "research_question": "How to integrate session rating (1-10 keypress) into the existing TUI architecture including session card display, overlay for rating input, keybinding registration, and action dispatch.",
+  "areas": [
+    "TUI Rating System",
+    "Session Display Integration",
+    "RPC Layer",
+    "Missing Components for Meta-Harness"
+  ],
+  "findings": [
+    {
+      "summary": "Rating overlay UI and input handler fully implemented with horizontal picker design",
+      "file_ref": "crates/rsi/src/ui/overlay/rating.rs:17-74",
+      "confidence": "medium"
+    },
+    {
+      "summary": "Space+R keybinding maps to OpenRatingOverlay action through standard vim machine",
+      "file_ref": "crates/rsi/src/keybindings.rs:1",
+      "confidence": "medium"
+    },
+    {
+      "summary": "Session row view model includes rating field populated from session data",
+      "file_ref": "crates/rsi/src/types/row.rs:133",
+      "confidence": "medium"
+    },
+    {
+      "summary": "RPC protocol and client method exist for rating updates to daemon",
+      "file_ref": "crates/rsi-common/src/rpc.rs:194-200",
+      "confidence": "medium"
+    },
+    {
+      "summary": "Database schema includes rating column in Session struct",
+      "file_ref": "crates/rsi-common/src/types.rs:453",
+      "confidence": "medium"
+    }
+  ],
+  "file_refs": [
+    {
+      "path": "crates/rsi/src/ui/overlay/rating.rs",
+      "lines": [
+        17,
+        74
+      ]
+    },
+    {
+      "path": "crates/rsi/src/overlay/rating.rs",
+      "lines": [
+        9,
+        27
+      ]
+    },
+    {
+      "path": "crates/rsi/src/overlay/rating.rs",
+      "lines": [
+        34,
+        108
+      ]
+    },
+    {
+      "path": "crates/rsi/src/modalkit_types.rs",
+      "lines": [
+        118,
+        121
+      ]
+    },
+    {
+      "path": "crates/rsi/src/types/row.rs",
+      "lines": [
+        133,
+        133
+      ]
+    },
+    {
+      "path": "crates/rsi/src/types/row.rs",
+      "lines": [
+        335,
+        335
+      ]
+    },
+    {
+      "path": "crates/rsi-common/src/rpc.rs",
+      "lines": [
+        194,
+        200
+      ]
+    },
+    {
+      "path": "crates/rsi-common/src/types.rs",
+      "lines": [
+        453,
+        453
+      ]
+    }
+  ],
+  "open_questions": [
+    {
+      "summary": "Where should rating display in session cards",
+      "blocks_planning": false
+    },
+    {
+      "summary": "What harness version hashing strategy to implement",
+      "blocks_planning": false
+    },
+    {
+      "summary": "Which analytics RPC methods needed for correlation analysis",
+      "blocks_planning": false
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+[package]
+name = "rsid-config"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# Internal to the daemon: never published. It sits below `rsid-store` (#1021 E19
+# T2, #4548) and only daemon-family crates depend on it (`DAEMON_FAMILY` in
+# crates/rsid/tests/it/store_crate_seal.rs). It may use `rsi-common` and
+# `rsid-core` and `rsi-codegraph` only: never `rsid-store` or any crate above it.
+publish = false
+
+[dependencies]
+anyhow = "1"
+rsi-common = { path = "../rsi-common", features = ["rust-syntax", "reqwest-client"] }
+rsid-core = { path = "../rsid-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+rusqlite = { workspace = true }
+dirs = { workspace = true }
+# The model-control source validator parses Rust sources (#6129).
+syn = { version = "3", features = ["full", "visit"] }
+proc-macro2 = "1"
+# The runtime `config` (#7189).
+parking_lot = "0.12"
+# `normalize_searxng_url` (reqwest::Url is this type).
+url = "2"
+# The daemon-private git directory of a pinned remote command (#6277).
+tempfile = "3"
+# The `[settlement]` declaration of `.rsi/project.toml` (#6663).
+toml = "1"
+# The credential `vault` and `bedrock` (#8202): the HTTP credential probe and
+# the Bedrock model discovery use `reqwest`, the secret type zeroizes and hashes.
+reqwest = { workspace = true }
+futures = { workspace = true }
+async-trait = "0.1"
+sha2 = "0.11"
+zeroize = "1"
+hex = "0.4"
+thiserror = { workspace = true }
+
+[features]
+default = []
+# Test seam: the daemon-side transport stand-in and the transport fixtures of
+# `pinned_remote` (#6277). No RPC, setting or environment variable can turn it
+# on; it is enabled only through `rsid-store`'s `test-seam`, which reaches it
+# only through dev-dependency edges.
+test-seam = []
+
+# `O_NONBLOCK | O_NOFOLLOW` for the watchdog sidecar read (#5035).
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[dev-dependencies]
+# #9516: a test build of this crate gets the private test home, never the user's.
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }
+# The credential probe and Bedrock setup tests (#8202).
+wiremock = "0.6"
+tokio = { workspace = true, features = ["test-util"] }
+# The `config` env-scrubbing tests (#7189).
+temp-env = { workspace = true }
+# `tool_result_cap::test_serial_guard` for the moved `config` tests (#7189).
+rsid-core = { path = "../rsid-core", features = ["test-seam"] }
+
+[lints]
+workspace = true

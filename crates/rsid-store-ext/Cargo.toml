@@ -1,0 +1,22 @@
+[package]
+name = "rsid-store-ext"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# Internal to the daemon: never published. The `store_ext` attribute that lets
+# a store-domain crate (`rsid-store-dag`, #1021 E19 T1) keep `impl Store`
+# blocks after their move out of `rsid-store`. It depends on no daemon crate.
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,39 @@
+[package]
+name = "rsid-store-dag"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rsi-common = { path = "../rsi-common" }
+rsid-core = { path = "../rsid-core" }
+rsid-store = { path = "../rsid-store" }
+rsid-store-ext = { path = "../rsid-store-ext" }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+hex = "0.4"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# #9516: a test build of this crate gets the private test home, never the user's.
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }
+anyhow = "1"
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+# Self dev-dependency: enables the test-only `test-seam` feature for tests.
+rsid-store-dag = { path = ".", features = ["test-seam"] }
+
+[features]
+default = []
+test-seam = ["rsid-core/test-seam", "rsid-store/test-seam"]
+
+[lints]
+workspace = true

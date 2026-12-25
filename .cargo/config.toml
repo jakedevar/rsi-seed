@@ -1,0 +1,10 @@
+# Cargo configuration — workspace-scoped (Phase 0.3 follow-on)
+
+# #7828: the parallel front end. It roughly halves check and test-binary build
+# times for the large single crates (rsid, rsid-store); it needs the nightly
+# rust-toolchain.toml pins. A target table, not [build] rustflags: cargo ignores
+# build.rustflags whenever any target.*.rustflags applies (the hub's
+# ~/.cargo/config.toml sets one), while target tables from different files are
+# joined. RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the environment replace it.
+[target.'cfg(all())']
+rustflags = ["-Zthreads=8"]

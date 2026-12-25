@@ -1,0 +1,67 @@
+[package]
+name = "rsid-providers"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# Internal to the daemon: never published. A daemon-family crate (#1021 slice
+# P3): the provider adapters (Claude, Codex, Codex app-server, Antigravity,
+# OpenAI) and their capability, contract and spend modules. It may use
+# `rsid-store`, `rsid-core` and `rsid-ops`, and only family crates may depend
+# on it (crates/rsid/tests/it/store_crate_seal.rs).
+publish = false
+
+[dependencies]
+rsi-common = { path = "../rsi-common", features = ["reqwest-client", "rust-syntax"] }
+rsid-core = { path = "../rsid-core" }
+rsid-harness = { path = "../rsid-harness" }
+rsid-leaf = { path = "../rsid-leaf" }
+rsid-ops = { path = "../rsid-ops" }
+rsid-store = { path = "../rsid-store" }
+rsid-store-dag = { path = "../rsid-store-dag" }
+async-trait = "0.1"
+base64 = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+hex = "0.4"
+nix = { workspace = true }
+parking_lot = "0.12"
+portable-pty = { workspace = true }
+proc-macro2 = "1"
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, features = ["load_extension", "functions", "blob", "hooks"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+tempfile = "3"
+tiktoken-rs = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+toml = "1"
+tracing = { workspace = true }
+uuid = { workspace = true }
+walkdir = "2"
+which = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+temp-env = { workspace = true, features = ["async_closure"] }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
+wiremock = "0.6"
+# Self dev-dependency: enables the test-only `test-seam` feature for tests.
+rsid-providers = { path = ".", features = ["test-seam"] }
+
+[features]
+default = []
+# Test seam: the hermetic overrides (fake CLI binaries, catalog stubs, ...)
+# that `rsid`'s tests rely on. No RPC, setting or environment variable can turn
+# it on; it is enabled only through dev-dependency edges (this crate's own and
+# `rsid`'s `test-seam`), and build.rs refuses it in a release build.
+test-seam = ["rsid-core/test-seam", "rsid-store/test-seam", "rsid-ops/test-seam"]
+
+[lints]
+workspace = true

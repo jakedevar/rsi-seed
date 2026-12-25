@@ -1,0 +1,28 @@
+────────────
+ Nextest run ID dd52e381-c03e-4eb6-b4c8-8de82126b5f0 with nextest profile: default
+    Starting 23 tests across 1 binary (3297 tests skipped)
+        PASS [   2.649s] ( 1/23) rsid-store store::scheduled_jobs::cancel_wake_tests::agent_cancel_refuses_the_internal_process_wake_but_the_daemon_withdraws_it
+        PASS [   2.664s] ( 2/23) rsid-store store::scheduled_jobs::cancel_wake_tests::cancel_by_name_disables_every_enabled_own_job_of_that_name
+        PASS [   2.680s] ( 3/23) rsid-store store::scheduled_jobs::cancel_wake_tests::cancel_refuses_the_daemon_owned_program_guard
+        PASS [   2.697s] ( 4/23) rsid-store store::scheduled_jobs::cancel_wake_tests::cancel_refuses_another_sessions_job_by_id_and_by_name
+        PASS [   0.064s] ( 5/23) rsid-store store::scheduled_jobs::cancel_wake_tests::cancelling_an_own_resume_wake_clears_the_succession_recovery_owner_gate
+        PASS [   0.061s] ( 6/23) rsid-store store::scheduled_jobs::cancel_wake_tests::insert_replacing_name_keeps_one_enabled_job_per_name_per_session
+        PASS [   0.064s] ( 7/23) rsid-store store::scheduled_jobs::cancel_wake_tests::wake_origin_owns_the_created_root_and_its_lineage_after_job_deletion
+        PASS [   0.059s] ( 8/23) rsid-store store::scheduled_jobs::tests::d05_program_run_wake_job_insert_or_replay_is_exact
+        PASS [   0.062s] ( 9/23) rsid-store store::scheduled_jobs::tests::halt_intent_pause_and_wake_disabling_roll_back_together
+        PASS [   0.189s] (10/23) rsid-store store::scheduled_jobs::cancel_wake_tests::wake_origin_lineage_walk_refuses_cycles_and_has_no_depth_cap
+        PASS [   0.062s] (11/23) rsid-store store::scheduled_jobs::tests::halt_wake_reason_clears_on_explicit_rearm
+        PASS [   0.061s] (12/23) rsid-store store::scheduled_jobs::tests::on_terminal_job_is_due_listed
+        PASS [   0.063s] (13/23) rsid-store store::scheduled_jobs::tests::retention_ages_offset_timestamps_and_keeps_unreadable_rows
+        PASS [   0.095s] (14/23) rsid-store store::scheduled_jobs::tests::retention_batch_rolls_back_when_an_exclusion_read_fails
+        PASS [   0.061s] (15/23) rsid-store store::scheduled_jobs::tests::retention_deletes_old_disabled_with_projection_and_keeps_enabled_and_recent
+        PASS [   0.063s] (16/23) rsid-store store::scheduled_jobs::tests::retention_keeps_live_owner_program_guard_and_deletes_archived_owner_guard
+        PASS [   0.070s] (17/23) rsid-store store::scheduled_jobs::tests::retention_keeps_restrict_referenced_and_active_session_jobs
+        PASS [   0.081s] (18/23) rsid-store store::scheduled_jobs::tests::retention_pruned_superseded_watches_are_not_recreated_or_renotified_by_reconcile
+        PASS [   0.062s] (19/23) rsid-store store::scheduled_jobs::tests::retention_prunes_only_superseded_manager_watches_without_open_notices
+        PASS [   0.062s] (20/23) rsid-store store::scheduled_jobs::tests::wake_mode_agent_fresh_roundtrips_and_invalid_origin_fails_closed
+        PASS [   0.448s] (21/23) rsid-store store::scheduled_jobs::tests::retention_pages_past_permanently_kept_rows
+        PASS [   0.926s] (22/23) rsid-store store::scheduled_jobs::tests::filtered_read_excludes_disabled_at_scale
+        PASS [   1.104s] (23/23) rsid-store store::scheduled_jobs::cancel_wake_tests::declined_fresh_wake_settles_with_its_notice_atomically
+────────────
+     Summary [   3.772s] 23 tests run: 23 passed, 3297 skipped

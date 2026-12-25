@@ -1,0 +1,6 @@
+     Running unittests src/lib.rs (/home/user/.rsi/sandboxes/b5840318-c698-48dc-9db0-e3283bd78fa3/target/desktop-tauri/debug/deps/rsi_desktop_lib-161fdbacfb94fe14)
+test result: ok. 260 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+     Running unittests src/main.rs (/home/user/.rsi/sandboxes/b5840318-c698-48dc-9db0-e3283bd78fa3/target/desktop-tauri/debug/deps/rsi_desktop-f9815206b7081422)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests rsi_desktop_lib
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

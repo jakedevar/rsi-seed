@@ -1,0 +1,6 @@
+{"event":"init","conversation_id":"ac29c5fc-1c8f-496d-b8e1-8f24508f50b6","init":{"model":"gemini-3.8-flash-low","cwd":"/tmp/agy-cap/w","tools":["list_dir","run_command","view_file"],"permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"ac29c5fc-1c8f-496d-b8e1-8f24508f50b6","step_index":4,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"ac29c5fc-1c8f-496d-b8e1-8f24508f50b6","step_index":5,"state":"DONE","step_type":"system_message","duration_seconds":0.00004041}}
+{"event":"step_update","step_update":{"conversation_id":"ac29c5fc-1c8f-496d-b8e1-8f24508f50b6","step_index":6,"state":"ACTIVE","step_type":"agent_response","text_delta":"2"}}
+{"event":"step_update","step_update":{"conversation_id":"ac29c5fc-1c8f-496d-b8e1-8f24508f50b6","step_index":6,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":2.08788839,"usage":{"input_tokens":2249,"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":6977,"total_tokens":2250}}}
+{"event":"result","result":{"conversation_id":"ac29c5fc-1c8f-496d-b8e1-8f24508f50b6","status":"SUCCESS","response":"2\n","duration_seconds":387.238042129,"num_turns":2,"usage":{"input_tokens":13301,"output_tokens":52,"thinking_tokens":0,"cache_read_tokens":13810,"total_tokens":13353}}}

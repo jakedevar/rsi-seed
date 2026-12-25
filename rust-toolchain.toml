@@ -1,0 +1,8 @@
+[toolchain]
+# A dated nightly, never a floating `nightly` (#7828): RSI builds with the
+# parallel front end (`-Zthreads`, set in .cargo/config.toml), which only a
+# nightly compiler accepts. Bump it deliberately, every 2-4 weeks, with a full
+# QA; the bump policy is in AGENTS.md ("Build and test").
+channel = "nightly-2026-10-27"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

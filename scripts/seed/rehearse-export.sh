@@ -1,0 +1,1349 @@
+#!/bin/bash
+# #9592: Pure-Bash/POSIX fresh-history export rehearsal gate (Linux + macOS Darwin, zero Python).
+set -euo pipefail
+umask 077
+
+die() {
+    printf 'rehearse-export: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: rehearse-export.sh [--out DIR] [--check-only] [--verify-cargo-check] [--repo DIR] [--allowlist FILE]
+
+  --out DIR             Target empty-or-new directory for fresh export (or existing export dir with --check-only).
+  --check-only          Validate without leaving an exported directory (or validate an existing --out directory in place).
+  --verify-cargo-check  Run offline locked `cargo check` for the 5 Seed binaries against the exported tree.
+  --repo DIR            Source Git repository root (defaults to the repository containing this script).
+  --allowlist FILE      Allowlist file (defaults to <repo>/scripts/seed/export-allowlist.txt).
+  -h, --help            Show this usage text.
+EOF
+}
+
+out_dir=""
+check_only="no"
+verify_cargo_check="no"
+repo_arg=""
+allowlist_arg=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --out)
+            [ "$#" -ge 2 ] || die "--out requires a directory argument"
+            [ -z "$out_dir" ] || die "--out specified more than once"
+            out_dir="$2"
+            shift 2
+            ;;
+        --out=*)
+            [ -z "$out_dir" ] || die "--out specified more than once"
+            out_dir="${1#--out=}"
+            [ -n "$out_dir" ] || die "--out requires a non-empty directory argument"
+            shift
+            ;;
+        --check-only)
+            check_only="yes"
+            shift
+            ;;
+        --verify-cargo-check)
+            verify_cargo_check="yes"
+            shift
+            ;;
+        --repo)
+            [ "$#" -ge 2 ] || die "--repo requires a directory argument"
+            [ -z "$repo_arg" ] || die "--repo specified more than once"
+            repo_arg="$2"
+            shift 2
+            ;;
+        --repo=*)
+            [ -z "$repo_arg" ] || die "--repo specified more than once"
+            repo_arg="${1#--repo=}"
+            [ -n "$repo_arg" ] || die "--repo requires a non-empty directory argument"
+            shift
+            ;;
+        --allowlist)
+            [ "$#" -ge 2 ] || die "--allowlist requires a file argument"
+            [ -z "$allowlist_arg" ] || die "--allowlist specified more than once"
+            allowlist_arg="$2"
+            shift 2
+            ;;
+        --allowlist=*)
+            [ -z "$allowlist_arg" ] || die "--allowlist specified more than once"
+            allowlist_arg="${1#--allowlist=}"
+            [ -n "$allowlist_arg" ] || die "--allowlist requires a non-empty file argument"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown option: $1"
+            ;;
+    esac
+done
+
+if [ "$check_only" = "no" ] && [ -z "$out_dir" ]; then
+    usage >&2
+    die "either --out DIR or --check-only is required"
+fi
+
+# #9592: resolve the default source repository from this script's own physical location (portable across GNU and BSD).
+script_dir=$(cd "$(dirname "$0")" && pwd -P)
+if [ -n "$repo_arg" ]; then
+    [ -d "$repo_arg" ] || die "source repository does not exist: $repo_arg"
+    repo_root=$(git -C "$repo_arg" rev-parse --show-toplevel 2>/dev/null) \
+        || die "not a Git repository: $repo_arg"
+else
+    repo_root=$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null) \
+        || die "cannot locate source Git repository from $script_dir"
+fi
+repo_root=$(cd "$repo_root" && pwd -P)
+
+if [ -n "$allowlist_arg" ]; then
+    allowlist_file="$allowlist_arg"
+else
+    allowlist_file="$repo_root/scripts/seed/export-allowlist.txt"
+fi
+
+[ -f "$allowlist_file" ] || die "allowlist file not found: $allowlist_file"
+[ ! -L "$allowlist_file" ] || die "allowlist file must not be a symlink: $allowlist_file"
+
+# #9592: private scratch directory and optional same-filesystem sibling staging dir; always removed on exit.
+tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/rehearse-export.XXXXXX")
+sibling_stage=""
+cleanup() {
+    if [ -n "$sibling_stage" ] && [ -e "$sibling_stage" ]; then
+        rm -rf "$sibling_stage"
+    fi
+    rm -rf "$tmp_root"
+}
+trap cleanup EXIT INT TERM
+
+parsed_allowlist="$tmp_root/allowlist.clean"
+selected_entries="$tmp_root/selected.entries"
+selected_paths="$tmp_root/selected.paths"
+excluded_members="$tmp_root/excluded.members"
+excluded_pkgs="$tmp_root/excluded.pkgs"
+
+# #9592: shared POSIX awk redaction library so no rejection diagnostic leaks tokens or personal usernames.
+AWK_REDACT_LIB='
+    function is_word_char(ch) {
+        return (ch ~ /^[A-Za-z0-9_]$/)
+    }
+    function is_placeholder_user(u) {
+        return (u == "user" || u == "user2" || u == "you" || u == "operator" || u == "op" || u == "rsi-test")
+    }
+    function has_prefixed_token(line, prefix, body_re, min_total_len, exact_total_len,    rest, pos, prev_ch, tail, after_ch, body_len) {
+        rest = line
+        while ((pos = index(rest, prefix)) > 0) {
+            prev_ch = (pos > 1) ? substr(rest, pos - 1, 1) : ""
+            tail = substr(rest, pos + length(prefix))
+            if ((prev_ch == "" || !is_word_char(prev_ch)) && match(tail, body_re)) {
+                body_len = RLENGTH
+                after_ch = substr(tail, body_len + 1, 1)
+                if (exact_total_len > 0) {
+                    if (length(prefix) + body_len == exact_total_len && (after_ch == "" || !is_word_char(after_ch))) {
+                        return 1
+                    }
+                } else if (length(prefix) + body_len >= min_total_len) {
+                    return 1
+                }
+            }
+            rest = substr(rest, pos + 1)
+        }
+        return 0
+    }
+    function has_secret_token(line) {
+        if (line ~ /-----BEGIN ([A-Z ]* )?PRIVATE KEY-----/) {
+            return 1
+        }
+        if (has_prefixed_token(line, "sk-ant-", "^[A-Za-z0-9_-]+", 17, 0)) {
+            return 1
+        }
+        if (has_prefixed_token(line, "sk-proj-", "^[A-Za-z0-9_-]+", 16, 0)) {
+            return 1
+        }
+        if (has_prefixed_token(line, "ghp_", "^[A-Za-z0-9_]+", 16, 0)) {
+            return 1
+        }
+        if (has_prefixed_token(line, "github_pat_", "^[A-Za-z0-9_]+", 27, 0)) {
+            return 1
+        }
+        if (has_prefixed_token(line, "AKIA", "^[0-9A-Z]+", 0, 20)) {
+            return 1
+        }
+        return 0
+    }
+    function redact_rel(rel,    lead_slash, clean, n, i, parts, out) {
+        lead_slash = (substr(rel, 1, 1) == "/")
+        clean = rel
+        sub(/^\.\//, "", clean)
+        sub(/^\/+/, "", clean)
+        n = split(clean, parts, "/")
+        out = ""
+        for (i = 1; i <= n; i++) {
+            if (has_secret_token(parts[i])) {
+                parts[i] = "[REDACTED-NAME]"
+            }
+        }
+        if (n >= 2 && (parts[1] == "home" || parts[1] == "Users") && parts[2] != "" && !is_placeholder_user(parts[2])) {
+            parts[2] = "[REDACTED-NAME]"
+        }
+        for (i = 1; i <= n; i++) {
+            out = (i == 1 ? parts[i] : out "/" parts[i])
+        }
+        if (lead_slash) {
+            return "/" out
+        }
+        return out
+    }
+'
+
+redact_path_lines() {
+    awk "$AWK_REDACT_LIB"'
+        { print redact_rel($0) }
+    '
+}
+
+# #9592: validate the allowlist strictly before touching any output directory.
+validate_allowlist() {
+    awk "$AWK_REDACT_LIB"'
+        function fail(msg) {
+            printf "rehearse-export: invalid allowlist line %d: %s\n", NR, msg > "/dev/stderr"
+            exit 1
+        }
+        function is_forbidden_component(comp) {
+            return (comp == ".claude" || comp == ".agents" || comp == ".github" \
+                || comp == ".git" || comp == ".rsi" || comp == ".rsi-seed" \
+                || comp == "CLAUDE.md" || comp == "GEMINI.md" || comp == "AGENTS.md" \
+                || comp == "TERMINAL-LANE.md" || comp == "SEED_STATE_INVENTORY.md")
+        }
+        function has_forbidden_ext(path,    low) {
+            low = tolower(path)
+            return (low ~ /\.(db|sqlite|sqlite3|db-wal|db-shm|log|key|pem)$/)
+        }
+        {
+            raw = $0
+            sub(/\r$/, "", raw)
+            if (raw ~ /^[[:space:]]*$/ || raw ~ /^[[:space:]]*#/) {
+                next
+            }
+            shown = redact_rel(raw)
+            if (raw ~ /^[[:space:]]/ || raw ~ /[[:space:]]$/) {
+                fail("leading or trailing whitespace is forbidden")
+            }
+            if (raw ~ /[[:space:]]/) {
+                fail("whitespace inside allowlist path is forbidden: " shown)
+            }
+            if (raw ~ /^\//) {
+                fail("leading slash is forbidden: " shown)
+            }
+            if (raw ~ /\\/) {
+                fail("backslash is forbidden: " shown)
+            }
+            if (raw ~ /[*?\[\]]/) {
+                fail("wildcards are forbidden: " shown)
+            }
+            if (raw ~ /\/\//) {
+                fail("empty path segment is forbidden: " shown)
+            }
+            if (raw == "." || raw == ".." || raw ~ /(^|\/)\.\.?(\/|$)/) {
+                fail("dot or parent-directory traversal is forbidden: " shown)
+            }
+            if (raw ~ /^(docs|infra|desktop|remote)(\/|$)/) {
+                fail("non-Seed top-level directory is forbidden: " shown)
+            }
+            if (raw ~ /^scripts\// && raw !~ /^scripts\/seed(\/|$)/) {
+                fail("legacy scripts/ path outside scripts/seed/ is forbidden: " shown)
+            }
+            if (raw == "scripts" || raw == "scripts/") {
+                fail("whole scripts/ directory is forbidden; enumerate scripts/seed/ entries")
+            }
+            if (raw == "crates" || raw == "crates/") {
+                fail("whole crates/ directory is forbidden; enumerate required crate dirs explicitly")
+            }
+            n = split(raw, parts, "/")
+            for (i = 1; i <= n; i++) {
+                if (parts[i] != "" && is_forbidden_component(parts[i])) {
+                    fail("forbidden path component `" parts[i] "` in " shown)
+                }
+            }
+            if (has_forbidden_ext(raw)) {
+                fail("forbidden state/key/log extension in " shown)
+            }
+            if (seen[raw]++) {
+                fail("duplicate entry: " shown)
+            }
+            count++
+            print raw
+        }
+        END {
+            if (count == 0) {
+                print "rehearse-export: allowlist contains zero entries" > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$allowlist_file" > "$parsed_allowlist" || exit 1
+}
+
+# #9592: collect every existing Cargo.toml relative path in a target tree (avoids per-path shell forks in awk).
+collect_manifests() {
+    local target_dir="$1"
+    local out_file="$2"
+    (
+        cd "$target_dir"
+        find . -path './.git' -prune -o -type f -name Cargo.toml -print
+    ) | sed 's|^\./||' | LC_ALL=C sort > "$out_file"
+}
+
+# #9592: check exported file contents and paths for PEM private keys, provider/cloud tokens,
+# #9592: hardcoded personal paths, and prohibited old-harness local-state path leaks.
+# #9592: avoids {n,m} regex intervals so this runs identically on GNU awk, mawk, and macOS BSD awk.
+scan_tree_content() {
+    local target_dir="$1"
+    local file_list="$2"
+
+    awk -v root="$target_dir" "$AWK_REDACT_LIB"'
+        function is_test_only_rust_file(rel,    base) {
+            if (rel !~ /\.rs$/) {
+                return 0
+            }
+            if (rel ~ /(^|\/)(tests|benches|examples)\//) {
+                return 1
+            }
+            base = rel
+            sub(/^.*\//, "", base)
+            if (base == "tests.rs" || base == "test.rs" || base ~ /_tests\.rs$/ || base ~ /_test\.rs$/ || base ~ /_fixture\.rs$/) {
+                return 1
+            }
+            return 0
+        }
+        # #9592: aligned with export_scan.rs::IDENTITY_DEFINITION_FILES.
+        function is_identity_def_file(rel) {
+            return (rel == "crates/rsi-common/src/identity.rs" \
+                || rel == "crates/rsi-common/src/identity/old_harness.rs" \
+                || rel == "crates/rsi-scoped-receipt/tests/golden/receipts.jsonl")
+        }
+        function has_personal_path(line,    rest, prefix, u, prev_char) {
+            rest = line
+            while (match(rest, /\/(home|Users)\/[A-Za-z0-9._-]+/)) {
+                if (RSTART > 1) {
+                    prev_char = substr(rest, RSTART - 1, 1)
+                    if (prev_char ~ /[A-Za-z0-9_.\-\/\\]/) {
+                        rest = substr(rest, RSTART + 1)
+                        continue
+                    }
+                }
+                prefix = substr(rest, RSTART, RLENGTH)
+                u = prefix
+                sub(/^\/(home|Users)\//, "", u)
+                if (!is_placeholder_user(u)) {
+                    return 1
+                }
+                rest = substr(rest, RSTART + RLENGTH)
+            }
+            return 0
+        }
+        function has_bounded_literal(line, needle,    rest, pos, prev_ch, after_ch) {
+            rest = line
+            while ((pos = index(rest, needle)) > 0) {
+                prev_ch = (pos > 1) ? substr(rest, pos - 1, 1) : ""
+                after_ch = substr(rest, pos + length(needle), 1)
+                if ((prev_ch == "" || !is_word_char(prev_ch)) && (after_ch == "" || !is_word_char(after_ch))) {
+                    return 1
+                }
+                rest = substr(rest, pos + 1)
+            }
+            return 0
+        }
+        # #9592: aligned with export_scan.rs::contains_old_harness_state_path; assemble old_home so this script never self-matches.
+        function has_old_harness_state_path(line,    old_home, rest, prefix, u, prev_char) {
+            old_home = ".r" "si"
+            if (index(line, "~/" old_home "/sandboxes") > 0) {
+                return 1
+            }
+            if (has_bounded_literal(line, old_home "/rsi.db") \
+                || has_bounded_literal(line, old_home "/rsid-scope.env") \
+                || has_bounded_literal(line, old_home "/install/rsid") \
+                || has_bounded_literal(line, old_home "/daemon.sock") \
+                || has_bounded_literal(line, old_home "/vault") \
+                || has_bounded_literal(line, old_home "/backups") \
+                || has_bounded_literal(line, old_home "/turns")) {
+                return 1
+            }
+            rest = line
+            while (match(rest, /\/(home|Users)\/[A-Za-z0-9._-]+\/(\.rsi-seed|\.rsi|\.claude|\.agents)(\/|$|[^A-Za-z0-9._-])/)) {
+                if (RSTART > 1) {
+                    prev_char = substr(rest, RSTART - 1, 1)
+                    if (prev_char ~ /[A-Za-z0-9_.\-\/\\]/) {
+                        rest = substr(rest, RSTART + 1)
+                        continue
+                    }
+                }
+                prefix = substr(rest, RSTART, RLENGTH)
+                u = prefix
+                sub(/^\/(home|Users)\//, "", u)
+                sub(/\/.*$/, "", u)
+                if (!is_placeholder_user(u)) {
+                    return 1
+                }
+                rest = substr(rest, RSTART + RLENGTH)
+            }
+            return 0
+        }
+        function leading_indent(s,    trimmed) {
+            trimmed = s
+            sub(/^[ \t]*/, "", trimmed)
+            return substr(s, 1, length(s) - length(trimmed))
+        }
+        function strip_comment_and_trim(s,    c) {
+            c = s
+            sub(/\/\/.*$/, "", c)
+            sub(/^[ \t]+/, "", c)
+            sub(/[ \t]+$/, "", c)
+            return c
+        }
+        function is_block_item_header(code) {
+            return (code ~ /^(pub(\([^)]*\))?[ \t]+)?(async[ \t]+)?(mod|fn)[ \t]/)
+        }
+        function is_single_line_item(code) {
+            return (code ~ /;$/ || (index(code, "{") > 0 && code ~ /\}$/))
+        }
+        # #9592: returns 1 if trimmed starts with #[cfg(test)] or #[cfg(all(test,...))], setting cfg_tail to any same-line text after ].
+        function match_strict_test_cfg(trimmed,    close_pos) {
+            cfg_tail = ""
+            if (substr(trimmed, 1, 12) == "#[cfg(test)]") {
+                cfg_tail = substr(trimmed, 13)
+                return 1
+            }
+            if (trimmed ~ /^#\[cfg\(all\(test[,)]/) {
+                close_pos = index(trimmed, "]")
+                if (close_pos > 0) {
+                    cfg_tail = substr(trimmed, close_pos + 1)
+                    return 1
+                }
+            }
+            return 0
+        }
+        {
+            rel = $0
+            if (rel == "") {
+                next
+            }
+            shown = redact_rel(rel)
+            found_secret = 0
+            found_personal = 0
+            found_state = 0
+            if (has_secret_token(rel)) {
+                printf "rehearse-export: hygiene violation: %s: secret or private key\n", shown > "/dev/stderr"
+                found_secret = 1
+                violations++
+            }
+            # #9592: check leading relative home/<user>/ and Users/<user>/ paths as well as /home/<user>/.
+            if (has_personal_path("/" rel)) {
+                printf "rehearse-export: hygiene violation: %s: personal path\n", shown > "/dev/stderr"
+                found_personal = 1
+                violations++
+            }
+            if (is_test_only_rust_file(rel)) {
+                next
+            }
+            full = root "/" rel
+            is_rs = (rel ~ /\.rs$/)
+            is_id_def = is_identity_def_file(rel)
+            pending_test = 0
+            skip_close = ""
+            while ((rc = (getline line < full)) > 0) {
+                if (is_rs) {
+                    if (skip_close != "") {
+                        if (substr(line, 1, length(skip_close)) == skip_close) {
+                            tail = substr(line, length(skip_close) + 1)
+                            sub(/^[ \t]*/, "", tail)
+                            if (tail == "" || tail ~ /^\/\//) {
+                                skip_close = ""
+                            }
+                        }
+                        continue
+                    }
+                    trimmed = line
+                    sub(/^[ \t]*/, "", trimmed)
+                    # #9592: exempt only strictly test-only cfg gates; consume one-line items and never exempt #[cfg(any(test, ...))].
+                    if (match_strict_test_cfg(trimmed)) {
+                        code = strip_comment_and_trim(cfg_tail)
+                        if (code == "") {
+                            pending_test = 1
+                            continue
+                        }
+                        pending_test = 0
+                        if (is_single_line_item(code)) {
+                            continue
+                        }
+                        if (is_block_item_header(code) && code ~ /\{$/) {
+                            skip_close = leading_indent(line) "}"
+                            continue
+                        }
+                    } else if (pending_test) {
+                        if (trimmed ~ /^#\[cfg\(any\(/) {
+                            pending_test = 0
+                        } else if (trimmed ~ /^\/\// || trimmed == "") {
+                            continue
+                        } else if (trimmed ~ /^#\[/) {
+                            code = strip_comment_and_trim(trimmed)
+                            if (code ~ /\]$/) {
+                                continue
+                            }
+                            pending_test = 0
+                            close_pos = index(code, "]")
+                            if (close_pos > 0) {
+                                attr_tail = strip_comment_and_trim(substr(code, close_pos + 1))
+                                if (is_single_line_item(attr_tail)) {
+                                    continue
+                                }
+                                if (is_block_item_header(attr_tail) && attr_tail ~ /\{$/) {
+                                    skip_close = leading_indent(line) "}"
+                                    continue
+                                }
+                            }
+                        } else {
+                            pending_test = 0
+                            code = strip_comment_and_trim(trimmed)
+                            if (is_single_line_item(code)) {
+                                continue
+                            }
+                            if (is_block_item_header(code) && code ~ /\{$/) {
+                                skip_close = leading_indent(line) "}"
+                                continue
+                            }
+                        }
+                    }
+                }
+                if (!found_secret && has_secret_token(line)) {
+                    printf "rehearse-export: hygiene violation: %s: secret or private key\n", shown > "/dev/stderr"
+                    found_secret = 1
+                    violations++
+                }
+                if (!found_personal && has_personal_path(line)) {
+                    printf "rehearse-export: hygiene violation: %s: personal path\n", shown > "/dev/stderr"
+                    found_personal = 1
+                    violations++
+                }
+                if (!is_id_def && !found_state && has_old_harness_state_path(line)) {
+                    printf "rehearse-export: hygiene violation: %s: local state or harness reference\n", shown > "/dev/stderr"
+                    found_state = 1
+                    violations++
+                }
+            }
+            close(full)
+            if (rc < 0) {
+                printf "rehearse-export: cannot read exported file: %s\n", shown > "/dev/stderr"
+                exit 1
+            }
+        }
+        END {
+            if (violations > 0) {
+                printf "rehearse-export: refused export (%d hygiene violation(s); matched values omitted)\n", violations > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$file_list" || exit 1
+}
+
+# #9592: verify all 5 mandatory Seed binary targets resolve via offline cargo metadata.
+# #9592: uses jq when present, or a depth-tracked POSIX awk JSON parser strictly scoped to packages[].targets[].
+verify_seed_binary_targets() {
+    local target_dir="$1"
+    local meta_json="$tmp_root/cargo-metadata.json"
+    local bins_file="$tmp_root/cargo-bins.txt"
+
+    command -v cargo >/dev/null 2>&1 || die "cargo is required to verify workspace metadata and Seed binary targets"
+    cargo metadata --manifest-path "$target_dir/Cargo.toml" --no-deps --offline --format-version 1 > "$meta_json" \
+        || die "cargo metadata --no-deps --offline failed on exported Cargo.toml"
+
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '.packages[].targets[] | select(.kind | index("bin")) | .name' "$meta_json" | LC_ALL=C sort -u > "$bins_file"
+    else
+        awk '
+            # #9592: scan JSON tokens strictly inside top-level packages[].targets[] so description/metadata text cannot spoof binaries.
+            BEGIN {
+                depth = 0
+                in_packages = 0; packages_depth = 0
+                in_targets = 0; targets_depth = 0
+                in_target_obj = 0; target_obj_depth = 0
+                in_kind_arr = 0; kind_arr_depth = 0
+                t_is_bin = 0; t_name = ""
+                pending_key = ""
+                expect_val = 0
+            }
+            {
+                s = $0
+                len = length(s)
+                i = 1
+                while (i <= len) {
+                    ch = substr(s, i, 1)
+                    if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") {
+                        i++
+                        continue
+                    }
+                    if (ch == "\"") {
+                        # #9592: parse JSON string literal honoring backslash escapes.
+                        j = i + 1
+                        val = ""
+                        while (j <= len) {
+                            c = substr(s, j, 1)
+                            if (c == "\\") {
+                                val = val substr(s, j, 2)
+                                j += 2
+                                continue
+                            }
+                            if (c == "\"") {
+                                break
+                            }
+                            val = val c
+                            j++
+                        }
+                        # #9592: peek next non-whitespace char to distinguish object key from value.
+                        k = j + 1
+                        while (k <= len && substr(s, k, 1) ~ /[ \t\r\n]/) {
+                            k++
+                        }
+                        if (k <= len && substr(s, k, 1) == ":") {
+                            pending_key = val
+                            expect_val = 1
+                            i = k + 1
+                            continue
+                        }
+                        if (in_kind_arr && depth == kind_arr_depth && val == "bin") {
+                            t_is_bin = 1
+                        } else if (in_target_obj && depth == target_obj_depth && expect_val && pending_key == "name") {
+                            t_name = val
+                        }
+                        expect_val = 0
+                        pending_key = ""
+                        i = j + 1
+                        continue
+                    }
+                    if (ch == "{") {
+                        depth++
+                        if (in_targets && !in_target_obj && depth == targets_depth + 1) {
+                            in_target_obj = 1
+                            target_obj_depth = depth
+                            t_is_bin = 0
+                            t_name = ""
+                        }
+                        expect_val = 0
+                        pending_key = ""
+                        i++
+                        continue
+                    }
+                    if (ch == "}") {
+                        if (in_target_obj && depth == target_obj_depth) {
+                            if (t_is_bin && t_name != "") {
+                                print t_name
+                            }
+                            in_target_obj = 0
+                            t_is_bin = 0
+                            t_name = ""
+                        }
+                        depth--
+                        expect_val = 0
+                        pending_key = ""
+                        i++
+                        continue
+                    }
+                    if (ch == "[") {
+                        depth++
+                        if (!in_packages && depth == 2 && expect_val && pending_key == "packages") {
+                            in_packages = 1
+                            packages_depth = depth
+                        } else if (in_packages && !in_targets && depth == packages_depth + 2 && expect_val && pending_key == "targets") {
+                            in_targets = 1
+                            targets_depth = depth
+                        } else if (in_target_obj && !in_kind_arr && depth == target_obj_depth + 1 && expect_val && pending_key == "kind") {
+                            in_kind_arr = 1
+                            kind_arr_depth = depth
+                        }
+                        expect_val = 0
+                        pending_key = ""
+                        i++
+                        continue
+                    }
+                    if (ch == "]") {
+                        if (in_kind_arr && depth == kind_arr_depth) {
+                            in_kind_arr = 0
+                        } else if (in_targets && depth == targets_depth) {
+                            in_targets = 0
+                        } else if (in_packages && depth == packages_depth) {
+                            in_packages = 0
+                        }
+                        depth--
+                        expect_val = 0
+                        pending_key = ""
+                        i++
+                        continue
+                    }
+                    if (ch == ",") {
+                        expect_val = 0
+                        pending_key = ""
+                    }
+                    i++
+                }
+            }
+        ' "$meta_json" | LC_ALL=C sort -u > "$bins_file"
+    fi
+
+    for req_bin in seed seedd seed-agent-mcp seed-rpc seed-turn-shim; do
+        if ! grep -qx "$req_bin" "$bins_file"; then
+            die "required Seed binary target missing from exported cargo metadata: $req_bin"
+        fi
+    done
+}
+
+# #9592: verify paths, symlinks, bidirectional allowlist completeness, mandatory Seed workspace files,
+# #9592: content hygiene, workspace members, all 5 Seed binary targets, and optional cargo check.
+# #9592: runs on private staging BEFORE git init/commit or publishing --out, and in-place for --check-only.
+verify_tree_contents() {
+    local target_dir="$1"
+    local special_entries redacted_special found_dirs found_files manifests_file
+
+    [ -d "$target_dir" ] || die "exported directory does not exist: $target_dir"
+    [ ! -L "$target_dir" ] || die "exported directory must not be a symlink: $target_dir"
+
+    # #9592: reject a symlinked or non-directory .git explicitly BEFORE pruning ./.git in find.
+    if [ -L "$target_dir/.git" ]; then
+        die "refused symlinked .git in exported tree"
+    fi
+    if [ -e "$target_dir/.git" ] && [ ! -d "$target_dir/.git" ]; then
+        die "refused non-directory .git in exported tree"
+    fi
+
+    # #9592: reject any symlink or special non-regular file (FIFO, socket, device) anywhere outside top-level .git.
+    special_entries=$(
+        cd "$target_dir"
+        find . -path './.git' -prune -o ! -path '.' ! -type d ! -type f -print
+    )
+    if [ -n "$special_entries" ]; then
+        redacted_special=$(printf '%s\n' "$special_entries" | redact_path_lines)
+        printf 'rehearse-export: refused symlink or special file(s) in exported tree:\n%s\n' "$redacted_special" >&2
+        exit 1
+    fi
+
+    found_dirs="$tmp_root/verify.dirs"
+    found_files="$tmp_root/verify.files"
+    (
+        cd "$target_dir"
+        find . -path './.git' -prune -o -type d ! -path '.' -print
+    ) | sed 's|^\./||' | LC_ALL=C sort > "$found_dirs"
+    (
+        cd "$target_dir"
+        find . -path './.git' -prune -o -type f -print
+    ) | sed 's|^\./||' | LC_ALL=C sort > "$found_files"
+
+    # #9592: verify bidirectional allowlist membership (no unlisted/forbidden entries AND every allowlisted entry present).
+    # #9592: match by FILENAME (not gawk-only ARGIND) and redact any path printed to stderr.
+    awk -v f_allow="$parsed_allowlist" -v f_dirs="$found_dirs" "$AWK_REDACT_LIB"'
+        function is_forbidden_component(comp) {
+            return (comp == ".claude" || comp == ".agents" || comp == ".github" \
+                || comp == ".git" || comp == ".rsi" || comp == ".rsi-seed" \
+                || comp == "CLAUDE.md" || comp == "GEMINI.md" || comp == "AGENTS.md" \
+                || comp == "TERMINAL-LANE.md" || comp == "SEED_STATE_INVENTORY.md")
+        }
+        function has_forbidden_ext(path,    low) {
+            low = tolower(path)
+            return (low ~ /\.(db|sqlite|sqlite3|db-wal|db-shm|log|key|pem)$/)
+        }
+        function match_allowed_file(path,    i) {
+            if (path in exact_allow) {
+                exact_seen[path] = 1
+                return 1
+            }
+            for (i = 1; i <= dir_count; i++) {
+                if (substr(path, 1, length(dir_allow[i])) == dir_allow[i]) {
+                    dir_seen[i] = 1
+                    return 1
+                }
+            }
+            return 0
+        }
+        function is_allowed_dir(path,    i, pslash, f) {
+            pslash = path "/"
+            for (i = 1; i <= dir_count; i++) {
+                if (pslash == dir_allow[i] || substr(pslash, 1, length(dir_allow[i])) == dir_allow[i]) {
+                    return 1
+                }
+                if (substr(dir_allow[i], 1, length(pslash)) == pslash) {
+                    return 1
+                }
+            }
+            for (f in exact_allow) {
+                if (substr(f, 1, length(pslash)) == pslash) {
+                    return 1
+                }
+            }
+            return 0
+        }
+        function check_forbidden(p,    shown, n, i, parts) {
+            shown = redact_rel(p)
+            if (p ~ /^(docs|infra|desktop|remote)(\/|$)/) {
+                printf "rehearse-export: forbidden top-level path in exported tree: %s\n", shown > "/dev/stderr"
+                return 1
+            }
+            if (p ~ /^scripts\// && p !~ /^scripts\/seed(\/|$)/) {
+                printf "rehearse-export: forbidden legacy scripts path in exported tree: %s\n", shown > "/dev/stderr"
+                return 1
+            }
+            n = split(p, parts, "/")
+            for (i = 1; i <= n; i++) {
+                if (parts[i] != "" && is_forbidden_component(parts[i])) {
+                    printf "rehearse-export: forbidden path component `%s` in exported tree: %s\n", parts[i], shown > "/dev/stderr"
+                    return 1
+                }
+            }
+            if (has_forbidden_ext(p)) {
+                printf "rehearse-export: forbidden file extension in exported tree: %s\n", shown > "/dev/stderr"
+                return 1
+            }
+            return 0
+        }
+        FILENAME == f_allow {
+            if ($0 ~ /\/$/) {
+                dir_count++
+                dir_allow[dir_count] = $0
+                dir_seen[dir_count] = 0
+            } else {
+                exact_allow[$0] = 1
+                exact_seen[$0] = 0
+            }
+            next
+        }
+        FILENAME == f_dirs {
+            p = $0
+            if (p == "") {
+                next
+            }
+            if (check_forbidden(p)) {
+                bad++
+                next
+            }
+            if (!is_allowed_dir(p)) {
+                printf "rehearse-export: unlisted directory in exported tree: %s\n", redact_rel(p) > "/dev/stderr"
+                bad++
+            }
+            next
+        }
+        {
+            p = $0
+            if (p == "") {
+                next
+            }
+            if (check_forbidden(p)) {
+                bad++
+                next
+            }
+            if (!match_allowed_file(p)) {
+                printf "rehearse-export: unlisted file in exported tree: %s\n", redact_rel(p) > "/dev/stderr"
+                bad++
+            }
+            file_total++
+        }
+        END {
+            for (f in exact_allow) {
+                if (!exact_seen[f]) {
+                    printf "rehearse-export: allowlisted file missing from exported tree: %s\n", redact_rel(f) > "/dev/stderr"
+                    bad++
+                }
+            }
+            for (i = 1; i <= dir_count; i++) {
+                if (!dir_seen[i]) {
+                    printf "rehearse-export: allowlisted directory matched zero files in exported tree: %s\n", redact_rel(dir_allow[i]) > "/dev/stderr"
+                    bad++
+                }
+            }
+            if (file_total == 0) {
+                print "rehearse-export: exported tree contains zero files" > "/dev/stderr"
+                bad++
+            }
+            if (bad > 0) {
+                exit 1
+            }
+        }
+    ' "$parsed_allowlist" "$found_dirs" "$found_files" || exit 1
+
+    # #9592: require mandatory Seed workspace files unconditionally (in both --check-only and --out).
+    for req_file in Cargo.toml Cargo.lock rust-toolchain.toml scripts/seed/try-it.sh; do
+        [ -f "$target_dir/$req_file" ] || die "mandatory Seed workspace file missing from exported tree: $req_file"
+    done
+
+    # #9592: verify content hygiene (PEM keys, provider/cloud tokens, personal paths, old-harness local-state leaks).
+    scan_tree_content "$target_dir" "$found_files"
+
+    # #9592: verify every exported Cargo.toml [workspace].members path exists and all 5 Seed binaries resolve offline.
+    manifests_file="$tmp_root/verify.manifests"
+    collect_manifests "$target_dir" "$manifests_file"
+    awk '
+        function process_members(text,    rest, m) {
+            rest = text
+            while (match(rest, /"[^"]+"/)) {
+                m = substr(rest, RSTART + 1, RLENGTH - 2)
+                member_count++
+                if (!((m "/Cargo.toml") in manifests)) {
+                    printf "rehearse-export: workspace member missing in exported tree: %s\n", m > "/dev/stderr"
+                    missing++
+                }
+                rest = substr(rest, RSTART + RLENGTH)
+            }
+        }
+        NR == FNR {
+            manifests[$0] = 1
+            next
+        }
+        /^\[workspace\][[:space:]]*$/ { in_ws = 1; next }
+        /^\[/ { in_ws = 0; in_members = 0 }
+        in_ws && /^[[:space:]]*members[[:space:]]*=/ {
+            in_members = 1
+            line = $0
+            sub(/^[[:space:]]*members[[:space:]]*=/, "", line)
+            process_members(line)
+            if (line ~ /\]/) {
+                in_members = 0
+            }
+            next
+        }
+        in_members {
+            process_members($0)
+            if ($0 ~ /\]/) {
+                in_members = 0
+            }
+        }
+        END {
+            if (member_count == 0) {
+                print "rehearse-export: exported Cargo.toml has zero workspace members" > "/dev/stderr"
+                exit 1
+            }
+            if (missing > 0) {
+                exit 1
+            }
+        }
+    ' "$manifests_file" "$target_dir/Cargo.toml" || exit 1
+
+    verify_seed_binary_targets "$target_dir"
+
+    # #9592: optionally verify offline locked compilation of all 5 Seed binaries using an external target dir.
+    if [ "$verify_cargo_check" = "yes" ]; then
+        local check_target="$tmp_root/cargo-check-target"
+        mkdir -p "$check_target"
+        CARGO_TARGET_DIR="$check_target" cargo check \
+            --manifest-path "$target_dir/Cargo.toml" \
+            --offline --locked \
+            --bin seed \
+            --bin seedd \
+            --bin seed-agent-mcp \
+            --bin seed-rpc \
+            --bin seed-turn-shim \
+            || die "cargo check --offline --locked failed for the 5 Seed binaries"
+    fi
+}
+
+# #9592: verify fresh single-commit orphan Git repository invariants after initialization/commit.
+verify_git_repo() {
+    local target_dir="$1"
+    local commit_count parent_words branch_name remotes hook_files commit_msg status_out
+
+    if [ -L "$target_dir/.git" ]; then
+        die "refused symlinked .git in exported tree"
+    fi
+    [ -d "$target_dir/.git" ] || die "exported directory is missing .git: $target_dir"
+
+    commit_count=$(git -C "$target_dir" rev-list --count HEAD 2>/dev/null) \
+        || die "exported repository has no HEAD commit"
+    [ "$commit_count" = "1" ] || die "expected exactly 1 commit in fresh export, found $commit_count"
+
+    parent_words=$(git -C "$target_dir" rev-list --parents -n 1 HEAD | wc -w | tr -d '[:space:]')
+    [ "$parent_words" = "1" ] || die "exported HEAD commit must have zero parents"
+
+    branch_name=$(git -C "$target_dir" symbolic-ref --short HEAD 2>/dev/null || true)
+    [ "$branch_name" = "main" ] || die "expected branch main in fresh export, found '${branch_name}'"
+
+    remotes=$(git -C "$target_dir" remote)
+    [ -z "$remotes" ] || die "expected zero remotes in fresh export, found: $remotes"
+
+    if [ -d "$target_dir/.git/hooks" ]; then
+        hook_files=$(find "$target_dir/.git/hooks" -mindepth 1 -print)
+        [ -z "$hook_files" ] || die "expected zero Git hooks in fresh export, found: $hook_files"
+    fi
+
+    commit_msg=$(git -C "$target_dir" log -1 --format=%B)
+    if printf '%s\n' "$commit_msg" | grep -qiE '^(Co-Authored-By|Signed-off-by|Generated with):?'; then
+        die "exported commit message must not contain attribution footers"
+    fi
+
+    status_out=$(git -C "$target_dir" status --porcelain)
+    [ -z "$status_out" ] || die "exported Git working tree is not clean:\n$status_out"
+}
+
+print_clean_line() {
+    local target_dir="$1"
+    local file_count tree_sha
+    file_count=$(git -C "$target_dir" ls-files | wc -l | tr -d '[:space:]')
+    tree_sha=$(git -C "$target_dir" rev-parse 'HEAD^{tree}')
+    printf 'rehearse-export: clean (%s files, tree %s)\n' "$file_count" "$tree_sha"
+}
+
+validate_allowlist
+
+# #9592: in-place validation mode when both --check-only and --out are supplied.
+if [ "$check_only" = "yes" ] && [ -n "$out_dir" ]; then
+    verify_tree_contents "$out_dir"
+    verify_git_repo "$out_dir"
+    print_clean_line "$out_dir"
+    exit 0
+fi
+
+# #9592: preflight target --out WITHOUT creating or writing to it until private staging passes all checks.
+out_preexisted="no"
+if [ "$check_only" = "no" ]; then
+    if [ -L "$out_dir" ]; then
+        die "--out must not be a symlink: $out_dir"
+    fi
+    if [ -e "$out_dir" ]; then
+        [ -d "$out_dir" ] || die "--out exists and is not a directory: $out_dir"
+        out_phys=$(cd "$out_dir" && pwd -P)
+        [ "$out_phys" != "$repo_root" ] || die "--out must not be the source repository root"
+        if [ -n "$(find "$out_dir" -mindepth 1 -maxdepth 1 -print)" ]; then
+            die "--out directory must be empty or new: $out_dir"
+        fi
+        out_preexisted="yes"
+    else
+        # #9592: resolve parent if it exists so we never accept a path aliasing repo_root.
+        out_parent=$(dirname "$out_dir")
+        out_base=$(basename "$out_dir")
+        if [ -d "$out_parent" ]; then
+            out_parent_phys=$(cd "$out_parent" && pwd -P)
+            [ "${out_parent_phys}/${out_base}" != "$repo_root" ] \
+                || die "--out must not be the source repository root"
+        fi
+    fi
+fi
+
+# #9592: read tracked HEAD tree entries and filter strictly against the validated allowlist.
+# #9592: check Git-quoted lines (leading '"') BEFORE allowlist matching so quoted symlinks/paths cannot be silently skipped.
+git -C "$repo_root" rev-parse --verify HEAD >/dev/null 2>&1 \
+    || die "source repository has no HEAD commit: $repo_root"
+
+git -C "$repo_root" -c core.quotePath=false ls-tree -r --full-tree HEAD | awk -v out_entries="$selected_entries" -v out_paths="$selected_paths" "$AWK_REDACT_LIB"'
+    function is_excluded_crate_doc(path,    base) {
+        base = path
+        sub(/^.*\//, "", base)
+        return (base == "CLAUDE.md" || base == "GEMINI.md" || base == "AGENTS.md")
+    }
+    function is_forbidden_component(comp) {
+        return (comp == ".claude" || comp == ".agents" || comp == ".github" \
+            || comp == ".git" || comp == ".rsi" || comp == ".rsi-seed" \
+            || comp == "CLAUDE.md" || comp == "GEMINI.md" || comp == "AGENTS.md" \
+            || comp == "TERMINAL-LANE.md" || comp == "SEED_STATE_INVENTORY.md")
+    }
+    function has_forbidden_ext(path,    low) {
+        low = tolower(path)
+        return (low ~ /\.(db|sqlite|sqlite3|db-wal|db-shm|log|key|pem)$/)
+    }
+    function matches_allowlist_prefix(candidate,    i) {
+        if (candidate in exact_allow) {
+            return 1
+        }
+        for (i = 1; i <= dir_count; i++) {
+            if (substr(candidate, 1, length(dir_allow[i])) == dir_allow[i]) {
+                return 1
+            }
+        }
+        return 0
+    }
+    NR == FNR {
+        if ($0 ~ /\/$/) {
+            dir_count++
+            dir_allow[dir_count] = $0
+            dir_matched[dir_count] = 0
+        } else {
+            exact_allow[$0] = 1
+            exact_matched[$0] = 0
+        }
+        next
+    }
+    {
+        tab = index($0, "\t")
+        if (tab == 0) {
+            next
+        }
+        meta = substr($0, 1, tab - 1)
+        path = substr($0, tab + 1)
+        split(meta, m, " ")
+        mode = m[1]
+        obj_type = m[2]
+        oid = m[3]
+
+        # #9592: fail closed on Git-quoted paths BEFORE allowlist matching so quoted symlinks/files are never dropped.
+        if (substr(path, 1, 1) == "\"") {
+            unquoted_head = substr(path, 2)
+            if (matches_allowlist_prefix(unquoted_head)) {
+                printf "rehearse-export: refused quoted/control-char path in allowlisted tree (mode %s): %s\n", mode, redact_rel(unquoted_head) > "/dev/stderr"
+                exit 1
+            }
+            next
+        }
+
+        matched = 0
+        if (path in exact_allow) {
+            matched = 1
+            exact_matched[path] = 1
+        } else {
+            for (i = 1; i <= dir_count; i++) {
+                if (substr(path, 1, length(dir_allow[i])) == dir_allow[i]) {
+                    # #9592: omit local crate-level agent instruction docs (including CLAUDE.md symlinks) inside crate dirs.
+                    if (is_excluded_crate_doc(path)) {
+                        matched = 0
+                        break
+                    }
+                    matched = 1
+                    dir_matched[i] = 1
+                    break
+                }
+            }
+        }
+        if (!matched) {
+            next
+        }
+        shown = redact_rel(path)
+        if (mode == "120000") {
+            printf "rehearse-export: refused symlink in allowlisted path: %s\n", shown > "/dev/stderr"
+            exit 1
+        }
+        if (mode != "100644" && mode != "100755") {
+            printf "rehearse-export: refused non-regular git mode %s at allowlisted path: %s\n", mode, shown > "/dev/stderr"
+            exit 1
+        }
+        if (obj_type != "blob") {
+            printf "rehearse-export: refused non-blob object type %s at allowlisted path: %s\n", obj_type, shown > "/dev/stderr"
+            exit 1
+        }
+        if (path ~ /^(docs|infra|desktop|remote)(\/|$)/ || (path ~ /^scripts\// && path !~ /^scripts\/seed(\/|$)/)) {
+            printf "rehearse-export: refused forbidden path: %s\n", shown > "/dev/stderr"
+            exit 1
+        }
+        n = split(path, parts, "/")
+        for (i = 1; i <= n; i++) {
+            if (parts[i] != "" && is_forbidden_component(parts[i])) {
+                printf "rehearse-export: refused forbidden path component `%s` at %s\n", parts[i], shown > "/dev/stderr"
+                exit 1
+            }
+        }
+        if (has_forbidden_ext(path)) {
+            printf "rehearse-export: refused forbidden file extension at %s\n", shown > "/dev/stderr"
+            exit 1
+        }
+        printf "%s %s %s\t%s\n", mode, obj_type, oid, path > out_entries
+        print path > out_paths
+        total++
+    }
+    END {
+        missing = 0
+        for (f in exact_allow) {
+            if (!exact_matched[f]) {
+                printf "rehearse-export: allowlisted file missing from HEAD: %s\n", redact_rel(f) > "/dev/stderr"
+                missing++
+            }
+        }
+        for (i = 1; i <= dir_count; i++) {
+            if (!dir_matched[i]) {
+                printf "rehearse-export: allowlisted directory matched zero files in HEAD: %s\n", redact_rel(dir_allow[i]) > "/dev/stderr"
+                missing++
+            }
+        }
+        if (missing > 0) {
+            exit 1
+        }
+        if (total == 0) {
+            print "rehearse-export: allowlist selected zero files from HEAD" > "/dev/stderr"
+            exit 1
+        }
+    }
+' "$parsed_allowlist" - || exit 1
+
+# #9592: materialize ONLY selected HEAD blobs into private staging dir BEFORE touching --out or initializing Git.
+stage_dir="$tmp_root/stage"
+mkdir -p "$stage_dir"
+export_index="$tmp_root/export.index"
+GIT_INDEX_FILE="$export_index" git -C "$repo_root" update-index --index-info < "$selected_entries"
+GIT_INDEX_FILE="$export_index" git -C "$repo_root" checkout-index --all --force --prefix="$stage_dir/"
+
+# #9592: deterministically rewrite staged root Cargo.toml to strip workspace members excluded from the allowlist.
+if [ -f "$stage_dir/Cargo.toml" ]; then
+    exported_manifests="$tmp_root/export.manifests"
+    collect_manifests "$stage_dir" "$exported_manifests"
+    rewritten_toml="$tmp_root/Cargo.toml.new"
+    : > "$excluded_members"
+    awk -v excluded_file="$excluded_members" '
+        NR == FNR {
+            manifests[$0] = 1
+            next
+        }
+        /^\[workspace\][[:space:]]*$/ { in_ws = 1; print; next }
+        /^\[/ { in_ws = 0; in_members = 0; print; next }
+        in_ws && /^[[:space:]]*members[[:space:]]*=/ {
+            # #9592: handle single-line members = ["a", "b"] as well as multi-line lists.
+            if ($0 ~ /\]/) {
+                line = $0
+                prefix = line
+                sub(/\[.*$/, "[", prefix)
+                suffix = line
+                sub(/^.*\]/, "]", suffix)
+                inner = line
+                sub(/^[^[]*\[/, "", inner)
+                sub(/\].*$/, "", inner)
+                out_list = ""
+                rest = inner
+                while (match(rest, /"[^"]+"/)) {
+                    m = substr(rest, RSTART + 1, RLENGTH - 2)
+                    if ((m "/Cargo.toml") in manifests) {
+                        out_list = (out_list == "" ? "\"" m "\"" : out_list ", \"" m "\"")
+                    } else {
+                        print m >> excluded_file
+                    }
+                    rest = substr(rest, RSTART + RLENGTH)
+                }
+                print prefix out_list suffix
+                next
+            }
+            in_members = 1
+            print
+            next
+        }
+        in_members {
+            if ($0 ~ /^[[:space:]]*\]/) {
+                in_members = 0
+                print
+                next
+            }
+            if (match($0, /"[^"]+"/)) {
+                m = substr($0, RSTART + 1, RLENGTH - 2)
+                if ((m "/Cargo.toml") in manifests) {
+                    print
+                } else {
+                    print m >> excluded_file
+                }
+                next
+            }
+            print
+            next
+        }
+        { print }
+    ' "$exported_manifests" "$stage_dir/Cargo.toml" > "$rewritten_toml"
+    mv "$rewritten_toml" "$stage_dir/Cargo.toml"
+
+    # #9592: deterministically keep staged Cargo.lock consistent whenever excluded workspace members were stripped.
+    if [ -s "$excluded_members" ] && [ -f "$stage_dir/Cargo.lock" ]; then
+        : > "$excluded_pkgs"
+        while IFS= read -r member_rel; do
+            [ -n "$member_rel" ] || continue
+            if git -C "$repo_root" cat-file -e "HEAD:$member_rel/Cargo.toml" 2>/dev/null; then
+                git -C "$repo_root" show "HEAD:$member_rel/Cargo.toml" | awk '
+                    /^\[package\][[:space:]]*$/ { in_pkg = 1; next }
+                    /^\[/ { in_pkg = 0 }
+                    in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+                        if (match($0, /"[^"]+"/)) {
+                            print substr($0, RSTART + 1, RLENGTH - 2)
+                            exit
+                        }
+                    }
+                ' >> "$excluded_pkgs"
+            fi
+        done < "$excluded_members"
+        if [ -s "$excluded_pkgs" ]; then
+            rewritten_lock="$tmp_root/Cargo.lock.new"
+            awk '
+                NR == FNR { drop[$0] = 1; next }
+                BEGIN { block = ""; pkg_name = ""; has_source = 0 }
+                function flush_block() {
+                    if (block == "") {
+                        return
+                    }
+                    if (!(pkg_name in drop && !has_source)) {
+                        printf "%s", block
+                    }
+                    block = ""
+                    pkg_name = ""
+                    has_source = 0
+                }
+                /^\[\[package\]\][[:space:]]*$/ {
+                    flush_block()
+                    block = $0 "\n"
+                    next
+                }
+                {
+                    if (block == "") {
+                        print
+                        next
+                    }
+                    block = block $0 "\n"
+                    if ($0 ~ /^name = "/) {
+                        pkg_name = $0
+                        sub(/^name = "/, "", pkg_name)
+                        sub(/"$/, "", pkg_name)
+                    } else if ($0 ~ /^source = /) {
+                        has_source = 1
+                    }
+                }
+                END { flush_block() }
+            ' "$excluded_pkgs" "$stage_dir/Cargo.lock" > "$rewritten_lock"
+            mv "$rewritten_lock" "$stage_dir/Cargo.lock"
+        fi
+    fi
+fi
+
+# #9592: run ALL path, symlink, completeness, hygiene, manifest, and cargo-metadata checks on private staging
+# #9592: BEFORE initializing Git or creating/committing --out. Any failure exits cleanly leaving zero --out/.git history.
+verify_tree_contents "$stage_dir"
+
+# #9592: initialize fresh single-commit orphan Git repository inside staging and verify Git invariants before publishing.
+git -C "$stage_dir" init --quiet --initial-branch=main --template=""
+if [ -d "$stage_dir/.git/hooks" ]; then
+    rm -rf "$stage_dir/.git/hooks"
+    mkdir -p "$stage_dir/.git/hooks"
+fi
+git -C "$stage_dir" add --all
+GIT_AUTHOR_NAME="Seed Export Rehearsal" \
+GIT_AUTHOR_EMAIL="seed-export@localhost" \
+GIT_COMMITTER_NAME="Seed Export Rehearsal" \
+GIT_COMMITTER_EMAIL="seed-export@localhost" \
+git -C "$stage_dir" \
+    -c commit.gpgsign=false \
+    -c tag.gpgsign=false \
+    -c core.hooksPath=/dev/null \
+    commit --quiet --no-verify -m "Initial Seed export rehearsal"
+
+verify_git_repo "$stage_dir"
+
+if [ "$check_only" = "yes" ]; then
+    print_clean_line "$stage_dir"
+    exit 0
+fi
+
+# #9592: build a verified sibling staging dir on --out's own parent filesystem, then publish via atomic mv.
+out_parent=$(dirname "$out_dir")
+out_base=$(basename "$out_dir")
+mkdir -p "$out_parent"
+out_parent_phys=$(cd "$out_parent" && pwd -P)
+out_target="${out_parent_phys}/${out_base}"
+[ "$out_target" != "$repo_root" ] || die "--out must not be the source repository root"
+
+sibling_stage=$(mktemp -d "${out_parent_phys}/.rehearse-export-stage.XXXXXX")
+(cd "$stage_dir" && tar -cf - .) | (cd "$sibling_stage" && tar -xf -)
+verify_git_repo "$sibling_stage"
+
+if [ "$out_preexisted" = "yes" ]; then
+    # #9592: rmdir succeeds only while --out remains empty, allowing an atomic same-fs mv into place.
+    rmdir "$out_target" 2>/dev/null || die "--out directory must remain empty until publication: $out_dir"
+fi
+mv "$sibling_stage" "$out_target"
+sibling_stage=""
+
+verify_git_repo "$out_target"
+print_clean_line "$out_target"

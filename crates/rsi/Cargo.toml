@@ -1,0 +1,111 @@
+[package]
+name = "rsi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "seed"
+path = "src/main.rs"
+
+[lib]
+name = "rsi"
+path = "src/lib.rs"
+
+# Finite, local-only provider fixtures the E2E harness copies into a test bin_dir
+# as `codex` / `claude` (#365). Test support only: never installed or shipped.
+[[bin]]
+name = "rsi-fixture-agent-request"
+path = "tests/fixtures/actors/agent_request.rs"
+doc = false
+
+[[bin]]
+name = "rsi-fixture-fresh-install"
+path = "tests/fixtures/actors/fresh_install.rs"
+doc = false
+
+[[bin]]
+name = "rsi-fixture-manager-preset"
+path = "tests/fixtures/actors/manager_preset.rs"
+doc = false
+
+[dependencies]
+rsi-common = { path = "../rsi-common" }
+rsi-graph = { path = "../rsi-graph" }
+rsi-tui-base = { path = "../rsi-tui-base" }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+modalkit = { workspace = true }
+editor-types = { workspace = true }
+keybindings = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dirs = { workspace = true }
+# #6168: `seed report-issue` reads the registered projects to redact them.
+rusqlite = { workspace = true }
+color-eyre = { workspace = true }
+syntect = { workspace = true }
+ratatui-textarea = { workspace = true }
+fuzzy-matcher = { workspace = true }
+ignore = { workspace = true }
+which = { workspace = true }
+arboard = { workspace = true }
+tree-sitter.workspace = true
+tree-sitter-highlight.workspace = true
+tree-sitter-language.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-bash.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-toml-ng.workspace = true
+tree-sitter-yaml.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-c.workspace = true
+tree-sitter-cpp.workspace = true
+tree-sitter-md.workspace = true
+vt100 = { workspace = true }
+unicode-width = "0.2"
+unicode-segmentation = "1.12"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "stdio", "termios"] }
+
+[dev-dependencies]
+# #1380 step 4: a test build gets the private test home, never the user's (as the core's rsi-graph does, #9516).
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }
+rsi-tui-base = { path = "../rsi-tui-base", features = ["test-support"] }
+tokio = { workspace = true }
+criterion = { workspace = true }
+insta = { workspace = true }
+termwright = "0.2"
+tempfile = "3"
+nix = { workspace = true, features = ["signal"] }
+image = { workspace = true }
+portable-pty = { workspace = true }
+
+# Only the Linux end-to-end harness includes seedd's private namespace helper.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true, features = ["mount", "sched"] }
+rsid-ops = { path = "../rsid-ops" }
+
+[[bench]]
+name = "ui_content"
+harness = false
+
+[[bench]]
+name = "ui_height"
+harness = false
+
+[lints]
+workspace = true

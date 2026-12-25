@@ -1,0 +1,24 @@
+[package]
+name = "rsi-turn-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
+
+# #9516: the helper is known by the seed's name (rsi_common::identity::HELPER_TURN_SHIM).
+[[bin]]
+name = "seed-turn-shim"
+path = "src/bin/rsi-turn-shim.rs"

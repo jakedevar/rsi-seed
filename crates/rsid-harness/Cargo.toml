@@ -1,0 +1,40 @@
+[package]
+name = "rsid-harness"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rsi-common = { path = "../rsi-common" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+async-trait = "0.1"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+regex = { workspace = true }
+htmd = "0.6"
+ignore = { workspace = true }
+globset = "0.4"
+base64 = { workspace = true }
+sha2 = "0.11"
+hex = "0.4"
+image = { workspace = true }
+similar = "3.2.1"
+unicode-normalization = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+# #9516: a test build of this crate gets the private test home, never the user's.
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

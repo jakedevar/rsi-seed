@@ -1,0 +1,871 @@
+{
+  "tools": [
+    {
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "submit_job",
+      "description": "Submit a job",
+      "parameters": {
+        "type": "object",
+        "allOf": [
+          {
+            "properties": {
+              "kind": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          {
+            "properties": {
+              "params": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "pick",
+      "description": "Pick one target",
+      "parameters": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "number": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "number"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "apply_patch",
+      "description": "Apply a patch",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "input"
+        ]
+      },
+      "freeform": {
+        "type": "grammar",
+        "syntax": "lark",
+        "definition": "start: /.+/"
+      }
+    },
+    {
+      "name": "broken_schema",
+      "description": "A tool whose schema does not parse",
+      "parameters": "{not json"
+    }
+  ],
+  "routes": {
+    "anthropic_direct_adaptive": {
+      "facts": {
+        "protocol": "anthropic_messages",
+        "schema_dialect": "anthropic_input_schema",
+        "reasoning": "anthropic_adaptive",
+        "reasoning_replay": true,
+        "server_context_editing": true,
+        "hosted_tools": [
+          {
+            "name": "web_search",
+            "wire_type": "web_search_20260209"
+          },
+          {
+            "name": "web_fetch",
+            "wire_type": "web_fetch_20260209"
+          }
+        ]
+      },
+      "wire_tools": "anthropic_direct",
+      "reasoning_present": {
+        "thinking": {
+          "type": "adaptive"
+        },
+        "output_config": {
+          "effort": "high"
+        }
+      },
+      "reasoning_absent": [
+        "temperature",
+        "reasoning",
+        "reasoning_effort"
+      ],
+      "hosted_by_policy": {
+        "default": [
+          "web_search",
+          "web_fetch"
+        ],
+        "web_disabled": [],
+        "deny_web_fetch": [
+          "web_search"
+        ],
+        "enable_every_web_tool": [
+          "web_search",
+          "web_fetch"
+        ]
+      }
+    },
+    "anthropic_direct_budget": {
+      "facts": {
+        "protocol": "anthropic_messages",
+        "schema_dialect": "anthropic_input_schema",
+        "reasoning": "anthropic_budget",
+        "reasoning_replay": true,
+        "server_context_editing": true,
+        "hosted_tools": [
+          {
+            "name": "web_search",
+            "wire_type": "web_search_20250305"
+          },
+          {
+            "name": "web_fetch",
+            "wire_type": "web_fetch_20250910"
+          }
+        ]
+      },
+      "wire_tools": "anthropic_direct_basic",
+      "reasoning_present": {
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 8192
+        },
+        "temperature": 0.5
+      },
+      "reasoning_absent": [
+        "output_config",
+        "reasoning",
+        "reasoning_effort"
+      ],
+      "hosted_by_policy": {
+        "default": [
+          "web_search",
+          "web_fetch"
+        ],
+        "web_disabled": [],
+        "deny_web_fetch": [
+          "web_search"
+        ],
+        "enable_every_web_tool": [
+          "web_search",
+          "web_fetch"
+        ]
+      }
+    },
+    "anthropic_bedrock": {
+      "facts": {
+        "protocol": "anthropic_messages",
+        "schema_dialect": "anthropic_input_schema",
+        "reasoning": "anthropic_adaptive",
+        "reasoning_replay": true,
+        "server_context_editing": false,
+        "hosted_tools": []
+      },
+      "wire_tools": "anthropic_bedrock",
+      "reasoning_present": {
+        "thinking": {
+          "type": "adaptive"
+        },
+        "output_config": {
+          "effort": "high"
+        },
+        "anthropic_version": "bedrock-2023-05-31"
+      },
+      "reasoning_absent": [
+        "temperature",
+        "reasoning",
+        "reasoning_effort",
+        "model"
+      ],
+      "hosted_by_policy": {
+        "default": [],
+        "web_disabled": [],
+        "deny_web_fetch": [],
+        "enable_every_web_tool": []
+      }
+    },
+    "chat_unextended": {
+      "facts": {
+        "protocol": "chat_completions",
+        "schema_dialect": "chat_function_parameters",
+        "reasoning": "none",
+        "reasoning_replay": false,
+        "server_context_editing": false,
+        "hosted_tools": []
+      },
+      "wire_tools": "chat_completions",
+      "reasoning_present": {
+        "temperature": 0.5
+      },
+      "reasoning_absent": [
+        "reasoning",
+        "reasoning_effort",
+        "thinking",
+        "output_config"
+      ],
+      "hosted_by_policy": {
+        "default": [],
+        "web_disabled": [],
+        "deny_web_fetch": [],
+        "enable_every_web_tool": []
+      }
+    },
+    "chat_top_level_effort": {
+      "facts": {
+        "protocol": "chat_completions",
+        "schema_dialect": "chat_function_parameters",
+        "reasoning": "chat_reasoning_effort",
+        "reasoning_replay": false,
+        "server_context_editing": false,
+        "hosted_tools": []
+      },
+      "wire_tools": "chat_completions",
+      "reasoning_present": {
+        "reasoning_effort": "high",
+        "temperature": 0.5
+      },
+      "reasoning_absent": [
+        "reasoning",
+        "thinking",
+        "output_config"
+      ],
+      "hosted_by_policy": {
+        "default": [],
+        "web_disabled": [],
+        "deny_web_fetch": [],
+        "enable_every_web_tool": []
+      }
+    },
+    "chat_openrouter": {
+      "facts": {
+        "protocol": "chat_completions",
+        "schema_dialect": "chat_function_parameters",
+        "reasoning": "open_router_reasoning",
+        "reasoning_replay": true,
+        "server_context_editing": false,
+        "hosted_tools": []
+      },
+      "wire_tools": "chat_completions",
+      "reasoning_present": {
+        "reasoning": {
+          "effort": "high"
+        },
+        "temperature": 0.5
+      },
+      "reasoning_absent": [
+        "reasoning_effort",
+        "thinking",
+        "output_config"
+      ],
+      "hosted_by_policy": {
+        "default": [],
+        "web_disabled": [],
+        "deny_web_fetch": [],
+        "enable_every_web_tool": []
+      }
+    },
+    "responses": {
+      "facts": {
+        "protocol": "responses",
+        "schema_dialect": "responses_function_or_custom",
+        "reasoning": "responses_reasoning",
+        "reasoning_replay": true,
+        "server_context_editing": false,
+        "hosted_tools": [
+          {
+            "name": "web_search",
+            "wire_type": "web_search"
+          }
+        ]
+      },
+      "wire_tools": "responses",
+      "reasoning_present": {
+        "reasoning": {
+          "effort": "high"
+        },
+        "max_output_tokens": 1024
+      },
+      "reasoning_absent": [
+        "reasoning_effort",
+        "thinking",
+        "output_config",
+        "temperature"
+      ],
+      "hosted_by_policy": {
+        "default": [
+          "web_search"
+        ],
+        "web_disabled": [],
+        "deny_web_fetch": [
+          "web_search"
+        ],
+        "enable_every_web_tool": [
+          "web_search"
+        ]
+      }
+    }
+  },
+  "hosted_rejections": [
+    {
+      "name": "anthropic invalid_request naming a hosted tool",
+      "status": 400,
+      "body": "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"tools.1: web_fetch_20250910 is not supported\"}}",
+      "expect": {
+        "anthropic_messages": "drop_tools",
+        "openai_responses": "record_failed_call"
+      }
+    },
+    {
+      "name": "anthropic invalid_request about the history",
+      "status": 400,
+      "body": "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.3.content.0.tool_use.input: Input should be a valid dictionary\"}}",
+      "expect": {
+        "anthropic_messages": "surface",
+        "openai_responses": "record_failed_call"
+      }
+    },
+    {
+      "name": "unparsed 400 body",
+      "status": 400,
+      "body": "upstream proxy error",
+      "expect": {
+        "anthropic_messages": "surface",
+        "openai_responses": "record_failed_call"
+      }
+    },
+    {
+      "name": "context overflow 400",
+      "status": 400,
+      "body": "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}",
+      "expect": {
+        "anthropic_messages": "surface",
+        "openai_responses": "surface"
+      }
+    },
+    {
+      "name": "rate limited",
+      "status": 429,
+      "body": "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"web_search rate limited\"}}",
+      "expect": {
+        "anthropic_messages": "surface",
+        "openai_responses": "surface"
+      }
+    },
+    {
+      "name": "authentication",
+      "status": 401,
+      "body": "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+      "expect": {
+        "anthropic_messages": "surface",
+        "openai_responses": "surface"
+      }
+    }
+  ],
+  "wire_tools": {
+    "anthropic_direct": [
+      {
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "read_file"
+      },
+      {
+        "description": "Submit a job",
+        "input_schema": {
+          "description": "All listed parameters apply together (flattened from a JSON Schema allOf; the daemon validates the full schema).",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "params"
+          ],
+          "type": "object"
+        },
+        "name": "submit_job"
+      },
+      {
+        "description": "Pick one target",
+        "input_schema": {
+          "description": "The parameters follow one of several alternative shapes (flattened from a JSON Schema oneOf); supply the fields of one alternative.",
+          "properties": {
+            "id": {
+              "description": "Used by only some of the alternatives: {\"type\":\"string\"}"
+            },
+            "number": {
+              "description": "Used by only some of the alternatives: {\"type\":\"integer\"}"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pick"
+      },
+      {
+        "description": "Apply a patch",
+        "input_schema": {
+          "properties": {
+            "input": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "input"
+          ],
+          "type": "object"
+        },
+        "name": "apply_patch"
+      },
+      {
+        "description": "A tool whose schema does not parse",
+        "input_schema": {
+          "type": "object"
+        },
+        "name": "broken_schema"
+      },
+      {
+        "name": "web_search",
+        "type": "web_search_20260209"
+      },
+      {
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "name": "web_fetch",
+        "type": "web_fetch_20260209"
+      }
+    ],
+    "anthropic_bedrock": [
+      {
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "read_file"
+      },
+      {
+        "description": "Submit a job",
+        "input_schema": {
+          "description": "All listed parameters apply together (flattened from a JSON Schema allOf; the daemon validates the full schema).",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "params"
+          ],
+          "type": "object"
+        },
+        "name": "submit_job"
+      },
+      {
+        "description": "Pick one target",
+        "input_schema": {
+          "description": "The parameters follow one of several alternative shapes (flattened from a JSON Schema oneOf); supply the fields of one alternative.",
+          "properties": {
+            "id": {
+              "description": "Used by only some of the alternatives: {\"type\":\"string\"}"
+            },
+            "number": {
+              "description": "Used by only some of the alternatives: {\"type\":\"integer\"}"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pick"
+      },
+      {
+        "description": "Apply a patch",
+        "input_schema": {
+          "properties": {
+            "input": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "input"
+          ],
+          "type": "object"
+        },
+        "name": "apply_patch"
+      },
+      {
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "description": "A tool whose schema does not parse",
+        "input_schema": {
+          "type": "object"
+        },
+        "name": "broken_schema"
+      }
+    ],
+    "chat_completions": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Submit a job",
+          "name": "submit_job",
+          "parameters": {
+            "allOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "properties": {
+                  "params": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "params"
+                ]
+              }
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Pick one target",
+          "name": "pick",
+          "parameters": {
+            "oneOf": [
+              {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "number": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "number"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Apply a patch",
+          "name": "apply_patch",
+          "parameters": {
+            "properties": {
+              "input": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "input"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "A tool whose schema does not parse",
+          "name": "broken_schema",
+          "parameters": {
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ],
+    "responses": [
+      {
+        "description": "Read a file",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "type": "function"
+      },
+      {
+        "description": "Submit a job",
+        "name": "submit_job",
+        "parameters": {
+          "allOf": [
+            {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "properties": {
+                "params": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "params"
+              ]
+            }
+          ],
+          "type": "object"
+        },
+        "type": "function"
+      },
+      {
+        "description": "Pick one target",
+        "name": "pick",
+        "parameters": {
+          "oneOf": [
+            {
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "number": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "number"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "type": "function"
+      },
+      {
+        "description": "Apply a patch",
+        "format": {
+          "definition": "start: /.+/",
+          "syntax": "lark",
+          "type": "grammar"
+        },
+        "name": "apply_patch",
+        "type": "custom"
+      },
+      {
+        "description": "A tool whose schema does not parse",
+        "name": "broken_schema",
+        "parameters": {
+          "type": "object"
+        },
+        "type": "function"
+      },
+      {
+        "type": "web_search"
+      }
+    ],
+    "anthropic_direct_basic": [
+      {
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "read_file"
+      },
+      {
+        "description": "Submit a job",
+        "input_schema": {
+          "description": "All listed parameters apply together (flattened from a JSON Schema allOf; the daemon validates the full schema).",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "params"
+          ],
+          "type": "object"
+        },
+        "name": "submit_job"
+      },
+      {
+        "description": "Pick one target",
+        "input_schema": {
+          "description": "The parameters follow one of several alternative shapes (flattened from a JSON Schema oneOf); supply the fields of one alternative.",
+          "properties": {
+            "id": {
+              "description": "Used by only some of the alternatives: {\"type\":\"string\"}"
+            },
+            "number": {
+              "description": "Used by only some of the alternatives: {\"type\":\"integer\"}"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pick"
+      },
+      {
+        "description": "Apply a patch",
+        "input_schema": {
+          "properties": {
+            "input": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "input"
+          ],
+          "type": "object"
+        },
+        "name": "apply_patch"
+      },
+      {
+        "description": "A tool whose schema does not parse",
+        "input_schema": {
+          "type": "object"
+        },
+        "name": "broken_schema"
+      },
+      {
+        "name": "web_search",
+        "type": "web_search_20250305"
+      },
+      {
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "name": "web_fetch",
+        "type": "web_fetch_20250910"
+      }
+    ]
+  }
+}

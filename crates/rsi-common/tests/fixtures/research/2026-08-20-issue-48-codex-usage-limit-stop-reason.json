@@ -1,0 +1,59 @@
+{
+  "version": 2,
+  "research_question": "Why did three Terra children fail with null stop_reason, and what bounded classification makes the durable Codex usage-limit cause queryable?",
+  "areas": [
+    "Issue 48 durable incident evidence",
+    "Codex top-level error normalization",
+    "Closed terminal-provider stop reasons"
+  ],
+  "findings": [
+    {
+      "id": "F-001",
+      "summary": "All three affected Terra sessions launched and then failed within seconds with null stop_reason and no terminal usage.",
+      "file_ref": "thoughts/shared/research/2026-08-20-issue-48-codex-usage-limit-stop-reason.md:79-80",
+      "confidence": "high"
+    },
+    {
+      "id": "F-002",
+      "summary": "Durable Process Error evidence identifies the shared cause as a structured top-level Codex message beginning You've hit your usage limit.",
+      "file_ref": "thoughts/shared/research/2026-08-20-issue-48-codex-usage-limit-stop-reason.md:81-84",
+      "confidence": "high"
+    },
+    {
+      "id": "F-003",
+      "summary": "The adapter and monitor already normalize and settle top-level Codex errors correctly, including preservation of the complete provider diagnostic.",
+      "file_ref": "crates/rsid/src/codex.rs:1300-1320",
+      "confidence": "high"
+    },
+    {
+      "id": "F-004",
+      "summary": "The closed stop-reason mapper intentionally rejects unclassified provider text and therefore leaves this otherwise correct Failed settlement without a durable cause.",
+      "file_ref": "crates/rsid/src/session/monitor.rs:516-529",
+      "confidence": "high"
+    },
+    {
+      "id": "F-005",
+      "summary": "The safe boundary is the exact usage-limit prefix on only a top-level Codex error; generic quota text and other event shapes remain unclassified.",
+      "file_ref": "crates/rsid/src/codex.rs:1300-1320",
+      "confidence": "high"
+    },
+    {
+      "id": "F-006",
+      "summary": "A constant provider_error:codex_usage_limit stop reason is bounded while the existing ConversationEvent retains full variable provider evidence.",
+      "file_ref": "crates/rsid/src/session/monitor.rs:1260-1340",
+      "confidence": "high"
+    }
+  ],
+  "file_refs": [
+    {"path": "crates/rsid/src/codex.rs", "lines": [1300, 1320]},
+    {"path": "crates/rsid/src/session/monitor.rs", "lines": [479, 529]},
+    {"path": "crates/rsid/src/session/monitor.rs", "lines": [1260, 1340]},
+    {"path": "crates/rsid/src/session/tests.rs", "lines": [2080, 2200]}
+  ],
+  "open_questions": [
+    {
+      "summary": "A future machine-readable Codex usage-limit class should be evaluated as a separate event shape instead of silently widening the current prefix classifier.",
+      "blocks_planning": false
+    }
+  ]
+}

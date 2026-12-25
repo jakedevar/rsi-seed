@@ -1,0 +1,3 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/lib.rs (target/debug/deps/pkg_a-2a7788822f1d1752)
+   Doc-tests pkg_a

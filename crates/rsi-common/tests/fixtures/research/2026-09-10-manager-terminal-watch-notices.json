@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "research_question": "How should harness-manager terminal watches identify, coalesce, deliver, and settle durable work without turning provider output into acknowledgement or disturbing manager mail and operator gates?",
+  "areas": [
+    "Watch identity and transport coalescing",
+    "Inbox retrieval and settlement",
+    "Scheduler delivery and busy turns",
+    "Session, action, mail, and decision producers",
+    "Scope, lineage, authority, and operator-gate preservation"
+  ],
+  "findings": [
+    {"id":"F-001","summary":"The current deterministic per-Epic/direction watch stores only an opaque attention hash and generic text.","file_ref":"crates/rsid/src/store/harness_manager.rs:1081-1165","confidence":"high"},
+    {"id":"F-002","summary":"Manager-watch coalescing preserves sibling job ids but drops sibling message detail.","file_ref":"crates/rsid/src/session/mod.rs:1390-1470","confidence":"high"},
+    {"id":"F-003","summary":"Manager inbox retrieval tracks immutable mail only and has no durable notice settlement boundary.","file_ref":"crates/rsid/src/store/harness_manager.rs:783-837","confidence":"high"},
+    {"id":"F-004","summary":"Provider-authored output currently confirms manager delivery even though it is not proof of manager-state retrieval.","file_ref":"crates/rsid/src/session/mod.rs:1280-1455","confidence":"high"},
+    {"id":"F-005","summary":"Capture-time notice generations and CAS settlement already protect newer obligations from stale scheduler outcomes.","file_ref":"crates/rsid/src/manager_watch_settlement.rs:1-220","confidence":"high"},
+    {"id":"F-006","summary":"Session bus events accelerate persisted watches and durable reconciliation covers lost events without manager polling.","file_ref":"crates/rsid/src/watch_service.rs:1-180","confidence":"high"},
+    {"id":"F-007","summary":"Manager action operations already persist exact target, state, row version, and outcome evidence but action results are not first-class notices.","file_ref":"crates/rsid/src/store/manager_actions.rs:1-260","confidence":"high"},
+    {"id":"F-008","summary":"Mail, decision answers, pending questions, pauses, and approvals are independent durable state that notice retrieval must not mutate.","file_ref":"crates/rsid/src/store/manager_notices.rs:1-150","confidence":"high"},
+    {"id":"F-009","summary":"Issue 350 requires separate recorded, queued, delivered, and retrieved evidence across repeated invocations, busy catch-up, restart, and route changes.","file_ref":"thoughts/shared/research/2026-09-10-rsi-manager-postmortem.md:20-27","confidence":"high"}
+  ],
+  "file_refs": [
+    {"path":"crates/rsid/src/store/harness_manager.rs","lines":[783,1325]},
+    {"path":"crates/rsid/src/store/manager_notices.rs","lines":[1,150]},
+    {"path":"crates/rsid/src/manager_watch_settlement.rs","lines":[1,220]},
+    {"path":"crates/rsid/src/session/mod.rs","lines":[1280,1470]},
+    {"path":"crates/rsid/src/scheduler/mod.rs","lines":[1700,1900]},
+    {"path":"crates/rsid/src/watch_service.rs","lines":[1,180]},
+    {"path":"crates/rsid/src/store/manager_actions.rs","lines":[1,260]}
+  ],
+  "open_questions": []
+}

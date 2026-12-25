@@ -1,0 +1,20 @@
+[package]
+name = "rsi-graph"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+rsi-common = { path = "../rsi-common" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# #9516: a test build of this crate gets the private test home, never the user's.
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }

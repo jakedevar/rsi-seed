@@ -1,0 +1,46 @@
+[package]
+name = "rsid-leaf"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# Internal to the daemon: never published. A leaf like `rsid-harness`: it
+# depends only on `rsi-common`, `rsi-graph` and third-party crates, never on
+# `rsid`, `rsid-store` or `rsid-core` (#1021 slice L1).
+publish = false
+
+[dependencies]
+rsi-common = { path = "../rsi-common" }
+rsi-graph = { path = "../rsi-graph" }
+rsi-worker-fence = { path = "../rsi-worker-fence" }
+anyhow = "1"
+chrono = { workspace = true }
+dirs = { workspace = true }
+dotenvy = { workspace = true }
+nix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tempfile = "3"
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+which = { workspace = true }
+
+[dev-dependencies]
+# #9516: a test build of this crate gets the private test home, never the user's.
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }
+temp-env = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+default = []
+# #6744: the lander's per-thread environment override (`lander_env::LanderEnv::enter`)
+# for the rsid lander bin's unit tests, enabled only through rsid's `test-seam`
+# (its self dev-dependency); release builds never compile it.
+test-seam = []
+# Preserve the allocator label when rsid selects its existing heap profiler.
+dhat-heap = []
+
+[lints]
+workspace = true

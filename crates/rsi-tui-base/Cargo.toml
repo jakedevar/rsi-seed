@@ -1,0 +1,60 @@
+[package]
+name = "rsi-tui-base"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# Internal to the TUI: never published. The modules of `rsi` that reach no
+# `App` or view state (#4228 slice 1); `rsi` re-exports each at its old path.
+# Depends only on `rsi-common`, `rsi-graph` (a leaf) and third-party crates,
+# never on `rsi`.
+publish = false
+
+[features]
+# Global-state test scopes for dependent TUI tests; never enabled by production dependencies.
+test-support = []
+
+[dependencies]
+rsi-common = { path = "../rsi-common" }
+rsi-graph = { path = "../rsi-graph" }
+arboard = { workspace = true }
+chrono = { workspace = true }
+crossterm = { workspace = true }
+dirs = { workspace = true }
+editor-types = { workspace = true }
+fuzzy-matcher = { workspace = true }
+ignore = { workspace = true }
+keybindings = { workspace = true }
+modalkit = { workspace = true }
+image = { workspace = true }
+portable-pty = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+regex = { workspace = true }
+ratatui-textarea = { workspace = true }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+uuid = { workspace = true }
+vt100 = { workspace = true }
+zeroize = "1"
+
+# proc_pidinfo for the daemon-resource counters on macOS (#1229); the open flags of the sandbox reader on unix.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# #1380 step 4: a test build gets the private test home, never the user's (as the core's rsi-graph does, #9516).
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }
+tempfile = "3"
+tokio = { workspace = true }
+
+[lints]
+workspace = true

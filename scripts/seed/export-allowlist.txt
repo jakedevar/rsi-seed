@@ -1,0 +1,46 @@
+# #9592: Explicit source allowlist for the fresh-history Seed export rehearsal.
+# #9592: Each non-comment line is either an exact repository-relative file path
+# #9592: or an explicit directory prefix ending with '/'. Wildcards, '..',
+# #9592: leading '/', symlinks, and unlisted top-level directories are refused.
+
+# #9592: Workspace manifests, Cargo config, toolchain pin, and legal notices.
+.cargo/config.toml
+Cargo.lock
+Cargo.toml
+LICENSE
+NOTICE
+THIRD_PARTY_NOTICES.md
+rust-toolchain.toml
+
+# #9592: Seed demo launcher and export rehearsal tooling (legacy scripts/ omitted).
+scripts/seed/TRY-IT.md
+scripts/seed/export-allowlist.txt
+scripts/seed/rehearse-export.sh
+scripts/seed/try-it.sh
+
+# #9592: Exact transitive workspace crate closure of the 5 Seed binary targets
+# #9592: (seed, seedd, seed-agent-mcp, seed-rpc, seed-turn-shim) per cargo metadata --no-deps.
+crates/rsi/
+crates/rsi-common/
+crates/rsi-graph/
+crates/rsi-scoped-receipt/
+crates/rsi-tui-base/
+crates/rsi-turn-shim/
+crates/rsi-worker-fence/
+crates/rsid-config/
+crates/rsid-core/
+crates/rsid-harness/
+crates/rsid-leaf/
+crates/rsid-ops/
+crates/rsid-providers/
+crates/rsid-store/
+crates/rsid-store-archive/
+crates/rsid-store-dag/
+crates/rsid-store-ext/
+crates/seedd/
+
+# #9592: Public catalog and process-scope test fixtures included across crates by rsid-providers and rsid-ops.
+crates/rsid/tests/fixtures/codex-models-0.155.1.json
+crates/rsid/tests/fixtures/codex-models-0.163.0-bundled.json
+crates/rsid/tests/fixtures/process_scope_direct_runner.sh
+crates/rsid/tests/fixtures/process_scope_group_runner.sh

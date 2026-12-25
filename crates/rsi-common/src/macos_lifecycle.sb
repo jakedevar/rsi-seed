@@ -1,0 +1,20 @@
+(version 1)
+(allow default)
+(deny job-creation)
+(deny process-exec
+    (literal "/bin/launchctl")
+    (literal "/usr/bin/launchctl"))
+(deny signal
+    (require-all
+        (require-not (target self))
+        (require-not (target same-sandbox))))
+(deny mach-priv-task-port)
+(deny network*)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote ip "*:443"))
+(allow network-outbound (remote ip "*:22"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-bind (local ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+(allow network-inbound (local unix-socket))
+(allow network-bind (local unix-socket))

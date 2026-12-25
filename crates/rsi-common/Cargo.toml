@@ -1,0 +1,82 @@
+[package]
+name = "rsi-common"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# #1428, #9516: a test build binds an unbound process to a private ownership namespace and a private home.
+test-seam = []
+reqwest-client = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
+reqwest-blocking-client = ["reqwest-client", "reqwest/blocking"]
+rust-syntax = ["dep:proc-macro2", "dep:syn"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+rsi-scoped-receipt = { path = "../rsi-scoped-receipt" }
+serde_jcs = "0.2"
+serde_ignored = "0.1.14"
+sha2 = "0.11"
+hex = "0.4"
+serde_yaml_ng = { workspace = true }
+regex = { workspace = true }
+proc-macro2 = { version = "1", features = ["span-locations"], optional = true }
+syn = { version = "3", features = ["full", "visit"], optional = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+url = "2"
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+dirs = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "fs", "net"] }
+# #9516: the passwd home, so a redirected HOME cannot hide the old harness home.
+nix = { workspace = true }
+
+[dev-dependencies]
+rsi-common = { path = ".", features = ["reqwest-blocking-client", "rust-syntax", "test-seam"] }
+tempfile = "3"
+criterion = { workspace = true }
+insta = { workspace = true }
+toml = "1"
+
+[[bench]]
+name = "rpc_decode"
+harness = false
+
+[[bin]]
+name = "rsi-handoff-validate"
+path = "src/bin/rsi-handoff-validate.rs"
+
+[[bin]]
+name = "rsi-research-validate"
+path = "src/bin/rsi-research-validate.rs"
+
+[[bin]]
+name = "rsi-contract-validate"
+path = "src/bin/rsi-contract-validate.rs"
+
+[[bin]]
+name = "rsi-manifest-validate"
+path = "src/bin/rsi-manifest-validate.rs"
+
+[[bin]]
+name = "seed-rpc"
+path = "src/bin/rsi-rpc.rs"
+
+[[bin]]
+name = "seed-agent-mcp"
+path = "src/bin/rsi-agent-mcp.rs"
+
+[[bin]]
+name = "rsi-rolling-health-validate"
+path = "src/bin/rsi-rolling-health-validate.rs"
+
+[lints]
+workspace = true

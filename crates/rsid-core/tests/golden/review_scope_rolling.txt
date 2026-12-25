@@ -1,0 +1,58 @@
+Review scope (#1176, #1227): the source's own change is what it adds to origin/rolling, never the difference between rolling's tip and the source. Run this once in a shell inside the review sandbox, then `review_scope {REV} origin/rolling`:
+```
+scope_unavailable() { echo "scope: UNAVAILABLE: $1; no historical baseline is recorded for this source, so none is inferred. Review the source's commits (git show <commit>) and say this limit in the receipt."; }
+landed_scope() {
+  land=""
+  for c in $(git rev-list --first-parent "$2"); do
+    git merge-base --is-ancestor "$1" "$c" || break
+    land=$c
+  done
+  [ -n "$land" ] || { scope_unavailable "no first-parent rolling commit contains the source"; return; }
+  [ "$land" != "$(git rev-parse "$1^{commit}")" ] || { scope_unavailable "the source is on rolling's first-parent line itself (fast-forwarded or the tip)"; return; }
+  [ "$(git rev-list --parents -n 1 "$land" | wc -w)" -eq 3 ] || { scope_unavailable "the source reached rolling without a two-parent landing merge"; return; }
+  git merge-base --is-ancestor "$1" "$land^1"; rc=$?
+  [ "$rc" -ne 0 ] || { scope_unavailable "the source was already on rolling before the first landing merge"; return; }
+  [ "$rc" -eq 1 ] || { scope_unavailable "git merge-base --is-ancestor failed with exit $rc"; return; }
+  bases=$(git merge-base --all "$land^1" "$1")
+  [ -n "$bases" ] && [ "$(echo "$bases" | wc -l)" -eq 1 ] || { scope_unavailable "the accepted stack base is not a single commit"; return; }
+  echo "scope: landed source; its accepted patch runs from stack base $bases (merge base of landing merge $land's first parent and the source) to the exact source tip $1; the patch below is: git diff $bases $1"
+  [ "$(git rev-parse "$land^2")" = "$(git rev-parse "$1^{commit}")" ] || echo "note: the source landed through the descendant tip $(git rev-parse "$land^2"); only the commits up to the source tip are its patch"
+  git diff --stat "$bases" "$1"
+  git diff "$bases" "$1"
+  echo "landing delta (publication evidence only, not the source patch): landing merge $land against its first parent"
+  git diff --stat "$land^1" "$land"
+}
+conflict_scope() {
+  echo "scope: merge-tree FAILED (conflicting merge): there is no aggregate delta. Below are the source's own non-merge commits (commits already on rolling are excluded) and its merge commits, each followed by its conflict resolution as a re-merge diff (git show --remerge-diff <merge>): removed lines are content the resolution dropped from the automatic merge, so a resolution that picked one parent's version of a file shows the other parent's edit being discarded. git show --cc is not that view: it omits a resolution equal to one parent's content. Rolling's own changes are not source changes."
+  git log --no-merges --stat --format='commit %H %s' "$2..$1"
+  echo "merge commits in the source:"
+  for merge in $(git rev-list --merges "$2..$1"); do
+    echo "merge $merge"
+    if [ "$(git rev-list --parents -n 1 "$merge" | wc -w)" -ne 3 ]; then
+      echo "resolution view UNAVAILABLE: merge $merge is not a two-parent merge and --remerge-diff supports only two-parent merges. Inspect git diff $merge^1 $merge (and ^2, ^3) and say this limit in the receipt."
+    elif git show --remerge-diff --format= "$merge" >/dev/null 2>&1; then
+      echo "resolution of $merge (git show --remerge-diff; empty means the automatic merge needed no manual change):"
+      git show --remerge-diff --format= "$merge"
+    else
+      echo "resolution view UNAVAILABLE: this git lacks --remerge-diff (2.36 or newer). Inspect git diff $merge^1 $merge and git diff $merge^2 $merge and say this limit in the receipt."
+    fi
+  done
+}
+review_scope() {
+  src=$(git rev-parse --verify "$1^{commit}") || { scope_unavailable "source $1 does not resolve to a commit"; return; }
+  target=$(git rev-parse --verify "$2^{commit}") || { scope_unavailable "target $2 does not resolve to a commit"; return; }
+  echo "scope endpoints (resolved once): source $src target $target"
+  git merge-base --is-ancestor "$src" "$target"; rc=$?
+  [ "$rc" -ne 0 ] || { landed_scope "$src" "$target"; return; }
+  [ "$rc" -eq 1 ] || { scope_unavailable "git merge-base --is-ancestor failed with exit $rc"; return; }
+  merged=$(git merge-tree --write-tree "$target" "$src" 2>/dev/null); rc=$?
+  [ "$rc" -ne 1 ] || { conflict_scope "$src" "$target"; return; }
+  [ "$rc" -eq 0 ] || { scope_unavailable "git merge-tree failed with exit $rc: $(git merge-tree --write-tree "$target" "$src" 2>&1 >/dev/null | head -n 3 | tr '\n' ' ')"; return; }
+  tree=$(printf '%s\n' "$merged" | head -n 1)
+  echo "scope: merge-tree delta of the source on top of $target"
+  echo "synthesized tree: $tree; the patch below is: git diff $target $tree"
+  git diff --stat "$target" "$tree"
+  git diff "$target" "$tree"
+}
+```
+It resolves the source and origin/rolling to commit OIDs once, prints them, and uses only those OIDs afterwards, so a later move of the local ref cannot change the target. It picks the case itself. (1) Source not yet on rolling and merging cleanly: the merge-tree delta, exact for any ancestry; it prints the synthesized tree OID, the stat and the full patch (`git diff <target> <tree>`), which is the exact source diff to review. (2) Source already an ancestor of origin/rolling: merge-tree would show an empty delta, so the script finds the landing merge (the first first-parent rolling commit that contains the source) and prints the stat and full patch from the accepted stack base (the merge base of that merge's first parent and the source) to the exact source tip; the landing merge's own delta stat is printed after it as publication evidence, never as the source patch, and a landing through a descendant tip says so; a source that was fast-forwarded, is the tip, has no two-parent landing merge or has no single stack base prints `scope: UNAVAILABLE`: report that limit and never substitute a guessed baseline, a larger landing patch or an empty one. (3) The merge-tree command exits 1 on a conflict: there is no aggregate delta; the script lists the source's own non-merge commits (anything already on rolling is excluded) and its merge commits, each followed by its resolution as a `git show --remerge-diff` re-merge diff (removed lines are content the resolution dropped, including a choice of one parent's version, which `git show --cc` hides); an octopus merge, or a git older than 2.36, prints `resolution view UNAVAILABLE` with the limit and plain parent diffs to read instead. (4) Any other git failure, such as merge-tree refusing unrelated histories (exit 128) or a failing ancestry check, prints `scope: UNAVAILABLE` with git's diagnostic: report that limit; it is not a conflict. Never use `git diff origin/rolling {REV}`, `git diff origin/rolling..{REV}` or the three-dot form `git diff origin/rolling...{REV}` as the source's change: origin/rolling may hold newer commits that show as reverted by the source, and a source that merged rolling can carry rolling-side content in the three-dot diff. Do not report such hunks as source changes.

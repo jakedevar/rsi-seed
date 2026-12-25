@@ -1,0 +1,21 @@
+---
+source: crates/rsi/src/ui/todo_panel.rs
+expression: snapshot
+---
+To-do · 1 open
+
+╭─────────────────────────────────────╮
+│ ▸ ● Log in to Codex on the laptop   │
+│ Owner   hub PM                      │
+│ Trigger the Codex login expired     │
+│ Why       P1  review(c) ⇒ login     │
+│           P12 login     ⇒ resume    │
+│ Pick    A: run codex login on the   │
+│         laptop now                  │
+│ Or      B: leave Codex paused       │
+│ Blocks  the Codex review lane       │
+│ Then    - A: reviews resume         │
+│         - B: reviews move to Claude │
+│ scope · portfolio                   │
+│ issue #1747 · 3h                    │
+╰─────────────────────────────────────╯

@@ -1,0 +1,557 @@
+//! Filesystem operations behind the explorer's add / rename / move / copy /
+//! delete / undo keys.
+//!
+//! Invariants: every destination is validated to stay inside the explorer
+//! root (lexically and through symlinks), nothing is ever overwritten, and
+//! deletions move the entry into a trash directory so `u` can restore it.
+
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// A completed operation that `u` can reverse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoOp {
+    /// `original` was moved into the explorer trash at `trashed`.
+    Trashed { original: PathBuf, trashed: PathBuf },
+    /// `from` was renamed or moved to `to`.
+    Moved { from: PathBuf, to: PathBuf },
+    /// `path` is the top-most entry an add created.
+    Created { path: PathBuf },
+    /// `path` was created by a copy.
+    Copied { path: PathBuf },
+}
+
+/// What an undo did, so the caller can update the tree and open viewers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoOutcome {
+    pub message: String,
+    /// Path to select after the tree refreshes.
+    pub select: Option<PathBuf>,
+    /// A path that moved (`from`, `to`) and whose open viewers must follow.
+    pub moved: Option<(PathBuf, PathBuf)>,
+}
+
+/// File name for messages (falls back to the full path).
+pub fn name_of(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn exists_no_follow(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// Lexically normalize `path`: resolve `.` and `..` without touching disk.
+/// `..` never climbs above the filesystem root.
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether prompt input asks for a directory (trailing `/`).
+pub fn wants_directory(input: &str) -> bool {
+    input.trim().ends_with('/')
+}
+
+/// Resolve prompt `input` (relative to `base`, or absolute) to a destination
+/// strictly inside `root`.
+pub fn resolve_destination(root: &Path, base: &Path, input: &str) -> Result<PathBuf, String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("Name cannot contain a NUL byte".to_string());
+    }
+    let candidate = Path::new(trimmed);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    };
+    let dest = normalize(&joined);
+    let root_n = normalize(root);
+    if dest == root_n || !dest.starts_with(&root_n) {
+        return Err(format!("Path must stay inside {}", name_of(root)));
+    }
+    // A symlinked directory inside the project must not carry the
+    // destination outside it: check the deepest existing ancestor.
+    if let Ok(canon_root) = root.canonicalize()
+        && let Some(ancestor) = dest.ancestors().find(|a| a.exists())
+        && let Ok(canon_ancestor) = ancestor.canonicalize()
+        && !canon_ancestor.starts_with(&canon_root)
+    {
+        return Err(format!("Path must stay inside {}", name_of(root)));
+    }
+    Ok(dest)
+}
+
+/// Create a file (or directory when `as_dir`) at `path`, creating missing
+/// parents. Returns the top-most entry that did not exist before, which is
+/// what undo removes.
+pub fn create_path(path: &Path, as_dir: bool) -> Result<PathBuf, String> {
+    refuse_old_harness(path)?;
+    if exists_no_follow(path) {
+        return Err(format!("{} already exists", name_of(path)));
+    }
+    let mut top = path.to_path_buf();
+    for ancestor in path.ancestors().skip(1) {
+        if exists_no_follow(ancestor) {
+            break;
+        }
+        top = ancestor.to_path_buf();
+    }
+    let result = if as_dir {
+        fs::create_dir_all(path)
+    } else {
+        path.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map(|_| ())
+            })
+    };
+    result.map_err(|e| format!("Create failed: {e}"))?;
+    Ok(top)
+}
+
+/// `Err` with the line the explorer shows when `path` is, lies inside or holds
+/// property of the old harness: nothing the explorer writes, moves or deletes
+/// may touch it.
+fn refuse_old_harness(path: &Path) -> Result<(), String> {
+    rsi_common::identity::check_not_old_harness(path)
+        .map_err(|refusal| format!("Refused: {refusal}"))
+}
+
+fn remove_all(path: &Path) -> io::Result<()> {
+    rsi_common::identity::check_not_old_harness(path)
+        .map_err(|refusal| io::Error::new(io::ErrorKind::PermissionDenied, refusal))?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        rsi_common::identity::remove_dir_all_owned(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(unix)]
+fn copy_symlink(from: &Path, to: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(from)?, to)
+}
+
+#[cfg(not(unix))]
+fn copy_symlink(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to).map(|_| ())
+}
+
+/// Copy `from` to `to` recursively. Symlinks are recreated, not followed.
+fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
+    let file_type = fs::symlink_metadata(from)?.file_type();
+    if file_type.is_symlink() {
+        copy_symlink(from, to)
+    } else if file_type.is_dir() {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(from, to).map(|_| ())
+    }
+}
+
+fn check_transfer(from: &Path, to: &Path, verb: &str) -> Result<(), String> {
+    refuse_old_harness(to)?;
+    if !exists_no_follow(from) {
+        return Err(format!("{} no longer exists", name_of(from)));
+    }
+    if exists_no_follow(to) {
+        return Err(format!("{} already exists", name_of(to)));
+    }
+    if to.starts_with(from) {
+        return Err(format!("Cannot {verb} a directory into itself"));
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create {}: {e}", name_of(parent)))?;
+    }
+    Ok(())
+}
+
+/// Rename/move `from` to `to` without overwriting. Falls back to copy and
+/// remove across filesystems.
+pub fn move_path(from: &Path, to: &Path) -> Result<(), String> {
+    refuse_old_harness(from)?;
+    check_transfer(from, to, "move")?;
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            if let Err(e) = copy_recursive(from, to) {
+                // Only the partial copy this call just made is removed.
+                let _ = remove_all(to);
+                return Err(format!("Move failed: {e}"));
+            }
+            remove_all(from).map_err(|e| format!("Copied, but could not remove the original: {e}"))
+        }
+        Err(e) => Err(format!("Move failed: {e}")),
+    }
+}
+
+/// Copy `from` to `to` (recursively for directories) without overwriting.
+pub fn copy_path(from: &Path, to: &Path) -> Result<(), String> {
+    check_transfer(from, to, "copy")?;
+    copy_recursive(from, to).map_err(|e| {
+        // Only the partial copy this call just made is removed.
+        let _ = remove_all(to);
+        format!("Copy failed: {e}")
+    })
+}
+
+/// Move `path` into a fresh batch directory under `trash_dir` and return
+/// where it now lives. A sibling `<batch>.origin` file records the original
+/// path for manual recovery after the explorer closes.
+pub fn move_to_trash(trash_dir: &Path, path: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| "Cannot delete the filesystem root".to_string())?;
+    refuse_old_harness(path)?;
+    refuse_old_harness(trash_dir)?;
+    // The batch name records its UTC time: the shared prune rule reads it.
+    let batch = trash_dir.join(rsi_common::trash_prune::new_batch_name(chrono::Utc::now()));
+    fs::create_dir_all(&batch).map_err(|e| format!("Cannot create trash: {e}"))?;
+    let origin = batch.with_extension("origin");
+    let _ = fs::write(&origin, path.display().to_string());
+    let dest = batch.join(name);
+    match move_path(path, &dest) {
+        Ok(()) => Ok(dest),
+        Err(e) => {
+            // Never discard a batch that holds data.
+            if !exists_no_follow(&dest) {
+                let _ = fs::remove_dir(&batch);
+                let _ = fs::remove_file(&origin);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Move a trashed entry back to `original`.
+pub fn restore_from_trash(original: &Path, trashed: &Path) -> Result<(), String> {
+    if !exists_no_follow(trashed) {
+        return Err(format!(
+            "Cannot restore: {} is no longer in the trash (entries are kept 7 days)",
+            name_of(original)
+        ));
+    }
+    if exists_no_follow(original) {
+        return Err(format!(
+            "Cannot restore: {} exists again",
+            name_of(original)
+        ));
+    }
+    move_path(trashed, original)?;
+    if let Some(batch) = trashed.parent() {
+        let _ = fs::remove_dir(batch);
+        let _ = fs::remove_file(batch.with_extension("origin"));
+    }
+    Ok(())
+}
+
+/// Remove trash batches older than `max_age` (best effort), by the time
+/// their names record, without following symlinks: the one rule the
+/// daemon's project-file trash shares ([`rsi_common::trash_prune`]).
+///
+/// Does nothing when `trash_dir` is, lies inside or holds property of the old
+/// harness, so a direct caller cannot prune there either.
+pub fn prune_trash(trash_dir: &Path, max_age: Duration) {
+    if rsi_common::identity::check_not_old_harness(trash_dir).is_err() {
+        return;
+    }
+    let _ = rsi_common::trash_prune::prune_trash(trash_dir, max_age, chrono::Utc::now());
+}
+
+fn is_empty_entry(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path).is_ok_and(|mut d| d.next().is_none()),
+        Ok(meta) if meta.is_file() => meta.len() == 0,
+        _ => false,
+    }
+}
+
+/// Reverse `op`. Created/copied entries are removed outright when empty and
+/// otherwise moved to the trash, so undo never destroys content.
+pub fn undo(op: &UndoOp, trash_dir: &Path) -> Result<UndoOutcome, String> {
+    match op {
+        UndoOp::Trashed { original, trashed } => {
+            restore_from_trash(original, trashed)?;
+            Ok(UndoOutcome {
+                message: format!("Restored {}", name_of(original)),
+                select: Some(original.clone()),
+                moved: None,
+            })
+        }
+        UndoOp::Moved { from, to } => {
+            move_path(to, from)?;
+            Ok(UndoOutcome {
+                message: format!("Moved {} back", name_of(from)),
+                select: Some(from.clone()),
+                moved: Some((to.clone(), from.clone())),
+            })
+        }
+        UndoOp::Created { path } | UndoOp::Copied { path } => {
+            if !exists_no_follow(path) {
+                return Err(format!("{} no longer exists", name_of(path)));
+            }
+            let message = if is_empty_entry(path) {
+                remove_all(path).map_err(|e| format!("Undo failed: {e}"))?;
+                format!("Removed {}", name_of(path))
+            } else {
+                move_to_trash(trash_dir, path)?;
+                format!("Moved {} to trash", name_of(path))
+            };
+            Ok(UndoOutcome {
+                message,
+                select: path.parent().map(Path::to_path_buf),
+                moved: None,
+            })
+        }
+    }
+}
+
+/// Human-readable byte count.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+#[cfg(unix)]
+fn permissions_string(meta: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode();
+    let bits = ['r', 'w', 'x'];
+    Some(
+        (0..9)
+            .map(|i| {
+                if mode & (0o400 >> i) != 0 {
+                    bits[i % 3]
+                } else {
+                    '-'
+                }
+            })
+            .collect(),
+    )
+}
+
+#[cfg(not(unix))]
+fn permissions_string(_meta: &fs::Metadata) -> Option<String> {
+    None
+}
+
+/// One-line summary for the `i` key: kind, size, modification time, mode.
+pub fn describe(path: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("Cannot stat: {e}"))?;
+    let mut parts = vec![name_of(path)];
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path)
+            .map(|t| t.display().to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        parts.push(format!("symlink → {target}"));
+    } else if meta.is_dir() {
+        let count = fs::read_dir(path).map(Iterator::count).unwrap_or(0);
+        parts.push(format!("{count} item{}", if count == 1 { "" } else { "s" }));
+    } else {
+        parts.push(human_size(meta.len()));
+    }
+    if let Ok(modified) = meta.modified() {
+        let local: chrono::DateTime<chrono::Local> = modified.into();
+        parts.push(format!("modified {}", local.format("%Y-%m-%d %H:%M")));
+    }
+    if let Some(mode) = permissions_string(&meta) {
+        parts.push(mode);
+    }
+    Ok(parts.join(" · "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_resolves_dots_without_climbing_above_the_root() {
+        assert_eq!(
+            normalize(Path::new("/proj/src/./a/../b.rs")),
+            PathBuf::from("/proj/src/b.rs")
+        );
+        assert_eq!(normalize(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn destinations_stay_inside_the_root() {
+        let root = Path::new("/rsi-fs-ops-test-root");
+        let base = root.join("src");
+        assert_eq!(
+            resolve_destination(root, &base, "a/b.rs"),
+            Ok(root.join("src").join("a").join("b.rs"))
+        );
+        assert!(resolve_destination(root, &base, "../../etc/passwd").is_err());
+        assert_eq!(
+            resolve_destination(root, &base, "  "),
+            Err("Name cannot be empty".to_string())
+        );
+        assert!(wants_directory("new/"));
+        assert!(!wants_directory("new.rs"));
+    }
+
+    #[test]
+    fn recursive_cleanup_refuses_an_old_home_and_still_removes_ordinary_trees() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = scratch.path().join("old");
+        fs::create_dir(&old).unwrap();
+        let marker = old.join(rsi_common::identity::old_harness::HOME_MARKERS[0]);
+        fs::write(&marker, "untouched").unwrap();
+        assert_eq!(
+            remove_all(&old).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_to_string(marker).unwrap(), "untouched");
+
+        let ordinary = scratch.path().join("ordinary");
+        fs::create_dir_all(ordinary.join("nested")).unwrap();
+        remove_all(&ordinary).unwrap();
+        assert!(!ordinary.exists());
+    }
+
+    /// A scratch tree with an old harness home inside it (a directory that
+    /// holds the marker of one) and an ordinary directory beside it.
+    fn scratch_with_old_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = scratch.path().join("old");
+        fs::create_dir(&old).unwrap();
+        fs::write(
+            old.join(rsi_common::identity::old_harness::HOME_MARKERS[0]),
+            "untouched",
+        )
+        .unwrap();
+        let ordinary = scratch.path().join("ordinary");
+        fs::create_dir(&ordinary).unwrap();
+        (scratch, old, ordinary)
+    }
+
+    #[test]
+    fn create_refuses_a_path_in_the_old_harness_and_creates_elsewhere() {
+        let (_scratch, old, ordinary) = scratch_with_old_home();
+        let refused = create_path(&old.join("deep").join("new.rs"), false).unwrap_err();
+        assert!(refused.starts_with("Refused: "), "{refused}");
+        assert!(create_path(&old.join("dir"), true).is_err());
+        assert!(!old.join("deep").exists());
+        assert!(!old.join("dir").exists());
+
+        let created = create_path(&ordinary.join("deep").join("new.rs"), false).unwrap();
+        assert_eq!(created, ordinary.join("deep"));
+        assert!(ordinary.join("deep").join("new.rs").is_file());
+    }
+
+    #[test]
+    fn move_and_copy_refuse_the_old_harness_on_either_side() {
+        let (_scratch, old, ordinary) = scratch_with_old_home();
+        let inside = old.join("kept.txt");
+        fs::write(&inside, "kept").unwrap();
+        let outside = ordinary.join("a.txt");
+        fs::write(&outside, "a").unwrap();
+
+        assert!(move_path(&outside, &old.join("moved.txt")).is_err());
+        assert!(copy_path(&outside, &old.join("copied.txt")).is_err());
+        assert!(move_path(&inside, &ordinary.join("taken.txt")).is_err());
+        assert!(!old.join("moved.txt").exists());
+        assert!(!old.join("copied.txt").exists());
+        assert!(!ordinary.join("taken.txt").exists());
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "kept");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "a");
+
+        copy_path(&inside, &ordinary.join("read-only-source.txt")).unwrap();
+        move_path(&outside, &ordinary.join("b.txt")).unwrap();
+        assert!(ordinary.join("b.txt").is_file());
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn trash_and_remove_refuse_a_file_in_the_old_harness() {
+        let (scratch, old, ordinary) = scratch_with_old_home();
+        let inside = old.join("kept.txt");
+        fs::write(&inside, "kept").unwrap();
+        let trash = scratch.path().join("trash");
+
+        assert!(move_to_trash(&trash, &inside).is_err());
+        assert!(!trash.exists());
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "kept");
+        assert_eq!(
+            remove_all(&inside).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "kept");
+
+        let outside = ordinary.join("a.txt");
+        fs::write(&outside, "a").unwrap();
+        assert!(move_to_trash(&old.join("trash"), &outside).is_err());
+        assert!(outside.is_file());
+        let trashed = move_to_trash(&trash, &outside).unwrap();
+        assert!(trashed.is_file());
+        remove_all(&trashed).unwrap();
+        assert!(!trashed.exists());
+    }
+
+    #[test]
+    fn prune_trash_leaves_a_trash_dir_in_the_old_harness_untouched() {
+        let (_scratch, old, ordinary) = scratch_with_old_home();
+        let expired = "20000101T000000-abcdef12";
+        let held = old.join("trash").join(expired);
+        fs::create_dir_all(&held).unwrap();
+        fs::write(held.join("a.txt"), "kept").unwrap();
+        let free = ordinary.join("trash").join(expired);
+        fs::create_dir_all(&free).unwrap();
+        fs::write(free.join("a.txt"), "gone").unwrap();
+
+        prune_trash(&old.join("trash"), Duration::ZERO);
+        assert_eq!(fs::read_to_string(held.join("a.txt")).unwrap(), "kept");
+
+        prune_trash(&ordinary.join("trash"), Duration::ZERO);
+        assert!(!free.exists(), "an ordinary trash dir is still pruned");
+    }
+
+    #[test]
+    fn human_size_scales_units() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+    }
+}

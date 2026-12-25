@@ -1,0 +1,4 @@
+{"event":"init","conversation_id":"5b0e7c1a-3f7d-4c2e-9a51-0d6f2c8e4b17","init":{"model":"gemini-3.8-flash-low","cwd":"/tmp/agy-cap/w","tools":["run_command"],"permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"5b0e7c1a-3f7d-4c2e-9a51-0d6f2c8e4b17","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"5b0e7c1a-3f7d-4c2e-9a51-0d6f2c8e4b17","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":1.5,"usage":{"input_tokens":8800,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":8800}}}
+{"event":"result","result":{"conversation_id":"5b0e7c1a-3f7d-4c2e-9a51-0d6f2c8e4b17","status":"SUCCESS","response":"","duration_seconds":1.5,"num_turns":1,"usage":{"input_tokens":8800,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":8800}}}

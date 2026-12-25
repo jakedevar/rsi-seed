@@ -1,0 +1,87 @@
+[package]
+name = "rsid-ops"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# Internal to the daemon: never published. A daemon-family crate (#1021 slice
+# P1): it may use `rsid-store` and `rsid-core`, and only family crates may
+# depend on it (crates/rsid/tests/it/store_crate_seal.rs).
+publish = false
+
+# #5232: render a weekly scorecard edition from a database copy, no daemon.
+[[bin]]
+name = "rsi-scorecard"
+path = "src/bin/rsi-scorecard.rs"
+
+[dependencies]
+rsi-common = { path = "../rsi-common", features = ["reqwest-client"] }
+rsid-core = { path = "../rsid-core" }
+rsid-leaf = { path = "../rsid-leaf" }
+rsid-store = { path = "../rsid-store" }
+rsid-store-dag = { path = "../rsid-store-dag" }
+rsid-harness = { path = "../rsid-harness" }
+anyhow = "1"
+async-trait = "0.1"
+base64 = { workspace = true }
+blake3 = "1"
+chrono = { workspace = true }
+dirs = { workspace = true }
+futures = { workspace = true }
+hex = "0.4"
+ignore = { workspace = true }
+minijinja = { workspace = true }
+notify = "9"
+nix = { workspace = true }
+parking_lot = "0.12"
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, features = ["load_extension", "functions", "blob", "hooks"] }
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = "0.11"
+tempfile = "3"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+toml = "1"
+tracing = { workspace = true }
+uuid = { workspace = true }
+walkdir = "2"
+which = { workspace = true }
+zeroize = "1"
+# hub #3143-#3151: project-file writes resolve and act through directory
+# handles of the root (capability-style), never through absolute pathnames.
+cap-std = "4"
+
+# `fs` (hub #3143-#3151): handle-relative no-follow opens, identity stats and
+# the no-replace rename (renameat2 / renameatx_np) of the project-file writes.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
+wiremock = "0.6"
+mockito = "1"
+# Self dev-dependency: enables the test-only `test-seam` feature for tests.
+rsid-ops = { path = ".", features = ["test-seam"] }
+
+[features]
+default = []
+# Test seam: the fixtures and hermetic overrides (shared cargo target, thermal
+# hold, CLI probes, ...) that `rsid`'s tests rely on. No RPC, setting or
+# environment variable can turn it on; it is enabled only through dev-dependency
+# edges (this crate's own and `rsid`'s `test-seam`), and build.rs refuses it in a
+# release build.
+test-seam = ["rsi-common/test-seam", "rsid-core/test-seam", "rsid-store/test-seam"]
+
+[lints]
+workspace = true

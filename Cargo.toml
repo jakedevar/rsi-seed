@@ -1,0 +1,192 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rsi",
+    "crates/rsi-tui-base",
+    "crates/rsid-core",
+    "crates/rsid-config",
+    "crates/rsid-leaf",
+    "crates/rsid-ops",
+    "crates/rsid-providers",
+    "crates/rsid-store",
+    "crates/rsid-store-archive",
+    "crates/rsid-store-dag",
+    "crates/rsid-store-ext",
+    "crates/rsid-harness",
+    "crates/rsi-common",
+    "crates/rsi-scoped-receipt",
+    "crates/rsi-turn-shim",
+    "crates/rsi-graph",
+    "crates/rsi-worker-fence",
+    "crates/seedd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Jake DeVar"]
+license = "AGPL-3.0-only"
+repository = "https://github.com/RSI-Systems/rsi"
+
+[workspace.dependencies]
+# TUI Framework
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+ratatui-textarea = "0.9"
+
+# Async Runtime
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures = "0.3"
+
+# Vim Bindings
+modalkit = "0.0.32"
+editor-types = "0.0.7"
+keybindings = "0.0.4"
+
+# Database
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+
+# Process utilities
+which = "8"
+nix = { version = "0.32", features = ["dir", "fs", "process", "signal", "user"] }
+rustix = { version = "1.1", features = ["process"] }
+portable-pty = "0.9"
+vt100 = "0.18"
+
+# Error Handling
+thiserror = "2"
+color-eyre = "0.6"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Syntax Highlighting
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "regex-onig", "plist-load"] }
+
+# HTTP Client
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+# Tokenizer
+tiktoken-rs = "0.12"
+
+# Utilities
+dirs = "6"
+dotenvy = "0.15"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+ignore = "0.4"
+unicode-normalization = "0.1"
+rand = "0.9"
+regex = "1"
+fuzzy-matcher = "0.3"
+
+# Tree-sitter syntax highlighting (file viewer)
+tree-sitter = "0.27"
+tree-sitter-highlight = "0.27"
+tree-sitter-language = "0.1"
+
+# Grammar crates
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-bash = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-yaml = "0.7"
+tree-sitter-go = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-md = "0.5"
+
+# Template and config
+serde_yaml_ng = "0.10"
+minijinja = { version = "2", features = ["builtins"] }
+
+# Clipboard
+arboard = { version = "3", features = ["image-data", "wayland-data-control"] }
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+# Test-only env-var scoping (RSI-020)
+temp-env = "0.3"
+
+# Bench harness (Phase 0.3)
+criterion = { version = "0.8", features = ["html_reports"] }
+
+# RPC schema lock (Phase 2.2)
+insta = { version = "1", features = ["json"] }
+
+# --- Hardening Foundation Phase 0.1 (warn-only baseline) -----------------
+# All lints set to `warn`. Promotion to `deny` is deferred to Phase 2 per
+# thoughts/shared/plans/2026-04-26-hardening-foundation-phase-0-and-1.md.
+# Per-crate `[lints] workspace = true` opts each member in.
+
+[workspace.lints.rust]
+unused_must_use = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+large_enum_variant = "warn"
+mutable_key_type = "warn"
+await_holding_lock = "warn"
+missing_const_for_fn = "warn"
+
+# Dev/test build policy lives here so direct Cargo and daemon jobs agree.
+# Keep panic/backtrace file:line locations without full variable/type DWARF.
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependencies do not need debug information in worker build artifacts.
+[profile.dev.package."*"]
+debug = false
+
+# Test speed (#2285): the dev/test profile is opt-level 0, which also compiles the
+# bundled SQLite C library and the `syn` parser at -O0. Every store fixture insert
+# and every source-scanner test (they `syn::parse_file` whole crates) runs through
+# these, so optimising only these leaf dependencies makes the default test tier
+# several times faster for a one-time rebuild of the leaves. Our own crates keep
+# opt-level 0 and full debug assertions, and the release profile is untouched.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.syn]
+opt-level = 3
+
+[profile.dev.package.proc-macro2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# #4341: the repository guards (target-reclaim, store-boundary, touched-shards,
+# ...) scan the whole tree with regexes; at opt-level 0 the regex engine made
+# the target-reclaim scan 5.9x slower (72.6 s vs 12.3 s thread CPU on the hub).
+# Optimise only the regex leaf crates, as #2285 did for syn and SQLite.
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3

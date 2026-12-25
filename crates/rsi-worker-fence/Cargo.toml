@@ -1,0 +1,30 @@
+[package]
+name = "rsi-worker-fence"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+# The OS half of worker provider filesystem isolation (hub #6613): the Linux
+# Landlock renderer, the D8 canary, launch-input gathering and the
+# authenticated Git roots. A leaf: depends on `rsi-common` and third-party
+# crates only; `rsid-leaf` re-exports it as `worker_fs_isolation`.
+publish = false
+
+[dependencies]
+rsi-common = { path = "../rsi-common" }
+chrono = { workspace = true }
+tokio = { workspace = true, features = ["process", "sync"] }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[dev-dependencies]
+# #9516: a test build of this crate gets the private test home, never the user's.
+rsi-common = { path = "../rsi-common", features = ["test-seam"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

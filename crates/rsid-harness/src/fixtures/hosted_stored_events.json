@@ -1,0 +1,241 @@
+{
+  "hosted": [
+    {
+      "id": 2063748,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 1,
+      "event_type": "Message",
+      "role": "User",
+      "content": "fixture content 1",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-03T20:13:36.963808532+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2063749,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 2,
+      "event_type": "ToolUse",
+      "role": null,
+      "content": "",
+      "tool_name": "web_fetch",
+      "tool_input": {
+        "fixture": 2
+      },
+      "created_at": "2026-11-03T20:13:46.699618578+00:00",
+      "tool_use_id": "srvtoolu_01NiVDjPpYpTH4STGLznjmE8",
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2063750,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 3,
+      "event_type": "ToolResult",
+      "role": null,
+      "content": "[hosted tool result: web_fetch_tool_result]",
+      "tool_name": "web_fetch",
+      "tool_input": null,
+      "created_at": "2026-11-03T20:13:46.743524621+00:00",
+      "tool_use_id": "srvtoolu_01NiVDjPpYpTH4STGLznjmE8",
+      "metadata": {
+        "is_error": false,
+        "server_tool_results": [
+          {
+            "caller": {
+              "type": "direct"
+            },
+            "content": {
+              "error_code": "too_many_requests",
+              "type": "web_fetch_tool_result_error"
+            },
+            "tool_use_id": "srvtoolu_01NiVDjPpYpTH4STGLznjmE8",
+            "type": "web_fetch_tool_result"
+          }
+        ]
+      },
+      "offload_id": null
+    },
+    {
+      "id": 2063751,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 4,
+      "event_type": "ToolUse",
+      "role": null,
+      "content": "",
+      "tool_name": "shell",
+      "tool_input": {
+        "fixture": 4
+      },
+      "created_at": "2026-11-03T20:13:46.746866378+00:00",
+      "tool_use_id": "toolu_01JpG7Amj55BHtRTih61v7Z6",
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2063752,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 5,
+      "event_type": "ToolResult",
+      "role": null,
+      "content": "fixture content 5",
+      "tool_name": "shell",
+      "tool_input": null,
+      "created_at": "2026-11-03T20:13:46.750776452+00:00",
+      "tool_use_id": "toolu_01JpG7Amj55BHtRTih61v7Z6",
+      "metadata": {
+        "is_error": true
+      },
+      "offload_id": null
+    },
+    {
+      "id": 2063753,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 6,
+      "event_type": "System",
+      "role": null,
+      "content": "fixture content 6",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-03T20:13:46.937204777+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2063754,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 7,
+      "event_type": "System",
+      "role": null,
+      "content": "fixture content 7",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-03T20:13:47.336978298+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2063755,
+      "session_id": "dabebdab-a1f2-4add-a757-7150123ddd11",
+      "sequence": 8,
+      "event_type": "Message",
+      "role": "Assistant",
+      "content": "fixture content 8",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-03T20:13:47.338397574+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    }
+  ],
+  "rejected": [
+    {
+      "id": 2049829,
+      "session_id": "5b76baca-a7a3-44cf-a9dd-a0b4bf539729",
+      "sequence": 1,
+      "event_type": "Message",
+      "role": "User",
+      "content": "fixture content 1",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-02T18:04:33.171213839+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2049831,
+      "session_id": "5b76baca-a7a3-44cf-a9dd-a0b4bf539729",
+      "sequence": 2,
+      "event_type": "ToolUse",
+      "role": null,
+      "content": "",
+      "tool_name": "web_search",
+      "tool_input": {
+        "fixture": 2
+      },
+      "created_at": "2026-11-02T18:04:33.515760563+00:00",
+      "tool_use_id": "hosted-web_search-failed",
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2049832,
+      "session_id": "5b76baca-a7a3-44cf-a9dd-a0b4bf539729",
+      "sequence": 3,
+      "event_type": "ToolResult",
+      "role": null,
+      "content": "fixture content 3",
+      "tool_name": "web_search",
+      "tool_input": null,
+      "created_at": "2026-11-02T18:04:33.517473083+00:00",
+      "tool_use_id": "hosted-web_search-failed",
+      "metadata": {
+        "is_error": true
+      },
+      "offload_id": null
+    },
+    {
+      "id": 2049833,
+      "session_id": "5b76baca-a7a3-44cf-a9dd-a0b4bf539729",
+      "sequence": 4,
+      "event_type": "System",
+      "role": null,
+      "content": "fixture content 4",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-02T18:04:34.023085618+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2049834,
+      "session_id": "5b76baca-a7a3-44cf-a9dd-a0b4bf539729",
+      "sequence": 5,
+      "event_type": "Message",
+      "role": "Assistant",
+      "content": "fixture content 5",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-02T18:04:34.024466543+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2049835,
+      "session_id": "5b76baca-a7a3-44cf-a9dd-a0b4bf539729",
+      "sequence": 6,
+      "event_type": "System",
+      "role": null,
+      "content": "fixture content 6",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-02T18:04:34.116118679+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    },
+    {
+      "id": 2050211,
+      "session_id": "5b76baca-a7a3-44cf-a9dd-a0b4bf539729",
+      "sequence": 7,
+      "event_type": "System",
+      "role": null,
+      "content": "fixture content 7",
+      "tool_name": null,
+      "tool_input": null,
+      "created_at": "2026-11-02T18:21:47.405772312+00:00",
+      "tool_use_id": null,
+      "metadata": null,
+      "offload_id": null
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+────────────
+ Nextest run ID 902ae6ca-a616-4d0b-b661-3478856f8fae with nextest profile: default
+    Starting 0 tests across 1 binary (3 tests skipped)
+────────────
+     Summary [   0.000s] 0 tests run: 0 passed, 3 skipped
+warning: no tests to run

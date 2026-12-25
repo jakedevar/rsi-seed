@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "research_question": "Verify all anchor points and surface the exact file:line refs needed to implement P2.4 (ModalDefaults — PersistedState dropdown defaults for the unified creation modal) against current main HEAD 0d5fd2a0 after P2.1 + P2.2 + P2.3 all shipped.",
+  "areas": [
+    "state.rs",
+    "App constructors",
+    "Overlay logic",
+    "Renderer",
+    "Common types",
+    "Historical context"
+  ],
+  "findings": [
+    {
+      "summary": "PersistedState has 18 fields ending at modal_geometries; insert modal_defaults after :108 before the closing brace at :109.",
+      "file_ref": "crates/rsi/src/state.rs:36-109",
+      "confidence": "high"
+    },
+    {
+      "summary": "App has ONLY one constructor App::new; no from_persisted/from_devstate split exists. Tuple destructure at :674-781.",
+      "file_ref": "crates/rsi/src/app/mod.rs:636",
+      "confidence": "high"
+    },
+    {
+      "summary": "open_create_entity_form at :89; cold-start arm at :146-154 is the prefill hook site for ModalDefaults.",
+      "file_ref": "crates/rsi/src/overlay/create_entity_form.rs:89",
+      "confidence": "high"
+    },
+    {
+      "summary": "submit_create_entity_form at :1098; happy-path at :1232-1239; write-back hook BEFORE :1234.",
+      "file_ref": "crates/rsi/src/overlay/create_entity_form.rs:1098",
+      "confidence": "high"
+    },
+    {
+      "summary": "render_tags_row has NO tags.is_none/is_empty red-border check. P2.4 owns adding B7 cold-start treatment.",
+      "file_ref": "crates/rsi/src/ui/overlay/create_entity_form.rs:375-442",
+      "confidence": "high"
+    }
+  ],
+  "file_refs": [
+    { "path": "crates/rsi/src/state.rs", "lines": [36, 151] },
+    { "path": "crates/rsi/src/app/mod.rs", "lines": [636, 919] },
+    { "path": "crates/rsi/src/overlay/create_entity_form.rs", "lines": [89, 1244] },
+    { "path": "crates/rsi/src/ui/overlay/create_entity_form.rs", "lines": [375, 442] },
+    { "path": "crates/rsi/src/action_handler/session.rs", "lines": [425, 429] },
+    { "path": "crates/rsi-common/src/types.rs", "lines": [677, 774] },
+    { "path": "crates/rsi/src/types.rs", "lines": [1357, 1390] },
+    { "path": "crates/rsi/src/types.rs", "lines": [2620, 2658] },
+    { "path": "crates/rsi/src/app/projects.rs", "lines": [21, 90] }
+  ],
+  "open_questions": [
+    {
+      "summary": "OverlayState.tags is Vec<TagChip> not Option. Use tags.is_empty() proxy or thread cold_start: bool for B7?",
+      "blocks_planning": false
+    },
+    {
+      "summary": "When DevState auto-draft exists with mismatched parent_id, should ModalDefaults prefill still apply on no-match arm?",
+      "blocks_planning": false
+    },
+    {
+      "summary": "SessionProvider enum has 5 variants including Gemini; ticket text lists 4. Planning should confirm scope.",
+      "blocks_planning": false
+    }
+  ]
+}

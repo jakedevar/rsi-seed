@@ -1,0 +1,248 @@
+//! #9520: `seedd`, the seed's daemon. New and thin: it owns one seed home
+//! (`--home`, else `SEED_HOME`, else `~/.rsi-seed`), listens on the socket
+//! inside it and answers the terminal's first calls from the seed's own
+//! database through the kept crates. `rsi_common::identity` resolves the home
+//! and refuses the old harness's; nothing here names a path of its own.
+//!
+//! #9521: the binary has no test flag. The private namespace its tests need
+//! (`--isolate`, `--stub-systemd-run` until then) is made by the test harness
+//! around this unchanged binary (`tests/support/isolate.rs`): with the
+//! stand-in `systemd-run` a launched provider stays in the daemon's cgroup,
+//! where the peer floor alone cannot restrict it. That must not be something
+//! a production binary can be asked to do.
+
+mod authority;
+mod daemon;
+mod daemon_git;
+mod issues;
+mod launch;
+mod lifecycle;
+mod live;
+mod memory; // #9598: inspectable Seed D2 memory RPC handlers.
+mod model_control;
+mod probation_gate; // #9604: D3c seed-gate candidate & DB-copy probation verifier.
+mod projects;
+mod questions;
+mod reading;
+mod recovery;
+mod repository;
+mod sandbox;
+mod server;
+mod session_edits;
+mod startup_calls;
+// #9512: `crates/rsid-jobs/src/persistence.rs` lifted unchanged (it came here
+// from the spike, which #9520 removed); these three facades are the whole of
+// what it needs from its old crate root.
+mod error {
+    pub use rsid_core::error::*;
+}
+mod store {
+    pub use rsid_store::store::*;
+}
+mod store_lock {
+    pub use rsid_core::store_lock::*;
+}
+#[allow(
+    dead_code,
+    unused_imports,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery
+)]
+mod persistence;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use rsi_common::identity;
+
+const USAGE: &str = "usage:\n  seedd [--home <dir>]\n  seedd --check [--home <dir>]\n  seedd --probation-gate --candidate <path> [--home <dir>]\n\n  --home            the seed home (else SEED_HOME, else ~/.rsi-seed); an old harness home is refused\n  --check           resolve and check the home, print it, create nothing, exit\n  --probation-gate  verify a candidate seedd binary against an isolated DB copy before probation\n  --candidate       candidate seedd executable to verify (required with --probation-gate)";
+
+struct Args {
+    home: Option<PathBuf>,
+    check: bool,
+    probation_gate: bool,
+    candidate: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut raw = std::env::args_os().skip(1);
+    let mut args = Args {
+        home: None,
+        check: false,
+        probation_gate: false,
+        candidate: None,
+    };
+    while let Some(arg) = raw.next() {
+        match arg.to_str() {
+            Some("--home") => {
+                let value = raw.next().ok_or(format!("--home needs a value\n{USAGE}"))?;
+                args.home = Some(PathBuf::from(value));
+            }
+            Some("--check") => args.check = true,
+            Some("--probation-gate") => args.probation_gate = true,
+            Some("--candidate") => {
+                let value = raw
+                    .next()
+                    .ok_or(format!("--candidate needs a value\n{USAGE}"))?;
+                args.candidate = Some(PathBuf::from(value));
+            }
+            _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
+        }
+    }
+    if args.check && args.probation_gate {
+        return Err(format!(
+            "--check and --probation-gate cannot be combined\n{USAGE}"
+        ));
+    }
+    if args.probation_gate && args.candidate.is_none() {
+        return Err(format!(
+            "--probation-gate requires --candidate <path>\n{USAGE}"
+        ));
+    }
+    if !args.probation_gate && args.candidate.is_some() {
+        return Err(format!(
+            "--candidate is valid only with --probation-gate\n{USAGE}"
+        ));
+    }
+    Ok(args)
+}
+
+fn names(names: &[std::ffi::OsString]) -> String {
+    let mut names: Vec<String> = names
+        .iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.join(",")
+}
+
+fn main() -> ExitCode {
+    // #9517: first, before anything is read or started: shed the old harness's environment.
+    let removed = identity::enter_process();
+    // The two helper modes of the daemon binary, by name from the old daemon's
+    // `main`. The worker fence reaches this binary through `/proc/<pid>/exe`:
+    // inside the worker's scope it installs the Landlock ruleset and execs the
+    // provider (hub #6636), or execs a program with only the environment the
+    // launcher carried (#7810). Without them every enforced launch fails its
+    // canary. No thread exists yet: the fence helper may unshare a namespace.
+    {
+        let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if let Some((mode, rest)) = raw.split_first() {
+            if mode == rsid_leaf::worker_fs_isolation::landlock::HELPER_FLAG {
+                std::process::exit(rsid_providers::worker_isolation::exec_helper_main(rest));
+            }
+            if mode == rsid_providers::worker_isolation::scoped_env::FLAG {
+                std::process::exit(rsid_providers::worker_isolation::scoped_env::exec_main(
+                    rest,
+                ));
+            }
+        }
+    }
+    // Review b1ee156d: the daemon gives git no way around the walk of
+    // `repository.rs`. After the helper modes (a provider's own command
+    // carries git variables the launch stamped on it) and before anything is
+    // resolved, every `GIT_*` variable this process inherited is removed, so
+    // no git the daemon starts, and no session it launches, is redirected by
+    // the environment the daemon happened to be started in.
+    let git_removed = shed_git_environment();
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    let bound = match identity::enter(args.home.as_deref()) {
+        Ok(bound) => bound,
+        Err(refusal) => {
+            eprintln!("seedd: refusing to start: {refusal}");
+            return ExitCode::from(u8::try_from(identity::HOME_REFUSAL_EXIT_CODE).unwrap_or(78));
+        }
+    };
+    eprintln!(
+        "seedd identity: home={} socket={} database={} slice={} build={} test_seam={} old_harness_env_removed=[{}] old_harness_valued_removed=[{}] path_entries_dropped={} git_env_removed=[{}]",
+        bound.home.display(),
+        bound.socket.display(),
+        identity::database_path().display(),
+        identity::SLICE_WORKERS,
+        daemon::BUILD_SHA,
+        identity::TEST_SEAM_BUILD,
+        names(&removed.old_names),
+        names(&removed.foreign_valued),
+        removed.path_entries_dropped,
+        git_removed.join(","),
+    );
+    if args.check {
+        return ExitCode::SUCCESS;
+    }
+    if args.probation_gate {
+        let Some(candidate) = args.candidate.as_deref() else {
+            eprintln!("--probation-gate requires --candidate <path>\n{USAGE}");
+            return ExitCode::from(2);
+        };
+        return probation_gate::run(bound, candidate);
+    }
+    // #9517 left this open: the provider child, and any helper an agent runs
+    // inside it, must resolve this daemon's home and not the default one. Every
+    // child inherits the daemon's environment, so the home it bound is put
+    // there once.
+    // SAFETY: no thread exists yet; the runtime is built below.
+    unsafe {
+        std::env::set_var(identity::ENV_HOME, &bound.home);
+    }
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("seedd: no async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = match runtime.block_on(daemon::run(bound)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("seedd: {error}");
+            ExitCode::FAILURE
+        }
+    };
+    // Every task has ended; a blocking read left behind must not keep the
+    // process alive after its socket is gone.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    eprintln!(
+        "seedd env: read=[{}] refused=[{}]",
+        identity::env_names_read().join(","),
+        identity::env_names_refused().join(","),
+    );
+    code
+}
+
+/// Remove every `GIT_*` variable from this process's environment and name
+/// them, sorted. All of them, not a list of the ones known to redirect a
+/// repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`,
+/// `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+/// `GIT_INDEX_FILE`, `GIT_NAMESPACE`, `GIT_CEILING_DIRECTORIES`,
+/// `GIT_CONFIG*`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_TRACE*`, ...): a
+/// list of what git may follow is never complete. What a session needs is
+/// stamped on its own command by the launch.
+fn shed_git_environment() -> Vec<String> {
+    let mut removed: Vec<String> = identity::env_names()
+        .into_iter()
+        .filter(|name| name.to_string_lossy().starts_with("GIT_"))
+        .map(|name| {
+            // SAFETY: no thread exists yet; the runtime is built later.
+            unsafe {
+                std::env::remove_var(&name);
+            }
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    removed.sort();
+    removed
+}

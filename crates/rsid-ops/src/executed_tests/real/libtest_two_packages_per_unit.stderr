@@ -1,0 +1,5 @@
+    Finished `test` profile [unoptimized] target(s) in 0.00s
+     Running unittests src/lib.rs (target/debug/build/pkg-a/70954f5da8a1bf0c/out/pkg_a-70954f5da8a1bf0c)
+     Running unittests src/lib.rs (target/debug/build/pkg-b/8333e50009f9d937/out/pkg_b-8333e50009f9d937)
+   Doc-tests pkg_a
+   Doc-tests pkg_b
