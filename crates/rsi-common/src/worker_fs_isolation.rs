@@ -805,8 +805,10 @@ pub struct LaunchFsInputs {
     /// `~/.rsi-seed/install` (seed-rpc, seed-agent-mcp, seed-build-rustc).
     pub install_dir: Option<PathBuf>,
     pub guard_tools: Option<PathBuf>,
-    /// `$CARGO_HOME` (D7: `.package-cache` rw, `registry`, `git`, `bin` ro).
-    pub cargo_home: Option<PathBuf>,
+    // #9618: probed read-only entries under `$CARGO_HOME` (`registry`, `git`, `bin`, `config.toml`, `config`, `env`).
+    pub cargo_ro: Vec<PathBuf>,
+    // #9618: probed writable lockfile(s) under `$CARGO_HOME` (`.package-cache`).
+    pub cargo_rw_files: Vec<PathBuf>,
     /// `$RUSTUP_HOME` (read only).
     pub rustup_home: Option<PathBuf>,
     /// The provider config dir the launch resolved (`CLAUDE_CONFIG_DIR`).
@@ -1009,11 +1011,12 @@ impl SessionFsPolicy {
                 builder.add(path, FsAccess::Ro, source);
             }
         }
-        if let Some(cargo) = &inputs.cargo_home {
-            builder.add(&cargo.join(".package-cache"), FsAccess::Rw, "cargo_home");
-            for name in ["registry", "git", "bin", "config.toml", "config", "env"] {
-                builder.add(&cargo.join(name), FsAccess::Ro, "cargo_home");
-            }
+        // #9618: emit only probed `$CARGO_HOME` children so absent entries (such as legacy `config`) leave zero missing grants.
+        for path in &inputs.cargo_rw_files {
+            builder.add(path, FsAccess::Rw, "cargo_home");
+        }
+        for path in &inputs.cargo_ro {
+            builder.add(path, FsAccess::Ro, "cargo_home");
         }
         for path in &inputs.provider_binary_dirs {
             builder.add(path, FsAccess::Ro, "provider_binary");
@@ -1408,7 +1411,15 @@ mod tests {
             ],
             install_dir: Some(home.join(".rsi-seed/install")),
             guard_tools: Some(home.join(".rsi-seed").join(GUARD_TOOL_PUBLISHED)),
-            cargo_home: Some(home.join(".cargo")),
+            // #9618: probed cargo_home grants matching a modern `~/.cargo` without legacy `config`.
+            cargo_ro: vec![
+                home.join(".cargo/registry"),
+                home.join(".cargo/git"),
+                home.join(".cargo/bin"),
+                home.join(".cargo/config.toml"),
+                home.join(".cargo/env"),
+            ],
+            cargo_rw_files: vec![home.join(".cargo/.package-cache")],
             rustup_home: Some(home.join(".rustup")),
             provider_config_dir: Some(sandbox.join(".rsi-tmp/claude-config")),
             provider_config_dir_shared: false,
@@ -2606,5 +2617,57 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // #9618: verify cargo_ro and cargo_rw_files emit only probed cargo_home grants and never credentials.
+    #[test]
+    fn cargo_home_grants_emit_only_probed_children_and_refuse_credentials() {
+        let home = home();
+        let anchors = anchors(&home);
+        let mut inputs = launch();
+        inputs.cargo_ro = vec![
+            home.join(".cargo/registry"),
+            home.join(".cargo/config.toml"),
+            home.join(".cargo/credentials.toml"),
+            home.join(".cargo/credentials"),
+        ];
+        inputs.cargo_rw_files = vec![home.join(".cargo/.package-cache")];
+
+        let policy = SessionFsPolicy::for_launch(&inputs, &anchors);
+        assert!(policy.allows(&home.join(".cargo/.package-cache"), FsAccess::Rw));
+        assert!(policy.allows(&home.join(".cargo/registry/index"), FsAccess::Ro));
+        assert!(!policy.allows(&home.join(".cargo/registry/index"), FsAccess::Rw));
+        assert!(policy.allows(&home.join(".cargo/config.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&home.join(".cargo/config.toml"), FsAccess::Rw));
+        assert!(!policy.allows(&home.join(".cargo/config"), FsAccess::Ro));
+        assert!(!policy.allows(&home.join(".cargo/credentials.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&home.join(".cargo/credentials"), FsAccess::Ro));
+        let cargo_grants: Vec<_> = policy
+            .grants
+            .iter()
+            .filter(|grant| grant.source == "cargo_home")
+            .map(|grant| (grant.path.clone(), grant.access))
+            .collect();
+        assert_eq!(
+            cargo_grants,
+            vec![
+                (home.join(".cargo/.package-cache"), FsAccess::Rw),
+                (home.join(".cargo/config.toml"), FsAccess::Ro),
+                (home.join(".cargo/registry"), FsAccess::Ro),
+            ]
+        );
+        for cred in [
+            home.join(".cargo/credentials.toml"),
+            home.join(".cargo/credentials"),
+        ] {
+            assert!(
+                policy
+                    .refused
+                    .iter()
+                    .any(|refused| refused.path == cred && refused.source == "cargo_home"),
+                "expected refusal for {}",
+                cred.display()
+            );
+        }
     }
 }

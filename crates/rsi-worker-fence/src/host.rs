@@ -23,7 +23,9 @@ use crate::git_roots;
 pub struct HostFsFacts {
     pub install_dir: Option<PathBuf>,
     pub guard_tools: Option<PathBuf>,
-    pub cargo_home: Option<PathBuf>,
+    // #9618: probed read-only entries and writable `.package-cache` under `$CARGO_HOME`.
+    pub cargo_ro: Vec<PathBuf>,
+    pub cargo_rw_files: Vec<PathBuf>,
     pub rustup_home: Option<PathBuf>,
     pub provider_config_dir: Option<PathBuf>,
     pub provider_config_dir_shared: bool,
@@ -61,6 +63,9 @@ fn existing(path: PathBuf) -> Option<PathBuf> {
     std::fs::canonicalize(&path).ok()
 }
 
+// #9618: read-only children probed under `$CARGO_HOME`; absent entries are omitted from grants.
+const CARGO_RO: [&str; 6] = ["registry", "git", "bin", "config.toml", "config", "env"];
+
 /// Gather the host half. `env` resolves a variable as the provider will see
 /// it; `provider_binary` is the resolved provider executable.
 #[must_use]
@@ -77,9 +82,45 @@ pub fn gather_host(
     };
     let install_dir = existing(anchors.data_dir.join("install"));
     let guard_tools = existing(anchors.data_dir.join(GUARD_TOOL_PUBLISHED));
-    let cargo_home = abs("CARGO_HOME")
+    // #9618: probe existing `$CARGO_HOME` children without following symlinks and best-effort create missing `.package-cache`.
+    let (cargo_ro, cargo_rw_files) = match abs("CARGO_HOME")
         .or_else(|| Some(home.join(".cargo")))
-        .and_then(existing);
+        .and_then(existing)
+    {
+        Some(cargo) => {
+            let pkg_cache = cargo.join(".package-cache");
+            if std::fs::symlink_metadata(&pkg_cache)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&pkg_cache);
+            }
+            // #9618: emit `.package-cache` only if it is a regular non-symlink file resolving to itself.
+            let cargo_rw_files = if std::fs::symlink_metadata(&pkg_cache)
+                .is_ok_and(|meta| meta.file_type().is_file())
+                && existing(pkg_cache.clone()).as_ref() == Some(&pkg_cache)
+            {
+                vec![pkg_cache]
+            } else {
+                Vec::new()
+            };
+            // #9618: emit each `CARGO_RO` child only if it is a non-symlink resolving to itself.
+            let cargo_ro = CARGO_RO
+                .iter()
+                .filter_map(|name| {
+                    let candidate = cargo.join(name);
+                    (std::fs::symlink_metadata(&candidate)
+                        .is_ok_and(|meta| !meta.file_type().is_symlink())
+                        && existing(candidate.clone()).as_ref() == Some(&candidate))
+                    .then_some(candidate)
+                })
+                .collect();
+            (cargo_ro, cargo_rw_files)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     let rustup_home = abs("RUSTUP_HOME")
         .or_else(|| Some(home.join(".rustup")))
         .and_then(existing);
@@ -127,7 +168,8 @@ pub fn gather_host(
     HostFsFacts {
         install_dir,
         guard_tools,
-        cargo_home,
+        cargo_ro,
+        cargo_rw_files,
         rustup_home,
         provider_config_dir,
         provider_config_dir_shared: shared,
@@ -349,7 +391,8 @@ pub fn launch_inputs(
         build_write_roots,
         install_dir: host.install_dir.clone(),
         guard_tools: host.guard_tools.clone(),
-        cargo_home: host.cargo_home.clone(),
+        cargo_ro: host.cargo_ro.clone(),
+        cargo_rw_files: host.cargo_rw_files.clone(),
         rustup_home: host.rustup_home.clone(),
         provider_config_dir,
         provider_config_dir_shared: host.provider_config_dir_shared,
@@ -746,5 +789,326 @@ mod tests {
         assert!(dirs.contains(&store), "{dirs:?}");
         assert!(policy.allows(&store.join("bin"), ro));
         assert!(!policy.allows(&other, ro));
+    }
+
+    // #9618: verify absent legacy `config` yields zero missing cargo grants, missing `.package-cache` is created and granted Rw, and credentials remain ungranted.
+    #[test]
+    fn cargo_home_probes_existing_children_creates_missing_package_cache_and_skips_credentials() {
+        use rsi_common::worker_fs_isolation::{FsAccess, SessionFsPolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // #9618: (a) & (d) realistic `~/.cargo` with `config.toml` and no legacy `config`.
+        let home = root.join("realistic-home");
+        let cargo = home.join(".cargo");
+        let sandbox = home.join(".rsi-seed/sandboxes/one");
+        std::fs::create_dir_all(cargo.join("registry")).unwrap();
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::write(cargo.join("config.toml"), "[net]\noffline = true\n").unwrap();
+        std::fs::write(cargo.join(".package-cache"), b"").unwrap();
+        std::fs::write(cargo.join("credentials.toml"), "token = \"decoy\"\n").unwrap();
+        std::fs::write(cargo.join("credentials"), "token = \"decoy\"\n").unwrap();
+
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: home.join(".rsi-seed"),
+            sandbox_base: home.join(".rsi-seed/sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        let host = gather_host(&anchors, &|_| None, None);
+        assert_eq!(
+            host.cargo_ro,
+            vec![
+                cargo.join("registry"),
+                cargo.join("bin"),
+                cargo.join("config.toml"),
+            ]
+        );
+        assert_eq!(host.cargo_rw_files, vec![cargo.join(".package-cache")]);
+
+        let inputs = launch_inputs(
+            &host,
+            &SandboxFsFacts {
+                working_dir: sandbox.clone(),
+                ..SandboxFsFacts::default()
+            },
+            &|_| None,
+            &[],
+        );
+        let policy = SessionFsPolicy::for_launch(&inputs, &anchors);
+        assert!(policy.allows(&cargo.join(".package-cache"), FsAccess::Rw));
+        assert!(policy.allows(&cargo.join("registry/index"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join("registry/index"), FsAccess::Rw));
+        assert!(policy.allows(&cargo.join("config.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join("config"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join("credentials.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join("credentials"), FsAccess::Ro));
+        for grant in policy
+            .grants
+            .iter()
+            .filter(|grant| grant.source == "cargo_home")
+        {
+            assert!(
+                grant.path.exists(),
+                "cargo_home grant must exist on disk: {}",
+                grant.path.display()
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if crate::landlock::available() {
+            let fence = crate::landlock::LandlockFence::from_policy(&policy).unwrap();
+            let missing_cargo: Vec<_> = fence
+                .missing()
+                .iter()
+                .filter(|path| path.starts_with(&cargo))
+                .collect();
+            assert!(
+                missing_cargo.is_empty(),
+                "expected zero missing cargo_home grants, got {missing_cargo:?}"
+            );
+        }
+
+        // #9618: (b) fresh `~/.cargo` without `.package-cache` creates it as a regular file and grants Rw.
+        let fresh_home = root.join("fresh-home");
+        let fresh_cargo = fresh_home.join(".cargo");
+        let fresh_sandbox = fresh_home.join(".rsi-seed/sandboxes/two");
+        std::fs::create_dir_all(fresh_cargo.join("registry")).unwrap();
+        std::fs::create_dir_all(&fresh_sandbox).unwrap();
+        assert!(!fresh_cargo.join(".package-cache").exists());
+
+        let fresh_anchors = HostAnchors {
+            home: fresh_home.clone(),
+            data_dir: fresh_home.join(".rsi-seed"),
+            sandbox_base: fresh_home.join(".rsi-seed/sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        let fresh_host = gather_host(&fresh_anchors, &|_| None, None);
+        let pkg_cache = fresh_cargo.join(".package-cache");
+        let meta = std::fs::symlink_metadata(&pkg_cache).expect("created .package-cache");
+        assert!(meta.file_type().is_file(), "expected regular file");
+        assert_eq!(fresh_host.cargo_rw_files, vec![pkg_cache.clone()]);
+        assert_eq!(fresh_host.cargo_ro, vec![fresh_cargo.join("registry")]);
+
+        let fresh_inputs = launch_inputs(
+            &fresh_host,
+            &SandboxFsFacts {
+                working_dir: fresh_sandbox,
+                ..SandboxFsFacts::default()
+            },
+            &|_| None,
+            &[],
+        );
+        let fresh_policy = SessionFsPolicy::for_launch(&fresh_inputs, &fresh_anchors);
+        assert!(fresh_policy.allows(&pkg_cache, FsAccess::Rw));
+    }
+
+    // #9618: (c) symlinks inside `~/.cargo` that escape `cargo` are excluded by starts_with(&cargo) and not granted.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_home_symlinks_escaping_cargo_home_are_excluded() {
+        use rsi_common::worker_fs_isolation::{FsAccess, SessionFsPolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let cargo = home.join(".cargo");
+        let sandbox = home.join(".rsi-seed/sandboxes/one");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&cargo).unwrap();
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_config = outside.join("secret-config");
+        let outside_cache = outside.join("secret-cache");
+        std::fs::write(&outside_config, "secret\n").unwrap();
+        std::fs::write(&outside_cache, "secret\n").unwrap();
+        std::fs::write(cargo.join("config.toml"), "[net]\noffline = true\n").unwrap();
+        std::fs::write(cargo.join("credentials.toml"), "token = \"decoy\"\n").unwrap();
+        std::os::unix::fs::symlink(&outside_config, cargo.join("config")).unwrap();
+        std::os::unix::fs::symlink(&outside_cache, cargo.join(".package-cache")).unwrap();
+
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: home.join(".rsi-seed"),
+            sandbox_base: home.join(".rsi-seed/sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        let host = gather_host(&anchors, &|_| None, None);
+        assert_eq!(host.cargo_ro, vec![cargo.join("config.toml")]);
+        assert!(host.cargo_rw_files.is_empty(), "{:?}", host.cargo_rw_files);
+
+        let inputs = launch_inputs(
+            &host,
+            &SandboxFsFacts {
+                working_dir: sandbox,
+                ..SandboxFsFacts::default()
+            },
+            &|_| None,
+            &[],
+        );
+        let policy = SessionFsPolicy::for_launch(&inputs, &anchors);
+        assert!(policy.allows(&cargo.join("config.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&outside_config, FsAccess::Ro));
+        assert!(!policy.allows(&outside_cache, FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join("credentials.toml"), FsAccess::Ro));
+    }
+
+    // #9618: in-tree symlinks inside `$CARGO_HOME` (`.package-cache -> bin`, `.package-cache -> credentials.toml`, `config -> credentials.toml`) must never be followed or escalate access.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_home_in_tree_symlinks_are_excluded() {
+        use rsi_common::worker_fs_isolation::{FsAccess, SessionFsPolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // #9618: case 1: `~/.cargo/.package-cache -> bin` and `config -> credentials.toml`.
+        let home = root.join("home");
+        let cargo = home.join(".cargo");
+        let sandbox = home.join(".rsi-seed/sandboxes/one");
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::write(cargo.join("config.toml"), "[net]\noffline = true\n").unwrap();
+        std::fs::write(cargo.join("credentials.toml"), "token = \"decoy\"\n").unwrap();
+        std::os::unix::fs::symlink(cargo.join("bin"), cargo.join(".package-cache")).unwrap();
+        std::os::unix::fs::symlink(cargo.join("credentials.toml"), cargo.join("config")).unwrap();
+
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: home.join(".rsi-seed"),
+            sandbox_base: home.join(".rsi-seed/sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        let host = gather_host(&anchors, &|_| None, None);
+        assert!(host.cargo_rw_files.is_empty(), "{:?}", host.cargo_rw_files);
+        assert_eq!(
+            host.cargo_ro,
+            vec![cargo.join("bin"), cargo.join("config.toml")]
+        );
+
+        let inputs = launch_inputs(
+            &host,
+            &SandboxFsFacts {
+                working_dir: sandbox.clone(),
+                ..SandboxFsFacts::default()
+            },
+            &|_| None,
+            &[],
+        );
+        let policy = SessionFsPolicy::for_launch(&inputs, &anchors);
+        assert!(policy.allows(&cargo.join("bin"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join("bin"), FsAccess::Rw));
+        assert!(policy.allows(&cargo.join("config.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join("credentials.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join(".package-cache"), FsAccess::Ro));
+
+        // #9618: case 2: custom `$CARGO_HOME` with `.package-cache -> credentials.toml` and `config -> credentials.toml`.
+        let custom_cargo = root.join("custom-cargo");
+        std::fs::create_dir_all(&custom_cargo).unwrap();
+        std::fs::write(custom_cargo.join("config.toml"), "[net]\noffline = true\n").unwrap();
+        std::fs::write(custom_cargo.join("credentials.toml"), "token = \"decoy\"\n").unwrap();
+        std::os::unix::fs::symlink(
+            custom_cargo.join("credentials.toml"),
+            custom_cargo.join(".package-cache"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            custom_cargo.join("credentials.toml"),
+            custom_cargo.join("config"),
+        )
+        .unwrap();
+
+        let custom_env_cargo = custom_cargo.clone();
+        let custom_host = gather_host(
+            &anchors,
+            &move |name| (name == "CARGO_HOME").then(|| custom_env_cargo.clone().into_os_string()),
+            None,
+        );
+        assert!(
+            custom_host.cargo_rw_files.is_empty(),
+            "{:?}",
+            custom_host.cargo_rw_files
+        );
+        assert_eq!(custom_host.cargo_ro, vec![custom_cargo.join("config.toml")]);
+
+        let custom_inputs = launch_inputs(
+            &custom_host,
+            &SandboxFsFacts {
+                working_dir: sandbox,
+                ..SandboxFsFacts::default()
+            },
+            &|_| None,
+            &[],
+        );
+        let custom_policy = SessionFsPolicy::for_launch(&custom_inputs, &anchors);
+        assert!(custom_policy.allows(&custom_cargo.join("config.toml"), FsAccess::Ro));
+        assert!(!custom_policy.allows(&custom_cargo.join("credentials.toml"), FsAccess::Ro));
+        assert!(!custom_policy.allows(&custom_cargo.join("credentials.toml"), FsAccess::Rw));
+    }
+
+    // #9618: a directory at `.package-cache` is rejected because only a regular lockfile may enter `cargo_rw_files`.
+    #[test]
+    fn cargo_home_directory_package_cache_is_excluded() {
+        use rsi_common::worker_fs_isolation::{FsAccess, SessionFsPolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let cargo = home.join(".cargo");
+        let sandbox = home.join(".rsi-seed/sandboxes/one");
+        std::fs::create_dir_all(cargo.join(".package-cache")).unwrap();
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::write(cargo.join("config.toml"), "[net]\noffline = true\n").unwrap();
+
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: home.join(".rsi-seed"),
+            sandbox_base: home.join(".rsi-seed/sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        let host = gather_host(&anchors, &|_| None, None);
+        assert!(host.cargo_rw_files.is_empty(), "{:?}", host.cargo_rw_files);
+        assert_eq!(host.cargo_ro, vec![cargo.join("config.toml")]);
+
+        let inputs = launch_inputs(
+            &host,
+            &SandboxFsFacts {
+                working_dir: sandbox,
+                ..SandboxFsFacts::default()
+            },
+            &|_| None,
+            &[],
+        );
+        let policy = SessionFsPolicy::for_launch(&inputs, &anchors);
+        assert!(policy.allows(&cargo.join("config.toml"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join(".package-cache"), FsAccess::Ro));
+        assert!(!policy.allows(&cargo.join(".package-cache"), FsAccess::Rw));
     }
 }

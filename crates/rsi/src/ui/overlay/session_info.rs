@@ -72,7 +72,7 @@ fn session_info_lines(app: &App, state: &crate::types::SessionState) -> Vec<Line
             .to_string(),
     ));
 
-    let context_rows = crate::types::compute_context_budget_view(state).detail_rows();
+    let context_rows = crate::types::context_detail_rows(state);
     if context_rows.is_empty() {
         lines.push(field_line("context", "n/a".to_string()));
     } else {
@@ -186,4 +186,81 @@ pub(super) fn render_session_info_panel(
             .style(Style::default().bg(theme::structural_bg(theme::tier_raised()))),
         hint_area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::app_test_helpers::{seed_shaped_context, with_session_list};
+    use ratatui::{Terminal, backend::TestBackend};
+    use rsi_common::types::SessionProvider;
+
+    /// The Session Info panel drawn for `session_id`: its `context` row
+    /// between the panel's borders, and the whole drawing.
+    fn drawn_context_row(app: &App, session_id: uuid::Uuid) -> (String, String) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal
+            .draw(|frame| render_session_info_panel(frame, frame.area(), session_id, app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let row = rows
+            .iter()
+            .find_map(|row| row.find("context: ").map(|at| &row[at..]))
+            .map(|row| row.trim_end().trim_end_matches('│').trim_end().to_string())
+            .unwrap_or_default();
+        (row, rows.join("\n"))
+    }
+
+    #[test]
+    fn the_context_row_shows_a_seed_rows_peak_prompt_and_never_its_turns_sum() {
+        let _pinned_theme = theme::pin_theme_state();
+        let mut app = with_session_list(1);
+        let session_id = app.filtered_session_order[0];
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        seed_shaped_context(&mut state.session, 412_000, Some(34_000));
+        state.live_context_pct = None;
+        let (row, text) = drawn_context_row(&app, session_id);
+        assert_eq!(
+            row, "context: peak 34k / 200k repository fallback",
+            "{text}"
+        );
+        assert!(!text.contains("412k"), "the sum is drawn nowhere: {text}");
+
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        state.session.total_input_tokens = None;
+        let (row, text) = drawn_context_row(&app, session_id);
+        assert_eq!(row, "context: — / 200k repository fallback", "{text}");
+        assert!(!text.contains("412k"), "the sum is drawn nowhere: {text}");
+
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        state.session.total_input_tokens = Some(1_800_000);
+        state.session.provider = SessionProvider::Codex;
+        let (row, text) = drawn_context_row(&app, session_id);
+        assert_eq!(row, "context: — / 200k repository fallback", "{text}");
+        assert!(!text.contains("412k"), "the sum is drawn nowhere: {text}");
+
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        state.session.provider = SessionProvider::Claude;
+        state.session.total_input_tokens = Some(34_000);
+        state.session.input_tokens = Some(80_000);
+        state.live_context_pct = Some(40.0);
+        let (row, text) = drawn_context_row(&app, session_id);
+        assert_eq!(
+            row, "context: 80k / 200k repository fallback",
+            "a row with a percentage is as it was: {text}"
+        );
+
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        state.session.resolved_context_budget = None;
+        state.live_context_pct = None;
+        let (row, text) = drawn_context_row(&app, session_id);
+        assert_eq!(row, "context: n/a", "{text}");
+    }
 }

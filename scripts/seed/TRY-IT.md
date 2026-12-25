@@ -173,10 +173,10 @@ SEED_HOME="$DEMO/home" SEED_DAEMON_SOCKET_PATH="$DEMO/home/daemon.sock" \
 - `seed memory list [--personal | --project <name-or-id>] [--kind fact|decision|obligation] [--all]`
   prints one line a note; `--all` adds the expired, superseded and deleted ones.
 - `seed memory show <id>` prints one note whole.
-- `seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text TEXT`
+- `seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text <TEXT|->`
   writes a new verified note (default scope `personal`, default kind `fact`);
   `--text -` reads the text from standard input.
-- `seed memory correct <id> --text TEXT` replaces a note's text; `--text -`
+- `seed memory correct <id> --text <TEXT|->` replaces a note's text; `--text -`
   reads the text from standard input.
 - `seed memory delete <id> [--yes]` shows the note and asks before it erases
   the text; without a terminal it needs `--yes`.

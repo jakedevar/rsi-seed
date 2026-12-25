@@ -508,3 +508,30 @@ pub(crate) fn notification_texts(app: &App) -> Vec<String> {
         .map(|n| n.message.clone())
         .collect()
 }
+
+/// Makes `session` a row as the seed's daemon answers it: no fill percentage,
+/// usage confidence missing, `input_tokens` the `sum` of a turn's calls,
+/// `total_input_tokens` the `peak` prompt of one call, and a 200k budget from
+/// the repository fallback.
+pub(crate) fn seed_shaped_context(session: &mut Session, sum: u64, peak: Option<u64>) {
+    use rsi_common::provider_capabilities::{
+        CapabilityConfidence, CapabilityEvidence, CapabilitySource, ContextCapacity,
+        ResolvedContextBudget,
+    };
+    session.context_fill_pct = None;
+    session.context_usage_confidence = ContextUsageConfidence::Missing;
+    session.input_tokens = Some(sum);
+    session.total_input_tokens = peak;
+    session.context_window = Some(200_000);
+    session.resolved_context_budget = Some(ResolvedContextBudget {
+        active_tokens: 200_000,
+        capacity: ContextCapacity::default(),
+        evidence: CapabilityEvidence {
+            source: CapabilitySource::RepositoryFallback,
+            source_version: None,
+            source_digest: None,
+            observed_at: None,
+            confidence: CapabilityConfidence::Degraded,
+        },
+    });
+}

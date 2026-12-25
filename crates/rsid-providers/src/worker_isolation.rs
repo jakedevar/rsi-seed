@@ -571,6 +571,21 @@ fn unfenceable_command(provider: FenceProvider) -> DaemonError {
     )
 }
 
+// #1646: prepend a trusted macOS developer git directory ahead of PATH without duplicating a leading entry.
+#[cfg(target_os = "macos")]
+fn prepend_path_dir(base: Option<&std::ffi::OsStr>, dir: &Path) -> OsString {
+    let base = base
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new("/usr/bin:/bin"));
+    if std::env::split_paths(base).next().as_deref() == Some(dir) {
+        return base.to_os_string();
+    }
+    let mut path = OsString::from(dir.as_os_str());
+    path.push(":");
+    path.push(base);
+    path
+}
+
 fn enforce_command(
     provider: FenceProvider,
     config: &LaunchConfig,
@@ -580,6 +595,19 @@ fn enforce_command(
     sandbox: host::SandboxFsFacts,
     extra: Arc<Vec<ExtraPath>>,
 ) -> Result<FencePlan> {
+    // #1646: prepend the trusted macOS developer git dir to PATH before host::gather_host so fenced workers bypass /usr/bin/git xcrun.
+    #[cfg(target_os = "macos")]
+    if matches!(
+        provider,
+        FenceProvider::ClaudeCli
+            | FenceProvider::CodexCli
+            | FenceProvider::CodexAppServer
+            | FenceProvider::AgyCli
+    ) && let Some(dev_bin) = canary::macos_trusted_developer_git_dir()
+    {
+        let base = lookup(&env_snapshot(cmd), "PATH");
+        cmd.env("PATH", prepend_path_dir(base.as_deref(), &dev_bin));
+    }
     match provider {
         FenceProvider::ClaudeCli => {
             enforce_claude(provider, config, binary, cmd, anchors, sandbox, extra)
@@ -3315,5 +3343,70 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 0);
+    }
+
+    // #1646: verify prepend_path_dir prepends a macOS developer git dir, avoids duplicating a leading entry, and falls back when base PATH is absent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepend_path_dir_prepends_dedupes_and_falls_back_1646() {
+        let dev_bin = Path::new("/Applications/Xcode.app/Contents/Developer/usr/bin");
+
+        assert_eq!(
+            prepend_path_dir(Some(std::ffi::OsStr::new("/usr/bin:/bin")), dev_bin),
+            OsString::from("/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin")
+        );
+        assert_eq!(
+            prepend_path_dir(
+                Some(std::ffi::OsStr::new(
+                    "/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/bin"
+                )),
+                dev_bin
+            ),
+            OsString::from(
+                "/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/bin"
+            )
+        );
+        assert_eq!(
+            prepend_path_dir(
+                Some(std::ffi::OsStr::new(
+                    "/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin"
+                )),
+                dev_bin
+            ),
+            OsString::from("/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin")
+        );
+        assert_eq!(
+            prepend_path_dir(
+                Some(std::ffi::OsStr::new(
+                    "/Applications/Xcode.app/Contents/Developer/usr/bin"
+                )),
+                dev_bin
+            ),
+            OsString::from("/Applications/Xcode.app/Contents/Developer/usr/bin")
+        );
+        assert_eq!(
+            prepend_path_dir(None, dev_bin),
+            OsString::from("/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin")
+        );
+        assert_eq!(
+            prepend_path_dir(Some(std::ffi::OsStr::new("")), dev_bin),
+            OsString::from("/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin")
+        );
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("PATH", "/usr/local/bin:/usr/bin");
+        let explicit = lookup(&env_snapshot(&cmd), "PATH");
+        assert_eq!(
+            prepend_path_dir(explicit.as_deref(), dev_bin),
+            OsString::from(
+                "/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/local/bin:/usr/bin"
+            )
+        );
+        cmd.env_remove("PATH");
+        let removed = lookup(&env_snapshot(&cmd), "PATH");
+        assert_eq!(
+            prepend_path_dir(removed.as_deref(), dev_bin),
+            OsString::from("/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin")
+        );
     }
 }

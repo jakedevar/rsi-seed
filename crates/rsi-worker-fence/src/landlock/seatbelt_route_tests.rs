@@ -388,17 +388,44 @@ fn the_reserved_stores_admit_only_the_bound_store_read_only_1613() {
             objects.display()
         ))
         .unwrap();
+    let no_exec = profile
+        .find(&format!(
+            "(deny process-exec* (subpath \"{}\"))\n",
+            objects.display()
+        ))
+        .unwrap();
     let read_only = profile
         .find(&format!(
             "(deny file-write* file-ioctl file-clone file-link (subpath \"{}\"))",
             objects.display()
         ))
         .unwrap();
-    let denied = profile.find(&format!(
-        "(deny file-read* file-map-executable file-read-metadata file-write* file-ioctl file-clone file-link (require-all (subpath \"{}\") (require-not (subpath \"{}\"))))",
-        base.display(), objects.display()
-    )).unwrap();
-    assert!(readable < read_only && read_only < denied, "{profile}");
+    let hash_dir = objects.parent().unwrap().parent().unwrap();
+    let repo_dir = objects.parent().unwrap();
+    for ancestor in [&base, hash_dir, repo_dir] {
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read-data file-read-xattr file-map-executable file-write* file-ioctl file-clone file-link (literal \"{}\"))\n",
+                ancestor.display()
+            )),
+            "missing ancestor data/write deny for {}:\n{profile}",
+            ancestor.display()
+        );
+    }
+    let denied = profile
+        .find(&format!(
+            "(deny file-read* file-map-executable file-read-metadata file-write* file-ioctl file-clone file-link (require-all (subpath \"{}\") (require-not (subpath \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\"))))",
+            base.display(),
+            objects.display(),
+            base.display(),
+            hash_dir.display(),
+            repo_dir.display(),
+        ))
+        .unwrap();
+    assert!(
+        readable < no_exec && no_exec < read_only && read_only < denied,
+        "{profile}"
+    );
     assert!(!profile.contains(&other.display().to_string()), "{profile}");
     let mut overlapping = vec![FsGrant {
         path: layout.root.clone(),
@@ -419,6 +446,137 @@ fn the_reserved_stores_admit_only_the_bound_store_read_only_1613() {
         ),
         Err(FenceError::Construction(_))
     ));
+}
+
+// #1646: verify canonicalized outer seed-home and object-stores Subtree denies keep the bound store read-only, ancestors metadata-only, and siblings denied.
+#[test]
+fn bound_object_store_survives_outer_seed_home_deny_and_canonicalizes_paths_1646() {
+    let layout = layout();
+    let seed_home = layout.root.join("seed-home");
+    let base = seed_home.join("object-stores");
+    let hash_dir = base.join("a".repeat(64));
+    let repo_dir = hash_dir.join("repo");
+    let objects = repo_dir.join("objects");
+    let sibling = base.join("b".repeat(64)).join("repo/objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+
+    // #1646: spell the outer seed-home and store base through the root /tmp symlink to prove canonical comparison and emission.
+    let uncanonical_root = Path::new("/tmp").join(layout.root.file_name().unwrap());
+    let uncanonical_seed_home = uncanonical_root.join("seed-home");
+    let uncanonical_base = uncanonical_seed_home.join("object-stores");
+
+    let mut grants = policy(&layout).grants;
+    let mut protected = Protected {
+        deny: vec![
+            rsi_common::worker_fs_isolation::NeverGrantRule::Subtree {
+                path: uncanonical_seed_home.clone(),
+                except: Vec::new(),
+            },
+            rsi_common::worker_fs_isolation::NeverGrantRule::Subtree {
+                path: uncanonical_base.clone(),
+                except: Vec::new(),
+            },
+        ],
+        read_only: Vec::new(),
+    };
+    seatbelt_route::store_rules(
+        &uncanonical_base,
+        Some(objects.as_path()),
+        &mut grants,
+        &mut protected,
+    )
+    .unwrap();
+    let fence = SeatbeltFence::from_policy(
+        &SessionFsPolicy {
+            grants,
+            ..SessionFsPolicy::default()
+        },
+        &protected,
+    )
+    .unwrap();
+    let profile = fence.profile().to_str().unwrap();
+
+    assert!(
+        !profile.contains(&format!("\"{}", uncanonical_root.display())),
+        "uncanonical /tmp path leaked into profile:\n{profile}"
+    );
+    let allow_store = format!(
+        "(allow file-read* file-map-executable (subpath \"{}\"))\n",
+        objects.display()
+    );
+    assert!(profile.contains(&allow_store), "{profile}");
+    let outer_deny = format!(
+        "(deny file-read* file-map-executable file-read-metadata file-write* file-ioctl file-clone file-link (require-all (subpath \"{}\") (require-not (subpath \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\"))))\n",
+        seed_home.display(),
+        objects.display(),
+        seed_home.display(),
+        base.display(),
+        hash_dir.display(),
+        repo_dir.display()
+    );
+    assert!(
+        profile.contains(&outer_deny),
+        "outer seed-home deny must subtract bound store and metadata-only ancestors:\n{profile}"
+    );
+    let base_deny = format!(
+        "(deny file-read* file-map-executable file-read-metadata file-write* file-ioctl file-clone file-link (require-all (subpath \"{}\") (require-not (subpath \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\"))))\n",
+        base.display(),
+        objects.display(),
+        base.display(),
+        hash_dir.display(),
+        repo_dir.display()
+    );
+    assert!(
+        profile.contains(&base_deny),
+        "object-stores deny must subtract bound store and metadata-only ancestors:\n{profile}"
+    );
+    for ancestor in [&seed_home, &base, &hash_dir, &repo_dir] {
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read-data file-read-xattr file-map-executable file-write* file-ioctl file-clone file-link (literal \"{}\"))\n",
+                ancestor.display()
+            )),
+            "ancestor {} must deny data/readdir and write:\n{profile}",
+            ancestor.display()
+        );
+    }
+    assert!(
+        profile.contains(&format!(
+            "(deny file-write* file-ioctl file-clone file-link (subpath \"{}\"))\n",
+            objects.display()
+        )),
+        "bound store must deny writes:\n{profile}"
+    );
+    assert!(
+        profile.contains(&format!(
+            "(deny process-exec* (subpath \"{}\"))\n",
+            objects.display()
+        )),
+        "bound store must deny exec:\n{profile}"
+    );
+    assert!(
+        !profile.contains(&sibling.display().to_string()),
+        "sibling store must stay denied:\n{profile}"
+    );
+
+    let compile = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", profile, "--", "/bin/echo", "compiled"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if already_confined() {
+        assert!(!compile.status.success(), "{compile:?}");
+        assert!(
+            String::from_utf8_lossy(&compile.stderr)
+                .contains("sandbox_apply: Operation not permitted"),
+            "Seatbelt profile failed to compile:\n{compile:?}\n{profile}"
+        );
+    } else {
+        assert!(compile.status.success(), "{compile:?}");
+        assert_eq!(compile.stdout, b"compiled\n");
+    }
 }
 
 #[test]

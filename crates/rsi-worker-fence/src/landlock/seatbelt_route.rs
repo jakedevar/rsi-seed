@@ -45,7 +45,8 @@ pub(super) fn store_rules(
 ) -> Result<(), FenceError> {
     let base = canonical_prefix(base);
     for grant in grants.iter() {
-        let path = std::fs::canonicalize(&grant.path).unwrap_or_else(|_| grant.path.clone());
+        // #1646: compare canonicalized prefixes so /var vs /private/var never mask a store overlap.
+        let path = canonical_prefix(&grant.path);
         if path.starts_with(&base) || base.starts_with(&path) {
             return Err(FenceError::Construction(format!(
                 "ordinary grant {} overlaps the reserved repository stores",
@@ -58,10 +59,18 @@ pub(super) fn store_rules(
         let real = std::fs::canonicalize(objects).map_err(|error| {
             FenceError::Construction(format!("object store {}: {error}", objects.display()))
         })?;
+        // #1646: fail closed if the canonicalized store lies outside or equals the reserved stores root.
+        if !real.starts_with(&base) || real == base {
+            return Err(FenceError::Construction(format!(
+                "object store {} lies outside the reserved repository stores {}",
+                real.display(),
+                base.display()
+            )));
+        }
         grants.push(FsGrant {
             path: real.clone(),
             access: FsAccess::Ro,
-            source: "seed_object_store".into(),
+            source: crate::sbpl::SOURCE_SEED_OBJECT_STORE.into(),
         });
         except.push(real);
     }

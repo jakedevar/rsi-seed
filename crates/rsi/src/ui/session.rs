@@ -2959,7 +2959,7 @@ fn render_inspector_context(
     bg: Color,
 ) {
     let context = &inspector.runtime.context;
-    let rows = context.detail_rows();
+    let rows = &inspector.runtime.context_rows;
     if rows.is_empty() && context.percent.is_none() {
         return;
     }
@@ -3031,7 +3031,8 @@ fn render_inspector_context(
     lines.extend(pack_chip_lines(chips, width, 2, bg));
 }
 
-/// `421k / 1m repository fallback`: token counts in the count role, the
+/// `421k / 1m repository fallback` or `peak 34k / 200k repository fallback`:
+/// token counts in the count role, the word before a peak count and the
 /// active budget's source label muted.
 fn context_headline_spans(value: &str, bg: Color) -> Vec<Span<'static>> {
     let muted = Style::default().fg(theme::dim_metadata()).bg(bg);
@@ -3040,11 +3041,19 @@ fn context_headline_spans(value: &str, bg: Color) -> Vec<Span<'static>> {
         return vec![Span::styled(value.to_string(), muted)];
     };
     let (active, label) = rest.split_once(' ').unwrap_or((rest, ""));
-    let mut spans = vec![
+    let peak = crate::types::CONTEXT_PEAK_WORD;
+    let (word, usage) = usage
+        .strip_prefix(peak)
+        .map_or((None, usage), |count| (Some(peak), count));
+    let mut spans: Vec<Span<'static>> = word
+        .map(|word| Span::styled(word, muted))
+        .into_iter()
+        .collect();
+    spans.extend([
         Span::styled(usage.to_string(), counts),
         Span::styled(" / ", muted),
         Span::styled(active.to_string(), counts),
-    ];
+    ]);
     if !label.is_empty() {
         spans.push(Span::styled(format!(" {label}"), muted));
     }
@@ -12127,6 +12136,124 @@ mod tests {
             "the rule closes the model block and the title follows it: {text}"
         );
         assert!(summary_y > title_y, "summary follows the title: {text}");
+    }
+
+    /// The inspector drawn for `session_id`: its context headline, from the
+    /// context glyph to the end of the row, and the whole drawing.
+    fn drawn_context_headline(app: &App, session_id: uuid::Uuid) -> (String, String) {
+        let inspector = crate::types::compute_session_inspector(app, session_id, 1)
+            .expect("selected inspector projection");
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("inspector");
+        terminal
+            .draw(|frame| {
+                render_session_inspector(
+                    frame,
+                    Rect::new(0, 0, 120, 32),
+                    Some(&inspector),
+                    app.sessions.get(&session_id).map(|state| &state.session),
+                    theme::tier_panel(),
+                );
+            })
+            .expect("selected inspector render");
+        let text = buffer_text(terminal.backend().buffer());
+        let headline = text
+            .lines()
+            .filter(|line| line.contains("200k repository fallback"))
+            .find_map(|line| {
+                line.find(glyphs::CONTEXT)
+                    .map(|at| line[at..].trim_end().to_string())
+            })
+            .unwrap_or_default();
+        (headline, text)
+    }
+
+    #[test]
+    fn the_inspectors_context_headline_shows_a_seed_rows_peak_prompt_and_never_its_turns_sum() {
+        let _pinned_theme = crate::ui::theme::pin_theme_state();
+        use crate::app::app_test_helpers::{seed_shaped_context, with_session_list};
+        use rsi_common::types::SessionProvider;
+
+        let mut app = with_session_list(1);
+        let session_id = app.filtered_session_order[0];
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        seed_shaped_context(&mut state.session, 412_000, Some(34_000));
+        state.live_context_pct = None;
+        let (headline, text) = drawn_context_headline(&app, session_id);
+        assert_eq!(
+            headline, "◔ ◌  peak 34k / 200k repository fallback",
+            "{text}"
+        );
+        assert!(!text.contains("412k"), "the sum is drawn nowhere: {text}");
+
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        state.session.total_input_tokens = None;
+        let (headline, text) = drawn_context_headline(&app, session_id);
+        assert_eq!(headline, "◔ ◌  — / 200k repository fallback", "{text}");
+        assert!(!text.contains("412k"), "the sum is drawn nowhere: {text}");
+
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        state.session.total_input_tokens = Some(1_800_000);
+        state.session.provider = SessionProvider::Codex;
+        let (headline, text) = drawn_context_headline(&app, session_id);
+        assert_eq!(headline, "◔ ◌  — / 200k repository fallback", "{text}");
+        assert!(!text.contains("412k"), "the sum is drawn nowhere: {text}");
+
+        let state = app.sessions.get_mut(&session_id).expect("the session");
+        state.session.provider = SessionProvider::Claude;
+        state.session.total_input_tokens = Some(34_000);
+        state.session.input_tokens = Some(80_000);
+        state.live_context_pct = Some(40.0);
+        let (headline, text) = drawn_context_headline(&app, session_id);
+        assert_eq!(
+            headline, "◔ ▮▮▮▮▯▯▯▯▯▯ 40%  80k / 200k repository fallback",
+            "a row with a percentage is as it was: {text}"
+        );
+    }
+
+    #[test]
+    fn the_context_headline_colours_its_counts_beside_the_word_peak() {
+        let _pinned_theme = crate::ui::theme::pin_theme_state();
+        let bg = theme::tier_panel();
+        let muted = Style::default().fg(theme::dim_metadata()).bg(bg);
+        let counts = Style::default().fg(theme::count_text()).bg(bg);
+        assert_ne!(muted, counts);
+        let styled = |value: &str| {
+            context_headline_spans(value, bg)
+                .into_iter()
+                .map(|span| (span.content.into_owned(), span.style))
+                .collect::<Vec<_>>()
+        };
+        let span = |text: &str, style: Style| (text.to_string(), style);
+
+        assert_eq!(
+            styled("peak 34k / 200k repository fallback"),
+            [
+                span("peak ", muted),
+                span("34k", counts),
+                span(" / ", muted),
+                span("200k", counts),
+                span(" repository fallback", muted),
+            ]
+        );
+        assert_eq!(
+            styled("421k / 1m repository fallback"),
+            [
+                span("421k", counts),
+                span(" / ", muted),
+                span("1m", counts),
+                span(" repository fallback", muted),
+            ]
+        );
+        assert_eq!(
+            styled("— / 200k repository fallback"),
+            [
+                span("—", counts),
+                span(" / ", muted),
+                span("200k", counts),
+                span(" repository fallback", muted),
+            ]
+        );
+        assert_eq!(styled("runtime meter"), [span("runtime meter", muted)]);
     }
 
     #[test]

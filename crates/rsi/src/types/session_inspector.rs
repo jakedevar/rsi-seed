@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::types::{
-    ContextBudgetViewModel, SessionFocusEntry, SessionFocusGroup, compute_context_budget_view,
-    resolve_session_display_identity,
+    ContextBudgetViewModel, ContextDetailRow, SessionFocusEntry, SessionFocusGroup, SessionState,
+    compute_context_budget_view, peak_prompt_label, resolve_session_display_identity,
 };
 
 const INSPECTOR_TEXT_LIMIT: usize = 420;
@@ -76,6 +76,8 @@ pub struct SessionRuntimeFacts {
     pub model: Option<String>,
     pub turns: Option<u32>,
     pub context: ContextBudgetViewModel,
+    /// The context rows, from [`context_detail_rows`].
+    pub context_rows: Vec<ContextDetailRow>,
     pub cost_usd: Option<f64>,
     pub work_time_ms: Option<u64>,
     pub duration_ms: Option<u64>,
@@ -158,6 +160,33 @@ pub struct InspectorDescendant {
     pub group: SessionFocusGroup,
 }
 
+/// What the `context` row starts with when its count is the largest prompt of
+/// one model call and not the context in use now.
+pub const CONTEXT_PEAK_WORD: &str = "peak ";
+
+/// The context rows of the inspector and of Session Info (#1380). A row with
+/// a fill percentage gets the rows of [`ContextBudgetViewModel::detail_rows`]
+/// as they are. Without a percentage `input_tokens` is never the count, since
+/// it can be the sum of a turn's calls: where [`peak_prompt_label`] answers,
+/// the `context` row is `peak 34k / 200k repository fallback`, counted from
+/// `total_input_tokens`; where it does not, `— / 200k repository fallback`.
+pub fn context_detail_rows(state: &SessionState) -> Vec<ContextDetailRow> {
+    let mut view = compute_context_budget_view(state);
+    if view.percent.is_some() {
+        return view.detail_rows();
+    }
+    let peak = peak_prompt_label(&state.session).and(state.session.total_input_tokens);
+    view.usage_tokens = peak;
+    let mut rows = view.detail_rows();
+    if peak.is_none() {
+        return rows;
+    }
+    if let Some(row) = rows.iter_mut().find(|row| row.label == "context") {
+        row.value = format!("{CONTEXT_PEAK_WORD}{}", row.value);
+    }
+    rows
+}
+
 pub fn compute_session_inspector(
     app: &App,
     session_id: Uuid,
@@ -203,6 +232,7 @@ pub fn compute_session_inspector(
         },
         turns: session.num_turns,
         context: compute_context_budget_view(state),
+        context_rows: context_detail_rows(state),
         cost_usd: session
             .cost_usd
             .filter(|_| crate::provider_billing_view::session_is_metered(session)),
@@ -1027,5 +1057,92 @@ mod tests {
             SessionInspectorBody::Completed { ref outcome, .. }
                 if !outcome.eq_ignore_ascii_case("same prompt")
         ));
+    }
+
+    fn context_rows(state: &SessionState) -> Vec<(&'static str, String)> {
+        context_detail_rows(state)
+            .into_iter()
+            .map(|row| (row.label, row.value))
+            .collect()
+    }
+
+    #[test]
+    fn the_context_rows_of_a_row_without_a_percentage_never_count_its_input_tokens() {
+        use crate::app::app_test_helpers::seed_shaped_context;
+        let rows_under = |context: &str| {
+            vec![
+                ("context", context.to_string()),
+                ("source", "repository fallback".to_string()),
+                ("freshness", "degraded · usage missing".to_string()),
+            ]
+        };
+        let mut session = baseline_session(Uuid::new_v4(), SessionKind::Standard);
+        seed_shaped_context(&mut session, 412_000, Some(34_000));
+        let mut state = SessionState::new(session);
+        assert_eq!(
+            context_rows(&state),
+            rows_under("peak 34k / 200k repository fallback")
+        );
+
+        for no_peak in [None, Some(0)] {
+            state.session.total_input_tokens = no_peak;
+            assert_eq!(
+                context_rows(&state),
+                rows_under("— / 200k repository fallback"),
+                "{no_peak:?}"
+            );
+        }
+
+        state.session.total_input_tokens = Some(1_800_000);
+        state.session.provider = SessionProvider::Codex;
+        assert_eq!(
+            context_rows(&state),
+            rows_under("— / 200k repository fallback"),
+            "a provider whose total adds up the calls"
+        );
+        state.session.provider = SessionProvider::Claude;
+        assert_eq!(
+            context_rows(&state),
+            rows_under("peak 1.8m / 200k repository fallback")
+        );
+
+        state.session.resolved_context_budget = None;
+        assert_eq!(
+            context_rows(&state),
+            Vec::<(&str, String)>::new(),
+            "no budget and no percentage: no row"
+        );
+    }
+
+    #[test]
+    fn the_context_rows_of_a_row_with_a_percentage_are_the_views_own() {
+        use crate::app::app_test_helpers::seed_shaped_context;
+        let mut session = baseline_session(Uuid::new_v4(), SessionKind::Standard);
+        seed_shaped_context(&mut session, 80_000, Some(34_000));
+        let mut state = SessionState::new(session);
+        let headline = ("context", "80k / 200k repository fallback".to_string());
+
+        state.live_context_pct = Some(40.0);
+        assert_eq!(
+            context_detail_rows(&state),
+            compute_context_budget_view(&state).detail_rows(),
+            "a percentage pushed live"
+        );
+        assert_eq!(context_rows(&state)[0], headline);
+
+        state.live_context_pct = None;
+        state.session.context_fill_pct = Some(40.0);
+        assert_eq!(
+            context_detail_rows(&state),
+            compute_context_budget_view(&state).detail_rows(),
+            "a percentage stamped by the daemon"
+        );
+        assert_eq!(context_rows(&state)[0], headline);
+
+        state.session.resolved_context_budget = None;
+        assert_eq!(
+            context_rows(&state),
+            [("context", "40% runtime meter".to_string())]
+        );
     }
 }

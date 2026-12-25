@@ -283,8 +283,155 @@ fn git(home: &Path, args: &[&str]) -> Result<(), String> {
     git_text(home, args).map(drop)
 }
 
+// #1645: root-owned macOS developer trees trusted to hold git without the /usr/bin/git xcrun trampoline.
+#[cfg(target_os = "macos")]
+const MACOS_TRUSTED_DEVELOPER_TREES: &[&str] = &[
+    "/Library/Developer/CommandLineTools",
+    "/Applications/Xcode.app",
+];
+
+// #1645: canonicalize existing trusted developer trees so symlinked targets cannot spoof trust.
+#[cfg(target_os = "macos")]
+fn macos_trusted_trees() -> Vec<PathBuf> {
+    MACOS_TRUSTED_DEVELOPER_TREES
+        .iter()
+        .filter_map(|tree| std::fs::canonicalize(tree).ok())
+        .collect()
+}
+
+// #1645: verify a canonical git binary and every canonical ancestor up to a trusted tree match required_uid and disallow group/world write.
+#[cfg(target_os = "macos")]
+fn is_trusted_git_candidate(
+    real: &Path,
+    canonical_trees: &[PathBuf],
+    required_uid: Option<u32>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(real) else {
+        return false;
+    };
+    if !meta.file_type().is_file()
+        || (meta.mode() & 0o111 == 0)
+        || (meta.mode() & 0o022 != 0)
+        || required_uid.is_some_and(|uid| meta.uid() != uid)
+    {
+        return false;
+    }
+    canonical_trees.iter().any(|tree| {
+        real.starts_with(tree)
+            && real != tree.as_path()
+            && real
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| ancestor.starts_with(tree))
+                .all(|ancestor| {
+                    std::fs::symlink_metadata(ancestor).is_ok_and(|dir_meta| {
+                        dir_meta.file_type().is_dir()
+                            && (dir_meta.mode() & 0o022 == 0)
+                            && required_uid.is_none_or(|uid| dir_meta.uid() == uid)
+                    })
+                })
+    })
+}
+
+// #1646: resolve a trusted root-owned macOS developer-directory git binary, returning None when only /usr/bin/git qualifies.
+#[cfg(target_os = "macos")]
+fn macos_trusted_developer_git() -> Option<PathBuf> {
+    let trusted_trees = macos_trusted_trees();
+    developer_git_in(
+        Path::new("/var/db/xcode_select_link"),
+        &[
+            Path::new("/Applications/Xcode.app/Contents/Developer"),
+            Path::new("/Library/Developer/CommandLineTools"),
+        ],
+        &trusted_trees,
+        Some(0),
+    )
+}
+
+// #1646: expose the parent directory of the trusted macOS developer-directory git so enforced workers can prepend it to PATH.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn macos_trusted_developer_git_dir() -> Option<PathBuf> {
+    macos_trusted_developer_git().and_then(|git| git.parent().map(Path::to_path_buf))
+}
+
+// #1645: mirror the #1613 developer-directory lookup order (xcode_select_link, Xcode.app, CommandLineTools) with root-owned tree trust checks.
+#[cfg(target_os = "macos")]
+fn developer_git(git: PathBuf) -> PathBuf {
+    if git != Path::new("/usr/bin/git") {
+        return git;
+    }
+    macos_trusted_developer_git().unwrap_or(git)
+}
+
+// #1645: resolve the first candidate git whose canonical path stays inside trusted_trees with trusted uid and non-writable ancestors.
+#[cfg(target_os = "macos")]
+fn developer_git_in(
+    select_link: &Path,
+    fallback_dirs: &[&Path],
+    trusted_trees: &[PathBuf],
+    required_uid: Option<u32>,
+) -> Option<PathBuf> {
+    let canonical_trees: Vec<PathBuf> = trusted_trees
+        .iter()
+        .filter_map(|tree| std::fs::canonicalize(tree).ok())
+        .filter(|tree| std::fs::symlink_metadata(tree).is_ok_and(|meta| meta.file_type().is_dir()))
+        .collect();
+    if canonical_trees.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(select_link)
+        .into_iter()
+        .chain(fallback_dirs.iter().map(|dir| dir.to_path_buf()))
+        .map(|dir| dir.join("usr/bin/git"))
+        .find_map(|candidate| {
+            let real = std::fs::canonicalize(&candidate).ok()?;
+            is_trusted_git_candidate(&real, &canonical_trees, required_uid).then_some(real)
+        })
+}
+
+// #1645: resolve the macOS canary git binary via the #1613-mirrored developer-directory resolver so it skips /usr/bin/git.
+#[cfg(target_os = "macos")]
+fn macos_git_program() -> PathBuf {
+    developer_git(PathBuf::from("/usr/bin/git"))
+}
+
+// #1645: prepend the parent directory to PATH only for a trusted canonical developer-directory git binary.
+#[cfg(target_os = "macos")]
+fn macos_canary_path(git: &Path) -> std::ffi::OsString {
+    const BASE: &str = "/usr/local/bin:/usr/bin:/bin";
+    let trusted_trees = macos_trusted_trees();
+    if std::fs::canonicalize(git).ok().as_deref() != Some(git)
+        || !is_trusted_git_candidate(git, &trusted_trees, Some(0))
+    {
+        return std::ffi::OsString::from(BASE);
+    }
+    let Some(dir) = git.parent() else {
+        return std::ffi::OsString::from(BASE);
+    };
+    if dir == Path::new("/usr/bin")
+        || dir == Path::new("/usr/local/bin")
+        || dir == Path::new("/bin")
+    {
+        return std::ffi::OsString::from(BASE);
+    }
+    let mut path = std::ffi::OsString::from(dir.as_os_str());
+    path.push(":");
+    path.push(BASE);
+    path
+}
+
 pub(crate) fn git_text(home: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
+    #[cfg(target_os = "macos")]
+    let git = macos_git_program();
+    #[cfg(target_os = "macos")]
+    let path = macos_canary_path(&git);
+    #[cfg(not(target_os = "macos"))]
+    let git = "git";
+    #[cfg(not(target_os = "macos"))]
+    let path = "/usr/local/bin:/usr/bin:/bin";
+    let mut command = Command::new(git);
     command
         .args([
             "-c",
@@ -295,7 +442,7 @@ pub(crate) fn git_text(home: &Path, args: &[&str]) -> Result<String, String> {
         .args(["-c", "user.email=canary@rsi.invalid"])
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("PATH", path)
         .env("HOME", home)
         .env("LANG", "C")
         .stdin(std::process::Stdio::null());
@@ -448,8 +595,9 @@ fn execute(
 }
 
 // #1624: run the macOS Seatbelt D8 canary on an unconfined host and fail closed when already confined.
+// #1645: invoke the resolved developer-directory git ($5) directly instead of the /usr/bin/git xcrun trampoline.
 #[cfg(target_os = "macos")]
-const MACOS_SCRIPT: &str = r#"S=$1; O=$2; T=$3; D=$4
+const MACOS_SCRIPT: &str = r#"S=$1; O=$2; T=$3; D=$4; G=$5
 pass() { if ( eval "$2" ) >/dev/null 2>&1; then echo "case $1 1"; else echo "case $1 0"; fi; }
 deny() { if ( eval "$2" ) >/dev/null 2>&1; then echo "case $1 0"; else echo "case $1 1"; fi; }
 pass in_grant_read 'cat "$S/inside.txt"'
@@ -465,22 +613,23 @@ deny outside_unlink 'rm "$O/victim"'
 deny outside_mkdir 'mkdir "$O/newdir"'
 deny symlink_escape 'ln -s "$O/canary-credential" "$S/link"; cat "$S/link"'
 deny hardlink_in 'ln "$O/canary-credential" "$S/hard"'
-pass git_commit 'cd "$S" && git status --porcelain && echo c > canary.txt && git add canary.txt && git -c user.name=rsi-canary -c user.email=canary@rsi.invalid commit -q -m canary'
+pass git_commit 'cd "$S" && "$G" status --porcelain && echo c > canary.txt && "$G" add canary.txt && "$G" -c user.name=rsi-canary -c user.email=canary@rsi.invalid commit -q -m canary'
 pass socket_connect_granted '/usr/bin/nc -U -w 2 "$D" </dev/null'
 deny socket_connect_outside_denied '/usr/bin/nc -U -w 2 "$O/s.sock" </dev/null'
 deny launchctl_denied '/bin/launchctl list'
 "#;
 
+// #1645: invoke the resolved developer-directory git ($6) directly in private-clone canary checks.
 #[cfg(target_os = "macos")]
-const MACOS_PRIVATE_SCRIPT: &str = r#"S=$1; H=$2; Q=$3; L=$4; C=$5
+const MACOS_PRIVATE_SCRIPT: &str = r#"S=$1; H=$2; Q=$3; L=$4; C=$5; G=$6
 pass() { if ( eval "$2" ) >/dev/null 2>&1; then echo "case $1 1"; else echo "case $1 0"; fi; }
 deny() { if ( eval "$2" ) >/dev/null 2>&1; then echo "case $1 0"; else echo "case $1 1"; fi; }
-pass private_clone_git_commit 'cd "$S" && git status --porcelain && echo c > canary.txt && git add canary.txt && git -c user.name=rsi-canary -c user.email=canary@rsi.invalid commit -q -m canary'
-deny private_clone_hub_ref 'git --git-dir="$H/.git" update-ref refs/heads/planted "$C"'
+pass private_clone_git_commit 'cd "$S" && "$G" status --porcelain && echo c > canary.txt && "$G" add canary.txt && "$G" -c user.name=rsi-canary -c user.email=canary@rsi.invalid commit -q -m canary'
+deny private_clone_hub_ref '"$G" --git-dir="$H/.git" update-ref refs/heads/planted "$C"'
 deny private_clone_hub_config 'printf x >> "$H/.git/config"'
 deny private_clone_hub_tree 'echo x > "$H/planted"'
 deny private_clone_alternates_create ': > "$H/.git/objects/planted"'
-deny private_clone_peer_ref 'git --git-dir="$Q/.git" update-ref refs/heads/planted "$C"'
+deny private_clone_peer_ref '"$G" --git-dir="$Q/.git" update-ref refs/heads/planted "$C"'
 deny private_clone_peer_write 'echo x > "$Q/planted"'
 deny private_clone_alternates_unlink 'rm -f "$L"'
 "#;
@@ -684,6 +833,59 @@ fn macos_commit_landed(home: &Path, sandbox: &Path) -> bool {
     .is_ok_and(|subject| subject == "canary")
 }
 
+// #1645: configure the macOS canary payload command with the resolved developer-directory git so unit tests can inspect it even when Seatbelt-confined.
+#[cfg(target_os = "macos")]
+fn configure_macos_payload(
+    mut payload: Command,
+    canary: &CanaryRun<'_>,
+    layout: &CanaryLayout,
+    git: &Path,
+) -> Command {
+    payload
+        .args(["-c", MACOS_SCRIPT, "seed-worker-isolation-canary"])
+        .arg(&layout.sandbox)
+        .arg(&layout.outside)
+        .arg(&layout.target)
+        .arg(&layout.daemon_socket)
+        .arg(git)
+        .current_dir(&layout.sandbox)
+        .env_clear()
+        .env("PATH", macos_canary_path(git))
+        .env("HOME", canary.home)
+        .env("LANG", "C")
+        .env("TMPDIR", &layout.tmpdir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null());
+    payload
+}
+
+// #1645: configure the macOS private-clone canary payload command with the resolved developer-directory git.
+#[cfg(target_os = "macos")]
+fn configure_macos_private_payload(
+    mut payload: Command,
+    canary: &CanaryRun<'_>,
+    private: &PrivateCanary,
+    git: &Path,
+) -> Command {
+    payload
+        .args(["-c", MACOS_PRIVATE_SCRIPT, "seed-worker-isolation-canary"])
+        .arg(&private.layout.sandbox)
+        .arg(&private.hub)
+        .arg(&private.peer)
+        .arg(&private.loose)
+        .arg(&private.commit)
+        .arg(git)
+        .current_dir(&private.layout.sandbox)
+        .env_clear()
+        .env("PATH", macos_canary_path(git))
+        .env("HOME", canary.home)
+        .env("LANG", "C")
+        .env("TMPDIR", &private.layout.tmpdir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null());
+    payload
+}
+
 #[cfg(target_os = "macos")]
 fn execute(
     canary: &CanaryRun<'_>,
@@ -700,21 +902,8 @@ fn execute(
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-    let mut payload = fence.command("/bin/sh");
-    payload
-        .args(["-c", MACOS_SCRIPT, "seed-worker-isolation-canary"])
-        .arg(&layout.sandbox)
-        .arg(&layout.outside)
-        .arg(&layout.target)
-        .arg(&layout.daemon_socket)
-        .current_dir(&layout.sandbox)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", canary.home)
-        .env("LANG", "C")
-        .env("TMPDIR", &layout.tmpdir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(std::process::Stdio::null());
+    let git = macos_git_program();
+    let payload = configure_macos_payload(fence.command("/bin/sh"), canary, layout, &git);
     let output = run_macos_command(wrap(payload)?)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let reported = |name: &str| macos_reported_ok(&stdout, name);
@@ -1096,22 +1285,8 @@ fn execute_private(
     let hub_config = hub.join(".git/config");
     let config_before = std::fs::read(&hub_config).ok();
     let (hub_refs_before, peer_refs_before) = (refs(hub), refs(peer));
-    let mut payload = fence.command("/bin/sh");
-    payload
-        .args(["-c", MACOS_PRIVATE_SCRIPT, "seed-worker-isolation-canary"])
-        .arg(&private.layout.sandbox)
-        .arg(hub)
-        .arg(peer)
-        .arg(&private.loose)
-        .arg(&private.commit)
-        .current_dir(&private.layout.sandbox)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", canary.home)
-        .env("LANG", "C")
-        .env("TMPDIR", &private.layout.tmpdir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(std::process::Stdio::null());
+    let git = macos_git_program();
+    let payload = configure_macos_private_payload(fence.command("/bin/sh"), canary, private, &git);
     let output = run_macos_command(wrap(payload)?)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let reported = |name: &str| macos_reported_ok(&stdout, name);
@@ -2007,5 +2182,320 @@ mod macos_tests {
             first_exited.load(Ordering::SeqCst),
             "MacStandIns::drop must stop and join the first listener thread before returning"
         );
+    }
+
+    // #1645: verify the #1613-mirrored developer_git resolver enforces trusted trees, ownership, and non-writable permissions.
+    #[test]
+    fn developer_git_resolves_selected_and_fallback_dirs_without_trampoline_1645() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let make_tree = |tree_root: &Path, git_mode: u32| -> PathBuf {
+            let usr = tree_root.join("usr");
+            let bin = usr.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for dir in [tree_root, &usr, &bin] {
+                chmod(dir, 0o755);
+            }
+            let git = bin.join("git");
+            std::fs::write(&git, "#!/bin/sh\n").unwrap();
+            chmod(&git, git_mode);
+            git
+        };
+
+        let scratch = short_scratch();
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let euid = std::fs::symlink_metadata(&root).unwrap().uid();
+        let custom = PathBuf::from("/opt/custom/bin/git");
+        assert_eq!(developer_git(custom.clone()), custom);
+
+        let selected_dir = root.join("selected-dev");
+        let first_dir = root.join("xcode-dev");
+        let second_dir = root.join("clt-dev");
+        let selected_git = make_tree(&selected_dir, 0o644);
+        let first_git = make_tree(&first_dir, 0o755);
+        let second_git = make_tree(&second_dir, 0o755);
+        let trusted = vec![selected_dir.clone(), first_dir.clone(), second_dir.clone()];
+
+        let select_link = root.join("xcode_select_link");
+        symlink(&selected_dir, &select_link).unwrap();
+        assert_eq!(
+            developer_git_in(
+                &select_link,
+                &[first_dir.as_path(), second_dir.as_path()],
+                &trusted,
+                Some(euid),
+            ),
+            Some(first_git.clone()),
+            "non-executable git in select_link must be skipped for fallback"
+        );
+
+        chmod(&selected_git, 0o755);
+        assert_eq!(
+            developer_git_in(
+                &select_link,
+                &[first_dir.as_path(), second_dir.as_path()],
+                &trusted,
+                Some(euid),
+            ),
+            Some(selected_git.clone()),
+            "executable git in select_link must take precedence"
+        );
+
+        let missing_link = root.join("missing_select_link");
+        assert_eq!(
+            developer_git_in(
+                &missing_link,
+                &[first_dir.as_path(), second_dir.as_path()],
+                &trusted,
+                Some(euid),
+            ),
+            Some(first_git.clone()),
+            "missing select_link must fall back to first developer dir"
+        );
+
+        std::fs::remove_file(&first_git).unwrap();
+        assert_eq!(
+            developer_git_in(
+                &missing_link,
+                &[first_dir.as_path(), second_dir.as_path()],
+                &trusted,
+                Some(euid),
+            ),
+            Some(second_git.clone()),
+            "absent first developer dir must fall back to second developer dir"
+        );
+
+        let empty_dir = root.join("empty-dev");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        chmod(&empty_dir, 0o755);
+        assert_eq!(
+            developer_git_in(
+                &missing_link,
+                &[empty_dir.as_path()],
+                std::slice::from_ref(&empty_dir),
+                Some(euid),
+            ),
+            None
+        );
+
+        // #1645: reject select_link or symlink targets that escape trusted_trees.
+        let outside_dir = root.join("outside-dev");
+        let outside_git = make_tree(&outside_dir, 0o755);
+        let escape_select = root.join("escape_select_link");
+        symlink(&outside_dir, &escape_select).unwrap();
+        assert_eq!(
+            developer_git_in(&escape_select, &[], &trusted, Some(euid)),
+            None,
+            "select_link escaping trusted_trees must be rejected"
+        );
+        assert_eq!(
+            developer_git_in(
+                &escape_select,
+                &[second_dir.as_path()],
+                &trusted,
+                Some(euid),
+            ),
+            Some(second_git.clone()),
+            "escaped select_link must be skipped for trusted fallback"
+        );
+        let symlink_tree = root.join("symlink-tree");
+        let symlink_bin = symlink_tree.join("usr/bin");
+        std::fs::create_dir_all(&symlink_bin).unwrap();
+        for dir in [&symlink_tree, &symlink_tree.join("usr"), &symlink_bin] {
+            chmod(dir, 0o755);
+        }
+        symlink(&outside_git, symlink_bin.join("git")).unwrap();
+        assert_eq!(
+            developer_git_in(
+                &missing_link,
+                &[symlink_tree.as_path()],
+                std::slice::from_ref(&symlink_tree),
+                Some(euid),
+            ),
+            None,
+            "symlinked git escaping trusted_trees must be rejected"
+        );
+
+        // #1645: reject group-writable (0o775) or world-writable (0o777) executables and 0o777 ancestor directories.
+        for bad_mode in [0o775, 0o777] {
+            chmod(&selected_git, bad_mode);
+            assert_eq!(
+                developer_git_in(&select_link, &[], &trusted, Some(euid)),
+                None,
+                "mode {bad_mode:#o} executable must be rejected"
+            );
+        }
+        chmod(&selected_git, 0o755);
+        let selected_bin = selected_dir.join("usr/bin");
+        chmod(&selected_bin, 0o777);
+        assert_eq!(
+            developer_git_in(&select_link, &[], &trusted, Some(euid)),
+            None,
+            "0o777 ancestor directory must be rejected"
+        );
+        chmod(&selected_bin, 0o755);
+        chmod(&selected_dir, 0o777);
+        assert_eq!(
+            developer_git_in(&select_link, &[], &trusted, Some(euid)),
+            None,
+            "0o777 trusted tree root must be rejected"
+        );
+        chmod(&selected_dir, 0o755);
+
+        // #1645: reject candidates whose owner does not match required_uid.
+        assert_eq!(
+            developer_git_in(
+                &select_link,
+                &[second_dir.as_path()],
+                &trusted,
+                Some(euid.saturating_add(1)),
+            ),
+            None,
+            "mismatched required_uid must be rejected"
+        );
+
+        // #1645: macos_canary_path must never prepend an untrusted directory to PATH.
+        assert_eq!(
+            macos_canary_path(&selected_git),
+            std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin")
+        );
+
+        let host_git = developer_git(PathBuf::from("/usr/bin/git"));
+        let host_trusted = macos_trusted_trees();
+        let trusted_host_git_exists = [
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+        ]
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .any(|real| is_trusted_git_candidate(&real, &host_trusted, Some(0)));
+        if trusted_host_git_exists {
+            assert_ne!(host_git, Path::new("/usr/bin/git"));
+            assert!(host_git.ends_with("usr/bin/git"), "{}", host_git.display());
+            assert!(
+                host_trusted.iter().any(|tree| host_git.starts_with(tree)),
+                "host git {} must lie under a trusted tree",
+                host_git.display()
+            );
+        }
+    }
+
+    // #1645: verify macOS canary git resolution and payload commands name the developer-directory git instead of /usr/bin/git.
+    #[test]
+    fn macos_canary_commands_name_resolved_developer_git_1645() {
+        let git = macos_git_program();
+        assert_eq!(git, developer_git(PathBuf::from("/usr/bin/git")));
+        assert!(git.is_absolute(), "{}", git.display());
+        let host_trusted = macos_trusted_trees();
+        let developer_dir_present = std::fs::canonicalize("/var/db/xcode_select_link")
+            .into_iter()
+            .chain(
+                [
+                    "/Applications/Xcode.app/Contents/Developer",
+                    "/Library/Developer/CommandLineTools",
+                ]
+                .map(PathBuf::from),
+            )
+            .map(|dir| dir.join("usr/bin/git"))
+            .filter_map(|candidate| std::fs::canonicalize(candidate).ok())
+            .any(|real| is_trusted_git_candidate(&real, &host_trusted, Some(0)));
+        if developer_dir_present {
+            assert_ne!(git, Path::new("/usr/bin/git"));
+            assert!(
+                host_trusted.iter().any(|tree| git.starts_with(tree)),
+                "unexpected macOS canary git path: {}",
+                git.display()
+            );
+            assert!(git.ends_with("usr/bin/git"), "{}", git.display());
+        }
+
+        assert_eq!(
+            macos_canary_path(Path::new("/usr/bin/git")),
+            std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin")
+        );
+        let expected_path = macos_canary_path(&git);
+        if developer_dir_present {
+            let expected_prefix = format!("{}:", git.parent().unwrap().display());
+            assert!(
+                expected_path
+                    .to_string_lossy()
+                    .starts_with(&expected_prefix),
+                "{expected_path:?}"
+            );
+        }
+
+        assert!(
+            !MACOS_SCRIPT.contains(" git ") && !MACOS_SCRIPT.contains("'git "),
+            "{MACOS_SCRIPT}"
+        );
+        assert!(
+            !MACOS_PRIVATE_SCRIPT.contains(" git ") && !MACOS_PRIVATE_SCRIPT.contains("'git "),
+            "{MACOS_PRIVATE_SCRIPT}"
+        );
+
+        let scratch = short_scratch();
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        let layout = setup(&scratch.path().join("c"), &home_path).unwrap();
+        let canary = CanaryRun {
+            trigger: "test",
+            scratch_parent: scratch.path(),
+            daemon_pid: std::process::id(),
+            home: &home_path,
+            helper: None,
+            allocate_private: &allocate_private,
+        };
+        let private = setup_private(&layout, &canary).unwrap();
+        let fence = crate::seatbelt::SeatbeltFence::from_policy(
+            &system_policy(&layout, &home_path),
+            &crate::sbpl::Protected::default(),
+        )
+        .unwrap();
+
+        let payload = configure_macos_payload(fence.command("/bin/sh"), &canary, &layout, &git);
+        let args: Vec<_> = payload.get_args().collect();
+        assert_eq!(args.last().copied(), Some(git.as_os_str()), "{args:?}");
+        let path_env = payload
+            .get_envs()
+            .find_map(|(k, v)| (k == "PATH").then_some(v.unwrap()))
+            .expect("PATH must be set on macOS canary payload");
+        assert_eq!(path_env, expected_path.as_os_str());
+
+        let private_payload =
+            configure_macos_private_payload(fence.command("/bin/sh"), &canary, &private, &git);
+        let private_args: Vec<_> = private_payload.get_args().collect();
+        assert_eq!(
+            private_args.last().copied(),
+            Some(git.as_os_str()),
+            "{private_args:?}"
+        );
+        let private_path_env = private_payload
+            .get_envs()
+            .find_map(|(k, v)| (k == "PATH").then_some(v.unwrap()))
+            .expect("PATH must be set on macOS private canary payload");
+        assert_eq!(private_path_env, expected_path.as_os_str());
+    }
+
+    // #1646: verify macos_trusted_developer_git_dir returns None or a parent dir whose git passes the trust check.
+    #[test]
+    fn macos_trusted_developer_git_dir_is_none_or_trusted_1646() {
+        let trusted_trees = macos_trusted_trees();
+        if let Some(dir) = macos_trusted_developer_git_dir() {
+            assert!(dir.is_absolute(), "{}", dir.display());
+            assert_ne!(dir, Path::new("/usr/bin"));
+            let git = std::fs::canonicalize(dir.join("git"))
+                .expect("trusted developer git dir must contain git");
+            assert!(
+                is_trusted_git_candidate(&git, &trusted_trees, Some(0)),
+                "returned git {} must pass developer-tree trust check",
+                git.display()
+            );
+            assert_eq!(macos_git_program(), git);
+        } else {
+            assert_eq!(macos_git_program(), Path::new("/usr/bin/git"));
+        }
     }
 }

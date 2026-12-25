@@ -1675,6 +1675,86 @@ async fn a_change_to_standard_mode_reaches_the_open_new_note_before_its_next_key
     );
 }
 
+/// The open command line of the new note's text box: what it holds, with its
+/// first character, and where its cursor is. `None` when no line is open or
+/// the focus is off the text.
+fn note_command_line(app: &App) -> Option<(String, usize)> {
+    super::note_surface(inspector(app))?
+        .vim_state
+        .cmdline
+        .as_ref()
+        .map(|line| (line.prompt(), line.cursor))
+}
+
+#[tokio::test]
+async fn in_vim_mode_tab_stays_in_the_new_notes_open_command_line_and_moves_the_focus_once_it_is_closed()
+ {
+    use crate::types::SeedMemoryNoteRow;
+    crate::vim_textarea::reset_search_state();
+    let normal = "NORMAL  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel";
+    let (stub, mut app) = opened_in("vim").await;
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "alpha beta").await;
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(view(&mut app, (80, 24))[19], normal);
+    assert_eq!(note_command_line(&app), None);
+
+    for (opener, typed) in [(':', "noh"), ('/', "be")] {
+        press_char(&mut app, opener).await;
+        type_text(&mut app, typed).await;
+        let line = Some((format!("{opener}{typed}"), typed.len()));
+        assert_eq!(note_command_line(&app), line, "the line is open");
+
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(note_form(&app).focus, SeedMemoryNoteRow::Text);
+        assert_eq!(
+            note_command_line(&app),
+            line,
+            "Tab leaves the line open and types nothing into it"
+        );
+        press(&mut app, KeyCode::BackTab).await;
+        chord(&mut app, KeyCode::Tab, KeyModifiers::SHIFT).await;
+        assert_eq!(note_form(&app).focus, SeedMemoryNoteRow::Text);
+        assert_eq!(note_command_line(&app), line, "and so does Shift-Tab");
+        assert_eq!(
+            view(&mut app, (80, 24))[3..5],
+            ["▸ Text", "alpha beta"],
+            "the mark stays on the Text row"
+        );
+
+        press(&mut app, KeyCode::Esc).await;
+        assert_eq!(note_command_line(&app), None, "Esc closes the line");
+        assert_eq!(
+            note_form(&app).focus,
+            SeedMemoryNoteRow::Text,
+            "and the form stays open on its text"
+        );
+        assert_eq!(note_form(&app).text, "alpha beta");
+        let form = view(&mut app, (80, 24));
+        assert_eq!(form[0], NOTE_TITLE);
+        assert_eq!(form[3..5], ["▸ Text", "alpha beta"]);
+        assert_eq!(form[19], normal);
+    }
+
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(
+        note_form(&app).focus,
+        SeedMemoryNoteRow::Scope,
+        "with the line closed Tab moves the focus"
+    );
+    assert!(view(&mut app, (80, 24))[1].starts_with("▸ Scope"));
+    press(&mut app, KeyCode::BackTab).await;
+    assert_eq!(note_form(&app).focus, SeedMemoryNoteRow::Text);
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[0],
+        LIST_HEAD,
+        "at rest in normal mode Esc cancels the form"
+    );
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+    assert_eq!(list_requests(&stub).len(), 1);
+}
+
 #[tokio::test]
 async fn a_new_note_typed_and_saved_through_the_overlay_key_handler_is_sent_once_and_selected() {
     let stub = stub_with(items_now()).await;

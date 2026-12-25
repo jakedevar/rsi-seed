@@ -374,8 +374,9 @@ fn check_personal_contamination_on(
         });
     }
 
+    // #9618: pass unprefixed detail so memory_refusal formats "{code}: {detail}" once.
     check_personal_memory_content(text, &descriptors, operator_denylist_path)
-        .map_err(|error| memory_refusal(error.code(), error.to_string()))
+        .map_err(|error| memory_refusal(error.code(), error.detail()))
 }
 
 fn kinds_json_filter(kinds: Option<&[SeedMemoryKind]>) -> Result<Option<String>> {
@@ -1732,5 +1733,152 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    // #9618: assert StructuredRpc message carries a single code prefix and data["detail"] is unprefixed.
+    fn assert_single_prefix_refusal(error: &DaemonError, expected_code: &str) {
+        match error {
+            DaemonError::StructuredRpc {
+                rpc_code,
+                message,
+                data,
+            } => {
+                assert_eq!(*rpc_code, INVALID_PARAMS);
+                assert_eq!(
+                    data.get("code").and_then(|value| value.as_str()),
+                    Some(expected_code),
+                    "unexpected refusal code in {data}"
+                );
+                let detail = data
+                    .get("detail")
+                    .and_then(|value| value.as_str())
+                    .expect("refusal data.detail string");
+                assert!(!detail.is_empty(), "refusal detail must be non-empty");
+                assert!(
+                    !detail.starts_with(&format!("{expected_code}:")),
+                    "data[\"detail\"] must not carry code prefix: {detail:?}"
+                );
+                assert_eq!(
+                    message,
+                    &format!("{expected_code}: {detail}"),
+                    "message must format single prefix"
+                );
+                assert!(
+                    !message.starts_with(&format!("{expected_code}: {expected_code}:")),
+                    "message must never double-prefix code: {message:?}"
+                );
+            }
+            other => panic!("expected StructuredRpc refusal, got {other:?}"),
+        }
+    }
+
+    // #9618: verify Contaminated (note & correct) and Unreadable refusals never double-prefix the error code.
+    #[test]
+    fn personal_memory_refusal_formats_single_code_prefix_and_unprefixed_detail() {
+        let store = Store::open_seed_in_memory().expect("open_seed_in_memory");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let repo = root.join("apollo-core");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        let project = make_project("apollo-proj", Some(repo));
+        store.insert_project(&project).expect("insert project");
+
+        // #9618: contaminated Personal note produces single-prefix message and unprefixed data["detail"].
+        let contaminated_note_err = store
+            .seed_memory_note(
+                &SeedMemoryNoteParams {
+                    scope: SeedMemoryScope::Personal,
+                    kind: SeedMemoryKind::Fact,
+                    text: "Always lint apollo-proj before push.".to_string(),
+                    author_kind: Some(SeedMemoryAuthorKind::Operator),
+                    claim_operator_direct: true,
+                    author_session_id: None,
+                    author_model: None,
+                    source_session_id: None,
+                    source_event_sequence: None,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                },
+                true,
+                None,
+                None,
+            )
+            .expect_err("contaminated personal note must be refused");
+        assert_single_prefix_refusal(&contaminated_note_err, ERR_PERSONAL_CONTAINS_PROJECT);
+
+        // #9618: contaminated Personal correction also produces single-prefix message and unprefixed data["detail"].
+        let clean = store
+            .seed_memory_note(
+                &SeedMemoryNoteParams {
+                    scope: SeedMemoryScope::Personal,
+                    kind: SeedMemoryKind::Decision,
+                    text: "Prefer concise diff-first responses.".to_string(),
+                    author_kind: Some(SeedMemoryAuthorKind::Operator),
+                    claim_operator_direct: true,
+                    author_session_id: None,
+                    author_model: None,
+                    source_session_id: None,
+                    source_event_sequence: None,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                },
+                true,
+                None,
+                None,
+            )
+            .expect("clean personal note must succeed");
+        let contaminated_correct_err = store
+            .seed_memory_correct(
+                &SeedMemoryCorrectParams {
+                    target_id: clean.id,
+                    text: "In apollo-proj prefer terse diffs.".to_string(),
+                    kind: None,
+                    scope: None,
+                },
+                None,
+                None,
+            )
+            .expect_err("contaminated personal correction must be refused");
+        assert_single_prefix_refusal(&contaminated_correct_err, ERR_PERSONAL_CONTAINS_PROJECT);
+
+        // #9618: unreadable operator denylist produces single-prefix ERR_PERSONAL_GUARD_UNREADABLE on note & correct.
+        let invalid_denylist = root.join("invalid-utf8-denylist.txt");
+        std::fs::write(&invalid_denylist, b"valid-term\n\xff\xfe\x80\n")
+            .expect("write invalid utf8 denylist");
+        let unreadable_note_err = store
+            .seed_memory_note(
+                &SeedMemoryNoteParams {
+                    scope: SeedMemoryScope::Personal,
+                    kind: SeedMemoryKind::Fact,
+                    text: "Prefer short commit summaries.".to_string(),
+                    author_kind: Some(SeedMemoryAuthorKind::Operator),
+                    claim_operator_direct: true,
+                    author_session_id: None,
+                    author_model: None,
+                    source_session_id: None,
+                    source_event_sequence: None,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                },
+                true,
+                None,
+                Some(&invalid_denylist),
+            )
+            .expect_err("unreadable denylist note must fail closed");
+        assert_single_prefix_refusal(&unreadable_note_err, ERR_PERSONAL_GUARD_UNREADABLE);
+
+        let unreadable_correct_err = store
+            .seed_memory_correct(
+                &SeedMemoryCorrectParams {
+                    target_id: clean.id,
+                    text: "Prefer short commit summaries.".to_string(),
+                    kind: None,
+                    scope: None,
+                },
+                None,
+                Some(&invalid_denylist),
+            )
+            .expect_err("unreadable denylist correction must fail closed");
+        assert_single_prefix_refusal(&unreadable_correct_err, ERR_PERSONAL_GUARD_UNREADABLE);
     }
 }

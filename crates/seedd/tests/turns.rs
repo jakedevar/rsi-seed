@@ -282,6 +282,38 @@ fn a_session_is_launched_polled_settled_and_continued_over_the_socket() {
         .call("LaunchSession", bad)
         .expect_err("unknown sandbox kind `worktree`");
     assert_eq!(refused.code, INVALID_PARAMS, "{}", refused.message);
+    // #9618: valid SandboxSpec payloads exercise refuse_unsupported_options rather than serde errors.
+    let mut bad = launch_params("x", &one.work);
+    bad["sandbox"] = json!({ "kind": "None" });
+    let refused = client
+        .call("LaunchSession", bad)
+        .expect_err("unsupported sandbox kind `None`");
+    assert_eq!(refused.code, INVALID_PARAMS, "{}", refused.message);
+    assert_eq!(
+        refused.data.expect("data")["code"],
+        "launch_option_not_supported"
+    );
+    assert!(
+        refused.message.contains("`sandbox.kind`"),
+        "{}",
+        refused.message
+    );
+    // #9618: custom sandbox branch is refused with launch_option_not_supported.
+    let mut bad = launch_params("x", &one.work);
+    bad["sandbox"] = json!({ "kind": "GitWorktree", "branch": "custom" });
+    let refused = client
+        .call("LaunchSession", bad)
+        .expect_err("unsupported sandbox branch `custom`");
+    assert_eq!(refused.code, INVALID_PARAMS, "{}", refused.message);
+    assert_eq!(
+        refused.data.expect("data")["code"],
+        "launch_option_not_supported"
+    );
+    assert!(
+        refused.message.contains("`sandbox.branch`"),
+        "{}",
+        refused.message
+    );
     let mut bad = launch_params("x", &one.work);
     bad["provider"] = json!(SessionProvider::Harness);
     let refused = client

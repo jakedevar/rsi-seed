@@ -227,7 +227,7 @@ fn the_usage_of_the_binary_names_the_four_subcommands() {
     for line in [
         "  seed memory list [--personal | --project <name-or-id>] [--kind fact|decision|obligation] [--all]",
         "  seed memory show <id>",
-        "  seed memory correct <id> --text TEXT",
+        "  seed memory correct <id> --text <TEXT|->",
         "  seed memory delete <id> [--yes]",
     ] {
         assert!(
@@ -741,7 +741,7 @@ async fn every_subcommand_is_refused_before_connecting_when_the_process_is_insid
             .expect_err("refused");
         assert_eq!(
             error,
-            "`seed memory` is refused inside an agent session: the seed's memory is the operator's to read, correct and delete."
+            "`seed memory` is refused inside an agent session: the seed's memory is the operator's to note, read, correct and delete."
         );
         assert!(!client.is_connected());
         assert_eq!(console.said, Vec::<String>::new());
@@ -790,7 +790,7 @@ async fn every_subcommand_is_refused_before_connecting_inside_an_agent_session()
             .expect_err("refused");
         assert_eq!(
             error,
-            "`seed memory` is refused inside an agent session: the seed's memory is the operator's to read, correct and delete."
+            "`seed memory` is refused inside an agent session: the seed's memory is the operator's to note, read, correct and delete."
         );
         assert!(!client.is_connected());
         assert_eq!(console.said, Vec::<String>::new());
@@ -960,7 +960,7 @@ fn note_parses_its_scope_its_kind_and_its_text_and_refuses_the_rest_in_a_sentenc
 
 #[test]
 fn the_usage_of_the_binary_names_the_note_subcommand() {
-    let line = "  seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text TEXT";
+    let line = "  seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text <TEXT|->";
     assert!(
         crate::portable_cli::USAGE
             .lines()

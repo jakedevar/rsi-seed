@@ -9,9 +9,9 @@ pub use row::{
 };
 pub use rsi_tui_base::types::*;
 pub use session_inspector::{
-    FailureEvidenceSource, InspectorDescendant, InspectorSignal, SessionInspectorBody,
-    SessionInspectorViewModel, SessionRuntimeFacts, WaitingRequirement, compute_session_inspector,
-    usage_limit_reset_text, usage_limit_stop_label,
+    CONTEXT_PEAK_WORD, FailureEvidenceSource, InspectorDescendant, InspectorSignal,
+    SessionInspectorBody, SessionInspectorViewModel, SessionRuntimeFacts, WaitingRequirement,
+    compute_session_inspector, context_detail_rows, usage_limit_reset_text, usage_limit_stop_label,
 };
 
 // === Notification System ===

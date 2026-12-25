@@ -17,7 +17,7 @@ use rsi_common::seed_memory::{
 use std::io::{IsTerminal, Read, Write};
 
 /// The one sentence an agent session reads for every `seed memory` command.
-pub const AGENT_REFUSAL: &str = "`seed memory` is refused inside an agent session: the seed's memory is the operator's to read, correct and delete.";
+pub const AGENT_REFUSAL: &str = "`seed memory` is refused inside an agent session: the seed's memory is the operator's to note, read, correct and delete.";
 
 /// The most characters of an item's first line a `seed memory list` row shows.
 const LIST_TEXT_CHARS: usize = 72;

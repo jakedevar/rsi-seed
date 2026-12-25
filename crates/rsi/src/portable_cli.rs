@@ -26,11 +26,11 @@ usage:
   seed memory show <id>
       Print one item whole, with where it came from. <id> is the full id or a
       prefix that fits exactly one item.
-  seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text TEXT
+  seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text <TEXT|->
       Write a new item as your own: the daemon holds it as verified. Without
       a scope it is personal, without --kind it is a fact (`--text -` reads
       the text from standard input).
-  seed memory correct <id> --text TEXT
+  seed memory correct <id> --text <TEXT|->
       Put TEXT in the place of an item's text (`--text -` reads it from
       standard input). The old item is kept as superseded.
   seed memory delete <id> [--yes]

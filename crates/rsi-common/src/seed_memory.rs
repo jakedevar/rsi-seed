@@ -612,20 +612,23 @@ impl PersonalMemoryGuardError {
             Self::Unreadable(_) => ERR_PERSONAL_GUARD_UNREADABLE,
         }
     }
+
+    // #9618: return unprefixed human detail so StructuredRpc formats "{code}: {detail}" once.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Contaminated(finding) => format!(
+                "personal memory {}; store project-specific knowledge in a project scope instead",
+                finding.describe()
+            ),
+            Self::Unreadable(detail) => detail.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for PersonalMemoryGuardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Contaminated(finding) => write!(
-                f,
-                "{ERR_PERSONAL_CONTAINS_PROJECT}: personal memory {}; store project-specific knowledge in a project scope instead",
-                finding.describe()
-            ),
-            Self::Unreadable(detail) => {
-                write!(f, "{ERR_PERSONAL_GUARD_UNREADABLE}: {detail}")
-            }
-        }
+        write!(f, "{}: {}", self.code(), self.detail())
     }
 }
 
@@ -1559,5 +1562,55 @@ mod tests {
         assert!(bounded.byte_len <= 4096);
         assert!(bounded.items.len() < 5);
         assert!(bounded.truncated);
+    }
+
+    // #9618: verify detail() is unprefixed while Display prefixes the error code exactly once.
+    #[test]
+    fn personal_memory_guard_error_detail_is_unprefixed_and_display_prefixes_once() {
+        for finding in [
+            PersonalContaminationFinding::ProjectPath,
+            PersonalContaminationFinding::ProjectIdentifier,
+            PersonalContaminationFinding::CrossProjectReference,
+            PersonalContaminationFinding::TicketKey,
+            PersonalContaminationFinding::OperatorDenylist,
+        ] {
+            let err = PersonalMemoryGuardError::Contaminated(finding);
+            let detail = err.detail();
+            assert_eq!(
+                detail,
+                format!(
+                    "personal memory {}; store project-specific knowledge in a project scope instead",
+                    finding.describe()
+                )
+            );
+            assert!(!detail.starts_with(ERR_PERSONAL_CONTAINS_PROJECT));
+            let rendered = err.to_string();
+            assert_eq!(
+                rendered,
+                format!("{ERR_PERSONAL_CONTAINS_PROJECT}: {detail}")
+            );
+            assert!(
+                !rendered.starts_with(&format!(
+                    "{ERR_PERSONAL_CONTAINS_PROJECT}: {ERR_PERSONAL_CONTAINS_PROJECT}:"
+                )),
+                "unexpected doubled prefix: {rendered}"
+            );
+        }
+
+        let unreadable =
+            PersonalMemoryGuardError::Unreadable("operator outbound denylist is a symlink".into());
+        assert_eq!(
+            unreadable.detail(),
+            "operator outbound denylist is a symlink"
+        );
+        assert!(
+            !unreadable
+                .detail()
+                .starts_with(ERR_PERSONAL_GUARD_UNREADABLE)
+        );
+        assert_eq!(
+            unreadable.to_string(),
+            format!("{ERR_PERSONAL_GUARD_UNREADABLE}: operator outbound denylist is a symlink")
+        );
     }
 }

@@ -800,4 +800,82 @@ mod tests {
         seven.extend(["The hub builds.", "Not sent: memory text must not …", keys]);
         assert_eq!(rows_of(&mut inspector, (40, 11)), seven);
     }
+
+    /// A pop-up that stands in the project `name` with the new-note form
+    /// open, the project chosen on its Scope row or the personal scope.
+    fn scoped(name: &str, for_project: bool) -> SeedMemoryInspector {
+        let mut form = note("The hub builds.", None);
+        form.for_project = for_project;
+        SeedMemoryInspector {
+            project: Some((uuid::Uuid::nil(), name.to_string())),
+            noting: Some(form),
+            ..SeedMemoryInspector::default()
+        }
+    }
+
+    /// What a row read cell by cell says: the blank cell a wide character
+    /// covers is left out.
+    fn drawn_text(cells: &str) -> String {
+        let mut text = String::new();
+        let mut covered = 0;
+        for ch in cells.chars() {
+            if covered > 0 {
+                covered -= 1;
+                continue;
+            }
+            covered = navigator_layout::display_width(&ch.to_string()).saturating_sub(1);
+            text.push(ch);
+        }
+        text
+    }
+
+    #[test]
+    fn a_project_name_longer_than_the_scope_row_is_cut_with_its_mark_and_the_chosen_bracket_stays_on_screen()
+     {
+        let plain = "seedling-".repeat(8);
+        let wide = "東京都港区".repeat(8);
+        let wide_after_a_letter = format!("a{wide}");
+        let sizes = [((40, 10), 32), ((80, 24), 72)];
+        for name in [&plain, &wide, &wide_after_a_letter] {
+            let start: String = name.chars().take(2).collect();
+            for ((size, width), for_project) in sizes
+                .into_iter()
+                .flat_map(|size| [(size, false), (size, true)])
+            {
+                let case = format!("{name} on {size:?}, the project chosen: {for_project}");
+                let (whole, head, short_row) = if for_project {
+                    (
+                        format!("  Scope   personal  [{name}]"),
+                        format!("  Scope   personal  [{start}"),
+                        "  Scope   personal  [seedling]",
+                    )
+                } else {
+                    (
+                        format!("  Scope  [personal]  {name} "),
+                        format!("  Scope  [personal]  {start}"),
+                        "  Scope  [personal]  seedling",
+                    )
+                };
+                let rows = rows_of(&mut scoped(name, for_project), size);
+                let short = rows_of(&mut scoped("seedling", for_project), size);
+                assert_eq!(short[1], short_row, "{case}");
+
+                assert!(rows[1].chars().count() <= width, "{case}: {rows:?}");
+                let row = drawn_text(&rows[1]);
+                let cells = navigator_layout::display_width(&row);
+                assert!(
+                    cells == width || cells + 1 == width,
+                    "{case}: {cells} cells of {width}: {row:?}"
+                );
+                let kept = row
+                    .strip_suffix('…')
+                    .unwrap_or_else(|| panic!("{case}: no mark at the cut: {row:?}"));
+                assert!(whole.starts_with(kept), "{case}: {row:?}");
+                assert!(row.starts_with(&head), "{case}: {row:?}");
+
+                assert_eq!(rows[0], short[0], "{case}");
+                assert_eq!(rows[2..], short[2..], "{case}");
+            }
+        }
+    }
 }

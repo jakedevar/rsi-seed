@@ -9,6 +9,8 @@ use rsi_common::worker_fs_isolation::{
 };
 
 pub const RESIDUAL_LAUNCHD_REACHABLE: &str = "launchd_reachable";
+// #1646: source tag of the daemon-bound repository object store grant.
+pub const SOURCE_SEED_OBJECT_STORE: &str = "seed_object_store";
 
 pub const SYSTEM_RO: &[&str] = &[
     "/System",
@@ -196,6 +198,13 @@ fn turn_grant(grant: &FsGrant, path: &Path) -> bool {
         && grant.path.parent() == Some(path)
 }
 
+// #1646: match only read-only daemon-bound object store grants beneath a Subtree deny.
+fn object_store_grant(grant: &FsGrant, path: &Path) -> bool {
+    grant.source == SOURCE_SEED_OBJECT_STORE
+        && grant.access == FsAccess::Ro
+        && grant.path.starts_with(path)
+}
+
 fn deny_rule(
     out: &mut String,
     rule: &NeverGrantRule,
@@ -209,18 +218,45 @@ fn deny_rule(
             let mut kept = Vec::new();
             for item in except {
                 let filter = format!("(subpath {})", quoted(item)?);
-                kept.push(filter.clone());
-                if !policy.grants.iter().any(|g| {
-                    g.path == *item
-                        && g.access == FsAccess::Rw
-                        && g.source == "messaging_socket_dir"
-                        && item == &path.join("cc-socks")
-                }) {
-                    let _infallible = writeln!(out, "(deny {WRITE} {filter})");
+                if !kept.contains(&filter) {
+                    kept.push(filter.clone());
+                    if !policy.grants.iter().any(|g| {
+                        g.path == *item
+                            && g.access == FsAccess::Rw
+                            && g.source == "messaging_socket_dir"
+                            && item == &path.join("cc-socks")
+                    }) {
+                        let _infallible = writeln!(out, "(deny {WRITE} {filter})");
+                    }
                 }
             }
             for grant in policy.grants.iter().filter(|g| turn_grant(g, path)) {
-                kept.push(format!("(subpath {})", quoted(&grant.path)?));
+                let filter = format!("(subpath {})", quoted(&grant.path)?);
+                if !kept.contains(&filter) {
+                    kept.push(filter);
+                }
+            }
+            // #1646: keep the bound store readable across outer Subtree denies while denying writes and leaving ancestors metadata-only.
+            for grant in policy.grants.iter().filter(|g| object_store_grant(g, path)) {
+                let filter = format!("(subpath {})", quoted(&grant.path)?);
+                if !kept.contains(&filter) {
+                    let _infallible = writeln!(out, "(deny {WRITE} {filter})");
+                    kept.push(filter);
+                }
+                let mut ancestors: Vec<&Path> = grant
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|ancestor| ancestor.starts_with(path))
+                    .collect();
+                ancestors.reverse();
+                for ancestor in ancestors {
+                    let literal = format!("(literal {})", quoted(ancestor)?);
+                    if !kept.contains(&literal) {
+                        let _infallible = writeln!(out, "(deny {DATA} {WRITE} {literal})");
+                        kept.push(literal);
+                    }
+                }
             }
             let filter = format!("(subpath {})", quoted(path)?);
             let file = excluding(filter.clone(), &kept);
@@ -345,6 +381,16 @@ pub fn render(
         let _infallible = write!(out, " (literal {})", quoted(Path::new(path))?);
     }
     out.push_str(")\n");
+    // #1646: a bound object store is read-only git data and must never be executable.
+    for grant in &policy.grants {
+        if grant.source == SOURCE_SEED_OBJECT_STORE && grant.access == FsAccess::Ro {
+            let _infallible = writeln!(
+                out,
+                "(deny process-exec* (subpath {}))",
+                quoted(&grant.path)?
+            );
+        }
+    }
     // #1618: hardened daemon git denies fork while keeping pthreads allowed.
     if hardened_git {
         out.push_str("(deny process-fork)\n");
@@ -362,7 +408,11 @@ pub fn render(
     for exceptions_first in [true, false] {
         for rule in &protected.deny {
             let has_exceptions = matches!(rule, NeverGrantRule::Subtree { path, except }
-                if !except.is_empty() || policy.grants.iter().any(|g| turn_grant(g, path)));
+                if !except.is_empty()
+                    || policy
+                        .grants
+                        .iter()
+                        .any(|g| turn_grant(g, path) || object_store_grant(g, path)));
             if has_exceptions == exceptions_first {
                 deny_rule(&mut out, rule, policy)?;
             }
@@ -723,5 +773,110 @@ mod tests {
             ..policy
         };
         assert_eq!(residuals(&again), listed);
+    }
+
+    // #1646: verify seed_object_store Ro grants survive outer Subtree denies with metadata-only ancestors and denied writes/exec/siblings.
+    #[test]
+    fn seed_object_store_survives_outer_subtree_deny_with_metadata_only_ancestors_1646() {
+        let home = PathBuf::from("/private/var/tmp/rsi-1646/seed-home");
+        let stores = home.join("object-stores");
+        let hash = stores.join("a".repeat(64));
+        let repo = hash.join("repo");
+        let objects = repo.join("objects");
+        let sibling = stores.join("b".repeat(64)).join("repo/objects");
+        let sandbox = home.join("sandboxes/session-1");
+        let policy = SessionFsPolicy {
+            grants: vec![
+                grant(sandbox.to_str().unwrap(), FsAccess::Rw, "sandbox"),
+                grant(
+                    objects.to_str().unwrap(),
+                    FsAccess::Ro,
+                    SOURCE_SEED_OBJECT_STORE,
+                ),
+                grant(
+                    sibling.to_str().unwrap(),
+                    FsAccess::Rw,
+                    SOURCE_SEED_OBJECT_STORE,
+                ),
+            ],
+            ..SessionFsPolicy::default()
+        };
+        let protected = Protected {
+            deny: vec![
+                NeverGrantRule::Subtree {
+                    path: home.clone(),
+                    except: Vec::new(),
+                },
+                NeverGrantRule::Subtree {
+                    path: stores.clone(),
+                    except: vec![objects.clone()],
+                },
+            ],
+            read_only: Vec::new(),
+        };
+        let profile = render(&policy, &protected, None, false).unwrap();
+
+        let allow_store = format!("(allow {READ} (subpath \"{}\"))\n", objects.display());
+        assert!(profile.contains(&allow_store), "{profile}");
+        assert!(
+            profile.contains(&format!(
+                "(deny process-exec* (subpath \"{}\"))\n",
+                objects.display()
+            )),
+            "{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny {WRITE} (subpath \"{}\"))\n",
+                objects.display()
+            )),
+            "{profile}"
+        );
+
+        let outer_deny = format!(
+            "(deny {READ} file-read-metadata {WRITE} (require-all (subpath \"{}\") (require-not (subpath \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\"))))\n",
+            home.display(),
+            objects.display(),
+            home.display(),
+            stores.display(),
+            hash.display(),
+            repo.display()
+        );
+        assert!(
+            profile.contains(&outer_deny),
+            "missing outer subtree deny with store + ancestor exclusions:\n{profile}"
+        );
+
+        let stores_deny = format!(
+            "(deny {READ} file-read-metadata {WRITE} (require-all (subpath \"{}\") (require-not (subpath \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\")) (require-not (literal \"{}\"))))\n",
+            stores.display(),
+            objects.display(),
+            stores.display(),
+            hash.display(),
+            repo.display()
+        );
+        assert!(
+            profile.contains(&stores_deny),
+            "missing object-stores subtree deny with store + ancestor exclusions:\n{profile}"
+        );
+
+        for ancestor in [&home, &stores, &hash, &repo] {
+            assert!(
+                profile.contains(&format!(
+                    "(deny {DATA} {WRITE} (literal \"{}\"))\n",
+                    ancestor.display()
+                )),
+                "missing metadata-only data/write deny for {}:\n{profile}",
+                ancestor.display()
+            );
+        }
+
+        assert!(
+            !profile.contains(&format!(
+                "(require-not (subpath \"{}\"))",
+                sibling.display()
+            )),
+            "Rw seed_object_store sibling must never be subtracted from Subtree denies:\n{profile}"
+        );
     }
 }
