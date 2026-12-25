@@ -1,7 +1,7 @@
-//! `seed memory` (#1380 lane 24, D2): the operator reads, corrects and deletes
-//! the seed's memory from the command line. Four subcommands, each one or two
-//! requests to the daemon; nothing of an item's text is run or written to a
-//! file here.
+//! `seed memory` (#1380 lane 24, D2): the operator reads, writes, corrects and
+//! deletes the seed's memory from the command line. Five subcommands, each one
+//! or two requests to the daemon; nothing of an item's text is run or written
+//! to a file here.
 
 use crate::client::{ClientError, DaemonClient};
 use crate::seed_memory::{
@@ -10,8 +10,9 @@ use crate::seed_memory::{
 };
 use crate::served_methods::DaemonFeature;
 use rsi_common::seed_memory::{
-    SEED_MEMORY_LIST_DEFAULT_LIMIT, SEED_MEMORY_LIST_MAX_LIMIT, SeedMemoryCorrectParams,
-    SeedMemoryItem, SeedMemoryKind, SeedMemoryScope, SeedMemoryState, validate_memory_text,
+    ERR_PERSONAL_CONTAINS_PROJECT, SEED_MEMORY_LIST_DEFAULT_LIMIT, SEED_MEMORY_LIST_MAX_LIMIT,
+    SeedMemoryCorrectParams, SeedMemoryItem, SeedMemoryKind, SeedMemoryNoteParams, SeedMemoryScope,
+    SeedMemoryScopeKind, SeedMemoryState, validate_memory_text,
 };
 use std::io::{IsTerminal, Read, Write};
 
@@ -21,7 +22,7 @@ pub const AGENT_REFUSAL: &str = "`seed memory` is refused inside an agent sessio
 /// The most characters of an item's first line a `seed memory list` row shows.
 const LIST_TEXT_CHARS: usize = 72;
 
-/// Where a correction's text comes from.
+/// Where the text of a correction or of a new note comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextSource {
     /// The text given after `--text`.
@@ -49,6 +50,12 @@ pub enum MemoryCommand {
     },
     Show {
         id: String,
+    },
+    Note {
+        /// The project by its name or its id; `None` is the personal scope.
+        project: Option<String>,
+        kind: SeedMemoryKind,
+        text: TextSource,
     },
     Correct {
         id: String,
@@ -128,6 +135,53 @@ fn parse_correct(args: &[String]) -> Result<MemoryCommand, String> {
     Ok(MemoryCommand::Correct { id, text })
 }
 
+/// `seed memory note`: a scope (personal when none is given), a kind (a fact
+/// when none is given) and the text.
+fn parse_note(args: &[String]) -> Result<MemoryCommand, String> {
+    let mut personal = false;
+    let mut project = None;
+    let mut kind = None;
+    let mut text = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--personal" if personal => return Err("`--personal` is given twice".into()),
+            "--project" if project.is_some() => return Err("`--project` is given twice".into()),
+            "--personal" | "--project" if personal || project.is_some() => {
+                return Err("`seed memory note` takes one of `--personal` and `--project`".into());
+            }
+            "--personal" => personal = true,
+            "--project" => project = Some(value_of("--project", &mut rest)?.to_string()),
+            "--kind" if kind.is_some() => return Err("`--kind` is given twice".into()),
+            "--kind" => {
+                let raw = value_of("--kind", &mut rest)?;
+                kind =
+                    Some(SeedMemoryKind::parse(raw).map_err(|_| {
+                        format!("unknown kind `{raw}` (fact, decision or obligation)")
+                    })?);
+            }
+            "--text" if text.is_some() => return Err("`--text` is given twice".into()),
+            "--text" => {
+                text = Some(match value_of("--text", &mut rest)? {
+                    "-" => TextSource::StandardInput,
+                    given => TextSource::Given(given.to_string()),
+                });
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag `{flag}` to `seed memory note`"));
+            }
+            extra => return Err(format!("unexpected argument `{extra}`")),
+        }
+    }
+    let text = text.ok_or("`seed memory note` needs `--text TEXT`")?;
+    let kind = kind.unwrap_or(SeedMemoryKind::Fact);
+    Ok(MemoryCommand::Note {
+        project,
+        kind,
+        text,
+    })
+}
+
 fn parse_delete(args: &[String]) -> Result<MemoryCommand, String> {
     let mut id = None;
     let mut yes = false;
@@ -164,14 +218,15 @@ pub fn parse(args: &[String]) -> Option<Result<MemoryCommand, String>> {
 fn parse_memory(args: &[String]) -> Result<MemoryCommand, String> {
     let (sub, rest) = args
         .split_first()
-        .ok_or("`seed memory` needs `list`, `show`, `correct` or `delete`")?;
+        .ok_or("`seed memory` needs `list`, `show`, `note`, `correct` or `delete`")?;
     match sub.as_str() {
         "list" => parse_list(rest),
         "show" => parse_show(rest),
+        "note" => parse_note(rest),
         "correct" => parse_correct(rest),
         "delete" => parse_delete(rest),
         other => Err(format!(
-            "unknown `seed memory` subcommand `{other}` (try `list`, `show`, `correct` or `delete`)"
+            "unknown `seed memory` subcommand `{other}` (try `list`, `show`, `note`, `correct` or `delete`)"
         )),
     }
 }
@@ -437,7 +492,8 @@ fn write_failure(what: &str, id: uuid::Uuid, error: &ClientError) -> String {
     refusal_line(error)
 }
 
-/// The text of a correction, checked as the daemon checks it.
+/// The text of a correction or of a new note, checked as the daemon checks
+/// it.
 fn correction_text(console: &mut dyn MemoryConsole, source: TextSource) -> Result<String, String> {
     let text = match source {
         TextSource::Given(text) => text,
@@ -475,6 +531,101 @@ async fn run_correct(
     console.say(&format!(
         "Corrected: the new item {} replaces {}.",
         result.item.id, result.superseded_item.id
+    ));
+    Ok(())
+}
+
+/// The method a new note is sent with.
+const NOTE_METHOD: &str = "SeedMemoryNote";
+
+/// The way out the operator reads after the daemon refused a personal note
+/// for what it says of a project.
+const PROJECT_WAY_OUT: &str = "`seed memory note --project <name>` keeps the note with a project.";
+
+/// What the operator reads from a daemon that serves the memory's other
+/// methods and not the one a new note is sent with.
+fn note_not_served() -> String {
+    format!(
+        "`seed memory note`: {}",
+        crate::action_registry::NOT_SERVED_REASON
+    )
+}
+
+/// A note the daemon did not answer with an item, as the operator reads it.
+/// A lost answer is not called a failure and names no id: the daemon may hold
+/// the note, and the list shows it. A refused personal note that speaks of a
+/// project is followed by the way out, unless the daemon's words name it.
+fn note_failure(error: &ClientError) -> String {
+    if error.outcome_unknown() {
+        return format!(
+            "Memory note not confirmed by the daemon ({error}); it was not sent again. The daemon may hold it: `seed memory list` shows it if it does."
+        );
+    }
+    if error.is_method_not_found() {
+        return note_not_served();
+    }
+    let refusal = refusal_line(error);
+    if error.data_code() != Some(ERR_PERSONAL_CONTAINS_PROJECT) || refusal.contains("--project") {
+        return refusal;
+    }
+    format!("{refusal}\n{PROJECT_WAY_OUT}")
+}
+
+/// The scope the daemon answered for a new note: `personal`, or the project
+/// by its name.
+fn noted_scope(item: &SeedMemoryItem, projects: &[KnownProject]) -> String {
+    if item.scope_kind == SeedMemoryScopeKind::Personal {
+        return "personal".to_string();
+    }
+    format!("project {}", scope_label(item, projects))
+}
+
+/// Sends one new note as the operator's own and prints what the daemon
+/// answered. `project` is looked up as `seed memory list --project` does.
+async fn run_note(
+    client: &mut DaemonClient,
+    console: &mut dyn MemoryConsole,
+    project: Option<&str>,
+    kind: SeedMemoryKind,
+    text: String,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    if client.method_refused(NOTE_METHOD) {
+        return Err(note_not_served());
+    }
+    let mut projects = Vec::new();
+    let scope = match project {
+        None => SeedMemoryScope::Personal,
+        Some(name) => {
+            projects = known_projects(client).await;
+            let project_id = pick_project(&projects, name)?;
+            SeedMemoryScope::Project { project_id }
+        }
+    };
+    let params = SeedMemoryNoteParams {
+        scope,
+        kind,
+        text,
+        author_kind: None,
+        claim_operator_direct: true,
+        author_session_id: None,
+        author_model: None,
+        source_session_id: None,
+        source_event_sequence: None,
+        source_byte_start: None,
+        source_byte_end: None,
+    };
+    let item = client
+        .seed_memory_note(&params)
+        .await
+        .map_err(|error| note_failure(&error))?
+        .item;
+    console.say(&format!(
+        "Noted {}: {}, {}, {}.",
+        item.id,
+        item.kind.as_str(),
+        state_label(&item, now),
+        noted_scope(&item, &projects)
     ));
     Ok(())
 }
@@ -589,7 +740,9 @@ async fn run_at(
         );
     }
     let correction = match &command {
-        MemoryCommand::Correct { text, .. } => Some(correction_text(console, text.clone())?),
+        MemoryCommand::Correct { text, .. } | MemoryCommand::Note { text, .. } => {
+            Some(correction_text(console, text.clone())?)
+        }
         _ => None,
     };
     connect(client).await?;
@@ -609,6 +762,10 @@ async fn run_at(
         }
         MemoryCommand::Correct { id, .. } => {
             run_correct(client, console, &id, correction.unwrap_or_default()).await
+        }
+        MemoryCommand::Note { project, kind, .. } => {
+            let text = correction.unwrap_or_default();
+            run_note(client, console, project.as_deref(), kind, text, now).await
         }
         MemoryCommand::Delete { id, yes } => run_delete(client, console, &id, yes).await,
     }

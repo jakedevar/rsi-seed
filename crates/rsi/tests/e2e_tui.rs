@@ -10,11 +10,13 @@
 use rsi::client::DaemonClient;
 use rsi_common::issue_workspace::CreateIssueV2RequestV1;
 use rsi_common::types::{SessionProvider, SessionStatus};
+// #9617: PermissionsExt is only used inside Linux-only start_first_daemon.
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashSet,
     error::Error,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -211,6 +213,8 @@ struct E2eHarness {
     socket_path: PathBuf,
     artifacts_dir: PathBuf,
     rsi_bin: String,
+    // #9617: Read only inside Linux-only start_first_daemon.
+    #[cfg(target_os = "linux")]
     rsid_bin_path: PathBuf,
     daemon: Option<DaemonProcess>,
     fixture: FixtureState,
@@ -377,6 +381,8 @@ impl E2eHarness {
             _sandbox_temp_dir: None,
             artifacts_dir,
             rsi_bin,
+            // #9617: Field only exists on Linux where start_first_daemon runs.
+            #[cfg(target_os = "linux")]
             rsid_bin_path: daemon_sibling()?,
             daemon: None,
             fixture: FixtureState::default(),

@@ -23,12 +23,17 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use rusqlite::OpenFlags;
+    #[cfg(target_os = "linux")]
     use std::path::Path;
 
+    #[cfg(target_os = "linux")]
     const ROWS: i64 = 100_000;
+    #[cfg(target_os = "linux")]
     const SCAN: &str = "SELECT sum(length(payload)) FROM page_cache_rows";
 
+    #[cfg(target_os = "linux")]
     fn seed(path: &Path) {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=1;")

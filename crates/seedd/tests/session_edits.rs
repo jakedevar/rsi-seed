@@ -5,9 +5,10 @@ mod support;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rsi_common::identity::DB_FILENAME;
 use rsi_common::rpc::{INVALID_PARAMS, METHOD_NOT_FOUND, RpcResponse};
 use rsi_common::types::{Project, Session, SessionProvider, SessionStatus};
@@ -55,11 +56,21 @@ fn unpin(rpc: &mut Client, id: Uuid) {
 }
 
 fn insert(store: &Store, daemon: &Instance, project: Uuid, status: SessionStatus) -> Uuid {
-    let now = Utc::now();
+    insert_at(store, daemon, project, status, Utc::now())
+}
+
+// #9615: allow inserting fixture rows at an explicit timestamp for history cutoff coverage.
+fn insert_at(
+    store: &Store,
+    daemon: &Instance,
+    project: Uuid,
+    status: SessionStatus,
+    at: DateTime<Utc>,
+) -> Uuid {
     let row: Session = serde_json::from_value(json!({
         "id": Uuid::new_v4(), "status": status, "project_id": project,
         "query": "fixture", "working_dir": daemon.work, "title": "original",
-        "created_at": now, "updated_at": now
+        "created_at": at, "updated_at": at
     }))
     .unwrap();
     store.insert_session(&row).expect("insert scratch session");
@@ -136,9 +147,23 @@ fn live_edits_survive_settlement_and_restart() {
     }
     let tmp = disk_scratch();
     let mut daemon = Instance::start(tmp.path(), "live");
-    daemon.install_provider(FENCED_CLAUDE);
+    // #9615: emit explicit assistant and result usage counters so settlement writes non-null token fields.
+    let provider = FENCED_CLAUDE
+        .replace(
+            "case \"$prompt\" in *FAKE_CLAUDE_HOLD*)",
+            "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"msg-live-1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"usage recorded\"}],\"usage\":{\"input_tokens\":120,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":30,\"output_tokens\":45}}}'\ncase \"$prompt\" in *FAKE_CLAUDE_HOLD*)",
+        )
+        .replace(
+            "\"total_cost_usd\":0.01,\"result\":\"done\"",
+            "\"total_cost_usd\":0.01,\"result\":\"done\",\"usage\":{\"input_tokens\":120,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":30,\"output_tokens\":45}",
+        );
+    assert!(provider.contains("\"id\":\"msg-live-1\""));
+    assert!(provider.contains("\"result\":\"done\",\"usage\":"));
+    daemon.install_provider(&provider);
     let dir = repository(&daemon.root.join("checkout"));
     let mut rpc = client(&daemon);
+    let live_project = project(&mut rpc, "live-target");
+    let post_project = project(&mut rpc, "post-target");
     let launched: Value = rpc.read(
         "LaunchSession",
         json!({
@@ -147,7 +172,7 @@ fn live_edits_survive_settlement_and_restart() {
         }),
     );
     let id = serde_json::from_value(launched["session_id"].clone()).unwrap();
-    wait_for(&mut rpc, id, |row| {
+    let running_before = wait_for(&mut rpc, id, |row| {
         row.status == SessionStatus::Running
             && row
                 .sandbox_root
@@ -158,16 +183,70 @@ fn live_edits_survive_settlement_and_restart() {
     assert_eq!(health["worker_fs_isolation_sessions"]["fenced"], 1);
     let title = "Renamed while running";
     let pin = rename_and_pin(&mut rpc, id, title);
-    assert_eq!(get(&mut rpc, id).status, SessionStatus::Running);
+    // #9615: exercise live UpdateSessionProject alongside title and pin edits while running.
+    let project_reply: Value = rpc.read(
+        "UpdateSessionProject",
+        json!({ "session_id": id, "project_id": live_project }),
+    );
+    assert_eq!(project_reply, json!({ "ok": true }));
+    let running_after = get(&mut rpc, id);
+    assert_edits(&running_after, title, pin);
+    assert_eq!(running_after.project_id, Some(live_project));
+    assert_eq!(running_after.status, SessionStatus::Running);
+    assert_eq!(running_after.model.as_deref(), Some("fake-model"));
+    assert_eq!(running_after.working_dir, dir);
+    assert_eq!(running_after.sandbox_root, running_before.sandbox_root);
+    assert_eq!(running_after.sandbox_branch, running_before.sandbox_branch);
+    assert_eq!(
+        running_after.claude_session_id,
+        running_before.claude_session_id
+    );
+
     std::fs::write(daemon.bin.join("release"), "").unwrap();
     let settled = wait_for(&mut rpc, id, |row| row.status == SessionStatus::Completed);
     assert_edits(&settled, title, pin);
+    assert_eq!(settled.project_id, Some(live_project));
+    // #9615: verify turn-written fields settled intact alongside the live operator edits.
+    let assert_turn_fields = |row: &Session| {
+        assert_eq!(row.status, SessionStatus::Completed);
+        assert_eq!(row.model.as_deref(), Some("fake-model"));
+        assert_eq!(row.working_dir, dir);
+        assert_eq!(row.sandbox_root, running_before.sandbox_root);
+        assert_eq!(row.sandbox_branch, running_before.sandbox_branch);
+        assert_eq!(row.input_tokens, Some(160));
+        assert_eq!(row.output_tokens, Some(45));
+        assert_eq!(row.total_input_tokens, Some(160));
+        assert_eq!(row.total_prompt_tokens, Some(160));
+        assert_eq!(row.total_output_tokens, Some(45));
+        assert_eq!(row.total_cache_creation_tokens, Some(10));
+        assert_eq!(row.total_cache_read_tokens, Some(30));
+        assert_eq!(row.num_turns, Some(1));
+        assert_eq!(row.cost_usd, Some(0.01));
+        assert_eq!(row.duration_ms, Some(7));
+    };
+    assert_turn_fields(&settled);
+
+    // #9615: post-settlement title, pin, and project edits must keep turn-written fields intact too.
+    unpin(&mut rpc, id);
+    let settled_title = "Renamed after settlement";
+    let settled_pin = rename_and_pin(&mut rpc, id, settled_title);
+    let post_project_reply: Value = rpc.read(
+        "UpdateSessionProject",
+        json!({ "session_id": id, "project_id": post_project }),
+    );
+    assert_eq!(post_project_reply, json!({ "ok": true }));
+    let edited_settled = get(&mut rpc, id);
+    assert_edits(&edited_settled, settled_title, settled_pin);
+    assert_eq!(edited_settled.project_id, Some(post_project));
+    assert_turn_fields(&edited_settled);
+
     drop(rpc);
     assert!(daemon.stop().success());
     daemon.spawn();
     let row = get(&mut client(&daemon), id);
-    assert_eq!(row.status, SessionStatus::Completed);
-    assert_edits(&row, title, pin);
+    assert_edits(&row, settled_title, settled_pin);
+    assert_eq!(row.project_id, Some(post_project));
+    assert_turn_fields(&row);
     assert!(daemon.stop().success());
 }
 
@@ -301,5 +380,119 @@ fn edit_refusals_and_unserved_methods() {
         assert_eq!(error.code, METHOD_NOT_FOUND, "{method}: {error:?}");
         assert_eq!(error.message, format!("Method not found: {method}"));
     }
+    assert!(daemon.stop().success());
+}
+
+// #9615: ListArchivedSessions enforces the 7-day lookback cutoff while ListDeletedSessions has no cutoff.
+#[test]
+fn archived_list_enforces_seven_day_cutoff_while_deleted_has_no_cutoff() {
+    use SessionStatus::{Archived, Deleted};
+
+    let tmp = scratch();
+    let mut daemon = Instance::start(tmp.path(), "cutoff");
+    let proj = project(&mut client(&daemon), "cutoff");
+    assert!(daemon.stop().success());
+    let now = Utc::now();
+    let recent = now - ChronoDuration::days(6);
+    let stale = now - ChronoDuration::days(8);
+    let (recent_archived, stale_archived, recent_deleted, stale_deleted) = {
+        let store = Store::open(&daemon.home.join(DB_FILENAME)).unwrap();
+        (
+            insert_at(&store, &daemon, proj, Archived, recent),
+            insert_at(&store, &daemon, proj, Archived, stale),
+            insert_at(&store, &daemon, proj, Deleted, recent),
+            insert_at(&store, &daemon, proj, Deleted, stale),
+        )
+    };
+    daemon.spawn();
+    let mut rpc = client(&daemon);
+
+    // #9615: stale archived row exists in storage but is excluded from ListArchivedSessions.
+    assert_eq!(get(&mut rpc, stale_archived).status, Archived);
+    for params in [Value::Null, json!({ "project_id": proj })] {
+        let archived_rows: Vec<Session> = rpc.read("ListArchivedSessions", params.clone());
+        assert_rows(&archived_rows, Archived, &[(recent_archived, proj)]);
+
+        let deleted_rows: Vec<Session> = rpc.read("ListDeletedSessions", params);
+        assert_rows(
+            &deleted_rows,
+            Deleted,
+            &[(recent_deleted, proj), (stale_deleted, proj)],
+        );
+        assert_eq!(deleted_rows[0].id, recent_deleted);
+        assert_eq!(deleted_rows[1].id, stale_deleted);
+    }
+    assert!(daemon.stop().success());
+}
+
+// #9615: concurrent TogglePin calls on one session serialize into distinct alternating states matching storage.
+#[test]
+fn concurrent_toggle_pin_serializes_distinct_states() {
+    let tmp = scratch();
+    let mut daemon = Instance::start(tmp.path(), "concurrent-pin");
+    let proj = project(&mut client(&daemon), "concurrent-pin");
+    assert!(daemon.stop().success());
+    let id = {
+        let store = Store::open(&daemon.home.join(DB_FILENAME)).unwrap();
+        insert(&store, &daemon, proj, SessionStatus::Completed)
+    };
+    daemon.spawn();
+    let mut rpc = client(&daemon);
+    assert_eq!(get(&mut rpc, id).pinned_at, None);
+
+    let run_wave = |count: usize| -> Vec<Option<DateTime<Utc>>> {
+        let clients: Vec<Client> = (0..count).map(|_| daemon.client()).collect();
+        let barrier = Barrier::new(count);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = clients
+                .into_iter()
+                .map(|mut c| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let reply: Value = c.read("TogglePin", json!({ "session_id": id }));
+                        match &reply["pinned_at"] {
+                            Value::Null => None,
+                            Value::String(ts) => {
+                                Some(ts.parse::<DateTime<Utc>>().expect("RFC 3339 pin"))
+                            }
+                            other => panic!("unexpected pinned_at: {other:?}"),
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("toggle thread"))
+                .collect()
+        })
+    };
+
+    // #9615: two concurrent toggles from unpinned must return one Some and one None, ending unpinned.
+    let pair = run_wave(2);
+    assert_eq!(pair.iter().filter(|state| state.is_some()).count(), 1);
+    assert_eq!(pair.iter().filter(|state| state.is_none()).count(), 1);
+    assert_eq!(get(&mut rpc, id).pinned_at, None);
+
+    // #9615: three concurrent toggles from unpinned must return two Some and one None, ending pinned to a returned stamp.
+    let triple = run_wave(3);
+    let pinned_stamps: Vec<DateTime<Utc>> = triple.iter().flatten().copied().collect();
+    assert_eq!(pinned_stamps.len(), 2);
+    assert_eq!(triple.iter().filter(|state| state.is_none()).count(), 1);
+    let persisted = get(&mut rpc, id).pinned_at.expect("persisted pin");
+    assert!(
+        pinned_stamps.contains(&persisted),
+        "persisted {persisted} not in returned stamps {pinned_stamps:?}"
+    );
+
+    // #9615: two concurrent toggles from pinned must return one None and one Some matching the final persisted pin.
+    let from_pinned = run_wave(2);
+    let returned_some: Vec<DateTime<Utc>> = from_pinned.iter().flatten().copied().collect();
+    assert_eq!(returned_some.len(), 1);
+    assert_eq!(
+        from_pinned.iter().filter(|state| state.is_none()).count(),
+        1
+    );
+    assert_eq!(get(&mut rpc, id).pinned_at, Some(returned_some[0]));
     assert!(daemon.stop().success());
 }

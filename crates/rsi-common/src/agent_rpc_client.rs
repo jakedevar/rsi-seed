@@ -193,7 +193,8 @@ fn dispatch_unix(
     operator_key: Option<crate::rpc::AgentTransportBearer>,
 ) -> std::io::Result<RpcResponse> {
     let started = Instant::now();
-    let mut stream = connect_with_retry(socket, started, timeout)?;
+    // #9615: verify private 0600 non-symlink socket before and after connect whenever sending an operator key.
+    let mut stream = connect_with_retry(socket, started, timeout, operator_key.is_some())?;
     let request = RpcRequest {
         jsonrpc: "2.0".to_string(),
         id: Some(Value::Number(1.into())),
@@ -283,12 +284,35 @@ fn connect_with_retry(
     socket: &Path,
     started: Instant,
     timeout: Duration,
+    verify_private_socket: bool,
 ) -> std::io::Result<UnixStream> {
     let mut backoff = Duration::from_millis(25);
     loop {
         remaining(started, timeout)?;
+        // #9615: before connecting with an operator key, fail closed immediately on symlink or non-0600 sockets; retry only missing or refused sockets.
+        let before = if verify_private_socket {
+            match crate::rpc::private_socket_id(socket) {
+                Ok(id) => Some(id),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(backoff.min(remaining(started, timeout)?));
+                    backoff = (backoff * 2).min(Duration::from_millis(250));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
         match UnixStream::connect(socket) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                // #9615: re-verify the socket identity after connect before writing an operator key.
+                if let Some(before) = before
+                    && crate::rpc::private_socket_id(socket)? != before
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                return Ok(stream);
+            }
             Err(err)
                 if matches!(
                     err.kind(),
@@ -643,6 +667,101 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    // #9615: launcher operator-key dispatch must succeed on a private 0600 socket and deliver the key.
+    #[test]
+    fn dispatch_for_launcher_accepts_private_0600_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = socket_tempdir();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let raw_key = [0x5au8; 32];
+        let expected_key = hex::encode(raw_key);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&stream);
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0", "id":1, "result":{"ok":true}})
+            )
+            .unwrap();
+            request
+        });
+        let response = dispatch_for_launcher(
+            &socket,
+            "GetHealthStatus",
+            json!({"probe":true}),
+            std::io::Cursor::new(raw_key),
+        )
+        .unwrap();
+        assert_eq!(response.result, Some(json!({"ok":true})));
+        let request = server.join().unwrap();
+        assert_eq!(request["method"], "GetHealthStatus");
+        assert_eq!(request["params"], json!({"probe":true}));
+        assert_eq!(request["operator_key"], expected_key);
+    }
+
+    // #9615: launcher operator-key dispatch must refuse endpoint symlinks and non-0600 sockets
+    // #9615: immediately with PermissionDenied without connecting or sending any bytes.
+    #[test]
+    fn dispatch_for_launcher_refuses_symlink_and_non_0600_sockets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = socket_tempdir();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.sock");
+        symlink(&socket, &link).unwrap();
+        let raw_key = [0xa5u8; 32];
+
+        // #9615: symlink pointing to a 0600 listener must fail closed before connect.
+        let started = Instant::now();
+        let err = dispatch_for_launcher(
+            &link,
+            "GetHealthStatus",
+            json!({}),
+            std::io::Cursor::new(raw_key),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // #9615: group- or world-accessible socket modes (0660 / 0666) must fail closed before connect.
+        for mode in [0o660, 0o666] {
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(mode)).unwrap();
+            let started = Instant::now();
+            let err = dispatch_for_launcher(
+                &socket,
+                "GetHealthStatus",
+                json!({}),
+                std::io::Cursor::new(raw_key),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "mode {mode:#o}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "mode {mode:#o} retried instead of failing closed"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "mode {mode:#o} accepted a connection"
+            );
+        }
     }
 }
 

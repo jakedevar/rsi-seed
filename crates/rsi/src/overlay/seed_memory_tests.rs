@@ -17,7 +17,9 @@ use rsi_common::seed_memory::{SeedMemoryItem, SeedMemoryKind};
 use serde_json::{Value, json};
 
 const FILTER_HINTS: &str = "s scope  ·  t kind  ·  h history  ·  r read again";
-const MOVE_HINTS: &str = "j/k select  ·  Ctrl-D/U scroll  ·  c correct  ·  d delete  ·  Esc close";
+const MOVE_HINTS: &str = "j/k select  ·  a new note  ·  c correct  ·  d delete  ·  Esc close";
+const WIDE_MOVE_HINTS: &str =
+    "j/k select  ·  Ctrl-D/U scroll  ·  a new note  ·  c correct  ·  d delete  ·  Esc close";
 
 /// One item of each kind and state, with the times of the two unverified
 /// ones counted from now: nine days left, and expired a day ago.
@@ -242,7 +244,7 @@ async fn the_pop_up_lists_one_item_of_each_kind_and_state_and_reads_the_selected
     large.extend(detail.iter().map(|row| (*row).to_string()));
     large.extend(std::iter::repeat_n(String::new(), 3));
     large.push(FILTER_HINTS.to_string());
-    large.push(MOVE_HINTS.to_string());
+    large.push(WIDE_MOVE_HINTS.to_string());
     assert_eq!(view(&mut app, (120, 40)), large);
 }
 
@@ -599,7 +601,7 @@ async fn at_60_columns_a_long_row_ends_with_its_mark_and_the_text_is_read_whole(
         rows[18..],
         [
             FILTER_HINTS,
-            "j/k select  ·  c correct  ·  d delete  ·  Esc close"
+            "a new note  ·  c correct  ·  d delete  ·  Esc close"
         ]
     );
 }
@@ -1297,5 +1299,831 @@ async fn standard_ctrl_left_and_ctrl_c_are_as_they_were_at_the_list_and_at_the_d
         question(&mut app, (80, 24))[5],
         "▸ No      Yes",
         "the question is still asked, with the focus where it was"
+    );
+}
+
+const NOTE_TITLE: &str = "New note: Ctrl-S saves it as an item of yours, verified";
+const NOTE_HINTS: &str = "INSERT  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel";
+const STANDARD_NOTE_HINTS: &str = "EDIT  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel";
+const CHOICE_HINTS: &str = "Left/Right change  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel";
+const LIST_HEAD: &str = "Scope [all]  ·  Kind [all]  ·  History [off]";
+const NEW_ID: &str = "c0de0001-0000-0000-0000-000000000000";
+const NOTE_NOT_CONFIRMED: &str = "Memory note not confirmed by the daemon \
+     (Connection closed by daemon); reading the list again";
+
+/// What the daemon says of a personal note that speaks of a project.
+const PERSONAL_REFUSAL_DETAIL: &str = "personal memory names a registered project, basename, or git remote token; store project-specific knowledge in a project scope instead";
+
+fn notes(stub: &MemoryStub) -> Vec<Value> {
+    stub.params_of("SeedMemoryNote")
+}
+
+/// The request of a personal note of `kind` with `text`, as the stub saw it.
+fn personal_note(kind: &str, text: &str) -> Value {
+    json!({
+        "scope": {"kind": "personal"},
+        "kind": kind,
+        "text": text,
+        "claim_operator_direct": true,
+    })
+}
+
+fn inspector(app: &App) -> &crate::types::SeedMemoryInspector {
+    let OverlayState::SeedMemory(inspector) = &app.overlay else {
+        panic!("the Memory pop-up is open");
+    };
+    inspector
+}
+
+/// The open new-note form.
+fn note_form(app: &App) -> &crate::types::SeedMemoryNoteForm {
+    inspector(app)
+        .noting
+        .as_ref()
+        .expect("the new-note form is open")
+}
+
+/// Where the cursor of the new-note form's text box is, while the focus is
+/// on the text.
+fn note_cursor(app: &App) -> (usize, usize) {
+    use rsi_tui_base::textarea_cursor::CursorPos;
+    super::note_surface(inspector(app))
+        .expect("the focus is on the text of the new-note form")
+        .textarea
+        .cursor_pos()
+}
+
+/// The id of the selected item of the list.
+fn selected_id(app: &App) -> String {
+    let inspector = inspector(app);
+    inspector.items[inspector.selected].id.to_string()
+}
+
+/// An app that stands in the project `seedling`, on a stub that knows it,
+/// with the pop-up open and its first list read.
+async fn opened_in_the_project(stub: &MemoryStub) -> App {
+    stub.set_projects(&[(PROJECT, "seedling")]);
+    let mut app = app_on(stub).await;
+    stand_in_the_project(&mut app);
+    open(&mut app).await;
+    assert!(settle(&mut app).await);
+    app
+}
+
+#[tokio::test]
+async fn a_opens_the_new_note_form_before_the_first_list_is_read_and_on_an_empty_list() {
+    let stub = stub_with(Vec::new()).await;
+    let mut app = app_on(&stub).await;
+    open(&mut app).await;
+    assert_eq!(view(&mut app, (80, 24))[1], "Reading the list…");
+    press_char(&mut app, 'a').await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(
+        form[..5],
+        [
+            NOTE_TITLE,
+            "  Scope  [personal]  (no current project: personal only)",
+            "  Kind   [fact]  decision   obligation",
+            "▸ Text",
+            "",
+        ]
+    );
+    assert!(form[5..19].iter().all(String::is_empty), "{form:?}");
+    assert_eq!(form[19], NOTE_HINTS);
+    assert_eq!(form.len(), 20);
+
+    press(&mut app, KeyCode::Esc).await;
+    press(&mut app, KeyCode::Esc).await;
+    assert!(inspector(&app).noting.is_none());
+    assert!(settle(&mut app).await);
+    assert_eq!(view(&mut app, (80, 24))[1], "0 items");
+
+    press_char(&mut app, 'a').await;
+    assert_eq!(view(&mut app, (80, 24))[0], NOTE_TITLE);
+    assert!(inspector(&app).correcting.is_none() && inspector(&app).deleting.is_none());
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+    assert_eq!(list_requests(&stub).len(), 1);
+}
+
+#[tokio::test]
+async fn the_new_note_starts_on_the_lists_project_scope_and_on_its_kind_filter() {
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_in_the_project(&stub).await;
+    for key in ['s', 's', 't', 't'] {
+        press_char(&mut app, key).await;
+        assert!(settle(&mut app).await);
+    }
+    assert_eq!(
+        view(&mut app, (80, 24))[0],
+        "Scope [project: seedling]  ·  Kind [decision]  ·  History [off]"
+    );
+    press_char(&mut app, 'a').await;
+    assert_eq!(
+        view(&mut app, (80, 24))[1..4],
+        [
+            "  Scope   personal  [seedling]",
+            "  Kind    fact  [decision]  obligation",
+            "▸ Text",
+        ]
+    );
+
+    press(&mut app, KeyCode::Esc).await;
+    press(&mut app, KeyCode::Esc).await;
+    for key in ['s', 't', 't'] {
+        press_char(&mut app, key).await;
+        assert!(settle(&mut app).await);
+    }
+    assert_eq!(view(&mut app, (80, 24))[0], LIST_HEAD);
+    press_char(&mut app, 'a').await;
+    assert_eq!(
+        view(&mut app, (80, 24))[1..3],
+        [
+            "  Scope  [personal]  seedling",
+            "  Kind   [fact]  decision   obligation",
+        ]
+    );
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn in_vim_mode_tab_moves_the_focus_left_and_right_choose_and_the_lists_keys_are_letters() {
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_in_the_project(&stub).await;
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "acdqsthjk").await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(
+        form[..5],
+        [
+            NOTE_TITLE,
+            "  Scope  [personal]  seedling",
+            "  Kind   [fact]  decision   obligation",
+            "▸ Text",
+            "acdqsthjk",
+        ]
+    );
+    assert_eq!(form[19], NOTE_HINTS);
+    assert_eq!(list_requests(&stub).len(), 1, "no key reached the list");
+    assert!(inspector(&app).correcting.is_none() && inspector(&app).deleting.is_none());
+
+    press(&mut app, KeyCode::Tab).await;
+    type_text(&mut app, "xq").await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(
+        form[1..5],
+        [
+            "▸ Scope  [personal]  seedling",
+            "  Kind   [fact]  decision   obligation",
+            "  Text",
+            "acdqsthjk",
+        ],
+        "on the Scope row no key types into the text"
+    );
+    assert_eq!(form[19], CHOICE_HINTS);
+    press(&mut app, KeyCode::Right).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[1],
+        "▸ Scope   personal  [seedling]"
+    );
+    press(&mut app, KeyCode::Left).await;
+    assert_eq!(view(&mut app, (80, 24))[1], "▸ Scope  [personal]  seedling");
+
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[2],
+        "▸ Kind   [fact]  decision   obligation"
+    );
+    press(&mut app, KeyCode::Right).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[2],
+        "▸ Kind    fact  [decision]  obligation"
+    );
+    press(&mut app, KeyCode::Right).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[2],
+        "▸ Kind    fact   decision  [obligation]"
+    );
+    press(&mut app, KeyCode::Right).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[2],
+        "▸ Kind   [fact]  decision   obligation"
+    );
+    press(&mut app, KeyCode::Left).await;
+    press_char(&mut app, 'j').await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[2], "▸ Kind    fact   decision  [obligation]");
+    assert_eq!(form[4], "acdqsthjk");
+
+    press(&mut app, KeyCode::Tab).await;
+    press_char(&mut app, '!').await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[3..5], ["▸ Text", "acdqsthjk!"]);
+    assert_eq!(form[19], NOTE_HINTS, "the text box kept its mode");
+
+    press(&mut app, KeyCode::BackTab).await;
+    assert!(view(&mut app, (80, 24))[2].starts_with("▸ Kind"));
+    press(&mut app, KeyCode::BackTab).await;
+    assert!(view(&mut app, (80, 24))[1].starts_with("▸ Scope"));
+    press(&mut app, KeyCode::BackTab).await;
+    assert_eq!(view(&mut app, (80, 24))[3], "▸ Text");
+
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        "NORMAL  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel",
+        "Esc leaves insert mode first"
+    );
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(view(&mut app, (80, 24))[0], LIST_HEAD);
+
+    press_char(&mut app, 'a').await;
+    press(&mut app, KeyCode::Tab).await;
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[0],
+        LIST_HEAD,
+        "Esc on a choice row cancels at once"
+    );
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+    assert_eq!(list_requests(&stub).len(), 1);
+}
+
+#[tokio::test]
+async fn in_standard_mode_the_new_notes_keys_move_choose_and_type_and_esc_cancels() {
+    let (stub, mut app) = opened_in("standard").await;
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "acdqsthjk").await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(
+        form[1..5],
+        [
+            "  Scope  [personal]  (no current project: personal only)",
+            "  Kind   [fact]  decision   obligation",
+            "▸ Text",
+            "acdqsthjk",
+        ]
+    );
+    assert_eq!(form[19], STANDARD_NOTE_HINTS);
+
+    press(&mut app, KeyCode::Tab).await;
+    press(&mut app, KeyCode::Right).await;
+    press(&mut app, KeyCode::Left).await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(
+        form[1], "▸ Scope  [personal]  (no current project: personal only)",
+        "with no project the scope has one choice"
+    );
+    assert_eq!(form[19], CHOICE_HINTS);
+
+    press(&mut app, KeyCode::Tab).await;
+    press(&mut app, KeyCode::Right).await;
+    press_char(&mut app, 'z').await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[2], "▸ Kind    fact  [decision]  obligation");
+    assert_eq!(form[4], "acdqsthjk");
+
+    press(&mut app, KeyCode::Tab).await;
+    press_char(&mut app, '!').await;
+    assert_eq!(view(&mut app, (80, 24))[3..5], ["▸ Text", "acdqsthjk!"]);
+    press(&mut app, KeyCode::BackTab).await;
+    assert!(view(&mut app, (80, 24))[2].starts_with("▸ Kind"));
+    press(&mut app, KeyCode::Tab).await;
+
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(view(&mut app, (80, 24))[0], LIST_HEAD);
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+    assert_eq!(list_requests(&stub).len(), 1);
+}
+
+#[tokio::test]
+async fn standard_ctrl_arrows_move_by_a_word_in_the_new_note_and_move_the_pop_up_off_its_text() {
+    let (_stub, mut app) = opened_in("standard").await;
+    press_char(&mut app, 'a').await;
+    dismiss_the_notices(&mut app);
+    let stood = corners(&mut app, (80, 24));
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(
+        moved_by(&app),
+        None,
+        "the first key after opening goes to the text box"
+    );
+
+    type_text(&mut app, "alpha beta gamma").await;
+    assert_eq!(note_cursor(&app), (0, 16));
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(note_cursor(&app), (0, 11), "one word back");
+    press_char(&mut app, 'X').await;
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[4], "alpha beta Xgamma", "typed where the cursor went");
+    assert_eq!(form[19], STANDARD_NOTE_HINTS);
+    assert_eq!(corners(&mut app, (80, 24)), stood);
+    assert_eq!(moved_by(&app), None);
+    assert_eq!(helpers::notification_texts(&app), Vec::<String>::new());
+
+    press(&mut app, KeyCode::Tab).await;
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(
+        moved_by(&app),
+        Some((-2, 0, 0, 0)),
+        "on the Scope row no text box is claimed: Ctrl-Left moves the pop-up"
+    );
+    assert_eq!(note_form(&app).text, "alpha beta Xgamma");
+}
+
+#[tokio::test]
+async fn in_standard_mode_ctrl_c_as_the_first_key_in_the_new_note_shows_the_exit_hint() {
+    let (stub, mut app) = opened_in("standard").await;
+    press_char(&mut app, 'a').await;
+    ctrl(&mut app, 'c').await;
+    assert_eq!(last_notice(&app), CTRL_C_HINT);
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[0], NOTE_TITLE);
+    assert_eq!(form[19], STANDARD_NOTE_HINTS);
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_change_to_standard_mode_reaches_the_open_new_note_before_its_next_key() {
+    let (_stub, mut app) = opened_in("vim").await;
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "alpha beta gamma").await;
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        "NORMAL  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel"
+    );
+    let stood = corners(&mut app, (80, 24));
+
+    set_editing_mode(&mut app, "standard");
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        STANDARD_NOTE_HINTS,
+        "the next frame, before any key"
+    );
+    chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+    assert_eq!(note_cursor(&app), (0, 11));
+    press_char(&mut app, 'X').await;
+    assert_eq!(view(&mut app, (80, 24))[4], "alpha beta Xgamma");
+    assert_eq!(corners(&mut app, (80, 24)), stood);
+    assert_eq!(moved_by(&app), None);
+
+    set_editing_mode(&mut app, "vim");
+    assert_eq!(
+        view(&mut app, (80, 24))[19],
+        NOTE_HINTS,
+        "and back to Vim the same way"
+    );
+}
+
+#[tokio::test]
+async fn a_new_note_typed_and_saved_through_the_overlay_key_handler_is_sent_once_and_selected() {
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_on(&stub).await;
+    let mut keys = vec![KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)];
+    keys.extend(
+        "The hub builds."
+            .chars()
+            .map(|key| KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)),
+    );
+    keys.push(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    for key in keys {
+        assert!(
+            crate::overlay::handle_overlay_key(&mut app, key).await,
+            "the pop-up takes {key:?}"
+        );
+    }
+    assert_eq!(
+        notes(&stub),
+        [personal_note("fact", "The hub builds.")],
+        "the scope, the kind, the text and the operator's claim, and no other field"
+    );
+    assert_eq!(last_notice(&app), "Memory noted: c0de0001");
+    assert!(inspector(&app).noting.is_none(), "the form closed");
+
+    assert!(settle(&mut app).await, "the list is read again");
+    assert_eq!(selected_id(&app), NEW_ID);
+    let rows = view(&mut app, (80, 24));
+    assert_eq!(
+        rows[..4],
+        [
+            LIST_HEAD,
+            "3 items",
+            "▸ [fact]        verified             personal",
+            "    The hub builds.",
+        ]
+    );
+    assert!(rows.contains(&format!("id: {NEW_ID}")), "{rows:?}");
+    assert_eq!(notes(&stub).len(), 1);
+    assert_eq!(
+        list_requests(&stub),
+        [request(None, None, false), request(None, None, false)]
+    );
+    assert_eq!(
+        stub.items()[0].verified_how.as_deref(),
+        Some("operator_direct")
+    );
+}
+
+#[tokio::test]
+async fn a_saved_note_the_lists_filters_would_leave_out_sets_them_to_all_and_says_so() {
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_in_the_project(&stub).await;
+    for key in ['s', 't', 'h'] {
+        press_char(&mut app, key).await;
+        assert!(settle(&mut app).await);
+    }
+    assert_eq!(
+        view(&mut app, (80, 24))[0],
+        "Scope [personal]  ·  Kind [fact]  ·  History [on]"
+    );
+    press_char(&mut app, 'a').await;
+    press(&mut app, KeyCode::Tab).await;
+    press(&mut app, KeyCode::Right).await;
+    press(&mut app, KeyCode::Tab).await;
+    press(&mut app, KeyCode::Right).await;
+    press(&mut app, KeyCode::Tab).await;
+    type_text(&mut app, "Ship first").await;
+    ctrl(&mut app, 's').await;
+    assert_eq!(
+        notes(&stub),
+        [json!({
+            "scope": {"kind": "project", "project_id": PROJECT},
+            "kind": "decision",
+            "text": "Ship first",
+            "claim_operator_direct": true,
+        })]
+    );
+    assert_eq!(
+        last_notice(&app),
+        "Memory noted: c0de0001; the scope and kind filters are now all, to show it"
+    );
+    assert!(settle(&mut app).await);
+    assert_eq!(selected_id(&app), NEW_ID);
+    assert_eq!(
+        view(&mut app, (80, 24))[0],
+        "Scope [all]  ·  Kind [all]  ·  History [on]",
+        "the history filter is not touched"
+    );
+    assert_eq!(
+        list_requests(&stub).last(),
+        Some(&request(None, None, true))
+    );
+}
+
+#[test]
+fn only_a_filter_that_would_leave_the_note_out_goes_to_all() {
+    use crate::types::{SeedMemoryInspector, SeedMemoryScopeFilter as Scope};
+    let other = uuid::Uuid::from_u128(0xFEED);
+    let with = |scope: Scope, kind: Option<SeedMemoryKind>| SeedMemoryInspector {
+        scope,
+        kind,
+        history: true,
+        project: Some((PROJECT, "seedling".to_string())),
+        ..SeedMemoryInspector::default()
+    };
+    let fact = SeedMemoryKind::Fact;
+    let cases = [
+        (Scope::All, None, None, (false, false)),
+        (Scope::Personal, Some(fact), None, (false, false)),
+        (Scope::Project, Some(fact), Some(PROJECT), (false, false)),
+        (Scope::Personal, None, Some(PROJECT), (true, false)),
+        (Scope::Project, None, None, (true, false)),
+        (Scope::Project, None, Some(other), (true, false)),
+        (
+            Scope::All,
+            Some(SeedMemoryKind::Decision),
+            None,
+            (false, true),
+        ),
+        (
+            Scope::Project,
+            Some(SeedMemoryKind::Obligation),
+            None,
+            (true, true),
+        ),
+    ];
+    for (scope, kind, project, widened) in cases {
+        let mut inspector = with(scope, kind);
+        assert_eq!(
+            super::widen_the_filters(&mut inspector, project, fact),
+            widened,
+            "{scope:?} {kind:?} {project:?}"
+        );
+        let scope_after = if widened.0 { Scope::All } else { scope };
+        let kind_after = if widened.1 { None } else { kind };
+        assert_eq!((inspector.scope, inspector.kind), (scope_after, kind_after));
+        assert!(inspector.history);
+    }
+    assert_eq!(super::widened_in_words((false, false)), "");
+    assert_eq!(
+        super::widened_in_words((true, false)),
+        "; the scope filter is now all, to show it"
+    );
+    assert_eq!(
+        super::widened_in_words((false, true)),
+        "; the kind filter is now all, to show it"
+    );
+}
+
+#[tokio::test]
+async fn a_blank_new_note_and_one_over_the_bound_are_not_sent_and_say_why() {
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_on(&stub).await;
+    press_char(&mut app, 'a').await;
+    ctrl(&mut app, 's').await;
+    assert_eq!(
+        view(&mut app, (80, 24))[18],
+        "Not sent: memory text must not be blank."
+    );
+    type_text(&mut app, "  ").await;
+    ctrl(&mut app, 's').await;
+    assert_eq!(
+        note_form(&app).notice.as_deref(),
+        Some("Not sent: memory text must not be blank.")
+    );
+
+    assert!(crate::overlay::try_paste_text_overlay(
+        &mut app,
+        &"x".repeat(4097)
+    ));
+    ctrl(&mut app, 's').await;
+    let over = view(&mut app, (80, 24));
+    assert_eq!(over[0], NOTE_TITLE);
+    assert_eq!(over[18], "Not sent: memory text exceeds 4096 UTF-8 bytes.");
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+    assert_eq!(list_requests(&stub).len(), 1);
+}
+
+#[tokio::test]
+async fn a_paste_goes_into_the_new_notes_text_from_a_choice_row_and_the_focus_follows() {
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_in_the_project(&stub).await;
+    press_char(&mut app, 'a').await;
+    press(&mut app, KeyCode::Tab).await;
+    assert!(crate::overlay::try_paste_text_overlay(
+        &mut app,
+        "The hub builds."
+    ));
+    let form = view(&mut app, (80, 24));
+    assert_eq!(form[1], "  Scope  [personal]  seedling");
+    assert_eq!(form[3..5], ["▸ Text", "The hub builds."]);
+    ctrl(&mut app, 's').await;
+    assert_eq!(notes(&stub), [personal_note("fact", "The hub builds.")]);
+}
+
+#[tokio::test]
+async fn a_refused_new_note_keeps_the_form_and_names_the_scope_row_after_the_personal_refusal() {
+    let stub = stub_with(items_now()).await;
+    stub.script(&[
+        Write::Refused(
+            "personal_memory_contains_project_content",
+            PERSONAL_REFUSAL_DETAIL,
+        ),
+        Write::Refused(
+            "memory_author_conflict",
+            "claim_operator_direct requires operator authentication",
+        ),
+    ]);
+    let mut app = opened_in_the_project(&stub).await;
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "seedling ships").await;
+    ctrl(&mut app, 's').await;
+    let refused = view(&mut app, (80, 24));
+    assert_eq!(refused[0], NOTE_TITLE);
+    assert_eq!(refused[3..5], ["▸ Text", "seedling ships"]);
+    assert_eq!(
+        refused[15..19],
+        [
+            "personal_memory_contains_project_content: personal memory names a",
+            "registered project, basename, or git remote token; store",
+            "project-specific knowledge in a project scope instead",
+            "The Scope row keeps the note with the project seedling.",
+        ]
+    );
+    assert_eq!(notes(&stub).len(), 1, "nothing is sent again by itself");
+    assert_eq!(list_requests(&stub).len(), 1, "a refusal reads no list");
+
+    press(&mut app, KeyCode::Tab).await;
+    press(&mut app, KeyCode::Right).await;
+    ctrl(&mut app, 's').await;
+    assert_eq!(
+        note_form(&app).notice.as_deref(),
+        Some("memory_author_conflict: claim_operator_direct requires operator authentication"),
+        "another refusal is the daemon's code and words alone"
+    );
+    assert_eq!(note_form(&app).text, "seedling ships");
+    assert_eq!(
+        notes(&stub)[1]["scope"],
+        json!({"kind": "project", "project_id": PROJECT}),
+        "Ctrl-S saves from the Scope row, with the scope the operator chose"
+    );
+    assert_eq!(stub.items().len(), 5, "no item was written");
+}
+
+#[tokio::test]
+async fn without_a_project_the_personal_refusal_is_the_daemons_code_and_words_alone() {
+    let stub = stub_with(items_now()).await;
+    stub.script(&[Write::Refused(
+        "personal_memory_contains_project_content",
+        PERSONAL_REFUSAL_DETAIL,
+    )]);
+    let mut app = opened_on(&stub).await;
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "seedling ships").await;
+    ctrl(&mut app, 's').await;
+    assert_eq!(
+        note_form(&app).notice,
+        Some(format!(
+            "personal_memory_contains_project_content: {PERSONAL_REFUSAL_DETAIL}"
+        ))
+    );
+    assert_eq!(notes(&stub).len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_note_whose_answer_is_lost_is_not_sent_again_and_the_list_settles_it() {
+    let stub = stub_with(items_now()).await;
+    stub.script(&[Write::StoredThenLost]);
+    let mut app = opened_on(&stub).await;
+    for key in ['t', 't'] {
+        press_char(&mut app, key).await;
+        assert!(settle(&mut app).await);
+    }
+    press_char(&mut app, 'a').await;
+    press(&mut app, KeyCode::Tab).await;
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(
+        view(&mut app, (80, 24))[2],
+        "▸ Kind    fact  [decision]  obligation",
+        "the kind starts on the list's kind filter"
+    );
+    press(&mut app, KeyCode::Left).await;
+    press(&mut app, KeyCode::Tab).await;
+    type_text(&mut app, "The hub builds.").await;
+    ctrl(&mut app, 's').await;
+    let said = format!("{NOTE_NOT_CONFIRMED}; the kind filter is now all, to show it");
+    assert_eq!(last_notice(&app), said);
+    let held = view(&mut app, (80, 24));
+    assert_eq!(held[0], NOTE_TITLE);
+    assert_eq!(held[4], "The hub builds.");
+    assert_eq!(
+        held[17..19],
+        [
+            "Memory note not confirmed by the daemon (Connection closed by daemon);",
+            "reading the list again; the kind filter is now all, to show it",
+        ]
+    );
+    assert!(note_form(&app).unconfirmed);
+
+    ctrl(&mut app, 's').await;
+    assert_eq!(note_form(&app).notice.as_deref(), Some(super::SAVE_HELD));
+    assert_eq!(notes(&stub).len(), 1, "no second write of the same form");
+    press_char(&mut app, 'x').await;
+    assert_eq!(
+        note_form(&app).notice.as_deref(),
+        Some(super::NOTE_CHANGE_HELD)
+    );
+    assert_eq!(view(&mut app, (80, 24))[4], "The hub builds.");
+    assert_eq!(note_form(&app).text, "The hub builds.");
+
+    assert!(settle(&mut app).await);
+    assert_eq!(
+        last_notice(&app),
+        "Memory note: the daemon holds the note as c0de0001"
+    );
+    assert!(inspector(&app).noting.is_none(), "the form closed");
+    assert_eq!(selected_id(&app), NEW_ID);
+    let rows = view(&mut app, (80, 24));
+    assert_eq!(rows[..2], [LIST_HEAD, "3 items"]);
+    assert_eq!(notes(&stub), [personal_note("fact", "The hub builds.")]);
+    assert_eq!(
+        list_requests(&stub),
+        [
+            request(None, None, false),
+            request(None, Some(json!(["fact"])), false),
+            request(None, Some(json!(["decision"])), false),
+            request(None, None, false),
+        ],
+        "one list after the lost answer, with filters that show the note"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_new_note_the_daemon_did_not_store_can_be_sent_again_once_a_list_shows_it() {
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_on(&stub).await;
+    stub.script(&[Write::Lost]);
+    stub.refuse_lists(1);
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "The hub builds.").await;
+    ctrl(&mut app, 's').await;
+    assert_eq!(last_notice(&app), NOTE_NOT_CONFIRMED);
+    assert!(settle(&mut app).await, "the read that failed is shown");
+    assert!(
+        note_form(&app).unconfirmed,
+        "a read that failed settles nothing"
+    );
+    assert_eq!(note_form(&app).notice.as_deref(), Some(NOTE_NOT_CONFIRMED));
+
+    ctrl(&mut app, 's').await;
+    assert_eq!(note_form(&app).notice.as_deref(), Some(super::SAVE_HELD));
+    assert_eq!(notes(&stub).len(), 1);
+    assert!(settle(&mut app).await, "the held save read the list again");
+    assert!(!note_form(&app).unconfirmed);
+    assert_eq!(
+        note_form(&app).notice.as_deref(),
+        Some(super::NOTE_NOT_STORED)
+    );
+    assert_eq!(note_form(&app).text, "The hub builds.");
+    assert_eq!(view(&mut app, (80, 24))[4], "The hub builds.");
+
+    ctrl(&mut app, 's').await;
+    assert_eq!(notes(&stub).len(), 2);
+    assert_eq!(last_notice(&app), "Memory noted: c0de0001");
+    assert!(settle(&mut app).await);
+    assert_eq!(selected_id(&app), NEW_ID);
+    assert_eq!(view(&mut app, (80, 24))[1], "3 items");
+}
+
+#[tokio::test]
+async fn a_daemon_that_serves_the_memory_without_the_note_opens_no_form_and_says_so() {
+    let stub = stub_with(items_now()).await;
+    stub.serve_only(Some(&[
+        "GetDaemonCapabilities",
+        "ListProjects",
+        "SeedMemoryList",
+        "SeedMemoryShow",
+        "SeedMemoryCorrect",
+        "SeedMemoryDelete",
+    ]));
+    let mut app = app_on(&stub).await;
+    app.client
+        .get_daemon_capabilities()
+        .await
+        .expect("capabilities");
+    open(&mut app).await;
+    assert!(settle(&mut app).await);
+    press_char(&mut app, 'a').await;
+    assert!(inspector(&app).noting.is_none());
+    assert_eq!(
+        last_notice(&app),
+        "A new note: this daemon does not serve it"
+    );
+    assert_eq!(view(&mut app, (80, 24))[0], LIST_HEAD);
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn the_help_is_the_new_notes_own_route_while_the_form_is_open() {
+    use crate::action_registry::{
+        HelpRouting, OverlayHelpClass as C, OverlayHelpRole, overlay_help_route,
+        overlay_help_routing,
+    };
+    let stub = stub_with(items_now()).await;
+    let mut app = opened_on(&stub).await;
+    assert_eq!(
+        overlay_help_routing(&app.overlay),
+        HelpRouting::Routed(C::SeedMemory)
+    );
+    press_char(&mut app, 'a').await;
+    assert_eq!(
+        overlay_help_routing(&app.overlay),
+        HelpRouting::Routed(C::SeedMemoryNote)
+    );
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(
+        overlay_help_routing(&app.overlay),
+        HelpRouting::Routed(C::SeedMemoryNote),
+        "on every row"
+    );
+
+    assert_eq!(C::SeedMemoryNote.index(), 64);
+    assert_eq!(C::ALL.last(), Some(&C::SeedMemoryNote));
+    assert_eq!(C::ALL.len(), 65);
+    let memory: Vec<(&str, &str)> = overlay_help_route(C::SeedMemory)
+        .expect("the Memory route")
+        .entries()
+        .map(|entry| (entry.keys, entry.label))
+        .collect();
+    let add = memory
+        .iter()
+        .position(|row| *row == ("a", "Add a new note: scope, kind and text"))
+        .expect("the Memory route has the `a` row");
+    assert_eq!(memory[add + 1].0, "c", "right above `c`");
+
+    let note = overlay_help_route(C::SeedMemoryNote).expect("the new-note route");
+    assert_eq!(note.title, "Memory / New note");
+    let role_of = |keys: &str| {
+        note.entries()
+            .find(|entry| entry.keys == keys)
+            .map(|entry| entry.role)
+    };
+    assert_eq!(role_of("Tab / Shift-Tab"), Some(OverlayHelpRole::Navigate));
+    assert_eq!(role_of("Left / Right"), Some(OverlayHelpRole::Action));
+    assert_eq!(role_of("Ctrl-S"), Some(OverlayHelpRole::Action));
+    assert!(
+        note.entries()
+            .any(|entry| entry.keys == "Esc" && entry.role == OverlayHelpRole::Close),
+        "the route has a close key"
     );
 }

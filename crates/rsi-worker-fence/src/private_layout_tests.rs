@@ -281,6 +281,7 @@ fn a_forged_alternates_line_or_a_swapped_git_shape_grants_no_hub_path() {
 
 /// One shell script runs every attempt and the sandbox's own workflow under the
 /// real Landlock policy; the harness then checks the hub and B are untouched.
+#[cfg(target_os = "linux")]
 const SCRIPT: &str = r#"
 c() { name=$1; shift; "$@" >/dev/null 2>"$ERR"; rc=$?; echo "case $name $rc"; [ $rc -eq 0 ] || { echo "err $name $(head -c 200 "$ERR" | tr '\n' ' ')"; }; }
 ID='-c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null'
@@ -306,6 +307,7 @@ c own_fetch git fetch -q origin
 c own_merge git $ID merge -q --no-edit origin/rolling
 "#;
 
+#[cfg(target_os = "linux")]
 fn git_on_system_path() -> bool {
     ["/usr/bin/git", "/bin/git", "/usr/local/bin/git"]
         .iter()

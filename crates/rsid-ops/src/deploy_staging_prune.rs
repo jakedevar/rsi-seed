@@ -739,7 +739,9 @@ fn log_retired(report: &PruneReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsi_common::identity::{CLI_BINARY, DAEMON_BINARY};
+    #[cfg(target_os = "linux")]
+    use rsi_common::identity::CLI_BINARY;
+    use rsi_common::identity::DAEMON_BINARY;
 
     const CURRENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     #[cfg(target_os = "linux")]

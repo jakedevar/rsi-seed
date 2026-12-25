@@ -495,20 +495,37 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+// #9615: check both an explicit socket's resolved target and its own parent-resolved
+// #9615: path against old-harness property while keeping the final component unresolved.
+fn check_explicit_socket(socket: &Path, user_homes: &[PathBuf]) -> Result<PathBuf, HomeRefusal> {
+    let path = plain_absolute(socket)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(HomeRefusal::NotPlain(path));
+    };
+    let socket = resolved(parent).join(name);
+    let target = resolved(&socket);
+    let property = old_harness::Property::for_user_homes(user_homes);
+    for path in std::iter::once(&target).chain((target != socket).then_some(&socket)) {
+        if let Some(old) = old_home_of(path, user_homes)
+            .map(|(old, _)| old)
+            .or_else(|| property.overlaps(path))
+        {
+            return Err(HomeRefusal::OldSocket {
+                socket: path.clone(),
+                old,
+            });
+        }
+    }
+    Ok(socket)
+}
+
 /// A socket path a binary was handed explicitly (a flag or an argument),
 /// checked as [`check_home`] checks the socket of the environment.
 ///
 /// # Errors
 /// [`HomeRefusal::OldSocket`] when it lies in the old harness's property.
 pub fn check_socket(socket: &Path) -> Result<PathBuf, HomeRefusal> {
-    let socket = resolved(&plain_absolute(socket)?);
-    if let Some((old, _)) = old_home_of(&socket, &user_homes()) {
-        return Err(HomeRefusal::OldSocket { socket, old });
-    }
-    if let Some(old) = old_harness_property().overlaps(&socket) {
-        return Err(HomeRefusal::OldSocket { socket, old });
-    }
-    Ok(socket)
+    check_explicit_socket(socket, &user_homes())
 }
 
 /// [`old_harness::enter_process`]: the first statement of every `main` in the
@@ -640,27 +657,7 @@ pub fn check_home(
             }
             socket
         }
-        Some(socket) => {
-            let path = plain_absolute(socket)?;
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                return Err(HomeRefusal::NotPlain(path));
-            };
-            let socket = resolved(parent).join(name);
-            let target = resolved(&socket);
-            let property = old_harness::Property::for_user_homes(user_homes);
-            for path in std::iter::once(&target).chain((target != socket).then_some(&socket)) {
-                if let Some(old) = old_home_of(path, user_homes)
-                    .map(|(old, _)| old)
-                    .or_else(|| property.overlaps(path))
-                {
-                    return Err(HomeRefusal::OldSocket {
-                        socket: path.clone(),
-                        old,
-                    });
-                }
-            }
-            socket
-        }
+        Some(socket) => check_explicit_socket(socket, user_homes)?,
     };
     Ok(Bound { home, socket })
 }
@@ -1344,6 +1341,100 @@ mod tests {
                 .expect("a socket outside any old home")
                 .socket,
             own
+        );
+    }
+
+    // #9615: check_home and check_socket must both reject endpoint symlinks into or out of
+    // #9615: old-harness property while preserving a valid outside endpoint symlink unresolved.
+    #[cfg(unix)]
+    #[test]
+    fn explicit_socket_checks_refuse_old_harness_symlinks_and_preserve_endpoint_link() {
+        let scratch = scratch();
+        let user = user_home(&scratch);
+        let homes = std::slice::from_ref(&user);
+        let seed_home = user.join(HOME_DIR_NAME);
+        let old = user.join(old_harness::HOME_DIR_NAME);
+        let old_repo = user.join(old_harness::REPOSITORY_DIR_NAME);
+        let outside = user.join("outside");
+        let outside_alias = user.join("outside-alias");
+        std::fs::create_dir_all(&old).expect("old home");
+        std::fs::create_dir_all(&old_repo).expect("old repo");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        // #9615: marker lets check_socket identify the scratch old home without touching real HOME.
+        std::fs::write(old.join("rsi.db"), b"").expect("old marker");
+        std::os::unix::fs::symlink(&outside, &outside_alias).expect("outside parent link");
+
+        let real_outside = outside.join("real.sock");
+        let in_old_target = old.join(SOCKET_FILENAME);
+        let in_repo_target = old_repo.join(SOCKET_FILENAME);
+
+        // #9615: (a) symlink inside old-harness property pointing to a socket outside.
+        let in_old_to_outside = old.join("to-outside.sock");
+        std::os::unix::fs::symlink(&real_outside, &in_old_to_outside).expect("in-old link");
+        let in_repo_to_outside = old_repo.join("to-outside.sock");
+        std::os::unix::fs::symlink(&real_outside, &in_repo_to_outside).expect("in-repo link");
+        assert_eq!(
+            check_home(&seed_home, Some(&in_old_to_outside), homes),
+            Err(HomeRefusal::OldSocket {
+                socket: in_old_to_outside.clone(),
+                old: old.clone(),
+            })
+        );
+        assert_eq!(
+            check_socket(&in_old_to_outside),
+            Err(HomeRefusal::OldSocket {
+                socket: in_old_to_outside,
+                old: old.clone(),
+            })
+        );
+        assert_eq!(
+            check_home(&seed_home, Some(&in_repo_to_outside), homes),
+            Err(HomeRefusal::OldSocket {
+                socket: in_repo_to_outside,
+                old: old_repo.clone(),
+            })
+        );
+
+        // #9615: (b) symlink outside pointing to a socket inside old-harness property.
+        let outside_to_old = outside.join("to-old.sock");
+        std::os::unix::fs::symlink(&in_old_target, &outside_to_old).expect("to-old link");
+        let outside_to_repo = outside.join("to-repo.sock");
+        std::os::unix::fs::symlink(&in_repo_target, &outside_to_repo).expect("to-repo link");
+        assert_eq!(
+            check_home(&seed_home, Some(&outside_to_old), homes),
+            Err(HomeRefusal::OldSocket {
+                socket: in_old_target.clone(),
+                old: old.clone(),
+            })
+        );
+        assert_eq!(
+            check_socket(&outside_to_old),
+            Err(HomeRefusal::OldSocket {
+                socket: in_old_target,
+                old,
+            })
+        );
+        assert_eq!(
+            check_home(&seed_home, Some(&outside_to_repo), homes),
+            Err(HomeRefusal::OldSocket {
+                socket: in_repo_target,
+                old: old_repo,
+            })
+        );
+
+        // #9615: (c) valid symlink outside resolves parent symlinks while preserving endpoint link.
+        let valid_endpoint_link = outside.join("endpoint.sock");
+        std::os::unix::fs::symlink(&real_outside, &valid_endpoint_link).expect("endpoint link");
+        let aliased_input = outside_alias.join("endpoint.sock");
+        assert_eq!(
+            check_home(&seed_home, Some(&aliased_input), homes)
+                .expect("valid explicit socket in check_home")
+                .socket,
+            valid_endpoint_link
+        );
+        assert_eq!(
+            check_socket(&aliased_input).expect("valid explicit socket in check_socket"),
+            valid_endpoint_link
         );
     }
 

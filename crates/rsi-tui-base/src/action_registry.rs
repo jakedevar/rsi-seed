@@ -4141,6 +4141,8 @@ pub enum OverlayHelpClass {
     SeedMemory,
     /// The correction form of the Memory pop-up.
     SeedMemoryCorrect,
+    /// The new-note form of the Memory pop-up.
+    SeedMemoryNote,
 }
 
 impl OverlayHelpClass {
@@ -4210,6 +4212,7 @@ impl OverlayHelpClass {
         Self::SandboxDiff,
         Self::SeedMemory,
         Self::SeedMemoryCorrect,
+        Self::SeedMemoryNote,
     ];
 
     /// Exhaustive position in `ALL` (guards `ALL` against omissions).
@@ -4280,6 +4283,7 @@ impl OverlayHelpClass {
             Self::SandboxDiff => 61,
             Self::SeedMemory => 62,
             Self::SeedMemoryCorrect => 63,
+            Self::SeedMemoryNote => 64,
         }
     }
 }
@@ -5471,6 +5475,7 @@ pub static OVERLAY_HELP_ROUTES: &[OverlayHelpRoute] = &[
                 "History on / off: expired, superseded and deleted items",
             ),
             act("r", "Read the list again"),
+            act("a", "Add a new note: scope, kind and text"),
             act("c", "Correct the selected item: a form with its text"),
             act("d", "Delete the selected item (asks first)"),
             act(
@@ -5493,6 +5498,25 @@ pub static OVERLAY_HELP_ROUTES: &[OverlayHelpRoute] = &[
             &[
                 act("Ctrl-S", "Save the correction"),
                 close("Esc", "Cancel the correction"),
+            ],
+        ],
+    },
+    OverlayHelpRoute {
+        class: OverlayHelpClass::SeedMemoryNote,
+        title: "Memory / New note",
+        groups: &[
+            &[
+                nav("Tab / Shift-Tab", "Next / previous row: Scope, Kind, Text"),
+                act(
+                    "Left / Right",
+                    "On Scope or Kind: the previous / the next choice",
+                ),
+                edit("Type", "On Text: the text of the note"),
+            ],
+            TEXT_SURFACE,
+            &[
+                act("Ctrl-S", "Save the note"),
+                close("Esc", "Cancel the note"),
             ],
         ],
     },

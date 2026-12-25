@@ -3067,6 +3067,23 @@ impl DaemonClient {
         Ok(serde_json::from_value(result)?)
     }
 
+    /// `SeedMemoryNote` (#9598): store a new memory item. A field of `params`
+    /// that is not set is left out of the request. The request is a write:
+    /// after a lost answer it is not sent again
+    /// ([`ClientError::outcome_unknown`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport or daemon RPC error.
+    pub async fn seed_memory_note(
+        &mut self,
+        params: &rsi_common::seed_memory::SeedMemoryNoteParams,
+    ) -> Result<rsi_common::seed_memory::SeedMemoryNoteResult> {
+        let params = without_unset_fields(serde_json::to_value(params)?);
+        let result = self.request("SeedMemoryNote", params).await?;
+        Ok(serde_json::from_value(result)?)
+    }
+
     /// Get the lifetime usage aggregate for the Settings -> Stats category,
     /// optionally scoped to a single project (tab-scoped filter, D1).
     ///
@@ -5513,6 +5530,82 @@ mod tests {
         for write in ["SeedMemoryCorrect", "SeedMemoryDelete", "SeedMemoryNote"] {
             assert!(!is_replay_safe_read(write), "{write}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_memory_note_is_sent_as_seed_memory_note_without_its_unset_fields() {
+        use rsi_common::seed_memory as memory;
+        let dir = crate::test_support::socket_tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let stored = memory::SeedMemoryItem {
+            id: uuid::Uuid::from_u128(9),
+            scope_kind: memory::SeedMemoryScopeKind::Personal,
+            scope_project_id: None,
+            kind: memory::SeedMemoryKind::Decision,
+            text: "ship on Friday".to_string(),
+            author_kind: memory::SeedMemoryAuthorKind::Operator,
+            author_session_id: None,
+            author_model: None,
+            source_session_id: None,
+            source_event_sequence: None,
+            source_byte_start: None,
+            source_byte_end: None,
+            state: memory::SeedMemoryState::Verified,
+            verified_by: Some("operator".to_string()),
+            verified_how: Some("operator_direct".to_string()),
+            verified_at: Some("2026-12-25T10:00:00Z".to_string()),
+            created_at: "2026-12-25T10:00:00Z".to_string(),
+            expires_at: None,
+            superseded_by_id: None,
+            deleted_at: None,
+        };
+        let answered = stored.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let request: RpcRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let answer = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request.id,
+                "result": {"item": answered},
+            });
+            write
+                .write_all(format!("{answer}\n").as_bytes())
+                .await
+                .unwrap();
+            (request.method, request.params)
+        });
+        let mut client = DaemonClient::new(socket);
+        client.connect().await.unwrap();
+        let params = memory::SeedMemoryNoteParams {
+            scope: memory::SeedMemoryScope::Personal,
+            kind: memory::SeedMemoryKind::Decision,
+            text: "ship on Friday".to_string(),
+            author_kind: None,
+            claim_operator_direct: true,
+            author_session_id: None,
+            author_model: None,
+            source_session_id: None,
+            source_event_sequence: None,
+            source_byte_start: None,
+            source_byte_end: None,
+        };
+        let result = client.seed_memory_note(&params).await.unwrap();
+        assert_eq!(result.item, stored);
+        let (method, sent) = server.await.unwrap();
+        assert_eq!(method, "SeedMemoryNote");
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "scope": {"kind": "personal"},
+                "kind": "decision",
+                "text": "ship on Friday",
+                "claim_operator_direct": true,
+            })
+        );
     }
 
     #[test]

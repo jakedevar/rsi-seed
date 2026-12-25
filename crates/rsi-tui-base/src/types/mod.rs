@@ -2003,6 +2003,41 @@ pub struct SeedMemoryCorrection {
     pub unconfirmed: bool,
 }
 
+/// The row of the Memory pop-up's new-note form that has the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeedMemoryNoteRow {
+    /// The scope: personal, or the pop-up's project.
+    Scope,
+    /// The kind: fact, decision or obligation.
+    Kind,
+    /// The text box. The form opens here.
+    #[default]
+    Text,
+}
+
+/// The new-note form of the Memory pop-up: a scope, a kind and a text for one
+/// new item of the operator's.
+#[derive(Debug, Clone)]
+pub struct SeedMemoryNoteForm {
+    /// The note goes to the pop-up's project; otherwise it is personal.
+    pub for_project: bool,
+    /// The kind of the note.
+    pub kind: rsi_common::seed_memory::SeedMemoryKind,
+    /// The text as typed so far.
+    pub text: String,
+    /// The editing surface behind the text. View state: `text` is the source
+    /// of truth.
+    pub field: crate::form_text::FormText,
+    /// The row that has the focus.
+    pub focus: SeedMemoryNoteRow,
+    /// What the form says of the last save: why it was not sent, the
+    /// daemon's refusal, or that the daemon did not confirm it.
+    pub notice: Option<String>,
+    /// The answer to a save did not come, and no list has been read since:
+    /// the daemon may hold the note, so no second save goes out.
+    pub unconfirmed: bool,
+}
+
 /// The question before a deletion in the Memory pop-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeedMemoryDeletion {
@@ -2046,6 +2081,8 @@ pub struct SeedMemoryInspector {
     pub select_after_read: Option<uuid::Uuid>,
     /// The correction form, while it is open.
     pub correcting: Option<SeedMemoryCorrection>,
+    /// The new-note form, while it is open.
+    pub noting: Option<SeedMemoryNoteForm>,
     /// The question before a deletion, while it is asked.
     pub deleting: Option<SeedMemoryDeletion>,
 }

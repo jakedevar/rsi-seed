@@ -217,6 +217,7 @@ pub const fn chapter_for_overlay_class(class: OverlayHelpClass) -> &'static str 
         | C::SandboxDiff
         | C::SeedMemory
         | C::SeedMemoryCorrect
+        | C::SeedMemoryNote
         | C::SessionInfo
         | C::QuestionNormal
         | C::QuestionInsert

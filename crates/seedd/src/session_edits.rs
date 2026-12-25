@@ -50,7 +50,12 @@ fn params<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T> {
 // Finish the write in this poll so a timed-out toggle cannot run later.
 async fn commit<T>(daemon: &Daemon, edit: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
     let store = daemon.store.lock().await;
-    tokio::task::block_in_place(|| edit(&store))
+    // #9615: drop the store guard inside block_in_place so its before_unlock readback stays off the async worker.
+    tokio::task::block_in_place(move || {
+        let out = edit(&store);
+        drop(store);
+        out
+    })
 }
 
 pub async fn handle(daemon: &Daemon, request: &RpcRequest) -> Result<Value> {

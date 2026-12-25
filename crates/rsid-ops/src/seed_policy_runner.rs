@@ -769,7 +769,7 @@ const LANDLOCK_UNIX_SOCKET_MIN_ABI: i64 = 9;
 const MAX_MACOS_CLOEXEC_NOFILE: u64 = 1_048_576;
 
 // #9603: True on Linux targets where the inline seccomp-BPF socket filter is compiled.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const HAS_SECCOMP_SOCKET_FILTER: bool = cfg!(all(
     target_os = "linux",
     target_pointer_width = "64",

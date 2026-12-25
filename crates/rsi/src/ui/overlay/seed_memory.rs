@@ -9,7 +9,8 @@ use crate::seed_memory::{
     DELETE_QUESTION, KnownProject, field_lines, first_line, scope_label, short_id, state_label,
 };
 use crate::types::{
-    SeedMemoryCorrection, SeedMemoryDeletion, SeedMemoryInspector, SeedMemoryScopeFilter,
+    SeedMemoryCorrection, SeedMemoryDeletion, SeedMemoryInspector, SeedMemoryNoteForm,
+    SeedMemoryNoteRow, SeedMemoryScopeFilter,
 };
 use crate::ui::form_field::{Field, field_rows, render_field};
 use crate::ui::{navigator_layout, theme};
@@ -19,7 +20,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
-use rsi_common::seed_memory::{SeedMemoryItem, SeedMemoryState};
+use rsi_common::seed_memory::{SeedMemoryItem, SeedMemoryKind, SeedMemoryState};
 
 use super::fixed_centered_rect;
 use super::notification_browser::{Hint, hints_that_fit};
@@ -40,9 +41,10 @@ const FILTER_HINTS: [Hint; 4] = [
 ];
 
 /// The keys that move, on the second hint row.
-const MOVE_HINTS: [Hint; 5] = [
+const MOVE_HINTS: [Hint; 6] = [
     (1, "j/k select"),
     (0, "Ctrl-D/U scroll"),
+    (4, "a new note"),
     (4, "c correct"),
     (4, "d delete"),
     (5, "Esc close"),
@@ -442,6 +444,146 @@ fn draw_correction(
     );
 }
 
+/// What the new-note form says on its first row.
+const NOTE_TITLE: &str = "New note: Ctrl-S saves it as an item of yours, verified";
+
+/// What the Scope row of the new-note form says when the pop-up has no
+/// project to offer.
+const NO_PROJECT: &str = "(no current project: personal only)";
+
+/// The most rows the new-note form gives to what the last save said.
+const NOTE_NOTICE_ROWS: u16 = 5;
+
+/// The choices of one row of the new-note form, the chosen one in brackets.
+fn choices(names: &[&str], chosen: usize) -> String {
+    names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| {
+            if at == chosen {
+                format!("[{name}]")
+            } else {
+                format!(" {name} ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The Scope row's choices: personal and the pop-up's project, or personal
+/// alone with the reason.
+fn scope_choices(form: &SeedMemoryNoteForm, project: Option<&str>) -> String {
+    let Some(project) = project else {
+        return format!("[personal]  {NO_PROJECT}");
+    };
+    choices(&["personal", project], usize::from(form.for_project))
+}
+
+/// The Kind row's choices.
+fn kind_choices(form: &SeedMemoryNoteForm) -> String {
+    let chosen = match form.kind {
+        SeedMemoryKind::Fact => 0,
+        SeedMemoryKind::Decision => 1,
+        SeedMemoryKind::Obligation => 2,
+    };
+    choices(&["fact", "decision", "obligation"], chosen)
+}
+
+/// The keys of the new-note form for the row that has the focus.
+fn note_hints(form: &SeedMemoryNoteForm) -> [Hint; 4] {
+    let first = match form.focus {
+        SeedMemoryNoteRow::Text => (1, form.field.mode_label()),
+        SeedMemoryNoteRow::Scope | SeedMemoryNoteRow::Kind => (2, "Left/Right change"),
+    };
+    [
+        first,
+        (3, "Tab next row"),
+        (5, "Ctrl-S save"),
+        (4, "Esc cancel"),
+    ]
+}
+
+/// The new-note form: what a save does, the Scope, Kind and Text rows with a
+/// mark on the one in focus, the text being typed, what the last save said,
+/// and the keys of the row in focus. With no room for both, what the last
+/// save said is shown before the text.
+fn draw_note(frame: &mut Frame, content: Rect, form: &SeedMemoryNoteForm, project: Option<&str>) {
+    let width = usize::from(content.width);
+    let plain = Style::default().fg(theme::text());
+    let bold = plain.add_modifier(Modifier::BOLD);
+    draw_row(frame, content, content.y, fit(NOTE_TITLE, width), bold);
+    let rows = [
+        (
+            SeedMemoryNoteRow::Scope,
+            format!("Scope  {}", scope_choices(form, project)),
+        ),
+        (
+            SeedMemoryNoteRow::Kind,
+            format!("Kind   {}", kind_choices(form)),
+        ),
+        (SeedMemoryNoteRow::Text, "Text".to_string()),
+    ];
+    for (offset, (row, words)) in rows.into_iter().enumerate() {
+        let (marker, style) = if row == form.focus {
+            ("▸ ", bold)
+        } else {
+            ("  ", plain)
+        };
+        let y = content.y + 1 + offset as u16;
+        draw_row(
+            frame,
+            content,
+            y,
+            fit(&format!("{marker}{words}"), width),
+            style,
+        );
+    }
+
+    let field_y = content.y + 4;
+    let hints_y = content.y + content.height - 1;
+    let below = hints_y.saturating_sub(field_y);
+    let most = below.saturating_sub(1).clamp(1, NOTE_NOTICE_ROWS);
+    let notice = form
+        .notice
+        .as_deref()
+        .map(|notice| wrapped_at_most(notice, width, usize::from(most)))
+        .unwrap_or_default();
+    let notice_y = hints_y.saturating_sub(notice.len() as u16);
+    let room = match notice_y.saturating_sub(field_y) {
+        0 => 0,
+        1 => 1,
+        more => more - 1,
+    };
+    if room > 0 {
+        let on_text = form.focus == SeedMemoryNoteRow::Text;
+        let field = Field {
+            label: String::new(),
+            label_style: plain,
+            value: &form.text,
+            surface: form.field.surface_for(0).filter(|_| on_text),
+            min_rows: 1,
+            max_rows: room,
+        };
+        let rows = field_rows(&field, content.width).min(room);
+        render_field(
+            frame,
+            Rect::new(content.x, field_y, content.width, rows),
+            &field,
+            theme::overlay_bg(),
+        );
+    }
+    for (offset, row) in notice.into_iter().enumerate() {
+        draw_row(frame, content, notice_y + offset as u16, row, bold);
+    }
+    draw_row(
+        frame,
+        content,
+        hints_y,
+        hints_that_fit(&note_hints(form), width),
+        Style::default().fg(theme::overlay_hint()),
+    );
+}
+
 /// The question before a deletion, over the middle of the pop-up: the
 /// question, the first line of the item, No and Yes with a mark on the one in
 /// focus, and the question's keys.
@@ -513,6 +655,11 @@ pub(super) fn render_seed_memory(
         draw_correction(frame, content, inspector, form, projects);
         return;
     }
+    if let Some(form) = &inspector.noting {
+        let project = inspector.project.as_ref().map(|(_, name)| name.as_str());
+        draw_note(frame, content, form, project);
+        return;
+    }
 
     draw_row(frame, content, content.y, fit(&head(inspector), width), dim);
     let status = status_rows(inspector, width);
@@ -553,5 +700,104 @@ pub(super) fn render_seed_memory(
     );
     if let Some(asked) = inspector.deleting {
         draw_question(frame, popup, inspector, asked);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form_text::FieldSpec;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// A new-note form of the personal scope with `text` and what the last
+    /// save said, the focus on its text.
+    fn note(text: &str, notice: Option<&str>) -> SeedMemoryNoteForm {
+        let mut form = SeedMemoryNoteForm {
+            for_project: false,
+            kind: SeedMemoryKind::Fact,
+            text: text.to_string(),
+            field: crate::form_text::FormText::default(),
+            focus: SeedMemoryNoteRow::Text,
+            notice: notice.map(str::to_string),
+            unconfirmed: false,
+        };
+        form.field.load(0, text, FieldSpec::MULTILINE, false);
+        form
+    }
+
+    /// The rows the pop-up draws between its borders on a screen of `size`,
+    /// each without the blanks at its end.
+    fn rows_of(inspector: &mut SeedMemoryInspector, (width, height): (u16, u16)) -> Vec<String> {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .expect("a time")
+            .with_timezone(&Utc);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| render_seed_memory(frame, frame.area(), inspector, &[], now))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<Vec<char>> = (0..height)
+            .map(|y| {
+                (0..width)
+                    .flat_map(|x| buffer[(x, y)].symbol().chars())
+                    .collect()
+            })
+            .collect();
+        let title: Vec<char> = "┌ Memory ".chars().collect();
+        let (top, left) = cells
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                row.windows(title.len())
+                    .position(|found| found == title.as_slice())
+                    .map(|x| (y, x))
+            })
+            .expect("the pop-up is drawn");
+        let right = cells[top]
+            .iter()
+            .rposition(|cell| *cell == '┐')
+            .expect("the pop-up's corner");
+        cells[top + 1..]
+            .iter()
+            .take_while(|row| row[left] == '│')
+            .map(|row| {
+                let inside: String = row[left + 2..right].iter().collect();
+                inside.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn at_the_pop_ups_smallest_size_the_new_note_keeps_its_rows_and_a_notice_comes_before_the_text()
+    {
+        let head = [
+            "New note: Ctrl-S saves it as an…",
+            "  Scope  [personal]  (no curren…",
+            "  Kind   [fact]  decision   obl…",
+            "▸ Text",
+        ];
+        let keys = "Ctrl-S save  ·  Esc cancel";
+        let blank = "Not sent: memory text must not be blank.";
+        let mut inspector = SeedMemoryInspector {
+            noting: Some(note("The hub builds.", None)),
+            ..SeedMemoryInspector::default()
+        };
+        let mut six = head.to_vec();
+        six.extend(["The hub builds.", keys]);
+        assert_eq!(rows_of(&mut inspector, (40, 10)), six);
+
+        inspector.noting = Some(note("The hub builds.", Some(blank)));
+        let mut noticed = head.to_vec();
+        noticed.extend(["Not sent: memory text must not …", keys]);
+        assert_eq!(
+            rows_of(&mut inspector, (40, 10)),
+            noticed,
+            "six rows have no room for both: the notice is shown, cut with its mark"
+        );
+
+        let mut seven = head.to_vec();
+        seven.extend(["The hub builds.", "Not sent: memory text must not …", keys]);
+        assert_eq!(rows_of(&mut inspector, (40, 11)), seven);
     }
 }

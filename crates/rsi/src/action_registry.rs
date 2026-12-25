@@ -892,6 +892,9 @@ pub fn overlay_help_routing(overlay: &OverlayState) -> HelpRouting {
         OverlayState::SeedMemory(inspector) if inspector.correcting.is_some() => {
             Routed(C::SeedMemoryCorrect)
         }
+        OverlayState::SeedMemory(inspector) if inspector.noting.is_some() => {
+            Routed(C::SeedMemoryNote)
+        }
         OverlayState::SeedMemory(..) => Routed(C::SeedMemory),
         OverlayState::Terminal => Routed(C::Terminal),
         OverlayState::MemorySearch { .. } => Routed(C::MemorySearch),
@@ -3647,6 +3650,22 @@ mod tests {
                 ..Default::default()
             })),
             Routed(C::SeedMemoryCorrect),
+        );
+        push(
+            "SeedMemory new note",
+            OverlayState::SeedMemory(Box::new(crate::types::SeedMemoryInspector {
+                noting: Some(crate::types::SeedMemoryNoteForm {
+                    for_project: false,
+                    kind: rsi_common::seed_memory::SeedMemoryKind::Fact,
+                    text: String::new(),
+                    field: crate::form_text::FormText::default(),
+                    focus: crate::types::SeedMemoryNoteRow::Text,
+                    notice: None,
+                    unconfirmed: false,
+                }),
+                ..Default::default()
+            })),
+            Routed(C::SeedMemoryNote),
         );
         push(
             "ParentPicker",

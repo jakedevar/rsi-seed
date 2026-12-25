@@ -75,7 +75,12 @@ fn get(store: &Store, id: Uuid) -> Result<Project> {
 /// A detached blocking task could instead write after a retryable timeout.
 async fn commit<T>(daemon: &Daemon, write: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
     let store = daemon.store.lock().await;
-    tokio::task::block_in_place(|| write(&store))
+    // #9615: drop the store guard inside block_in_place so its before_unlock readback stays off the async worker.
+    tokio::task::block_in_place(move || {
+        let out = write(&store);
+        drop(store);
+        out
+    })
 }
 
 /// The form allows a project without a path. When there is a path, retain

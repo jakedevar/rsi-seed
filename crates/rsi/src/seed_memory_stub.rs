@@ -1,16 +1,17 @@
 #![allow(dead_code)]
 
 //! A stub daemon for the memory tests: it holds memory items, answers the
-//! four memory methods as the seed's daemon does, and can lose an answer,
+//! five memory methods as the seed's daemon does, and can lose an answer,
 //! refuse a request or hold a list back until a test lets it go.
 
 use crate::client::DaemonClient;
 use chrono::{DateTime, Utc};
 use rsi_common::seed_memory::{
     ERR_MEMORY_ALREADY_DELETED, ERR_MEMORY_ALREADY_SUPERSEDED, ERR_MEMORY_ITEM_NOT_FOUND,
-    ERR_MEMORY_TEXT_INVALID, SEED_MEMORY_LIST_DEFAULT_LIMIT, SeedMemoryAuthorKind,
-    SeedMemoryCorrectParams, SeedMemoryItem, SeedMemoryListParams, SeedMemoryScope,
-    SeedMemoryState, validate_memory_text,
+    ERR_MEMORY_PROJECT_NOT_FOUND, ERR_MEMORY_TEXT_INVALID, SEED_MEMORY_LIST_DEFAULT_LIMIT,
+    SEED_MEMORY_UNVERIFIED_TTL_DAYS, SeedMemoryAuthorKind, SeedMemoryCorrectParams, SeedMemoryItem,
+    SeedMemoryListParams, SeedMemoryNoteParams, SeedMemoryScope, SeedMemoryState,
+    validate_memory_text,
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -21,16 +22,18 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// The methods the stub answers, and lists in its capabilities.
-pub(crate) const SERVED: [&str; 6] = [
+pub(crate) const SERVED: [&str; 7] = [
     "GetDaemonCapabilities",
     "ListProjects",
     "SeedMemoryList",
     "SeedMemoryShow",
+    "SeedMemoryNote",
     "SeedMemoryCorrect",
     "SeedMemoryDelete",
 ];
 
-/// What the stub does with one `SeedMemoryCorrect` or `SeedMemoryDelete`.
+/// What the stub does with one `SeedMemoryNote`, `SeedMemoryCorrect` or
+/// `SeedMemoryDelete`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Write {
     /// Apply it and answer.
@@ -49,6 +52,7 @@ struct Held {
     served: Option<Vec<String>>,
     script: VecDeque<Write>,
     lists_refused: usize,
+    takes_notes: bool,
     list_gates: VecDeque<Arc<Notify>>,
     seen: Vec<(usize, String, Value)>,
     next_id: u128,
@@ -91,6 +95,19 @@ fn listed(item: &SeedMemoryItem, params: &SeedMemoryListParams, now: DateTime<Ut
         .as_ref()
         .is_none_or(|kinds| kinds.contains(&item.kind));
     in_state && in_scope && in_kind
+}
+
+/// `item` as the operator's own word, verified at `stamp`.
+fn operator_direct(item: SeedMemoryItem, stamp: String) -> SeedMemoryItem {
+    SeedMemoryItem {
+        author_kind: SeedMemoryAuthorKind::Operator,
+        state: SeedMemoryState::Verified,
+        verified_by: Some("operator".to_string()),
+        verified_how: Some("operator_direct".to_string()),
+        verified_at: Some(stamp),
+        expires_at: None,
+        ..item
+    }
 }
 
 impl Held {
@@ -205,6 +222,55 @@ impl Held {
         Ok(json!({"item": new, "superseded_item": superseded}))
     }
 
+    /// A new item, newest first. A note that claims the operator's own word
+    /// is verified at once; any other is unverified and expires.
+    fn note(&mut self, params: &Value) -> Result<Value, Value> {
+        let params: SeedMemoryNoteParams = serde_json::from_value(params.clone())
+            .map_err(|error| json!({"code": -32602, "message": error.to_string()}))?;
+        validate_memory_text(&params.text)
+            .map_err(|detail| refusal(ERR_MEMORY_TEXT_INVALID, detail))?;
+        let project = params.scope.project_id();
+        let known = |id: Uuid| self.projects.iter().any(|(known, _)| *known == id);
+        if let Some(id) = project.filter(|id| !known(*id)) {
+            return Err(refusal(
+                ERR_MEMORY_PROJECT_NOT_FOUND,
+                &format!("project not found: {id}"),
+            ));
+        }
+        self.next_id += 1;
+        let stamp = self.now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let expires = self.now + chrono::Duration::days(SEED_MEMORY_UNVERIFIED_TTL_DAYS);
+        let unverified = SeedMemoryItem {
+            id: Uuid::from_u128(self.next_id << 96),
+            scope_kind: params.scope.kind(),
+            scope_project_id: project,
+            kind: params.kind,
+            text: params.text,
+            author_kind: params.author_kind.unwrap_or(SeedMemoryAuthorKind::Agent),
+            author_session_id: params.author_session_id,
+            author_model: params.author_model,
+            source_session_id: params.source_session_id,
+            source_event_sequence: params.source_event_sequence,
+            source_byte_start: params.source_byte_start,
+            source_byte_end: params.source_byte_end,
+            state: SeedMemoryState::Unverified,
+            verified_by: None,
+            verified_how: None,
+            verified_at: None,
+            created_at: stamp.clone(),
+            expires_at: Some(expires.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
+            superseded_by_id: None,
+            deleted_at: None,
+        };
+        let new = if params.claim_operator_direct {
+            operator_direct(unverified, stamp)
+        } else {
+            unverified
+        };
+        self.items.insert(0, new.clone());
+        Ok(json!({"item": new}))
+    }
+
     fn delete(&mut self, params: &Value) -> Result<Value, Value> {
         let at = self.position(&params["id"])?;
         if self.items[at].state == SeedMemoryState::DeletedStub {
@@ -257,6 +323,7 @@ impl Held {
             "ListProjects" => Some(Ok(self.projects())),
             "SeedMemoryList" => Some(self.list(params)),
             "SeedMemoryShow" => Some(self.show(params)),
+            "SeedMemoryNote" if self.takes_notes => self.write(|held| held.note(params)),
             "SeedMemoryCorrect" => self.write(|held| held.correct(params)),
             "SeedMemoryDelete" => self.write(|held| held.delete(params)),
             other => Some(Err(
@@ -292,6 +359,7 @@ impl MemoryStub {
             served: Some(SERVED.iter().map(|method| (*method).to_string()).collect()),
             script: VecDeque::new(),
             lists_refused: 0,
+            takes_notes: true,
             list_gates: VecDeque::new(),
             seen: Vec::new(),
             next_id: 0xC0DE_0000,
@@ -339,6 +407,11 @@ impl MemoryStub {
     /// end is applied and answered.
     pub(crate) fn script(&self, writes: &[Write]) {
         lock(&self.held).script = writes.iter().copied().collect();
+    }
+
+    /// Answer `SeedMemoryNote` as a daemon that has no such method.
+    pub(crate) fn forget_the_note_method(&self) {
+        lock(&self.held).takes_notes = false;
     }
 
     /// Refuse the next `count` lists.

@@ -2076,7 +2076,8 @@ fn paste_text_into_overlay(app: &mut App, text: &str) {
             handled = true;
         }
         OverlayState::SeedMemory(inspector) => {
-            handled = seed_memory::paste_into_the_correction(inspector, &exact, standard);
+            handled = seed_memory::paste_into_the_correction(inspector, &exact, standard)
+                || seed_memory::paste_into_the_note(inspector, &exact, standard);
         }
         OverlayState::HookForm {
             focused_field,

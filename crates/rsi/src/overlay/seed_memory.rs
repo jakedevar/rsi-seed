@@ -1,5 +1,6 @@
 //! The Memory pop-up (`:memory`, #1380 lane 24, D2): opening it, its keys and
-//! the answers of its reads, its correction form and its delete question.
+//! the answers of its reads, its new-note form, its correction form and its
+//! delete question.
 //!
 //! The list is read from the daemon on a connection of its own, off this
 //! task: when the pop-up opens, on `r`, and after a filter changed. Nothing
@@ -10,12 +11,14 @@ use crate::app::App;
 use crate::form_text::{FieldSpec, TextKey};
 use crate::seed_memory::{is_active, list_params, refusal_line, short_id};
 use crate::types::{OverlayState, SeedMemoryInspector, SeedMemoryScopeFilter};
-use crate::types::{SeedMemoryCorrection, SeedMemoryDeletion};
+use crate::types::{
+    SeedMemoryCorrection, SeedMemoryDeletion, SeedMemoryNoteForm, SeedMemoryNoteRow,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rsi_common::seed_memory::{
-    SEED_MEMORY_LIST_DEFAULT_LIMIT, SeedMemoryCorrectParams, SeedMemoryCorrectResult,
-    SeedMemoryItem, SeedMemoryKind, SeedMemoryListParams, SeedMemoryScope, SeedMemoryState,
-    validate_memory_text,
+    ERR_PERSONAL_CONTAINS_PROJECT, SEED_MEMORY_LIST_DEFAULT_LIMIT, SeedMemoryCorrectParams,
+    SeedMemoryCorrectResult, SeedMemoryItem, SeedMemoryKind, SeedMemoryListParams,
+    SeedMemoryNoteParams, SeedMemoryScope, SeedMemoryState, validate_memory_text,
 };
 use uuid::Uuid;
 
@@ -157,7 +160,9 @@ pub fn apply_seed_memory_read(app: &mut App, read: SeedMemoryRead) -> bool {
             return true;
         }
     }
-    if let Some(said) = settle_an_unconfirmed_correction(inspector) {
+    let said = settle_an_unconfirmed_correction(inspector)
+        .or_else(|| settle_an_unconfirmed_note(inspector));
+    if let Some(said) = said {
         app.notify(said);
     }
     true
@@ -423,6 +428,9 @@ fn hold_the_save(app: &mut App) {
     if let Some(form) = inspector.correcting.as_mut() {
         form.notice = Some(SAVE_HELD.to_string());
     }
+    if let Some(form) = inspector.noting.as_mut() {
+        form.notice = Some(SAVE_HELD.to_string());
+    }
     app.mark_dirty();
     if reading {
         return;
@@ -530,6 +538,397 @@ pub(super) fn paste_into_the_correction(
     true
 }
 
+/// How the new note's text is edited: as the correction's.
+const NOTE_FIELD: FieldSpec = FieldSpec::MULTILINE;
+
+/// The method a new note is sent with.
+const NOTE_METHOD: &str = "SeedMemoryNote";
+
+/// What the new-note form says once the list shows that the daemon did not
+/// store a note whose answer was lost.
+pub const NOTE_NOT_STORED: &str = "The daemon lists no item with this text, kind and scope: \
+     the note was not stored. Ctrl-S sends it again.";
+
+/// What the new-note form says when a key would change a note whose save has
+/// no answer the terminal knows of.
+pub const NOTE_CHANGE_HELD: &str = "Not changed: the daemon did not confirm the last save. \
+     The list is being read to see what the daemon holds.";
+
+/// `a`: opens the form for a new note with the focus on its text. It needs no
+/// item and no list. The scope starts on the project when the list is
+/// filtered to it, and the kind on the list's kind filter when one is set.
+fn open_the_note(app: &mut App) {
+    if app.client.method_refused(NOTE_METHOD) {
+        app.notify(format!(
+            "A new note: {}",
+            crate::action_registry::NOT_SERVED_REASON
+        ));
+        return;
+    }
+    let standard = app.standard_editing();
+    let Some(inspector) = inspector_mut(app) else {
+        return;
+    };
+    let for_project =
+        inspector.scope == SeedMemoryScopeFilter::Project && inspector.project.is_some();
+    let mut form = SeedMemoryNoteForm {
+        for_project,
+        kind: inspector.kind.unwrap_or(SeedMemoryKind::Fact),
+        text: String::new(),
+        field: crate::form_text::FormText::default(),
+        focus: SeedMemoryNoteRow::Text,
+        notice: None,
+        unconfirmed: false,
+    };
+    form.field.load(0, &form.text, NOTE_FIELD, standard);
+    inspector.noting = Some(form);
+    app.mark_dirty();
+}
+
+/// The project a note of `form` goes to; `None` is the personal scope.
+fn note_project(form: &SeedMemoryNoteForm, project: Option<Uuid>) -> Option<Uuid> {
+    project.filter(|_| form.for_project)
+}
+
+/// Sets to all each filter of the list that leaves out an item of `kind` in
+/// `project` (`None`: a personal item). The history filter is not touched.
+/// Says whether the scope filter and the kind filter changed.
+fn widen_the_filters(
+    inspector: &mut SeedMemoryInspector,
+    project: Option<Uuid>,
+    kind: SeedMemoryKind,
+) -> (bool, bool) {
+    let scope_hides = match wire_scope(inspector) {
+        None => false,
+        Some(SeedMemoryScope::Personal) => project.is_some(),
+        Some(SeedMemoryScope::Project { project_id }) => project != Some(project_id),
+    };
+    let kind_hides = inspector.kind.is_some_and(|listed| listed != kind);
+    if scope_hides {
+        inspector.scope = SeedMemoryScopeFilter::All;
+    }
+    if kind_hides {
+        inspector.kind = None;
+    }
+    (scope_hides, kind_hides)
+}
+
+/// What a notice adds when [`widen_the_filters`] changed a filter.
+const fn widened_in_words(widened: (bool, bool)) -> &'static str {
+    match widened {
+        (false, false) => "",
+        (true, false) => "; the scope filter is now all, to show it",
+        (false, true) => "; the kind filter is now all, to show it",
+        (true, true) => "; the scope and kind filters are now all, to show it",
+    }
+}
+
+/// The daemon stored the note: the form closes, the filters that would leave
+/// the new item out go to all, the list is read again and the selection goes
+/// to the new item.
+fn note_accepted(app: &mut App, item: &SeedMemoryItem) {
+    let Some(inspector) = inspector_mut(app) else {
+        return;
+    };
+    inspector.noting = None;
+    inspector.select_after_read = Some(item.id);
+    let widened = widen_the_filters(inspector, item.scope_project_id, item.kind);
+    app.notify(format!(
+        "Memory noted: {}{}",
+        short_id(item.id),
+        widened_in_words(widened)
+    ));
+    read_the_list(app);
+}
+
+/// The answer to the note did not come. The daemon may hold it, so it is not
+/// called failed and is not sent again: the form keeps what was typed and
+/// holds its save until the list, which is read again now with filters that
+/// show such a note, tells what the daemon holds.
+fn note_unconfirmed(app: &mut App, error: &crate::client::ClientError) {
+    let Some(inspector) = inspector_mut(app) else {
+        return;
+    };
+    let project = inspector.project.as_ref().map(|(id, _)| *id);
+    let Some(form) = inspector.noting.as_mut() else {
+        return;
+    };
+    form.unconfirmed = true;
+    let (project, kind) = (note_project(form, project), form.kind);
+    let widened = widen_the_filters(inspector, project, kind);
+    let said = format!(
+        "Memory note not confirmed by the daemon ({error}); reading the list again{}",
+        widened_in_words(widened)
+    );
+    if let Some(form) = inspector.noting.as_mut() {
+        form.notice = Some(said.clone());
+    }
+    app.notify(said);
+    read_the_list(app);
+}
+
+/// The daemon refused the note: the form stays with what was typed and shows
+/// the daemon's code and words. A personal note refused for what it says of
+/// a project is followed by the way out, when the pop-up has a project.
+fn note_refused(app: &mut App, error: &crate::client::ClientError) {
+    let refusal = refusal_line(error);
+    let personal = error.data_code() == Some(ERR_PERSONAL_CONTAINS_PROJECT);
+    let Some(inspector) = inspector_mut(app) else {
+        return;
+    };
+    let way_out = inspector
+        .project
+        .as_ref()
+        .filter(|_| personal)
+        .map(|(_, name)| format!("\nThe Scope row keeps the note with the project {name}."))
+        .unwrap_or_default();
+    if let Some(form) = inspector.noting.as_mut() {
+        form.notice = Some(format!("{refusal}{way_out}"));
+    }
+    app.mark_dirty();
+}
+
+/// After a list was read: a note whose answer was lost is settled by what
+/// the list shows. An active item with the form's text, kind and scope is
+/// the note: the form closes and the selection goes to it. Without one the
+/// daemon did not store the note, and the form says so and may be saved
+/// again. Returns what to tell the operator.
+fn settle_an_unconfirmed_note(inspector: &mut SeedMemoryInspector) -> Option<String> {
+    let project = inspector.project.as_ref().map(|(id, _)| *id);
+    let form = inspector.noting.as_mut()?;
+    if !form.unconfirmed {
+        return None;
+    }
+    form.unconfirmed = false;
+    let project = note_project(form, project);
+    let held = inspector.items.iter().position(|item| {
+        is_active(item)
+            && item.text == form.text
+            && item.kind == form.kind
+            && item.scope_project_id == project
+    });
+    let Some(row) = held else {
+        form.notice = Some(NOTE_NOT_STORED.to_string());
+        return None;
+    };
+    inspector.noting = None;
+    inspector.selected = row;
+    inspector.detail_scroll = 0;
+    Some(format!(
+        "Memory note: the daemon holds the note as {}",
+        short_id(inspector.items[row].id)
+    ))
+}
+
+/// Ctrl-S in the new-note form: checks the text as the daemon does, then
+/// sends the scope, the kind and the text as the operator's own word, once.
+async fn save_the_note(app: &mut App) {
+    let Some(inspector) = inspector_mut(app) else {
+        return;
+    };
+    let project = inspector.project.as_ref().map(|(id, _)| *id);
+    let Some(form) = inspector.noting.as_mut() else {
+        return;
+    };
+    if let Some(content) = form.field.content() {
+        form.text = content;
+    }
+    if let Err(why) = validate_memory_text(&form.text) {
+        form.notice = Some(format!("Not sent: {why}."));
+        app.mark_dirty();
+        return;
+    }
+    if form.unconfirmed {
+        hold_the_save(app);
+        return;
+    }
+    let scope = match note_project(form, project) {
+        Some(project_id) => SeedMemoryScope::Project { project_id },
+        None => SeedMemoryScope::Personal,
+    };
+    let params = SeedMemoryNoteParams {
+        scope,
+        kind: form.kind,
+        text: form.text.clone(),
+        author_kind: None,
+        claim_operator_direct: true,
+        author_session_id: None,
+        author_model: None,
+        source_session_id: None,
+        source_event_sequence: None,
+        source_byte_start: None,
+        source_byte_end: None,
+    };
+    match app.client.seed_memory_note(&params).await {
+        Ok(result) => note_accepted(app, &result.item),
+        Err(error) if error.outcome_unknown() => note_unconfirmed(app, &error),
+        Err(error) => note_refused(app, &error),
+    }
+}
+
+/// The text box of the open new-note form while the focus is on its text.
+/// `None` on the Scope and Kind rows, which are not text.
+pub(crate) fn note_surface(
+    inspector: &SeedMemoryInspector,
+) -> Option<&crate::input_surface::InputSurface> {
+    let form = inspector.noting.as_ref()?;
+    if form.focus != SeedMemoryNoteRow::Text {
+        return None;
+    }
+    form.field.surface()
+}
+
+/// Sets the editing mode the terminal is in on the open new-note form's text
+/// box, so that a change of the mode reaches the form before its next key.
+pub(crate) fn sync_the_note(inspector: &mut SeedMemoryInspector, standard: bool) {
+    let Some(form) = inspector.noting.as_mut() else {
+        return;
+    };
+    form.field.load(0, &form.text, NOTE_FIELD, standard);
+}
+
+/// Whether `key` moves the focus of the new-note form: forward on Tab, back
+/// on Shift-Tab.
+fn focus_step(key: KeyEvent) -> Option<bool> {
+    match key.code {
+        KeyCode::BackTab => Some(true),
+        KeyCode::Tab => Some(key.modifiers.contains(KeyModifiers::SHIFT)),
+        _ => None,
+    }
+}
+
+/// The row after `row`, or the one before it: Scope, Kind, Text, and round.
+const fn row_beside(row: SeedMemoryNoteRow, back: bool) -> SeedMemoryNoteRow {
+    match (row, back) {
+        (SeedMemoryNoteRow::Scope, false) | (SeedMemoryNoteRow::Text, true) => {
+            SeedMemoryNoteRow::Kind
+        }
+        (SeedMemoryNoteRow::Kind, false) | (SeedMemoryNoteRow::Scope, true) => {
+            SeedMemoryNoteRow::Text
+        }
+        (SeedMemoryNoteRow::Text, false) | (SeedMemoryNoteRow::Kind, true) => {
+            SeedMemoryNoteRow::Scope
+        }
+    }
+}
+
+/// The kind after `kind`, or the one before it: fact, decision, obligation,
+/// and round.
+const fn kind_beside(kind: SeedMemoryKind, back: bool) -> SeedMemoryKind {
+    match (kind, back) {
+        (SeedMemoryKind::Fact, false) | (SeedMemoryKind::Obligation, true) => {
+            SeedMemoryKind::Decision
+        }
+        (SeedMemoryKind::Decision, false) | (SeedMemoryKind::Fact, true) => {
+            SeedMemoryKind::Obligation
+        }
+        (SeedMemoryKind::Obligation, false) | (SeedMemoryKind::Decision, true) => {
+            SeedMemoryKind::Fact
+        }
+    }
+}
+
+/// A key on the Scope or the Kind row: Left and Right change the choice, and
+/// no other key does anything. The scope has a second choice only when the
+/// pop-up has a project. A note whose save is unconfirmed is not changed.
+fn choose(form: &mut SeedMemoryNoteForm, key: KeyCode, has_project: bool) {
+    let back = match key {
+        KeyCode::Left => true,
+        KeyCode::Right => false,
+        _ => return,
+    };
+    if form.unconfirmed {
+        form.notice = Some(NOTE_CHANGE_HELD.to_string());
+        return;
+    }
+    match form.focus {
+        SeedMemoryNoteRow::Scope => form.for_project = has_project && !form.for_project,
+        SeedMemoryNoteRow::Kind => form.kind = kind_beside(form.kind, back),
+        SeedMemoryNoteRow::Text => {}
+    }
+}
+
+/// A key on the Text row goes to the text box. A key that would change the
+/// text of a note whose save is unconfirmed is undone, and the form says why.
+fn type_into_the_note(form: &mut SeedMemoryNoteForm, key: KeyEvent, standard: bool) {
+    let kept = form.unconfirmed.then(|| form.field.clone());
+    let edited = form.field.handle_key(key, NOTE_FIELD, standard) == TextKey::Edited;
+    match (edited, kept) {
+        (true, Some(kept)) => {
+            form.field = kept;
+            form.notice = Some(NOTE_CHANGE_HELD.to_string());
+        }
+        (true, None) => form.text = form.field.content().unwrap_or_default(),
+        (false, _) => {}
+    }
+}
+
+/// A key while the new-note form is open: Ctrl-S saves from any row, Tab and
+/// Shift-Tab move the focus, and Esc cancels unless the text box has the
+/// focus and takes it. Left and Right change the choice of the Scope and
+/// Kind rows; on the Text row every other key edits the text.
+async fn note_key(app: &mut App, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+        save_the_note(app).await;
+        return;
+    }
+    let standard = app.standard_editing();
+    let Some(inspector) = inspector_mut(app) else {
+        return;
+    };
+    let has_project = inspector.project.is_some();
+    let Some(form) = inspector.noting.as_mut() else {
+        return;
+    };
+    form.field.load(0, &form.text, NOTE_FIELD, standard);
+    let on_text = form.focus == SeedMemoryNoteRow::Text;
+    let line_open = on_text && form.field.cmdline_open();
+    if let Some(back) = focus_step(key).filter(|_| !line_open) {
+        form.focus = row_beside(form.focus, back);
+        app.mark_dirty();
+        return;
+    }
+    let text_takes_esc = on_text && form.field.consumes_esc(standard);
+    if key.code == KeyCode::Esc && !text_takes_esc {
+        inspector.noting = None;
+        app.mark_dirty();
+        return;
+    }
+    if !on_text {
+        choose(form, key.code, has_project);
+        app.mark_dirty();
+        return;
+    }
+    type_into_the_note(form, key, standard);
+    let message = form.field.take_engine_message();
+    app.notify_engine_message(message);
+    app.mark_dirty();
+}
+
+/// Pasted text goes into the text of the open new-note form, whichever row
+/// has the focus, and the focus goes to the text. A note whose save is
+/// unconfirmed takes none. `false` when no such form is open.
+pub(super) fn paste_into_the_note(
+    inspector: &mut SeedMemoryInspector,
+    text: &str,
+    standard: bool,
+) -> bool {
+    let Some(form) = inspector.noting.as_mut() else {
+        return false;
+    };
+    if form.unconfirmed {
+        form.notice = Some(NOTE_CHANGE_HELD.to_string());
+        return true;
+    }
+    form.field.load(0, &form.text, NOTE_FIELD, standard);
+    form.focus = SeedMemoryNoteRow::Text;
+    let edited = form.field.paste(text, NOTE_FIELD).0 == TextKey::Edited;
+    if edited && let Some(content) = form.field.content() {
+        form.text = content;
+    }
+    true
+}
+
 /// The operator said yes: the deletion is sent once. An answer that did not
 /// come is not called a failure and nothing is sent again; the list is read
 /// again.
@@ -589,6 +988,10 @@ pub(super) async fn handle_seed_memory_key(app: &mut App, key: KeyEvent) {
     let OverlayState::SeedMemory(inspector) = &mut app.overlay else {
         return;
     };
+    if inspector.noting.is_some() {
+        note_key(app, key).await;
+        return;
+    }
     if inspector.correcting.is_some() {
         correction_key(app, key).await;
         return;
@@ -611,6 +1014,7 @@ pub(super) async fn handle_seed_memory_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('r') => read_the_list(app),
         KeyCode::Char('s' | 't' | 'h') => step_a_filter(app, key.code),
+        KeyCode::Char('a') => open_the_note(app),
         KeyCode::Char('c') => open_the_correction(app),
         KeyCode::Char('d') => ask_before_deleting(app),
         _ => {}

@@ -7291,6 +7291,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     fn settling_limits_9198() -> QuarantineHolderScanLimits {
         QuarantineHolderScanLimits {
             exit_settle_budget: Duration::from_millis(80),
@@ -7298,6 +7299,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn write_fake_leader_stat_only_9198(proc_root: &Path, pid: i32, state: u8, start: u64) {
         let process = proc_root.join(pid.to_string());
         std::fs::create_dir_all(&process).unwrap();

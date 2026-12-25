@@ -494,6 +494,7 @@ impl App {
                 }
                 OverlayState::SeedMemory(inspector) => {
                     crate::overlay::seed_memory::sync_the_correction(inspector, standard);
+                    crate::overlay::seed_memory::sync_the_note(inspector, standard);
                 }
                 form @ OverlayState::ProjectForm { .. } => {
                     crate::overlay::project_form::sync_text_of(form, standard);
@@ -537,6 +538,7 @@ impl App {
                 }
                 OverlayState::SeedMemory(inspector) => {
                     crate::overlay::seed_memory::correction_surface(inspector)
+                        .or_else(|| crate::overlay::seed_memory::note_surface(inspector))
                 }
                 overlay @ OverlayState::ProjectForm { .. } => {
                     crate::overlay::project_form::focused_surface(overlay)

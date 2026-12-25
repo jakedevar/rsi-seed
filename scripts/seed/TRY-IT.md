@@ -128,8 +128,8 @@ birth time of Git's common directory (usually `.git`).
 
 The seed keeps short notes, each a `fact`, a `decision` or an `obligation`,
 for you (`personal`) or for one project. A note an agent wrote is
-`unverified` and expires after 14 days. A note you corrected is yours and
-`verified`.
+`unverified` and expires after 14 days. A note you wrote or corrected is
+yours and `verified`.
 
 1. From the session list type `:memory` and press **Enter**. Look for the
    **Memory** pop-up. Its first row shows the three filters and its second
@@ -142,18 +142,24 @@ for you (`personal`) or for one project. A note an agent wrote is
 3. Move with **j** and **k** or the arrows. The selected note is shown whole
    below the list, with who wrote it and where it came from. **Ctrl+D** and
    **Ctrl+U** scroll it.
-4. Press **c** to correct the selected note. Change the text and press
+4. Press **a** to write a new note. Use **Tab** (or **Shift+Tab**) to move
+   between **Scope** (`personal` or the terminal's current project),
+   **Kind** (`fact`, `decision` or `obligation`) and the text box, and
+   **Left**/**Right** to change **Scope** or **Kind**. Type the text and
+   press **Ctrl+S** to save and select the new note (look for **Memory
+   noted**), or **Esc** to cancel.
+5. Press **c** to correct the selected note. Change the text and press
    **Ctrl+S**. Look for **Memory corrected** and the new note selected. The
    old note is kept as `superseded`; press **h** to see it. **Esc** cancels
    the form.
-5. Press **d** to delete the selected note. The question starts on **No**.
+6. Press **d** to delete the selected note. The question starts on **No**.
    Press **y**, or **Tab** and then **Enter**, to delete. The text is erased
    and cannot be brought back; a `deleted` stub stays in the history.
-6. Press **Esc** to close the pop-up.
+7. Press **Esc** to close the pop-up.
 
-If the daemon does not answer a correction or a deletion, the terminal says
-that it was not confirmed, sends nothing a second time and reads the list
-again, so you see what the daemon holds.
+If the daemon does not answer a new note, a correction or a deletion, the
+terminal says that it was not confirmed, sends nothing a second time and
+reads the list again, so you see what the daemon holds.
 
 The same from a second shell while the daemon runs, with the two variables
 the launcher gives the terminal. Set `DEMO` to `/var/tmp/seed-demo/real`, or
@@ -167,14 +173,16 @@ SEED_HOME="$DEMO/home" SEED_DAEMON_SOCKET_PATH="$DEMO/home/daemon.sock" \
 - `seed memory list [--personal | --project <name-or-id>] [--kind fact|decision|obligation] [--all]`
   prints one line a note; `--all` adds the expired, superseded and deleted ones.
 - `seed memory show <id>` prints one note whole.
+- `seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text TEXT`
+  writes a new verified note (default scope `personal`, default kind `fact`);
+  `--text -` reads the text from standard input.
 - `seed memory correct <id> --text TEXT` replaces a note's text; `--text -`
   reads the text from standard input.
 - `seed memory delete <id> [--yes]` shows the note and asks before it erases
   the text; without a terminal it needs `--yes`.
 
 `<id>` is the full id or its first characters when they fit one note only.
-The four commands are refused inside an agent session: the memory is yours.
-The terminal cannot write a new note yet.
+The five commands are refused inside an agent session: the memory is yours.
 
 ## Grown instructions
 

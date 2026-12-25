@@ -1117,6 +1117,40 @@ mod tests {
         );
     }
 
+    /// The geometry map is keyed by text, so an entry saved under the name of
+    /// an overlay the terminal no longer has does not stop the file from
+    /// parsing: the entry stays in the map, and the other entries and fields
+    /// are kept as written.
+    #[test]
+    fn a_kept_state_file_with_a_graph_review_geometry_still_loads_whole() {
+        let old_file = r#"{
+            "sort_order": "FreshestFirst",
+            "selected_model": "kept-model",
+            "modal_geometries": {
+                "GraphReview": {"dx": 3, "dy": -2, "dw": 10, "dh": 4},
+                "ThemePicker": {"dx": -1, "dy": 2, "dw": 6, "dh": -3}
+            }
+        }"#;
+        let state: PersistedState =
+            serde_json::from_str(old_file).expect("the old state file parses");
+        assert_eq!(state.sort_order, SortOrder::FreshestFirst);
+        assert_eq!(state.selected_model.as_deref(), Some("kept-model"));
+        let deltas = |key: &str| {
+            state
+                .modal_geometries
+                .get(key)
+                .map(|geometry| (geometry.dx, geometry.dy, geometry.dw, geometry.dh))
+        };
+        assert_eq!(deltas("ThemePicker"), Some((-1, 2, 6, -3)));
+        assert_eq!(deltas("GraphReview"), Some((3, -2, 10, 4)));
+        assert_eq!(state.modal_geometries.len(), 2);
+        let written = serde_json::to_value(&state).expect("the state serializes");
+        assert_eq!(
+            written["modal_geometries"]["GraphReview"],
+            serde_json::json!({"dx": 3, "dy": -2, "dw": 10, "dh": 4})
+        );
+    }
+
     #[test]
     fn test_persisted_state_with_navigation_fields() {
         let state = PersistedState {

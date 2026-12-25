@@ -25,29 +25,35 @@ use serde_json::Value;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-/// Identify a private daemon socket without following a link at the endpoint.
+// #9615: Identify a private 0600 user-owned Unix socket without following an endpoint symlink.
 #[cfg(unix)]
-pub fn operator_socket_id(
-    home: &std::path::Path,
-    socket: &std::path::Path,
-) -> std::io::Result<(u64, u64)> {
+pub fn private_socket_id(socket: &std::path::Path) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    let unsafe_socket = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-    let absolute = std::path::absolute(socket)?;
-    let parent = absolute.parent().ok_or_else(unsafe_socket)?;
-    if parent.canonicalize()? != home.canonicalize()? {
-        return Err(unsafe_socket());
-    }
     let meta = socket.symlink_metadata()?;
     if !meta.file_type().is_socket()
         || meta.uid() != nix::unistd::Uid::effective().as_raw()
         || meta.mode() & 0o7777 != 0o600
         || meta.nlink() != 1
     {
-        return Err(unsafe_socket());
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
     Ok((meta.dev(), meta.ino()))
+}
+
+/// Identify a private daemon socket without following a link at the endpoint.
+#[cfg(unix)]
+pub fn operator_socket_id(
+    home: &std::path::Path,
+    socket: &std::path::Path,
+) -> std::io::Result<(u64, u64)> {
+    let unsafe_socket = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let absolute = std::path::absolute(socket)?;
+    let parent = absolute.parent().ok_or_else(unsafe_socket)?;
+    if parent.canonicalize()? != home.canonicalize()? {
+        return Err(unsafe_socket());
+    }
+    private_socket_id(socket)
 }
 
 /// Read a single private key, without following a link or blocking on a FIFO.

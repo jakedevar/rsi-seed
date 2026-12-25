@@ -22,6 +22,7 @@ struct TestConsole {
     asked: Vec<String>,
     answers: VecDeque<String>,
     input: String,
+    inputs_read: usize,
 }
 
 impl MemoryConsole for TestConsole {
@@ -39,6 +40,7 @@ impl MemoryConsole for TestConsole {
     }
 
     fn read_input(&mut self) -> std::io::Result<String> {
+        self.inputs_read += 1;
         Ok(self.input.clone())
     }
 }
@@ -164,11 +166,11 @@ fn the_four_subcommands_parse_and_anything_else_is_refused_in_a_sentence() {
 
     assert_eq!(
         parse_error(&["memory"]),
-        "`seed memory` needs `list`, `show`, `correct` or `delete`"
+        "`seed memory` needs `list`, `show`, `note`, `correct` or `delete`"
     );
     assert_eq!(
-        parse_error(&["memory", "note"]),
-        "unknown `seed memory` subcommand `note` (try `list`, `show`, `correct` or `delete`)"
+        parse_error(&["memory", "forget"]),
+        "unknown `seed memory` subcommand `forget` (try `list`, `show`, `note`, `correct` or `delete`)"
     );
     assert_eq!(
         parse_error(&["memory", "list", "--mine"]),
@@ -725,6 +727,8 @@ async fn every_subcommand_is_refused_before_connecting_when_the_process_is_insid
     for line in [
         &["memory", "list"][..],
         &["memory", "show", "1111"][..],
+        &["memory", "note", "--text", "x"][..],
+        &["memory", "note", "--project", "seedling", "--text", "-"][..],
         &["memory", "correct", "1111", "--text", "x"][..],
         &["memory", "delete", "1111", "--yes"][..],
         &["memory", "delete", "1111"][..],
@@ -742,6 +746,7 @@ async fn every_subcommand_is_refused_before_connecting_when_the_process_is_insid
         assert!(!client.is_connected());
         assert_eq!(console.said, Vec::<String>::new());
         assert_eq!(console.asked, Vec::<String>::new());
+        assert_eq!(console.inputs_read, 0);
     }
     assert_eq!(stub.methods_seen(), Vec::<String>::new());
 
@@ -773,6 +778,8 @@ async fn every_subcommand_is_refused_before_connecting_inside_an_agent_session()
     for line in [
         &["memory", "list"][..],
         &["memory", "show", "1111"][..],
+        &["memory", "note", "--text", "x"][..],
+        &["memory", "note", "--project", "seedling", "--text", "-"][..],
         &["memory", "correct", "1111", "--text", "x"][..],
         &["memory", "delete", "1111", "--yes"][..],
     ] {
@@ -787,6 +794,7 @@ async fn every_subcommand_is_refused_before_connecting_inside_an_agent_session()
         );
         assert!(!client.is_connected());
         assert_eq!(console.said, Vec::<String>::new());
+        assert_eq!(console.inputs_read, 0);
     }
     assert_eq!(stub.methods_seen(), Vec::<String>::new());
 }
@@ -803,6 +811,7 @@ async fn a_daemon_that_does_not_serve_the_memory_says_so_and_is_asked_nothing_el
     for line in [
         &["memory", "list"][..],
         &["memory", "show", "1111"][..],
+        &["memory", "note", "--text", "x"][..],
         &["memory", "correct", "1111", "--text", "x"][..],
         &["memory", "delete", "1111", "--yes"][..],
     ] {
@@ -811,8 +820,437 @@ async fn a_daemon_that_does_not_serve_the_memory_says_so_and_is_asked_nothing_el
             "`seed memory`: this daemon does not serve it"
         );
     }
-    assert_eq!(stub.methods_seen(), ["GetDaemonCapabilities"; 4]);
+    assert_eq!(stub.methods_seen(), ["GetDaemonCapabilities"; 5]);
 
     stub.serve_only(None);
     assert_eq!(printed(&stub, &["memory", "list"]).await.len(), 2);
+}
+
+const PROJECT_ID: &str = "00000000-0000-0000-0000-00000000beef";
+
+/// What the daemon says of a personal note that speaks of a project.
+const PERSONAL_REFUSAL_DETAIL: &str = "personal memory names a registered project, basename, or git remote token; store project-specific knowledge in a project scope instead";
+
+#[test]
+fn note_parses_its_scope_its_kind_and_its_text_and_refuses_the_rest_in_a_sentence() {
+    assert_eq!(
+        parsed(&["memory", "note", "--text", "the hub builds"]),
+        MemoryCommand::Note {
+            project: None,
+            kind: SeedMemoryKind::Fact,
+            text: TextSource::Given("the hub builds".into())
+        }
+    );
+    assert_eq!(
+        parsed(&["memory", "note", "--personal", "--text", "-"]),
+        MemoryCommand::Note {
+            project: None,
+            kind: SeedMemoryKind::Fact,
+            text: TextSource::StandardInput
+        }
+    );
+    assert_eq!(
+        parsed(&[
+            "memory",
+            "note",
+            "--text",
+            "ship first",
+            "--kind",
+            "decision",
+            "--project",
+            "seedling"
+        ]),
+        MemoryCommand::Note {
+            project: Some("seedling".into()),
+            kind: SeedMemoryKind::Decision,
+            text: TextSource::Given("ship first".into())
+        }
+    );
+    assert_eq!(
+        parsed(&["memory", "note", "--kind", "obligation", "--text", "x"]),
+        MemoryCommand::Note {
+            project: None,
+            kind: SeedMemoryKind::Obligation,
+            text: TextSource::Given("x".into())
+        }
+    );
+
+    assert_eq!(
+        parse_error(&["memory", "note"]),
+        "`seed memory note` needs `--text TEXT`"
+    );
+    assert_eq!(
+        parse_error(&["memory", "note", "--personal", "--kind", "fact"]),
+        "`seed memory note` needs `--text TEXT`"
+    );
+    assert_eq!(
+        parse_error(&["memory", "note", "--text"]),
+        "`--text` needs a value"
+    );
+    for both in [
+        &[
+            "memory",
+            "note",
+            "--personal",
+            "--project",
+            "x",
+            "--text",
+            "y",
+        ][..],
+        &[
+            "memory",
+            "note",
+            "--project",
+            "x",
+            "--personal",
+            "--text",
+            "y",
+        ][..],
+    ] {
+        assert_eq!(
+            parse_error(both),
+            "`seed memory note` takes one of `--personal` and `--project`"
+        );
+    }
+    assert_eq!(
+        parse_error(&["memory", "note", "--project"]),
+        "`--project` needs a value"
+    );
+    assert_eq!(
+        parse_error(&["memory", "note", "--kind", "rumour", "--text", "y"]),
+        "unknown kind `rumour` (fact, decision or obligation)"
+    );
+    assert_eq!(
+        parse_error(&["memory", "note", "--kind"]),
+        "`--kind` needs a value"
+    );
+    for (twice, said) in [
+        (
+            &["memory", "note", "--text", "a", "--text", "b"][..],
+            "`--text` is given twice",
+        ),
+        (
+            &["memory", "note", "--kind", "fact", "--kind", "fact"][..],
+            "`--kind` is given twice",
+        ),
+        (
+            &["memory", "note", "--personal", "--personal"][..],
+            "`--personal` is given twice",
+        ),
+        (
+            &["memory", "note", "--project", "a", "--project", "b"][..],
+            "`--project` is given twice",
+        ),
+    ] {
+        assert_eq!(parse_error(twice), said);
+    }
+    assert_eq!(
+        parse_error(&["memory", "note", "--text", "a", "--yes"]),
+        "unknown flag `--yes` to `seed memory note`"
+    );
+    assert_eq!(
+        parse_error(&["memory", "note", "--text", "a", "b"]),
+        "unexpected argument `b`"
+    );
+    assert_eq!(
+        parse_error(&["memory", "note", "a", "--text", "b"]),
+        "unexpected argument `a`"
+    );
+}
+
+#[test]
+fn the_usage_of_the_binary_names_the_note_subcommand() {
+    let line = "  seed memory note [--personal | --project <name-or-id>] [--kind fact|decision|obligation] --text TEXT";
+    assert!(
+        crate::portable_cli::USAGE
+            .lines()
+            .any(|usage| usage == line),
+        "the usage has no line `{line}`"
+    );
+}
+
+#[tokio::test]
+async fn a_personal_note_sends_its_scope_kind_text_and_the_operators_claim_and_nothing_else() {
+    let stub = stub_with_one_of_each().await;
+    assert_eq!(
+        printed(&stub, &["memory", "note", "--text", "The hub builds."]).await,
+        [format!("Noted {NEW_ID}: fact, verified, personal.")]
+    );
+    assert_eq!(
+        stub.params_of("SeedMemoryNote"),
+        [json!({
+            "scope": {"kind": "personal"},
+            "kind": "fact",
+            "text": "The hub builds.",
+            "claim_operator_direct": true,
+        })]
+    );
+    assert_eq!(
+        stub.methods_seen(),
+        ["GetDaemonCapabilities", "SeedMemoryNote"],
+        "a personal note asks for no project"
+    );
+    let stored = &stub.items()[0];
+    assert_eq!(stored.id.to_string(), NEW_ID);
+    assert_eq!(stored.verified_how.as_deref(), Some("operator_direct"));
+
+    assert_eq!(
+        printed(
+            &stub,
+            &[
+                "memory",
+                "note",
+                "--personal",
+                "--kind",
+                "obligation",
+                "--text",
+                "Answer by Monday"
+            ]
+        )
+        .await,
+        ["Noted c0de0002-0000-0000-0000-000000000000: obligation, verified, personal."]
+    );
+    assert_eq!(
+        stub.params_of("SeedMemoryNote")[1],
+        json!({
+            "scope": {"kind": "personal"},
+            "kind": "obligation",
+            "text": "Answer by Monday",
+            "claim_operator_direct": true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_project_note_is_sent_with_the_id_of_the_project_its_name_or_its_id_finds() {
+    let stub = stub_with_one_of_each().await;
+    assert_eq!(
+        printed(
+            &stub,
+            &[
+                "memory",
+                "note",
+                "--project",
+                "Seedling",
+                "--kind",
+                "decision",
+                "--text",
+                "Ship the terminal first"
+            ]
+        )
+        .await,
+        [format!(
+            "Noted {NEW_ID}: decision, verified, project seedling."
+        )]
+    );
+    assert_eq!(
+        stub.params_of("SeedMemoryNote"),
+        [json!({
+            "scope": {"kind": "project", "project_id": PROJECT_ID},
+            "kind": "decision",
+            "text": "Ship the terminal first",
+            "claim_operator_direct": true,
+        })]
+    );
+    assert_eq!(
+        stub.methods_seen(),
+        ["GetDaemonCapabilities", "ListProjects", "SeedMemoryNote"],
+        "the project is found after the daemon said what it serves and before the note is sent"
+    );
+
+    printed(
+        &stub,
+        &["memory", "note", "--project", PROJECT_ID, "--text", "by id"],
+    )
+    .await;
+    assert_eq!(
+        stub.params_of("SeedMemoryNote")[1],
+        json!({
+            "scope": {"kind": "project", "project_id": PROJECT_ID},
+            "kind": "fact",
+            "text": "by id",
+            "claim_operator_direct": true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_note_for_a_project_no_name_or_more_than_one_name_fits_sends_nothing() {
+    let stub = stub_with_one_of_each().await;
+    assert_eq!(
+        refused(
+            &stub,
+            &["memory", "note", "--project", "orchard", "--text", "x"]
+        )
+        .await,
+        "no project is named `orchard`"
+    );
+    stub.set_projects(&[
+        (PROJECT, "seedling"),
+        (uuid::Uuid::from_u128(0xFEED), "Seedling"),
+    ]);
+    assert_eq!(
+        refused(
+            &stub,
+            &["memory", "note", "--project", "seedling", "--text", "x"]
+        )
+        .await,
+        "more than one project is named `seedling`; give its id"
+    );
+    assert_eq!(
+        stub.methods_seen(),
+        [
+            "GetDaemonCapabilities",
+            "ListProjects",
+            "GetDaemonCapabilities",
+            "ListProjects"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_note_reads_standard_input_whole_and_takes_one_line_end_off() {
+    let stub = stub_with_one_of_each().await;
+    let mut console = TestConsole {
+        input: "The hub builds.\nNever the laptop.\r\n".to_string(),
+        ..TestConsole::default()
+    };
+    run_on(&stub, &mut console, &["memory", "note", "--text", "-"])
+        .await
+        .expect("the note is accepted");
+    assert_eq!(console.inputs_read, 1);
+    assert_eq!(
+        stub.params_of("SeedMemoryNote"),
+        [json!({
+            "scope": {"kind": "personal"},
+            "kind": "fact",
+            "text": "The hub builds.\nNever the laptop.",
+            "claim_operator_direct": true,
+        })]
+    );
+}
+
+#[tokio::test]
+async fn a_note_whose_text_the_daemon_would_refuse_is_not_sent_and_nothing_connects() {
+    let stub = stub_with_one_of_each().await;
+    assert_eq!(
+        refused(&stub, &["memory", "note", "--text", " \t "]).await,
+        "the text was not sent: memory text must not be blank"
+    );
+    let mut console = TestConsole {
+        input: "\n".to_string(),
+        ..TestConsole::default()
+    };
+    assert_eq!(
+        run_on(
+            &stub,
+            &mut console,
+            &["memory", "note", "--project", "seedling", "--text", "-"]
+        )
+        .await,
+        Err("the text was not sent: memory text must not be blank".to_string())
+    );
+    let long = "x".repeat(4097);
+    assert_eq!(
+        refused(&stub, &["memory", "note", "--text", &long]).await,
+        "the text was not sent: memory text exceeds 4096 UTF-8 bytes"
+    );
+    assert_eq!(stub.methods_seen(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_refused_personal_note_that_speaks_of_a_project_is_followed_by_the_way_out() {
+    let stub = stub_with_one_of_each().await;
+    stub.script(&[
+        Write::Refused(
+            "personal_memory_contains_project_content",
+            PERSONAL_REFUSAL_DETAIL,
+        ),
+        Write::Refused(
+            "memory_author_conflict",
+            "claim_operator_direct requires operator authentication",
+        ),
+        Write::Refused(
+            "personal_memory_contains_project_content",
+            "personal memory names a project; give --project <name> instead",
+        ),
+    ]);
+    assert_eq!(
+        refused(&stub, &["memory", "note", "--text", "seedling ships"]).await,
+        format!(
+            "personal_memory_contains_project_content: {PERSONAL_REFUSAL_DETAIL}\n`seed memory note --project <name>` keeps the note with a project."
+        )
+    );
+    assert_eq!(
+        stub.params_of("SeedMemoryNote").len(),
+        1,
+        "the refused note is not sent again with another scope"
+    );
+    assert_eq!(
+        refused(&stub, &["memory", "note", "--text", "seedling ships"]).await,
+        "memory_author_conflict: claim_operator_direct requires operator authentication"
+    );
+    assert_eq!(
+        refused(&stub, &["memory", "note", "--text", "seedling ships"]).await,
+        "personal_memory_contains_project_content: personal memory names a project; give --project <name> instead",
+        "the daemon's own words name the way out: nothing is added"
+    );
+    assert_eq!(stub.items().len(), 5, "no refused note was stored");
+}
+
+#[tokio::test]
+async fn a_note_whose_answer_is_lost_is_sent_once_and_names_no_id() {
+    let stub = stub_with_one_of_each().await;
+    stub.script(&[Write::StoredThenLost]);
+    assert_eq!(
+        refused(&stub, &["memory", "note", "--text", "The hub builds."]).await,
+        "Memory note not confirmed by the daemon (Connection closed by daemon); it was not sent again. The daemon may hold it: `seed memory list` shows it if it does."
+    );
+    assert_eq!(stub.params_of("SeedMemoryNote").len(), 1);
+    assert_eq!(stub.items()[0].text, "The hub builds.");
+    assert_eq!(
+        printed(&stub, &["memory", "list"]).await[0],
+        row(&[
+            "c0de0001",
+            "fact    ",
+            "verified           ",
+            "personal",
+            "The hub builds."
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_daemon_that_serves_the_memory_without_the_note_says_so_in_one_line() {
+    let stub = stub_with_one_of_each().await;
+    stub.serve_only(Some(&[
+        "GetDaemonCapabilities",
+        "ListProjects",
+        "SeedMemoryList",
+        "SeedMemoryShow",
+        "SeedMemoryCorrect",
+        "SeedMemoryDelete",
+    ]));
+    for line in [
+        &["memory", "note", "--text", "x"][..],
+        &["memory", "note", "--project", "orchard", "--text", "x"][..],
+    ] {
+        assert_eq!(
+            refused(&stub, line).await,
+            "`seed memory note`: this daemon does not serve it"
+        );
+    }
+    assert_eq!(stub.methods_seen(), ["GetDaemonCapabilities"; 2]);
+    assert_eq!(printed(&stub, &["memory", "list"]).await.len(), 2);
+
+    // A daemon that sends no list is asked, and answers that it has no such
+    // method.
+    stub.serve_only(None);
+    stub.forget_the_note_method();
+    assert_eq!(
+        refused(&stub, &["memory", "note", "--text", "x"]).await,
+        "`seed memory note`: this daemon does not serve it"
+    );
+    assert_eq!(stub.params_of("SeedMemoryNote").len(), 1);
+    assert_eq!(stub.items().len(), 5);
 }

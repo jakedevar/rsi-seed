@@ -133,6 +133,7 @@ mod tests {
         for line in [
             &["memory", "list"][..],
             &["memory", "show", "1111"][..],
+            &["memory", "note", "--text", "x"][..],
             &["memory", "correct", "1111", "--text", "x"][..],
             &["memory", "delete", "1111", "--yes"][..],
         ] {

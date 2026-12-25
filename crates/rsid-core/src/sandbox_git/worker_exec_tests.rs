@@ -1,8 +1,9 @@
 use super::*;
 use crate::sandbox_git::{
-    HOOK_ISOLATION_UNPROVEN, HookSwitch, harden_if_sandbox_command,
-    harden_if_sandbox_command_within, harden_worker_tree_command, hook_switch_of,
+    HOOK_ISOLATION_UNPROVEN, HookSwitch, harden_if_sandbox_command, harden_worker_tree_command,
 };
+#[cfg(target_os = "linux")]
+use crate::sandbox_git::{harden_if_sandbox_command_within, hook_switch_of};
 use std::path::{Path, PathBuf};
 
 fn listing(entries: &[(&str, &str, &str)]) -> Vec<u8> {
