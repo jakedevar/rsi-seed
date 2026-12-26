@@ -223,7 +223,7 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         .filter_map(|verb| verb.tool_name)
         .collect();
     assert_eq!(tool_names, expected);
-    // #9646: S6/S4c expands Seed MCP tools to 11 (catalog + 5 Issue + status + read events + spawn/continue/halt).
+    // #9649: S2b expands Seed MCP tools to 15 (adding dependency, issue events, archive, and restore).
     assert_eq!(
         tool_names,
         vec![
@@ -238,6 +238,10 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
             "rsi_control_spawn_child",
             "rsi_control_continue_child",
             "rsi_control_halt",
+            "rsi_control_set_issue_dependency",
+            "rsi_control_list_issue_events",
+            "rsi_control_archive_issue",
+            "rsi_control_restore_issue",
         ]
     );
 
@@ -248,6 +252,43 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         "params": {"name": "rsi_control_status", "arguments": {}}
     }));
     assert_eq!(refused["result"]["isError"], true);
+
+    // #9649: Verify `rsi_control_set_issue_dependency` rejects serde enum map `{"add": null}` locally.
+    let bad_action = exchange(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "tools/call",
+        "params": {
+            "name": "rsi_control_set_issue_dependency",
+            "arguments": {
+                "display_number": 2,
+                "blocked_by_display_number": 1,
+                "action": {"add": null},
+                "idempotency_key": "k1"
+            }
+        }
+    }));
+    assert_eq!(bad_action["result"]["isError"], true);
+
+    // #9649: Verify `seed-rpc --seed AgentSetIssueDependency --validate` also rejects `{"add": null}`.
+    let bad_cli = Command::new(BIN)
+        .args([
+            "--seed",
+            "AgentSetIssueDependency",
+            "--params",
+            r#"{"display_number":2,"blocked_by_display_number":1,"action":{"add":null},"idempotency_key":"k1"}"#,
+            "--validate",
+        ])
+        .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
+        .output()
+        .expect("run seed-rpc --validate");
+    assert_eq!(bad_cli.status.code(), Some(1));
+    let bad_cli_json: serde_json::Value =
+        serde_json::from_slice(&bad_cli.stdout).expect("parse validate error");
+    assert_eq!(
+        bad_cli_json["error"]["reason"],
+        rsi_common::seed_verbs::AGENT_ISSUE_INVALID_REQUEST
+    );
 
     let called = exchange(serde_json::json!({
         "jsonrpc": "2.0",

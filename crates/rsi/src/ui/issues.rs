@@ -522,36 +522,13 @@ fn leading_blanks(line: &str) -> usize {
     line[..line.len() - line.trim_start().len()].chars().count()
 }
 
-/// The rows one line of a field's value is drawn on, as byte ranges of the
-/// line: the breaks of [`crate::ui::session::render_wrapped_textarea`], whose
-/// rows are whole slices of the line. An empty line takes one row.
-fn wrapped_line_rows(line: &str, width: usize) -> Vec<std::ops::Range<usize>> {
-    if line.is_empty() {
-        return vec![0..0];
-    }
-    let continued = width.saturating_sub(leading_blanks(line)).max(1);
-    let mut rows = Vec::new();
-    let mut from = 0;
-    while from < line.len() {
-        let rest = &line[from..];
-        let room = if from == 0 { width } else { continued };
-        let taken = if rest.len() <= room {
-            rest.len()
-        } else {
-            crate::ui::session::word_boundary_break(rest, room)
-        };
-        if taken == 0 {
-            break;
-        }
-        rows.push(from..from + taken);
-        from += taken;
-    }
-    rows
-}
-
 /// The cells, as (row, column) inside a value area `width` cells wide, that
-/// the characters in the bytes `range` of `value` start in.
+/// the characters in the bytes `range` of `value` start in. The rows of each
+/// line are [`crate::ui::session::wrapped_line_rows`], the rows the text
+/// area's drawing breaks the line into.
 fn wrapped_cells(value: &str, width: usize, range: &std::ops::Range<usize>) -> Vec<(usize, usize)> {
+    use crate::ui::session::wrapped_line_rows;
+
     let mut cells = Vec::new();
     let mut row = 0;
     let mut line_start = 0;
@@ -2728,6 +2705,54 @@ mod tests {
             hint_colour_cells(&narrow, inner),
             pointer,
             "the dot and the blank after it, then `? help` on the next row"
+        );
+    }
+
+    #[test]
+    fn the_help_pointer_of_a_wrapped_filter_hint_behind_arrows_and_dots_takes_the_hint_colour_on_exactly_its_cells()
+     {
+        let _theme = crate::ui::theme::pin_theme_state();
+        assert_ne!(theme::overlay_hint(), theme::text());
+        let mut state = create_editor_state("", "", 0);
+        let editor = state.transient.editor.as_mut().expect("editor");
+        editor.mode = IssueEditorMode::Filter;
+        editor.filter_draft = Some(crate::types::IssueLocalFilters::default());
+        editor.dependency_text = "Custom".to_string();
+        assert!(
+            editor.help_key_opens_help(false, false),
+            "the Filter form's saved view is a choice: a help key opens help"
+        );
+        let editor = state.transient.editor.as_ref().expect("editor");
+        let mut terminal = Terminal::new(TestBackend::new(32, 40)).expect("test terminal");
+        terminal
+            .draw(|frame| render_editor(frame, frame.area(), editor, true))
+            .expect("draw the Filter form 32 cells wide");
+        let screen = terminal.backend().buffer().clone();
+        let inner = Rect::new(1, 1, 30, 38);
+        let rows = rows_in(&screen, inner);
+        let last = rows
+            .iter()
+            .position(|row| row == "apply · Esc cancel · ? help")
+            .expect("at 30 cells the keys line ends on its third row, the pointer behind a dot");
+        assert_eq!(
+            &rows[last - 2..last],
+            ["Tab fields · ↑/↓ choices", "· Enter select · Ctrl-Enter"],
+            "the two rows above hold the arrows (three bytes each) and three dots (two bytes each)"
+        );
+        let y = u16::try_from(last).expect("a row of the form");
+        assert_eq!(
+            hint_colour_cells(&screen, inner),
+            (19..27).map(|x| (x, y)).collect::<Vec<_>>(),
+            "exactly the eight cells of `· ? help`, after `apply · Esc cancel `"
+        );
+        let drawn: String = (19..27)
+            .map(|x| screen[(inner.x + x, inner.y + y)].symbol())
+            .collect();
+        assert_eq!(drawn, "· ? help");
+        assert_eq!(
+            screen[(inner.x + 18, inner.y + y)].fg,
+            theme::text(),
+            "the blank before the pointer keeps the text colour"
         );
     }
 

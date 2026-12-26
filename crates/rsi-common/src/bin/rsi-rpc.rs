@@ -1106,12 +1106,16 @@ mod tests {
         for verb in rsi_common::seed_verbs::SEED_VERBS {
             assert!(stdout.contains(verb.method), "{stdout}");
         }
-        // #9646: S6/S4c added `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`; `AgentScheduleWake` stays excluded.
+        // #9649: S2b added `Agent{SetIssueDependency,ListIssueEvents,ArchiveIssue,RestoreIssue}`; `AgentScheduleWake` stays excluded.
         assert!(stdout.contains("AgentGetStatus"), "{stdout}");
         assert!(stdout.contains("AgentReadSessionEvents"), "{stdout}");
         assert!(stdout.contains("AgentSpawnChild"), "{stdout}");
         assert!(stdout.contains("AgentContinueChild"), "{stdout}");
         assert!(stdout.contains("AgentHalt"), "{stdout}");
+        assert!(stdout.contains("AgentSetIssueDependency"), "{stdout}");
+        assert!(stdout.contains("AgentListIssueEvents"), "{stdout}");
+        assert!(stdout.contains("AgentArchiveIssue"), "{stdout}");
+        assert!(stdout.contains("AgentRestoreIssue"), "{stdout}");
         assert!(!stdout.contains("AgentScheduleWake"), "{stdout}");
 
         for verb in rsi_common::seed_verbs::SEED_VERBS {
@@ -1252,6 +1256,53 @@ mod tests {
             err["error"]["reason"],
             rsi_common::seed_verbs::AGENT_HALT_TARGET_REQUIRED
         );
+
+        // #9649: Validate all 4 S2b Issue verbs offline via `seed-rpc --seed <Verb> --validate`.
+        for (method, ok_params, bad_params) in [
+            (
+                "AgentSetIssueDependency",
+                r#"{"display_number":2,"blocked_by_display_number":1,"action":"add","idempotency_key":"dep-1"}"#,
+                r#"{"display_number":2,"blocked_by_display_number":1,"action":{"add":null},"idempotency_key":"dep-1"}"#,
+            ),
+            (
+                "AgentSetIssueDependency",
+                r#"{"display_number":2,"blocked_by_display_number":1,"action":"remove","idempotency_key":"dep-2"}"#,
+                r#"{"display_number":2,"blocked_by_display_number":1,"action":"add","idempotency_key":"dep-1","project_id":"12345678-1234-4123-8123-123456789abc"}"#,
+            ),
+            (
+                "AgentListIssueEvents",
+                r#"{"display_number":1,"after_sequence":0,"limit":64}"#,
+                r#"[null,1,0,64]"#,
+            ),
+            (
+                "AgentArchiveIssue",
+                r#"{"display_number":1,"expected_row_version":2,"idempotency_key":"arch-1"}"#,
+                r#"{"display_number":1,"expected_row_version":0,"idempotency_key":"arch-1"}"#,
+            ),
+            (
+                "AgentRestoreIssue",
+                r#"{"display_number":1,"expected_row_version":3,"idempotency_key":"rest-1"}"#,
+                r#"[null,1,3,"rest-1"]"#,
+            ),
+        ] {
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", ok_params, "--validate"]);
+            assert_eq!(code, 0, "{method} ok");
+            assert!(stdout.is_empty(), "{method} ok stdout");
+            assert!(!dispatched, "{method} ok dispatched");
+
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", bad_params, "--validate"]);
+            assert_eq!(code, 1, "{method} bad");
+            assert!(!dispatched, "{method} bad dispatched");
+            let err: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(err["error"]["code"], "invalid_input", "{method} bad code");
+            assert_eq!(
+                err["error"]["reason"],
+                rsi_common::seed_verbs::AGENT_ISSUE_INVALID_REQUEST,
+                "{method} bad reason"
+            );
+        }
 
         // #9635: Unknown or excluded `Agent*` methods are rejected locally in `--seed` mode.
         let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentSubmitJob"]);

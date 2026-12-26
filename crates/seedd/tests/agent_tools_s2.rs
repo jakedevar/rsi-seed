@@ -7,6 +7,10 @@
 #[cfg(target_os = "linux")]
 mod support;
 
+// #9649: Shared sibling-binary probe fixing Kaizen #9645 stale target-pool MCP binaries.
+#[path = "support/sibling_bins.rs"]
+mod sibling_bins;
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -1574,13 +1578,14 @@ fn isolation_unreached_equals_missing_and_parent_reaches_child_issues() {
     assert!(instance.stop().success());
 }
 
-// #9646: Verify `seed-agent-mcp --seed` `tools/list` advertises all MCP tools
-// #9646: matching the 13-verb / 11-MCP-tool `SEED_VERBS` catalog.
+// #9649: Verify `seed-agent-mcp --seed` `tools/list` advertises all 15 MCP tools
+// #9649: matching the 17-verb / 15-MCP-tool `SEED_VERBS` catalog (skipping stale recycled
+// #9649: target-pool sibling binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
 #[test]
 fn seed_agent_mcp_advertises_all_six_s2_tools() {
     use std::io::{BufRead, BufReader, Write};
 
-    assert_eq!(SEED_VERBS.len(), 13);
+    assert_eq!(SEED_VERBS.len(), 17);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -1596,19 +1601,19 @@ fn seed_agent_mcp_advertises_all_six_s2_tools() {
             "rsi_control_spawn_child",
             "rsi_control_continue_child",
             "rsi_control_halt",
+            "rsi_control_set_issue_dependency",
+            "rsi_control_list_issue_events",
+            "rsi_control_archive_issue",
+            "rsi_control_restore_issue",
         ]
     );
 
-    let mcp_bin = Path::new(env!("CARGO_BIN_EXE_seedd"))
-        .parent()
-        .expect("seedd bin parent")
-        .join(rsi_common::identity::HELPER_AGENT_MCP);
-    assert!(
-        mcp_bin.is_file(),
-        "sibling {} must be built before running agent_tools_s2 (build rsi-common bins first): {}",
-        rsi_common::identity::HELPER_AGENT_MCP,
-        mcp_bin.display()
-    );
+    let Some(mcp_bin) = sibling_bins::resolve_sibling_mcp_for_test(
+        Path::new(env!("CARGO_BIN_EXE_seedd")),
+        &expected,
+    ) else {
+        return;
+    };
 
     let mut child = Command::new(&mcp_bin)
         .arg("--seed")

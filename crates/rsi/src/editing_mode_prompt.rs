@@ -340,6 +340,9 @@ impl App {
                 _ => {}
             }
         }
+        if self.issue_editor_text_takes_shift_up_down(key) {
+            return true;
+        }
         let Some(surface) = self.standard_claim_surface() else {
             return false;
         };

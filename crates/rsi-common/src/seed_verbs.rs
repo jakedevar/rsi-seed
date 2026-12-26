@@ -14,7 +14,8 @@ use crate::agent_session_events::{
 use crate::agent_status::AgentStatusFields;
 use crate::rpc::SeedIssueRef;
 use crate::types::{
-    EventType, IssueStatus, SessionKind, SessionProvider, validate_issue_status_note,
+    EventType, IssueDependencyActionV1, IssueStatus, SessionKind, SessionProvider,
+    validate_issue_status_note,
 };
 
 // #9635: Envelope version of the Seed authority catalog response.
@@ -31,6 +32,15 @@ pub const AUTHORITY_CATALOG_UNKNOWN_VERB: &str = "authority_catalog_unknown_verb
 
 // #9639: Structured refusal code for malformed S2 `Agent*Issue*` params.
 pub const AGENT_ISSUE_INVALID_REQUEST: &str = "agent_issue_invalid_request";
+
+// #9649: Structured refusal codes for S2b Issue dependency and archive/restore verbs.
+pub const ISSUE_DEPENDENCY_SELF: &str = "issue_dependency_self";
+pub const ISSUE_DEPENDENCY_CYCLE: &str = "issue_dependency_cycle";
+pub const ISSUE_ARCHIVE_REQUIRES_CREATOR: &str = "issue_archive_requires_creator";
+pub const ISSUE_RESTORE_REQUIRES_CREATOR: &str = "issue_restore_requires_creator";
+pub const ISSUE_ALREADY_ARCHIVED: &str = "issue_already_archived";
+pub const ISSUE_NOT_TERMINAL: &str = "issue_not_terminal";
+pub const ISSUE_NOT_ARCHIVED: &str = "issue_not_archived";
 
 // #9642: Structured refusal code for malformed S3/S5 `AgentGetStatus` params.
 pub const AGENT_STATUS_INVALID_REQUEST: &str = "agent_status_invalid_request";
@@ -74,6 +84,10 @@ pub const SEED_READ_EVENTS_MAX_EVENT_TYPES: usize = 8;
 // #9639: Default and maximum page limits for `AgentListIssues`.
 pub const SEED_AGENT_LIST_ISSUES_DEFAULT_LIMIT: usize = 50;
 pub const SEED_AGENT_LIST_ISSUES_MAX_LIMIT: usize = 100;
+
+// #9649: Default and maximum page limits for `AgentListIssueEvents`.
+pub const SEED_AGENT_LIST_ISSUE_EVENTS_DEFAULT_LIMIT: usize = 64;
+pub const SEED_AGENT_LIST_ISSUE_EVENTS_MAX_LIMIT: usize = 256;
 
 // #9639: Maximum lengths enforced across S2 Issue requests.
 const MAX_TITLE_LEN: usize = 512;
@@ -158,6 +172,11 @@ impl SeedVerb {
             "AgentSpawnChild" => parse_spawn_child_request(params).map(|_| ()),
             "AgentContinueChild" => parse_continue_child_request(params).map(|_| ()),
             "AgentHalt" => parse_halt_request(params).map(|_| ()),
+            // #9649: Validate S2b Issue dependency, audit event, and archive/restore verbs identically across CLI, MCP, and `seedd`.
+            "AgentSetIssueDependency" => parse_set_issue_dependency_request(params).map(|_| ()),
+            "AgentListIssueEvents" => parse_list_issue_events_request(params).map(|_| ()),
+            "AgentArchiveIssue" => parse_archive_issue_request(params).map(|_| ()),
+            "AgentRestoreIssue" => parse_restore_issue_request(params).map(|_| ()),
             "GetHealthStatus" | "GetDaemonCapabilities" => {
                 if params.is_null() {
                     return Ok(());
@@ -182,9 +201,10 @@ impl SeedVerb {
 }
 
 // #9639: Closed Seed verb table (`catalog = dispatch` invariant), expanded for S2 with the
-// #9646: 5 Issue verbs, for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`, and
-// #9646: for S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`
-// #9646: (13 entries total, 11 MCP tools).
+// #9649: 5 Issue verbs, for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`, for
+// #9649: S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`, and for S2b
+// #9649: with `AgentSetIssueDependency`, `AgentListIssueEvents`, `AgentArchiveIssue`, and
+// #9649: `AgentRestoreIssue` (17 entries total, 15 MCP tools).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -289,6 +309,46 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         description: "Halt a controlled session by canonical UUID or unique >=8-hex prefix, or pass self_halt:true to halt yourself. Revokes target's live token before SIGINT, disables its armed unprotected wakes, and leaves operator pause untouched.",
         parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Target controlled session canonical UUID or unique prefix containing at least 8 ASCII hex digits; omit with self_halt:true to halt yourself."},"self_halt":{"type":["boolean","null"],"default":null,"description":"Set true to halt the caller's own session without specifying session_id."}}}"#,
         example_json: r#"{"self_halt":true}"#,
+    },
+    // #9649: S2b Issue dependency mutation requiring unarchived Reach on both blocked and blocker Issues.
+    SeedVerb {
+        method: "AgentSetIssueDependency",
+        tool_name: Some("rsi_control_set_issue_dependency"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Add or remove a blocked_by dependency between two reachable unarchived Issues.",
+        description: "Idempotently add or remove a blocked_by edge between two reachable unarchived Issues in this session's project, rejecting self-dependencies and DAG cycles.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["action","idempotency_key"],"properties":{"issue_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Blocked Issue canonical UUID; supply exactly one of issue_id and display_number."},"display_number":{"type":["integer","null"],"minimum":1,"default":null,"description":"Blocked Issue positive display_number; supply exactly one of issue_id and display_number."},"blocked_by_issue_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Blocker Issue canonical UUID; supply exactly one of blocked_by_issue_id and blocked_by_display_number."},"blocked_by_display_number":{"type":["integer","null"],"minimum":1,"default":null,"description":"Blocker Issue positive display_number; supply exactly one of blocked_by_issue_id and blocked_by_display_number."},"action":{"type":"string","enum":["add","remove"],"description":"Dependency action: add or remove."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, NUL-free)."}}}"#,
+        example_json: r#"{"display_number":2,"blocked_by_display_number":1,"action":"add","idempotency_key":"dep-1"}"#,
+    },
+    // #9649: S2b bounded immutable audit event history for a reachable (or creator-archived) Issue.
+    SeedVerb {
+        method: "AgentListIssueEvents",
+        tool_name: Some("rsi_control_list_issue_events"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Read bounded immutable audit events for a reachable or creator-archived Issue.",
+        description: "Read a bounded ascending page of immutable Issue audit events for an unarchived reachable Issue or an archived Issue created by this session's controlled cohort, omitting unreached dependency peers and exhaustively redacting live bearers.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"issue_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Target Issue canonical UUID; supply exactly one of issue_id and display_number."},"display_number":{"type":["integer","null"],"minimum":1,"default":null,"description":"Target Issue positive display_number; supply exactly one of issue_id and display_number."},"after_sequence":{"type":["integer","null"],"minimum":0,"default":0,"description":"Optional exclusive lower bound returning events with sequence > after_sequence ascending (default 0)."},"limit":{"type":["integer","null"],"minimum":1,"maximum":256,"default":64,"description":"Maximum audit events to return (1..=256, default 64)."}}}"#,
+        example_json: r#"{"display_number":1}"#,
+    },
+    // #9649: S2b CreatorReach terminal Issue archive with CAS and durable raw-SHA-256 idempotency.
+    SeedVerb {
+        method: "AgentArchiveIssue",
+        tool_name: Some("rsi_control_archive_issue"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Archive a terminal Issue created by this session or its controlled descendants.",
+        description: "Idempotently archive a Closed or Cancelled Issue with CreatorReach using expected_row_version CAS and durable raw-SHA-256 idempotency.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["expected_row_version","idempotency_key"],"properties":{"issue_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Target Issue canonical UUID; supply exactly one of issue_id and display_number."},"display_number":{"type":["integer","null"],"minimum":1,"default":null,"description":"Target Issue positive display_number; supply exactly one of issue_id and display_number."},"expected_row_version":{"type":"integer","minimum":1,"description":"Expected current row_version for compare-and-swap."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, NUL-free)."}}}"#,
+        example_json: r#"{"display_number":1,"expected_row_version":2,"idempotency_key":"archive-1"}"#,
+    },
+    // #9649: S2b CreatorReach archived Issue restore with CAS and durable raw-SHA-256 idempotency.
+    SeedVerb {
+        method: "AgentRestoreIssue",
+        tool_name: Some("rsi_control_restore_issue"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Restore an archived Issue created by this session or its controlled descendants.",
+        description: "Idempotently restore an archived Issue with CreatorReach using expected_row_version CAS and durable raw-SHA-256 idempotency.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["expected_row_version","idempotency_key"],"properties":{"issue_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Target Issue canonical UUID; supply exactly one of issue_id and display_number."},"display_number":{"type":["integer","null"],"minimum":1,"default":null,"description":"Target Issue positive display_number; supply exactly one of issue_id and display_number."},"expected_row_version":{"type":"integer","minimum":1,"description":"Expected current row_version for compare-and-swap."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, NUL-free)."}}}"#,
+        example_json: r#"{"display_number":1,"expected_row_version":3,"idempotency_key":"restore-1"}"#,
     },
     SeedVerb {
         method: "GetHealthStatus",
@@ -1418,6 +1478,277 @@ pub fn parse_halt_request(
     })
 }
 
+// #9649: Parse a canonical lowercase hyphenated non-nil UUID string for S2b Issue selectors.
+fn parse_canonical_non_nil_issue_uuid(
+    raw: &str,
+    field_name: &str,
+) -> Result<Uuid, (&'static str, String)> {
+    let id = Uuid::parse_str(raw).map_err(|_| {
+        (
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("`{field_name}` must be a canonical non-nil lowercase UUID"),
+        )
+    })?;
+    if id.is_nil() || raw.len() != 36 || raw != id.hyphenated().to_string() {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("`{field_name}` must be a canonical non-nil lowercase UUID"),
+        ));
+    }
+    Ok(id)
+}
+
+// #9649: Validate exactly one S2b selector pair (`id_field` vs `number_field`).
+fn resolve_s2b_issue_selector(
+    issue_id: Option<String>,
+    display_number: Option<i64>,
+    id_field: &str,
+    number_field: &str,
+) -> Result<SeedIssueRef, (&'static str, String)> {
+    match (issue_id, display_number) {
+        (Some(raw_id), None) => {
+            let uuid = parse_canonical_non_nil_issue_uuid(&raw_id, id_field)?;
+            Ok(SeedIssueRef::Id(uuid))
+        }
+        (None, Some(number)) => {
+            if number < 1 {
+                return Err((
+                    AGENT_ISSUE_INVALID_REQUEST,
+                    format!("`{number_field}` must be >= 1"),
+                ));
+            }
+            Ok(SeedIssueRef::Number(number))
+        }
+        _ => Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("must supply exactly one of `{id_field}` and `{number_field}`"),
+        )),
+    }
+}
+
+// #9649: Raw wire request for S2b `AgentSetIssueDependency` (rejects `project_id` and unknown fields).
+// #9649: Deserializes `action` strictly as a JSON string so serde enum map forms like `{"add":null}` fail.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentSetIssueDependencyRequest {
+    #[serde(default)]
+    issue_id: Option<String>,
+    #[serde(default)]
+    display_number: Option<i64>,
+    #[serde(default)]
+    blocked_by_issue_id: Option<String>,
+    #[serde(default)]
+    blocked_by_display_number: Option<i64>,
+    action: String,
+    idempotency_key: String,
+}
+
+// #9649: Validated S2b `AgentSetIssueDependency` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentSetIssueDependencyRequest {
+    pub blocked: SeedIssueRef,
+    pub blocker: SeedIssueRef,
+    pub action: IssueDependencyActionV1,
+    pub idempotency_key: String,
+}
+
+// #9649: Parse and validate S2b `AgentSetIssueDependency` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_set_issue_dependency_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentSetIssueDependencyRequest, (&'static str, String)> {
+    // #9649: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "AgentSetIssueDependency params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentSetIssueDependencyRequest = serde_json::from_value(params.clone())
+        .map_err(|e| {
+            (
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("invalid AgentSetIssueDependency params: {e}"),
+            )
+        })?;
+    let blocked = resolve_s2b_issue_selector(
+        raw.issue_id,
+        raw.display_number,
+        "issue_id",
+        "display_number",
+    )?;
+    let blocker = resolve_s2b_issue_selector(
+        raw.blocked_by_issue_id,
+        raw.blocked_by_display_number,
+        "blocked_by_issue_id",
+        "blocked_by_display_number",
+    )?;
+    // #9649: Parse `action` strictly from `"add"` or `"remove"` JSON strings (never serde object forms).
+    // #9649: Uses a fixed constant diagnostic so arbitrary caller text is never reflected back.
+    let action = match raw.action.as_str() {
+        "add" => IssueDependencyActionV1::Add,
+        "remove" => IssueDependencyActionV1::Remove,
+        _ => {
+            return Err((
+                AGENT_ISSUE_INVALID_REQUEST,
+                "action must be \"add\" or \"remove\"".to_string(),
+            ));
+        }
+    };
+    validate_idempotency_key(&raw.idempotency_key)?;
+    Ok(ParsedSeedAgentSetIssueDependencyRequest {
+        blocked,
+        blocker,
+        action,
+        idempotency_key: raw.idempotency_key,
+    })
+}
+
+// #9649: Raw wire request for S2b `AgentListIssueEvents` (rejects `project_id` and unknown fields).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentListIssueEventsRequest {
+    #[serde(default)]
+    issue_id: Option<String>,
+    #[serde(default)]
+    display_number: Option<i64>,
+    #[serde(default)]
+    after_sequence: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+// #9649: Validated S2b `AgentListIssueEvents` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentListIssueEventsRequest {
+    pub selector: SeedIssueRef,
+    pub after_sequence: i64,
+    pub limit: usize,
+}
+
+// #9649: Parse and validate S2b `AgentListIssueEvents` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_list_issue_events_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentListIssueEventsRequest, (&'static str, String)> {
+    // #9649: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "AgentListIssueEvents params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentListIssueEventsRequest =
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("invalid AgentListIssueEvents params: {e}"),
+            )
+        })?;
+    let selector = resolve_s2b_issue_selector(
+        raw.issue_id,
+        raw.display_number,
+        "issue_id",
+        "display_number",
+    )?;
+    let after_sequence = match raw.after_sequence {
+        Some(seq) if seq >= 0 => seq,
+        Some(_) => {
+            return Err((
+                AGENT_ISSUE_INVALID_REQUEST,
+                "`after_sequence` must be >= 0".to_string(),
+            ));
+        }
+        None => 0,
+    };
+    let limit = match raw.limit {
+        Some(v) if (1..=SEED_AGENT_LIST_ISSUE_EVENTS_MAX_LIMIT as i64).contains(&v) => v as usize,
+        Some(_) => {
+            return Err((
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("`limit` must be in 1..={SEED_AGENT_LIST_ISSUE_EVENTS_MAX_LIMIT}"),
+            ));
+        }
+        None => SEED_AGENT_LIST_ISSUE_EVENTS_DEFAULT_LIMIT,
+    };
+    Ok(ParsedSeedAgentListIssueEventsRequest {
+        selector,
+        after_sequence,
+        limit,
+    })
+}
+
+// #9649: Raw wire request for S2b `AgentArchiveIssue` and `AgentRestoreIssue` (drops `project_id`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentIssueArchiveCasRequest {
+    #[serde(default)]
+    issue_id: Option<String>,
+    #[serde(default)]
+    display_number: Option<i64>,
+    expected_row_version: i64,
+    idempotency_key: String,
+}
+
+// #9649: Validated S2b `AgentArchiveIssue` / `AgentRestoreIssue` CAS request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentIssueArchiveCasRequest {
+    pub selector: SeedIssueRef,
+    pub expected_row_version: i64,
+    pub idempotency_key: String,
+}
+
+// #9649: Shared strict parser for S2b `AgentArchiveIssue` and `AgentRestoreIssue`.
+fn parse_issue_archive_cas_request(
+    method: &str,
+    params: &Value,
+) -> Result<ParsedSeedAgentIssueArchiveCasRequest, (&'static str, String)> {
+    // #9649: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("{method} params must be a JSON object"),
+        ));
+    }
+    let raw: RawSeedAgentIssueArchiveCasRequest =
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("invalid {method} params: {e}"),
+            )
+        })?;
+    let selector = resolve_s2b_issue_selector(
+        raw.issue_id,
+        raw.display_number,
+        "issue_id",
+        "display_number",
+    )?;
+    if raw.expected_row_version < 1 {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`expected_row_version` must be >= 1".to_string(),
+        ));
+    }
+    validate_idempotency_key(&raw.idempotency_key)?;
+    Ok(ParsedSeedAgentIssueArchiveCasRequest {
+        selector,
+        expected_row_version: raw.expected_row_version,
+        idempotency_key: raw.idempotency_key,
+    })
+}
+
+// #9649: Parse and validate S2b `AgentArchiveIssue` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_archive_issue_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentIssueArchiveCasRequest, (&'static str, String)> {
+    parse_issue_archive_cas_request("AgentArchiveIssue", params)
+}
+
+// #9649: Parse and validate S2b `AgentRestoreIssue` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_restore_issue_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentIssueArchiveCasRequest, (&'static str, String)> {
+    parse_issue_archive_cas_request("AgentRestoreIssue", params)
+}
+
 // #9635: Build the compact `AgentGetAuthorityCatalog` response derived strictly from `SEED_VERBS`.
 pub fn seed_authority_catalog_response(
     session_id: Uuid,
@@ -1493,9 +1824,9 @@ pub fn seed_authority_catalog_response(
 mod tests {
     use super::*;
 
-    // #9646: Verify `SEED_VERBS` holds all 13 S6/S4c entries and 11 MCP tools.
+    // #9649: Verify `SEED_VERBS` holds all 17 S2b entries and 15 MCP tools.
     #[test]
-    fn seed_verbs_s6_table_contains_thirteen_entries_and_eleven_mcp_tools() {
+    fn seed_verbs_s2b_table_contains_seventeen_entries_and_fifteen_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
@@ -1511,6 +1842,10 @@ mod tests {
                 "AgentSpawnChild",
                 "AgentContinueChild",
                 "AgentHalt",
+                "AgentSetIssueDependency",
+                "AgentListIssueEvents",
+                "AgentArchiveIssue",
+                "AgentRestoreIssue",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
             ]
@@ -1530,6 +1865,10 @@ mod tests {
                 "rsi_control_spawn_child",
                 "rsi_control_continue_child",
                 "rsi_control_halt",
+                "rsi_control_set_issue_dependency",
+                "rsi_control_list_issue_events",
+                "rsi_control_archive_issue",
+                "rsi_control_restore_issue",
             ]
         );
         for verb in SEED_VERBS {
@@ -1575,17 +1914,29 @@ mod tests {
             controls[7]["native_tool"],
             "rsi_control_read_session_events"
         );
-        // #9646: Verify S6/S4c child lifecycle entries occupy slots 8..=10 before RPC-only reads.
+        // #9649: Verify S6/S4c child lifecycle entries occupy slots 8..=10.
         assert_eq!(controls[8]["method"], "AgentSpawnChild");
         assert_eq!(controls[8]["native_tool"], "rsi_control_spawn_child");
         assert_eq!(controls[9]["method"], "AgentContinueChild");
         assert_eq!(controls[9]["native_tool"], "rsi_control_continue_child");
         assert_eq!(controls[10]["method"], "AgentHalt");
         assert_eq!(controls[10]["native_tool"], "rsi_control_halt");
-        assert_eq!(controls[11]["method"], "GetHealthStatus");
-        assert!(controls[11].get("native_tool").is_none());
-        assert_eq!(controls[12]["method"], "GetDaemonCapabilities");
-        assert!(controls[12].get("native_tool").is_none());
+        // #9649: Verify S2b Issue dependency/events/archive/restore entries occupy slots 11..=14 before RPC-only reads.
+        assert_eq!(controls[11]["method"], "AgentSetIssueDependency");
+        assert_eq!(
+            controls[11]["native_tool"],
+            "rsi_control_set_issue_dependency"
+        );
+        assert_eq!(controls[12]["method"], "AgentListIssueEvents");
+        assert_eq!(controls[12]["native_tool"], "rsi_control_list_issue_events");
+        assert_eq!(controls[13]["method"], "AgentArchiveIssue");
+        assert_eq!(controls[13]["native_tool"], "rsi_control_archive_issue");
+        assert_eq!(controls[14]["method"], "AgentRestoreIssue");
+        assert_eq!(controls[14]["native_tool"], "rsi_control_restore_issue");
+        assert_eq!(controls[15]["method"], "GetHealthStatus");
+        assert!(controls[15].get("native_tool").is_none());
+        assert_eq!(controls[16]["method"], "GetDaemonCapabilities");
+        assert!(controls[16].get("native_tool").is_none());
 
         let full = seed_authority_catalog_response(sid, &json!({"fields": "full"})).unwrap();
         assert_eq!(full["view"], "full");
@@ -1670,6 +2021,47 @@ mod tests {
                 "mcp__seed-agent__rsi_control_halt",
                 "AgentHalt",
                 "rsi_control_halt",
+            ),
+            // #9649: Verify single-verb catalog lookups for all 4 S2b verbs.
+            (
+                "AgentSetIssueDependency",
+                "AgentSetIssueDependency",
+                "rsi_control_set_issue_dependency",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_set_issue_dependency",
+                "AgentSetIssueDependency",
+                "rsi_control_set_issue_dependency",
+            ),
+            (
+                "AgentListIssueEvents",
+                "AgentListIssueEvents",
+                "rsi_control_list_issue_events",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_list_issue_events",
+                "AgentListIssueEvents",
+                "rsi_control_list_issue_events",
+            ),
+            (
+                "AgentArchiveIssue",
+                "AgentArchiveIssue",
+                "rsi_control_archive_issue",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_archive_issue",
+                "AgentArchiveIssue",
+                "rsi_control_archive_issue",
+            ),
+            (
+                "AgentRestoreIssue",
+                "AgentRestoreIssue",
+                "rsi_control_restore_issue",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_restore_issue",
+                "AgentRestoreIssue",
+                "rsi_control_restore_issue",
             ),
         ] {
             let detail = seed_authority_catalog_response(sid, &json!({"verb": spelling})).unwrap();
@@ -2056,6 +2448,145 @@ mod tests {
                 AGENT_HALT_INVALID_REQUEST,
                 "{bad}"
             );
+        }
+    }
+
+    // #9649: Verify strict narrowed schemas, canonical UUID checks, dropped `project_id`,
+    // #9649: and JSON array rejection across all 4 S2b Issue verbs.
+    #[test]
+    fn s2b_issue_dependency_events_and_archive_validators_enforce_narrowed_schemas() {
+        let issue_a = Uuid::new_v4();
+        let issue_b = Uuid::new_v4();
+        let upper_a = issue_a.to_string().to_uppercase();
+        let nil_uuid = Uuid::nil().to_string();
+
+        let dep = by_method("AgentSetIssueDependency").unwrap();
+        for ok in [
+            json!({
+                "issue_id": issue_a,
+                "blocked_by_issue_id": issue_b,
+                "action": "add",
+                "idempotency_key": "dep-1"
+            }),
+            json!({
+                "display_number": 2,
+                "issue_id": null,
+                "blocked_by_display_number": 1,
+                "blocked_by_issue_id": null,
+                "action": "remove",
+                "idempotency_key": "dep-2"
+            }),
+            json!({
+                "issue_id": issue_a,
+                "blocked_by_display_number": 5,
+                "action": "add",
+                "idempotency_key": "dep-3"
+            }),
+        ] {
+            assert_eq!(dep.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!([issue_a, null, issue_b, null, "add", "dep-1"]),
+            json!("not-an-object"),
+            json!({}),
+            json!({"issue_id": issue_a, "display_number": 1, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "k"}),
+            json!({"display_number": 1, "blocked_by_issue_id": issue_b, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "k"}),
+            json!({"display_number": 0, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "k"}),
+            json!({"display_number": 1, "blocked_by_display_number": 0, "action": "add", "idempotency_key": "k"}),
+            json!({"issue_id": upper_a, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "k"}),
+            json!({"issue_id": nil_uuid, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "k"}),
+            json!({"display_number": 1, "blocked_by_issue_id": nil_uuid, "action": "add", "idempotency_key": "k"}),
+            json!({"display_number": 1, "blocked_by_display_number": 2, "action": "replace", "idempotency_key": "k"}),
+            // #9649: Reject serde enum object encodings for `action` (string-only invariant).
+            json!({"display_number": 1, "blocked_by_display_number": 2, "action": {"add": null}, "idempotency_key": "k"}),
+            json!({"display_number": 1, "blocked_by_display_number": 2, "action": {"remove": null}, "idempotency_key": "k"}),
+            json!({"display_number": 1, "blocked_by_display_number": 2, "action": "add", "idempotency_key": ""}),
+            json!({"display_number": 1, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "a\0b"}),
+            json!({"display_number": 1, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "k", "project_id": issue_a}),
+            json!({"id": 1, "blocked_by_display_number": 2, "action": "add", "idempotency_key": "k"}),
+        ] {
+            assert_eq!(
+                dep.validate_params(&bad).unwrap_err().0,
+                AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+        // #9649: Invalid `action` returns a fixed constant diagnostic without reflecting caller input.
+        let (bad_action_code, bad_action_msg) = dep
+            .validate_params(&json!({
+                "display_number": 1,
+                "blocked_by_display_number": 2,
+                "action": "sentinel-secret-action-value",
+                "idempotency_key": "k"
+            }))
+            .unwrap_err();
+        assert_eq!(bad_action_code, AGENT_ISSUE_INVALID_REQUEST);
+        assert_eq!(bad_action_msg, "action must be \"add\" or \"remove\"");
+        assert!(!bad_action_msg.contains("sentinel-secret-action-value"));
+
+        let events = by_method("AgentListIssueEvents").unwrap();
+        for ok in [
+            json!({"issue_id": issue_a}),
+            json!({"display_number": 1}),
+            json!({"issue_id": issue_a, "display_number": null, "after_sequence": null, "limit": null}),
+            json!({"display_number": 3, "after_sequence": 0, "limit": 1}),
+            json!({"display_number": 3, "after_sequence": 10, "limit": 256}),
+        ] {
+            assert_eq!(events.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!([issue_a, null, 0, 64]),
+            json!({}),
+            json!({"issue_id": issue_a, "display_number": 1}),
+            json!({"display_number": 0}),
+            json!({"issue_id": upper_a}),
+            json!({"issue_id": nil_uuid}),
+            json!({"display_number": 1, "after_sequence": -1}),
+            json!({"display_number": 1, "limit": 0}),
+            json!({"display_number": 1, "limit": 257}),
+            json!({"display_number": 1, "project_id": issue_a}),
+            json!({"id": 1}),
+        ] {
+            assert_eq!(
+                events.validate_params(&bad).unwrap_err().0,
+                AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        for method in ["AgentArchiveIssue", "AgentRestoreIssue"] {
+            let verb = by_method(method).unwrap();
+            for ok in [
+                json!({"issue_id": issue_a, "expected_row_version": 1, "idempotency_key": "k1"}),
+                json!({"display_number": 4, "issue_id": null, "expected_row_version": 3, "idempotency_key": "k2"}),
+            ] {
+                assert_eq!(verb.validate_params(&ok), Ok(()), "{method}: {ok}");
+            }
+            for bad in [
+                Value::Null,
+                json!([]),
+                json!([issue_a, null, 1, "k1"]),
+                json!({}),
+                json!({"issue_id": issue_a, "display_number": 1, "expected_row_version": 1, "idempotency_key": "k1"}),
+                json!({"display_number": 0, "expected_row_version": 1, "idempotency_key": "k1"}),
+                json!({"issue_id": upper_a, "expected_row_version": 1, "idempotency_key": "k1"}),
+                json!({"issue_id": nil_uuid, "expected_row_version": 1, "idempotency_key": "k1"}),
+                json!({"display_number": 1, "expected_row_version": 0, "idempotency_key": "k1"}),
+                json!({"display_number": 1, "expected_row_version": 1, "idempotency_key": "   "}),
+                json!({"display_number": 1, "expected_row_version": 1, "idempotency_key": "a\0b"}),
+                json!({"display_number": 1, "expected_row_version": 1, "idempotency_key": "k1", "project_id": issue_a}),
+                json!({"id": 1, "expected_row_version": 1, "idempotency_key": "k1"}),
+            ] {
+                assert_eq!(
+                    verb.validate_params(&bad).unwrap_err().0,
+                    AGENT_ISSUE_INVALID_REQUEST,
+                    "{method}: {bad}"
+                );
+            }
         }
     }
 }

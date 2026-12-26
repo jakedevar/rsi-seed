@@ -47,13 +47,42 @@ pub async fn handle(
             crate::agent_issues::list_issues(daemon, session_id, &request.params).await
         }
         "AgentCreateIssue" => {
-            crate::agent_issues::create_issue(daemon, session_id, &request.params).await
+            crate::agent_issues::create_issue(daemon, session_id, invocation_id, &request.params)
+                .await
         }
         "AgentUpdateIssue" => {
-            crate::agent_issues::update_issue(daemon, session_id, &request.params).await
+            crate::agent_issues::update_issue(daemon, session_id, invocation_id, &request.params)
+                .await
         }
         "AgentUpdateIssueStatus" => {
-            crate::agent_issues::update_issue_status(daemon, session_id, &request.params).await
+            crate::agent_issues::update_issue_status(
+                daemon,
+                session_id,
+                invocation_id,
+                &request.params,
+            )
+            .await
+        }
+        // #9649: S2b Seed agent Issue dependency, audit event, and archive/restore verbs.
+        "AgentSetIssueDependency" => {
+            crate::agent_issues::set_issue_dependency(
+                daemon,
+                session_id,
+                invocation_id,
+                &request.params,
+            )
+            .await
+        }
+        "AgentListIssueEvents" => {
+            crate::agent_issues::list_issue_events(daemon, session_id, &request.params).await
+        }
+        "AgentArchiveIssue" => {
+            crate::agent_issues::archive_issue(daemon, session_id, invocation_id, &request.params)
+                .await
+        }
+        "AgentRestoreIssue" => {
+            crate::agent_issues::restore_issue(daemon, session_id, invocation_id, &request.params)
+                .await
         }
         // #9642: S3/S5 Seed agent session status & event reads strictly under R2 `seed_controls`.
         "AgentGetStatus" => {

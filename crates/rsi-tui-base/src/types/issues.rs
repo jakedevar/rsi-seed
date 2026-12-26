@@ -324,6 +324,29 @@ impl IssueEditorState {
             })
     }
 
+    /// Whether the focused text field owns the editing chords now: `CTRL-H`,
+    /// `CTRL-O`, `CTRL-I`, `Ctrl-Left`, `Ctrl-Right`, `Shift-Up` and
+    /// `Shift-Down` go to the field, not to the global key table (the pane
+    /// focus, the session jumplist, the transcript event selection). `true`
+    /// exactly when the field is a text field, no mutation is pending,
+    /// Standard editing is off, and the surface loaded for the field is in
+    /// insert mode (Replace mode included) or waits for the one command of
+    /// an insert-mode `CTRL-O`. A text field with no surface loaded for it
+    /// owns nothing. Nothing is synced here: the key path syncs the text
+    /// before it reads the global table, then asks (#1380).
+    #[must_use]
+    pub fn text_field_owns_editing_chords(&self, mutation_pending: bool, standard: bool) -> bool {
+        if mutation_pending || standard || self.text_field_spec().is_none() {
+            return false;
+        }
+        self.text
+            .surface_for(self.active_field)
+            .is_some_and(|surface| {
+                surface.mode == crate::types::PopupMode::Insert
+                    || surface.vim_state.ctrl_o.is_some()
+            })
+    }
+
     /// Point the text surface at the focused field, or drop it when the focused
     /// field is not a text field. A surface that already shows the field's text
     /// keeps its cursor, mode and undo history.
@@ -874,6 +897,136 @@ mod tests {
         assert!(
             !loaded_for_the_title.help_key_opens_help(false, false),
             "a surface at rest that is loaded for another field does not count for this one"
+        );
+    }
+
+    #[test]
+    fn a_text_field_owns_the_editing_chords_in_insert_and_replace_mode_and_after_ctrl_o_only() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let plain = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let text_states: [(&str, Vec<KeyEvent>, &str, bool); 8] = [
+            ("insert mode", vec![], "INSERT", true),
+            ("replace mode", vec![esc, plain('R')], "REPLACE", true),
+            ("after CTRL-O", vec![ctrl_o], "(INSERT)", true),
+            (
+                "after CTRL-O with its / line open",
+                vec![ctrl_o, plain('/')],
+                "(INSERT)",
+                true,
+            ),
+            ("at rest in normal mode", vec![esc], "NORMAL", false),
+            ("a half-typed f", vec![esc, plain('f')], "NORMAL", false),
+            ("a selection", vec![esc, plain('v')], "VISUAL", false),
+            (
+                "an open / line from normal mode",
+                vec![esc, plain('/')],
+                "NORMAL",
+                false,
+            ),
+        ];
+        for (name, keys, label, owns) in text_states {
+            let editor = create_title_after(&keys);
+            assert_eq!(
+                editor.text.mode_label(),
+                label,
+                "{name}: the state the keys reach"
+            );
+            assert_eq!(
+                editor.text.content().as_deref(),
+                Some("abc"),
+                "{name}: the keys change no text"
+            );
+            assert_eq!(
+                editor.text_field_owns_editing_chords(false, false),
+                owns,
+                "{name}"
+            );
+            assert!(
+                !editor.text_field_owns_editing_chords(true, false),
+                "{name}: with a mutation pending the field owns no chord"
+            );
+            assert!(
+                !editor.text_field_owns_editing_chords(false, true),
+                "{name}: in Standard editing the field owns no chord by this rule"
+            );
+        }
+
+        let mut standard = issue_editor(IssueEditorMode::Create, 0);
+        standard.sync_text(true);
+        assert_eq!(standard.text.mode_label(), "EDIT");
+        assert!(
+            !standard.text_field_owns_editing_chords(false, true),
+            "a surface synced in Standard editing owns no chord by this rule"
+        );
+
+        let not_text = [
+            ("the Filter form's saved view", IssueEditorMode::Filter, 0),
+            ("the Filter form's readiness", IssueEditorMode::Filter, 4),
+            (
+                "the Dependency form's direction",
+                IssueEditorMode::Dependency {
+                    issue_id: Uuid::nil(),
+                },
+                0,
+            ),
+            (
+                "the Status form",
+                IssueEditorMode::Status {
+                    issue_id: Uuid::nil(),
+                    row_version: 1,
+                },
+                0,
+            ),
+        ];
+        for (name, mode, field) in not_text {
+            let mut editor = issue_editor(mode, field);
+            assert!(editor.text_field_spec().is_none(), "{name} is not text");
+            editor.sync_text(false);
+            assert!(
+                !editor.text_field_owns_editing_chords(false, false),
+                "{name}: a field that is not text owns no chord"
+            );
+        }
+
+        let text_fields_of_the_other_forms = [
+            ("the Filter form's search text", IssueEditorMode::Filter, 1),
+            (
+                "the Dependency form's text",
+                IssueEditorMode::Dependency {
+                    issue_id: Uuid::nil(),
+                },
+                1,
+            ),
+        ];
+        for (name, mode, field) in text_fields_of_the_other_forms {
+            let mut editor = issue_editor(mode, field);
+            editor.sync_text(false);
+            assert_eq!(editor.text.mode_label(), "INSERT", "{name}");
+            assert!(
+                editor.text_field_owns_editing_chords(false, false),
+                "{name}: a one-line text field in insert mode owns the chords"
+            );
+        }
+
+        let unloaded = issue_editor(IssueEditorMode::Create, 0);
+        assert!(unloaded.text.surface().is_none());
+        assert!(
+            !unloaded.text_field_owns_editing_chords(false, false),
+            "a text field with no surface loaded owns nothing: the key path loads it first"
+        );
+        let mut loaded = unloaded;
+        loaded.sync_text(false);
+        assert!(
+            loaded.text_field_owns_editing_chords(false, false),
+            "once synced the same field is in insert mode and owns the chords"
+        );
+        loaded.active_field = 1;
+        assert!(
+            !loaded.text_field_owns_editing_chords(false, false),
+            "a surface in insert mode that is loaded for another field does not count for this one"
         );
     }
 }

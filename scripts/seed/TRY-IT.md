@@ -372,6 +372,110 @@ The command prints a `seed.probation_receipt/v1` JSON receipt on `stdout`
 `candidate_sha256`, `source_db_mode`, `source_db_untouched`, the five `*_ok`
 stage booleans and `compatibility_report` in the receipt.
 
+## Seed agent control plane
+
+When `seedd` launches a provider turn, it registers the sibling
+`seed-agent-mcp` binary as MCP server `seed-agent` with `--seed` (exposing
+strictly the MCP tools in `SEED_VERBS`, with no token accepted in tool
+input). From a shell inside a session or for offline schema inspection,
+`seed-rpc --seed` speaks the same closed surface against `--socket`,
+`SEED_DAEMON_SOCKET_PATH`, or `SEED_SOCKET`:
+
+```
+seed-rpc --seed agent
+seed-rpc --seed <Verb> --schema
+seed-rpc --seed <Verb> --params '<JSON>' --validate
+seed-rpc --seed <Verb> [--params '<JSON>']
+```
+
+For each turn, `seedd` mints a fresh 256-bit hex bearer token, retains only
+its SHA-256 verifier in memory (cleared on daemon restart), injects it into
+the provider subprocess as `SEED_SESSION_TOKEN` alongside `SEED_SESSION_ID`
+and `SEED_MODEL_INVOCATION_ID`, and revokes it immediately on turn end,
+interrupt, halt, or daemon shutdown. `seed-agent-mcp` and `seed-rpc` read
+`SEED_SESSION_TOKEN` from the environment and attach it only to the
+transport-only `session_token` RPC field (never `--params`); `seedd`
+exhaustively redacts live bearers from persisted events and agent payloads.
+Admission checks that the peer is a confined worker (`PeerScope::Worker`: on
+Linux a scope under `seed-workers.slice` matching the exact minted
+`seed-worker-<invocation_id>-<nonce>.scope` unit; on macOS launchd coalition
+classification), that the verifier is live, and that the session is
+`Starting` or `Running` on that `invocation_id` (refusing unrestricted peers
+with `tokened_unrestricted_refused`, job scopes with
+`session_token_from_job_scope`, unit mismatches with
+`session_token_scope_mismatch`, unknown or revoked bearers with
+`agent_verb_unknown_session_token`, and settled turns with
+`agent_session_not_live`).
+
+`LaunchSession` accepts an optional `issue` field (a canonical non-nil Issue
+UUID string or a positive `display_number`). It requires a resolved
+`project_id` (`launch_issue_requires_project`) and an unarchived Issue in
+that project (`issue_not_found`), records `seed_issue_binding:<session_id>`
+in `daemon_settings`, and removes that binding if the fresh launch fails
+before starting.
+
+Every RPC request is admitted under `Access::Operator`, `Access::Agent`, or
+`Access::Public` (two authenticated authority relations plus unauthenticated
+public reads):
+
+- **Operator** (`Access::Operator`): connects from an unrestricted peer
+  (`PeerScope::Unrestricted`) presenting `daemon.operator-key` and **no**
+  `SEED_SESSION_TOKEN` (`credential_conflict` if both are sent;
+  `tokened_unrestricted_refused` if an unrestricted peer sends a session
+  token). Operators have the full daemon RPC surface (`LaunchSession`,
+  `ContinueSession`, `InterruptSession`, memory, issues, config,
+  subscriptions).
+- **Confined worker** (`Access::Agent`): connects from `PeerScope::Worker`
+  with its live peer-bound `SEED_SESSION_TOKEN` and is routed exclusively
+  through the closed `SEED_VERBS` catalog (other `Agent*` methods fail with
+  `agent_verb_not_in_seed`; operator methods fail with
+  `worker_scope_operator_rpc_denied`). `SEED_VERBS` spans four agent verb
+  families (exposed via both `seed-agent-mcp --seed` `rsi_control_*` MCP
+  tools and `seed-rpc --seed`) plus the two RPC-only reads:
+  - **Authority catalog**: `AgentGetAuthorityCatalog`
+    (`rsi_control_authority_catalog`) for inspecting available Seed verbs and
+    schemas.
+  - **Issue verbs**: read, list, create, update, status transition,
+    dependency management, event history, archive and restore on scoped
+    project Issues.
+  - **Session status and event reads**: `AgentGetStatus`
+    (`rsi_control_get_status`) and `AgentReadSessionEvents`
+    (`rsi_control_read_session_events`).
+  - **Child lifecycle**: `AgentSpawnChild` (`rsi_control_spawn_child`),
+    `AgentContinueChild` (`rsi_control_continue_child`) and `AgentHalt`
+    (`rsi_control_halt`).
+  - **RPC-only reads** (no MCP tool): `GetHealthStatus` (worker-safe view
+    omitting `startup_recovery_preserved_sessions`) and
+    `GetDaemonCapabilities`.
+- **Public reads** (`Access::Public`): tokenless requests without
+  `daemon.operator-key` receive only `GetHealthStatus` and
+  `GetDaemonCapabilities` (`TOKENLESS_WORKER_READS`).
+
+Worker calls are further bounded by lineage and Issue ownership:
+
+- **`parent_id` child lineage (`seed_controls`)**: a session controls itself
+  and its descendants along `sessions.parent_id` up to `8` hops
+  (`MAX_CONTROL_DEPTH`), failing closed on missing rows, cycles, or deeper
+  chains. `AgentGetStatus`, `AgentReadSessionEvents`, `AgentContinueChild`
+  (controlled child only, never self), and `AgentHalt` (controlled child, or
+  explicit `self_halt: true`) are restricted to this controlled cohort.
+  `AgentSpawnChild` is root-only (`agent_spawn_not_root`), spawns leaf kinds
+  up to `8` active direct children (`agent_spawn_child_limit_exceeded`),
+  inherits the caller's project and workspace provenance, and may bind an
+  Issue already in the caller's `Reach`.
+- **`Reach`**: an unarchived Issue in the caller's current `project_id` that
+  is bound to (via `LaunchSession.issue` or `AgentSpawnChild.issue`) or
+  created by the caller or a controlled descendant in that project. Issue
+  reads, lists, updates, event reads and dependency changes require `Reach`
+  (unreached, archived, or foreign Issues fail uniformly with
+  `issue_not_found`).
+- **`CreatorReach`**: requires both `Reach` and that `created_by_session_id`
+  belongs to the caller or a controlled descendant in that project. Status
+  transitions (`AgentUpdateIssueStatus`) and creator-gated Issue lifecycle
+  mutations (archive and restore) require `CreatorReach`; bound-only Issues
+  created outside the controlled lineage fail with
+  `issue_status_requires_creator`.
+
 ## Standalone export rehearsal
 
 To rehearse a clean standalone source export from tracked `HEAD` using only
@@ -396,10 +500,44 @@ forbidden paths, private keys, secret tokens, hardcoded personal home paths
 and local harness state references, and checks offline `cargo metadata` for
 all five Seed binaries (`seed`, `seedd`, `seed-agent-mcp`, `seed-rpc`,
 `seed-turn-shim`) before touching `--out`. Add `--verify-cargo-check` to run
-offline locked `cargo check` for all five binaries, or combine `--check-only
---out <dir>` to re-validate an exported directory in place. On success it
-prints `rehearse-export: clean (<N> files, tree <sha>)`; on failure it exits
-non-zero without creating `--out` or leaving `.git` history.
+offline locked `cargo check --workspace --all-targets --offline --locked`,
+and `--verify-cargo-test` to run offline locked
+`cargo test --workspace --lib --offline --locked`. Both run inside an owned
+disposable staged copy with a private `CARGO_TARGET_DIR`, leaving `--out`
+free of `target/`, `Cargo.lock` edits and temporary markers. Combine
+`--check-only --out <dir>` to re-validate an exported directory in place. On
+success it prints `rehearse-export: clean (<N> files, tree <sha>)`; on
+failure it exits non-zero without creating `--out` or leaving `.git` history.
+
+To rehearse the two standalone split repositories (`protocol` for
+`crates/rsi-common` and `crates/rsi-scoped-receipt` via
+`scripts/seed/export-allowlist-protocol.txt`; `terminal` for `crates/rsi`
+and `crates/rsi-tui-base` via `scripts/seed/export-allowlist-terminal.txt`),
+use `scripts/seed/rehearse-export-split.sh` (use `/private/var/tmp/...` on
+macOS and `/var/tmp/...` on Linux, because `rehearse-export-split.sh` refuses
+symlinked `--protocol-dir` ancestors and `/var` is a symlink on macOS):
+
+```
+scripts/seed/rehearse-export-split.sh --target protocol --check-only
+scripts/seed/rehearse-export-split.sh --target terminal --check-only
+scripts/seed/rehearse-export-split.sh --target protocol --out /var/tmp/protocol-rsi-seed \
+    --verify-cargo-check --verify-cargo-test
+scripts/seed/rehearse-export-split.sh --target terminal --out /var/tmp/terminal-rsi-seed \
+    --protocol-dir /var/tmp/protocol-rsi-seed --verify-cargo-check --verify-cargo-test
+```
+
+`rehearse-export-split.sh` accepts `--target protocol|terminal`, `--out <dir>`,
+`--protocol-dir <dir>`, `--check-only`, `--verify-cargo-check` (offline
+`cargo check --workspace --all-targets --offline`), `--verify-cargo-test`
+(offline `cargo test --workspace --lib --offline`) and `--repo <dir>`.
+Without `--protocol-dir`, `--target terminal` rewrites its `rsi-common` and
+`rsi-scoped-receipt` path dependencies and cross-repo `#[path]` references to
+the default sibling layout (`../protocol-rsi-seed` beside the exported
+terminal checkout). With `--protocol-dir <dir>` (valid only for
+`--target terminal`, and required when combining `--target terminal` with
+`--verify-cargo-check` or `--verify-cargo-test`), it rewrites them to that
+exported protocol checkout path and validates its referenced files. On
+success it prints `rehearse-export-split: clean (<target>, <N> files, tree <sha>)`.
 
 ## What runs
 

@@ -244,7 +244,8 @@ pub enum GlobalGuard {
     Always,
     /// The embedded terminal overlay is open.
     TerminalOverlay,
-    /// Normal mode, no overlay, input bar not inserting.
+    /// Normal mode, no overlay, input bar not inserting, and the Issue
+    /// editor's text field not inserting (#1380).
     Unobstructed,
     /// `Unobstructed` with the session list focused.
     UnobstructedSessionList,

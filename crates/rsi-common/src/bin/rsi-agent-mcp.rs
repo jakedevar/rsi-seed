@@ -1410,7 +1410,7 @@ mod tests {
             .filter_map(|v| v.tool_name)
             .collect();
         assert_eq!(names, expected);
-        // #9646: S6/S4c expands Seed MCP tools to 11 (catalog + 5 Issue + status + read events + spawn/continue/halt).
+        // #9649: S2b expands Seed MCP tools to 15 (adding dependency, issue events, archive, and restore).
         assert_eq!(
             names,
             vec![
@@ -1425,6 +1425,10 @@ mod tests {
                 "rsi_control_spawn_child",
                 "rsi_control_continue_child",
                 "rsi_control_halt",
+                "rsi_control_set_issue_dependency",
+                "rsi_control_list_issue_events",
+                "rsi_control_archive_issue",
+                "rsi_control_restore_issue",
             ]
         );
         assert!(tools.iter().all(|entry| entry.get("_meta").is_none()));
@@ -1437,7 +1441,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             printed,
-            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events","rsi_control_spawn_child","rsi_control_continue_child","rsi_control_halt"]"#
+            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events","rsi_control_spawn_child","rsi_control_continue_child","rsi_control_halt","rsi_control_set_issue_dependency","rsi_control_list_issue_events","rsi_control_archive_issue","rsi_control_restore_issue"]"#
         );
 
         let ok = handle_request_for(
@@ -1491,6 +1495,7 @@ mod tests {
 
         // #9642: Dropped legacy `AgentReadSessionEvents` params and malformed prefixes are rejected locally.
         // #9646: Dropped S6/S4c child lifecycle params, container kinds, and targetless halt are rejected locally.
+        // #9649: Dropped `project_id` and non-object arrays on all 4 S2b Issue tools are rejected locally.
         for bad_call in [
             json!({"name": "rsi_control_get_status", "arguments": {"session_id": "--------"}}),
             json!({"name": "rsi_control_read_session_events", "arguments": {"session_id": "12345678", "final_message_full": true}}),
@@ -1499,6 +1504,15 @@ mod tests {
             json!({"name": "rsi_control_spawn_child", "arguments": {"query": "q", "idempotency_key": "k1", "working_dir": "/tmp"}}),
             json!({"name": "rsi_control_continue_child", "arguments": {"session_id": "12345678", "query": "q", "idempotency_key": "k1"}}),
             json!({"name": "rsi_control_halt", "arguments": {}}),
+            json!({"name": "rsi_control_set_issue_dependency", "arguments": {"display_number": 2, "blocked_by_display_number": 1, "action": "add", "idempotency_key": "k1", "project_id": "12345678-1234-4123-8123-123456789abc"}}),
+            json!({"name": "rsi_control_set_issue_dependency", "arguments": {"display_number": 2, "blocked_by_display_number": 1, "action": {"add": null}, "idempotency_key": "k1"}}),
+            json!({"name": "rsi_control_set_issue_dependency", "arguments": [null, 2, null, 1, "add", "k1"]}),
+            json!({"name": "rsi_control_list_issue_events", "arguments": {"display_number": 1, "project_id": "12345678-1234-4123-8123-123456789abc"}}),
+            json!({"name": "rsi_control_list_issue_events", "arguments": [null, 1, 0, 64]}),
+            json!({"name": "rsi_control_archive_issue", "arguments": {"display_number": 1, "expected_row_version": 2, "idempotency_key": "k1", "project_id": "12345678-1234-4123-8123-123456789abc"}}),
+            json!({"name": "rsi_control_archive_issue", "arguments": [null, 1, 2, "k1"]}),
+            json!({"name": "rsi_control_restore_issue", "arguments": {"display_number": 1, "expected_row_version": 3, "idempotency_key": "k1", "project_id": "12345678-1234-4123-8123-123456789abc"}}),
+            json!({"name": "rsi_control_restore_issue", "arguments": [null, 1, 3, "k1"]}),
         ] {
             let rejected = handle_request_for(
                 json!({

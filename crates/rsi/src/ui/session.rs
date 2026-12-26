@@ -5791,6 +5791,47 @@ pub(crate) fn word_boundary_break(s: &str, max_width: usize) -> usize {
     }
 }
 
+/// How many cells one drawn row of a wrapped line holds: `width` for the
+/// line's first row; a continuation row is drawn behind the line's leading
+/// blanks (`indent` of them), so it holds `width` less those, and at least 1.
+fn wrapped_row_width(width: usize, indent: usize, first: bool) -> usize {
+    if first {
+        return width;
+    }
+    width.saturating_sub(indent).max(1)
+}
+
+/// The rows one logical line is drawn on by [`render_wrapped_textarea_with`],
+/// as byte ranges of the line, in order. A row takes the whole rest of the
+/// line when the rest's BYTE length is at most the row's width
+/// ([`wrapped_row_width`]), and otherwise breaks at [`word_boundary_break`].
+/// An empty line takes one empty row. A break of no bytes ends the rows.
+/// The Issue editor finds the cells of its hint's `? help` pointer by the
+/// same rows (#1380).
+pub(crate) fn wrapped_line_rows(line: &str, width: usize) -> Vec<std::ops::Range<usize>> {
+    if line.is_empty() {
+        return vec![0..0];
+    }
+    let indent = line[..line.len() - line.trim_start().len()].chars().count();
+    let mut rows = Vec::new();
+    let mut from = 0;
+    while from < line.len() {
+        let rest = &line[from..];
+        let room = wrapped_row_width(width, indent, from == 0);
+        let taken = if rest.len() <= room {
+            rest.len()
+        } else {
+            word_boundary_break(rest, room)
+        };
+        if taken == 0 {
+            break;
+        }
+        rows.push(from..from + taken);
+        from += taken;
+    }
+    rows
+}
+
 // Reserve the longest mode label (LEADER: SPACE) and a separating space.
 const INPUT_MODE_WIDTH: u16 = 14;
 const INPUT_PROMPT_WIDTH: u16 = INPUT_MODE_WIDTH + 2;
@@ -6025,30 +6066,13 @@ pub fn render_wrapped_textarea_with(
         let indent_char_len = indent_str.chars().count();
 
         // Wrap the logical line into visual chunks
-        let mut remaining = logical_line.as_str();
-        let mut col_offset: usize = 0;
-        let mut is_first_chunk = true;
-
-        while !remaining.is_empty() {
-            // Continuation chunks have reduced width to account for indent prefix
-            let effective_width = if is_first_chunk {
-                width
-            } else {
-                width.saturating_sub(indent_char_len).max(1)
-            };
-
-            let chunk_len = if remaining.len() <= effective_width {
-                remaining.len()
-            } else {
-                word_boundary_break(remaining, effective_width)
-            };
-
-            // Zero-break guard: prevent infinite loop
-            if chunk_len == 0 {
-                break;
-            }
-
-            let chunk = &remaining[..chunk_len];
+        for chunk_range in wrapped_line_rows(logical_line, width) {
+            let col_offset = chunk_range.start;
+            let chunk_len = chunk_range.len();
+            let is_first_chunk = col_offset == 0;
+            let rest_fits = logical_line.len() - col_offset
+                <= wrapped_row_width(width, indent_char_len, is_first_chunk);
+            let chunk = &logical_line[chunk_range];
 
             // Visual indent offset for continuation lines
             let visual_indent = if is_first_chunk { 0 } else { indent_char_len };
@@ -6060,9 +6084,7 @@ pub fn render_wrapped_textarea_with(
                     cursor_visual_row = Some(visual_lines.len());
                     let chars_before = logical_line[col_offset..cursor_byte].chars().count();
                     cursor_visual_col = Some(chars_before + visual_indent);
-                } else if cursor_byte == col_offset + chunk_len
-                    && remaining.len() <= effective_width
-                {
+                } else if cursor_byte == col_offset + chunk_len && rest_fits {
                     // Cursor at end of last chunk of this line
                     cursor_visual_row = Some(visual_lines.len());
                     cursor_visual_col = Some(chunk.chars().count() + visual_indent);
@@ -6132,10 +6154,6 @@ pub fn render_wrapped_textarea_with(
                     Style::default().fg(theme::text()).bg(background),
                 )));
             }
-
-            is_first_chunk = false;
-            col_offset += chunk_len;
-            remaining = &remaining[chunk_len..];
         }
     }
 

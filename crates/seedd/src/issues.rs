@@ -24,8 +24,8 @@ use rsi_common::issue_workspace::{
     ArchiveIssueRequestV1, CreateIssueV2RequestV1, GetIssueBoardRequestV1,
     GetIssueInProjectRequestV1, IssueDependencyMutationRequestV1, IssueWorkspaceErrorCodeV1,
     ListIssueDependenciesRequestV1, ListIssueEventsV2RequestV1, ListIssueHandoffsRequestV1,
-    ListIssuesPageRequestV1, MoveIssueRequestV1, RestoreIssueRequestV1, UpdateIssueRequestV1,
-    UpdateIssueStatusV2RequestV1,
+    ListIssuesPageRequestV1, MoveIssueRequestV1, NullablePatchV1, RestoreIssueRequestV1,
+    UpdateIssueRequestV1, UpdateIssueStatusV2RequestV1,
 };
 use rsi_common::operator_todos::{
     OPERATOR_TODO_CLOSED, OPERATOR_TODO_INVALID_REQUEST, OPERATOR_TODO_LIST_LIMIT,
@@ -36,6 +36,9 @@ use rsi_common::operator_todos::{
     OperatorTodoStatusV1, OperatorTodoV1,
 };
 use rsi_common::rpc::RpcRequest;
+use rsi_common::session_token_redaction::{
+    redact_session_tokens_exhaustive, redact_session_tokens_in_json_exhaustive,
+};
 use rsi_common::types::{
     Issue, IssueEventOperationV1, IssueSemanticOperationV1, IssueSemanticRequestV1, IssueStatus,
 };
@@ -48,6 +51,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::daemon::Daemon;
@@ -175,68 +179,78 @@ pub async fn handle(daemon: &Arc<Daemon>, request: &RpcRequest) -> Result<Value>
             .await
         }
         // Outcome 2: writes
+        // #9649: Scrub live session bearers at Seed's operator Issues write boundary before
+        // #9649: calling `Store` so active turn tokens never persist into `issues`/`issue_events`.
         "CreateIssueV2" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_create_issue_request,
                 Store::create_issue_workspace as fn(&Store, &CreateIssueV2RequestV1) -> _,
             )
             .await
         }
         "UpdateIssue" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_update_issue_request,
                 Store::update_issue_workspace as fn(&Store, &UpdateIssueRequestV1) -> _,
             )
             .await
         }
         "UpdateIssueStatusV2" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_update_issue_status_request,
                 Store::update_issue_status_workspace
                     as fn(&Store, &UpdateIssueStatusV2RequestV1) -> _,
             )
             .await
         }
         "MoveIssue" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_move_issue_request,
                 Store::move_issue_on_board as fn(&Store, &MoveIssueRequestV1) -> _,
             )
             .await
         }
         "ArchiveIssue" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_archive_issue_request,
                 Store::archive_issue_workspace as fn(&Store, &ArchiveIssueRequestV1) -> _,
             )
             .await
         }
         "RestoreIssue" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_restore_issue_request,
                 Store::restore_issue_workspace as fn(&Store, &RestoreIssueRequestV1) -> _,
             )
             .await
         }
         "AddIssueDependency" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_issue_dep_request,
                 Store::add_issue_dependency_workspace
                     as fn(&Store, &IssueDependencyMutationRequestV1) -> _,
             )
             .await
         }
         "RemoveIssueDependency" => {
-            workspace_call(
+            workspace_write_call(
                 daemon,
                 &request.params,
+                redact_issue_dep_request,
                 Store::remove_issue_dependency_workspace
                     as fn(&Store, &IssueDependencyMutationRequestV1) -> _,
             )
@@ -283,6 +297,74 @@ fn map_stale_cursor_to_invalid_request(error: DaemonError) -> DaemonError {
     }
 }
 
+// #9649: Exhaustively redact live session bearers from operator Issue/to-do text fields.
+fn redact_text(text: &str) -> String {
+    redact_session_tokens_exhaustive(text).into_owned()
+}
+
+// #9649: Keep normal operator idempotency keys untouched; if one carries a live session bearer,
+// #9649: replace it with a bounded deterministic SHA-256 key (`76 <= 128` bytes, zero plaintext).
+fn sanitize_operator_idempotency_key(key: &str) -> String {
+    if matches!(
+        redact_session_tokens_exhaustive(key),
+        std::borrow::Cow::Owned(_)
+    ) {
+        format!(
+            "op-redacted:{}",
+            hex::encode(Sha256::digest(key.as_bytes()))
+        )
+    } else {
+        key.to_string()
+    }
+}
+
+// #9649: Redact live session bearers from operator `CreateIssueV2RequestV1` before persisting.
+fn redact_create_issue_request(req: &mut CreateIssueV2RequestV1) {
+    req.title = redact_text(&req.title);
+    req.body = redact_text(&req.body);
+    req.labels = req.labels.iter().map(|l| redact_text(l)).collect();
+    req.assignee = req.assignee.as_deref().map(redact_text);
+    req.idempotency_key = sanitize_operator_idempotency_key(&req.idempotency_key);
+}
+
+// #9649: Redact live session bearers from operator `UpdateIssueRequestV1` before persisting.
+fn redact_update_issue_request(req: &mut UpdateIssueRequestV1) {
+    req.idempotency_key = sanitize_operator_idempotency_key(&req.idempotency_key);
+    req.patch.title = req.patch.title.as_deref().map(redact_text);
+    req.patch.body = req.patch.body.as_deref().map(redact_text);
+    req.patch.labels = req
+        .patch
+        .labels
+        .as_ref()
+        .map(|labels| labels.iter().map(|l| redact_text(l)).collect());
+    if let NullablePatchV1::Set(assignee) = &mut req.patch.assignee {
+        *assignee = redact_text(assignee);
+    }
+}
+
+// #9649: Redact live session bearers from operator `UpdateIssueStatusV2RequestV1` idempotency key.
+fn redact_update_issue_status_request(req: &mut UpdateIssueStatusV2RequestV1) {
+    req.idempotency_key = sanitize_operator_idempotency_key(&req.idempotency_key);
+}
+
+// #9649: Redact live session bearers from operator `MoveIssueRequestV1` idempotency key.
+fn redact_move_issue_request(req: &mut MoveIssueRequestV1) {
+    req.idempotency_key = sanitize_operator_idempotency_key(&req.idempotency_key);
+}
+
+// #9649: Redact live session bearers from operator `ArchiveIssueRequestV1` idempotency key.
+fn redact_archive_issue_request(req: &mut ArchiveIssueRequestV1) {
+    req.idempotency_key = sanitize_operator_idempotency_key(&req.idempotency_key);
+}
+
+// #9649: Redact live session bearers from operator `RestoreIssueRequestV1` idempotency key.
+fn redact_restore_issue_request(req: &mut RestoreIssueRequestV1) {
+    req.idempotency_key = sanitize_operator_idempotency_key(&req.idempotency_key);
+}
+
+// #9649: `IssueDependencyMutationRequestV1` carries only UUID fields (no free-text strings).
+fn redact_issue_dep_request(_req: &mut IssueDependencyMutationRequestV1) {}
+
 async fn workspace_call<P, R, F>(daemon: &Arc<Daemon>, params: &Value, call: F) -> Result<Value>
 where
     P: DeserializeOwned + Send + 'static,
@@ -294,6 +376,32 @@ where
         .read(move |store| call(store, &params).map_err(normalize_issue_workspace_failure))
         .await?;
     Ok(serde_json::to_value(result)?)
+}
+
+// #9649: Operator Issue workspace write wrapper redacting live bearers BEFORE calling `Store`
+// #9649: and defensively scrubbing the serialized JSON response.
+async fn workspace_write_call<P, R, S, F>(
+    daemon: &Arc<Daemon>,
+    params: &Value,
+    scrub: S,
+    call: F,
+) -> Result<Value>
+where
+    P: DeserializeOwned + Send + 'static,
+    R: Serialize + Send + 'static,
+    S: FnOnce(&mut P),
+    F: FnOnce(&Store, &P) -> Result<R> + Send + 'static,
+{
+    let mut params: P = decode_issue_workspace_params(params)?;
+    scrub(&mut params);
+    let result = daemon
+        .read(move |store| call(store, &params).map_err(normalize_issue_workspace_failure))
+        .await?;
+    let mut value = serde_json::to_value(result)?;
+    if let Some(redacted) = redact_session_tokens_in_json_exhaustive(&value) {
+        value = redacted;
+    }
+    Ok(value)
 }
 
 fn decode_todo_params<T: DeserializeOwned>(params: &Value) -> Result<T> {
@@ -495,7 +603,8 @@ async fn operator_todo_close(daemon: &Arc<Daemon>, params: &Value) -> Result<Val
         OperatorTodoStatusV1::Dismissed => IssueStatus::Cancelled,
         OperatorTodoStatusV1::Open => return Err(todo_refused(OPERATOR_TODO_INVALID_REQUEST)),
     };
-    let trimmed_note = request.note.as_deref().map(|n| n.trim().to_string());
+    // #9649: Scrub live session bearers from operator close note before writing `issue_events`/`issue_handoffs`.
+    let trimmed_note = request.note.as_deref().map(|n| redact_text(n.trim()));
     let todo_id = request.todo_id;
     let todo = daemon
         .read(move |store| {
@@ -599,7 +708,8 @@ async fn operator_todo_note(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     let request: OperatorTodoNoteRequestV1 = decode_todo_params(params)?;
     request.validate().map_err(todo_refused)?;
     let todo_id = request.todo_id;
-    let note = request.note.trim().to_string();
+    // #9649: Scrub live session bearers from operator note before writing `issue_handoffs`.
+    let note = redact_text(request.note.trim());
     let todo = daemon
         .read(move |store| {
             let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;

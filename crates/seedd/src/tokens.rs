@@ -102,6 +102,18 @@ impl TokenRegistry {
         state.by_verifier.get(&verifier).cloned()
     }
 
+    // #9649: True iff `session_id` currently holds an active verifier in the registry whose
+    // #9649: entry matches both `session_id` and `invocation_id` (re-checked at write tx boundary).
+    pub fn is_invocation_active(&self, session_id: Uuid, invocation_id: Uuid) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(verifier) = state.by_session.get(&session_id) else {
+            return false;
+        };
+        state.by_verifier.get(verifier).is_some_and(|entry| {
+            entry.session_id == session_id && entry.invocation_id == invocation_id
+        })
+    }
+
     // #9635: Revoke one specific minted verifier without disturbing a newer turn's replacement token.
     pub fn revoke_verifier(&self, session_id: Uuid, verifier: &[u8; 32]) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

@@ -2390,6 +2390,34 @@ impl App {
         )
     }
 
+    /// Whether `key` is a `Shift-Up` or `Shift-Down` that the focused Issue
+    /// editor's text field takes in Standard editing (the caller checks the
+    /// mode): the focused field is a text field and no mutation is pending.
+    /// The key then passes the global table, where it is the transcript
+    /// event selection. A Create or Edit field extends its selection by a
+    /// line; a Filter or Dependency text field gives the key to the form's
+    /// own Up/Down, as it gives the plain arrow (#1380).
+    #[must_use]
+    pub fn issue_editor_text_takes_shift_up_down(&self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        if key.modifiers != KeyModifiers::SHIFT || !matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            return false;
+        }
+        let Some(Pane::Issues(state)) = self.focused_pane() else {
+            return false;
+        };
+        if state.transient.pending_mutation.is_some() {
+            return false;
+        }
+        state
+            .transient
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.text_field_spec().is_some())
+    }
+
     /// The focused Issue editor's text field has its
     /// vim engine's `/` `?` `:` line open (#6673).
     #[must_use]
@@ -2399,6 +2427,51 @@ impl App {
             Some(Pane::Issues(state))
                 if state.transient.editor.as_ref().is_some_and(|e| e.text.cmdline_open())
         )
+    }
+
+    /// Load the focused Issue editor's text surface for its focused field, as
+    /// the drawing does, so the key path judges the field by the mode it is
+    /// drawn in before it reads the global key table (#1380).
+    pub fn sync_focused_issue_editor_text(&mut self) {
+        let standard = self.standard_editing();
+        let Some(Pane::Issues(state)) = self.focused_pane_mut() else {
+            return;
+        };
+        let Some(editor) = state.transient.editor.as_mut() else {
+            return;
+        };
+        editor.sync_text(standard);
+    }
+
+    /// Whether the focused Issue editor's text field owns the editing chords
+    /// (`CTRL-H`, `CTRL-O`, `CTRL-I`, `Ctrl-Left`, `Ctrl-Right`, `Shift-Up`,
+    /// `Shift-Down`), so the global key table leaves them to it. The rule is
+    /// [`IssueEditorState::text_field_owns_editing_chords`]; the text is not
+    /// synced here ([`Self::sync_focused_issue_editor_text`] runs first on
+    /// the key path) (#1380).
+    #[must_use]
+    pub fn issue_editor_text_owns_editing_chords(&self) -> bool {
+        let Some(Pane::Issues(state)) = self.focused_pane() else {
+            return false;
+        };
+        let Some(editor) = state.transient.editor.as_ref() else {
+            return false;
+        };
+        editor.text_field_owns_editing_chords(
+            state.transient.pending_mutation.is_some(),
+            self.standard_editing(),
+        )
+    }
+
+    /// Whether the editor takes `Ctrl-L` on a draft that is not stale and
+    /// does nothing with it: `true` while the text field owns the editing
+    /// chords. The global table leaves the key alone then, and without this
+    /// it would reach the registry, whose `Ctrl-L` (reload latest) is for a
+    /// stale draft only and answers any other with a notice. The text is
+    /// synced first, as for the help key (#1380).
+    fn issue_editor_text_takes_ctrl_l_as_nothing(&mut self) -> bool {
+        self.sync_focused_issue_editor_text();
+        self.issue_editor_text_owns_editing_chords()
     }
 
     /// Whether a help key (`?`) opens contextual help from the Issue editor
@@ -2456,6 +2529,10 @@ impl App {
             Some(Pane::Issues(state))
                 if state.transient.editor.as_ref().is_some_and(|editor| editor.stale_conflict)
         );
+        let ctrl_l = key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('l');
+        if ctrl_l && !stale_draft {
+            return self.issue_editor_text_takes_ctrl_l_as_nothing();
+        }
         if key.modifiers == KeyModifiers::CONTROL
             && (key.code == KeyCode::Char('l') || (key.code == KeyCode::Char('r') && stale_draft))
         {
@@ -8732,8 +8809,66 @@ mod tests {
         );
     }
 
+    fn issues_pane_beside_a_second_pane_with_a_session_jumplist() -> (App, PaneId, Uuid) {
+        let mut app = with_session_list(3);
+        let order = app.filtered_session_order.clone();
+        for id in &order {
+            app.push_jumplist(*id);
+        }
+        app.jumplist_cursor = 1;
+        let project_id = Uuid::new_v4();
+        app.tabs[app.active_tab].project_id = Some(project_id);
+        app.split_focused(crate::types::SplitDirection::Vertical);
+        let pane_id = app.open_or_focus_issues();
+        if let Some(Pane::Issues(state)) = app.active_tab_mut().layout.find_pane_mut(pane_id) {
+            state.transient.in_flight.clear();
+        }
+        assert_eq!(
+            app.active_tab().layout.leaf_ids().len(),
+            2,
+            "a second pane is beside the Issues pane, so a pane focus chord shows"
+        );
+        assert_eq!(
+            (app.session_jumplist.len(), app.jumplist_cursor),
+            (3, 1),
+            "the session jumplist can move back and forward, so a jumplist chord shows"
+        );
+        (app, pane_id, project_id)
+    }
+
+    fn create_form_beside_a_second_pane() -> (App, PaneId) {
+        let (mut app, pane_id, _) = issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        app.open_issue_create_editor(pane_id);
+        (app, pane_id)
+    }
+
+    fn focus_jumplist_and_editor(app: &App) -> (PaneId, usize, bool) {
+        (
+            app.active_tab().focused_pane,
+            app.jumplist_cursor,
+            app.issue_editor_open(),
+        )
+    }
+
+    async fn ctrl(app: &mut App, character: char) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        crate::event::step_once(
+            app,
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL),
+        )
+        .await;
+    }
+
+    async fn arrow(
+        app: &mut App,
+        code: crossterm::event::KeyCode,
+        modifiers: crossterm::event::KeyModifiers,
+    ) {
+        crate::event::step_once(app, crossterm::event::KeyEvent::new(code, modifiers)).await;
+    }
+
     #[tokio::test]
-    async fn ctrl_o_typed_in_the_issue_editor_goes_to_the_session_jumplist_and_never_reaches_the_title()
+    async fn ctrl_o_typed_in_the_title_in_insert_mode_takes_one_command_there_and_the_session_jumplist_stays()
      {
         use crate::key_tables::{GLOBAL_KEY_INTERCEPTS, GlobalEffect, lookup};
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8742,33 +8877,66 @@ mod tests {
         assert_eq!(
             lookup(GLOBAL_KEY_INTERCEPTS, ctrl_o, |_| true).map(|row| row.effect),
             Some(GlobalEffect::JumpBack),
-            "the global keys have a row for Ctrl-O, read before the editor"
+            "the global keys still have a row for Ctrl-O, read before the editor"
         );
-        let (mut app, pane_id) = create_form_app();
-        press(&mut app, "abc").await;
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "alpha beta").await;
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
         crate::event::step_once(&mut app, ctrl_o).await;
         let editor = issue_editor_of(&app, pane_id);
         assert_eq!(
             editor.text.mode_label(),
-            "INSERT",
-            "the title is still in insert mode: its engine never saw the Ctrl-O"
+            "(INSERT)",
+            "the title's engine has the Ctrl-O and waits for its one command"
         );
         assert!(
             editor
                 .text
                 .surface()
-                .is_some_and(|surface| surface.vim_state.ctrl_o.is_none()),
-            "no CTRL-O command is awaited"
+                .is_some_and(|surface| surface.vim_state.ctrl_o.is_some()),
+            "a CTRL-O command is awaited"
         );
-        assert_eq!(editor.title, "abc");
+        assert_eq!(editor.title, "alpha beta");
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "the pane focus, the session jumplist cursor and the editor are as before the Ctrl-O"
+        );
         assert_eq!(keys_line(&app, pane_id), FORM_KEYS);
-        press(&mut app, "?").await;
-        assert_eq!(issue_editor_of(&app, pane_id).title, "abc?");
-        assert!(no_overlay_is_open(&app), "the ? after it is typed");
+        press(&mut app, "0").await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).text.mode_label(),
+            "INSERT",
+            "after its one motion the title is back in insert mode"
+        );
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (0, 0),
+            "0 moved to the line start"
+        );
+        press(&mut app, "X").await;
+        assert_eq!(issue_editor_of(&app, pane_id).title, "Xalpha beta");
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+        assert!(no_overlay_is_open(&app));
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        assert!(
+            issue_editor_of(&app, pane_id).text.surface().is_none(),
+            "a fresh form: no draw and no key has loaded the title's text surface"
+        );
+        let before = focus_jumplist_and_editor(&app);
+        crate::event::step_once(&mut app, ctrl_o).await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).text.mode_label(),
+            "(INSERT)",
+            "a fresh title is drawn in insert mode, so a Ctrl-O typed first is the title's"
+        );
+        assert_eq!(focus_jumplist_and_editor(&app), before);
     }
 
     #[tokio::test]
-    async fn after_a_ctrl_o_given_to_the_editors_handler_no_pointer_is_drawn_and_a_question_mark_goes_to_the_title()
+    async fn after_ctrl_o_typed_in_the_title_no_pointer_is_drawn_and_a_question_mark_goes_to_the_title()
      {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -8778,11 +8946,12 @@ mod tests {
 
             let (mut app, pane_id) = create_form_app();
             press(&mut app, "alpha beta").await;
-            assert!(
-                app.handle_issue_workspace_editor_key(ctrl_o).await,
-                "the editor's own handler gives Ctrl-O to the title"
+            crate::event::step_once(&mut app, ctrl_o).await;
+            assert_eq!(
+                issue_editor_of(&app, pane_id).text.mode_label(),
+                "(INSERT)",
+                "a Ctrl-O typed in insert mode reaches the title"
             );
-            assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "(INSERT)");
             let border = drawn_editor_border(&app, pane_id);
             assert!(
                 border.contains(" Create Issue  (INSERT) "),
@@ -8815,7 +8984,7 @@ mod tests {
 
             let (mut app, pane_id) = create_form_app();
             press(&mut app, "alpha beta").await;
-            assert!(app.handle_issue_workspace_editor_key(ctrl_o).await);
+            crate::event::step_once(&mut app, ctrl_o).await;
             crate::event::step_once(&mut app, question_mark).await;
             assert_eq!(open_line_prefix(&app, pane_id), Some('?'));
             press(&mut app, "zq<Esc>").await;
@@ -8830,6 +8999,634 @@ mod tests {
             assert!(no_overlay_is_open(&app));
             assert_eq!(keys_line(&app, pane_id), FORM_KEYS);
         }
+    }
+
+    #[tokio::test]
+    async fn in_insert_mode_ctrl_h_deletes_in_the_title_and_ctrl_left_and_ctrl_right_move_by_word_there()
+     {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "alpha beta").await;
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+
+        ctrl(&mut app, 'h').await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).title,
+            "alpha bet",
+            "Ctrl-H deleted the character before the cursor"
+        );
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "Ctrl-H did not move the pane focus"
+        );
+
+        arrow(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (0, 6),
+            "Ctrl-Left moved to the start of the word"
+        );
+        press(&mut app, "X").await;
+        assert_eq!(issue_editor_of(&app, pane_id).title, "alpha Xbet");
+        arrow(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        arrow(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (0, 0),
+            "two more Ctrl-Left reached the start of the title"
+        );
+        arrow(&mut app, KeyCode::Right, KeyModifiers::CONTROL).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (0, 6),
+            "Ctrl-Right moved to the start of the next word"
+        );
+        press(&mut app, "Y").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.title, "alpha YXbet");
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "no Ctrl-Left or Ctrl-Right moved the pane focus"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_insert_mode_shift_up_and_shift_down_move_one_line_in_a_body_of_three_lines() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "<Tab>alpha<CR>bravo<CR>cargo").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.active_field, 1, "Tab moved to the body");
+        assert_eq!(editor.body, "alpha\nbravo\ncargo");
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert_eq!(field_cursor(&app, pane_id), (2, 5));
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+
+        arrow(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (1, 5),
+            "Shift-Up moved one line up"
+        );
+        arrow(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert_eq!(field_cursor(&app, pane_id), (0, 5), "and one more");
+        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (1, 5),
+            "Shift-Down moved one line down"
+        );
+        press(&mut app, "X").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.body, "alpha\nbravoX\ncargo");
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "the pane focus, the session jumplist cursor and the editor are as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_replace_mode_ctrl_h_puts_the_old_character_back_in_the_title_and_the_pane_focus_stays()
+     {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "abc<Esc>0Rxy").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.text.mode_label(), "REPLACE");
+        assert_eq!(editor.title, "xyc");
+        assert_eq!(field_cursor(&app, pane_id), (0, 2));
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+
+        ctrl(&mut app, 'h').await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.title, "xbc",
+            "Ctrl-H in replace mode put back the character the last typed one replaced"
+        );
+        assert_eq!(field_cursor(&app, pane_id), (0, 1));
+        assert_eq!(editor.text.mode_label(), "REPLACE");
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "Ctrl-H did not move the pane focus"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_insert_mode_ctrl_i_types_nothing_into_the_title_and_does_not_move_the_session_jumplist()
+     {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "abc").await;
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+
+        ctrl(&mut app, 'i').await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.title, "abc",
+            "Ctrl-I typed no character into the title"
+        );
+        assert_eq!(field_cursor(&app, pane_id), (0, 3));
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert_eq!(
+            editor.active_field, 0,
+            "Ctrl-I sent as its own key is not the form's Tab"
+        );
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "the session jumplist cursor did not move forward"
+        );
+        press(&mut app, "d").await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).title,
+            "abcd",
+            "the title goes on typing"
+        );
+    }
+
+    fn make_the_edit_draft_stale_and_dirty(app: &mut App, pane_id: PaneId) {
+        let Some(Pane::Issues(state)) = app.active_tab_mut().layout.find_pane_mut(pane_id) else {
+            panic!("Issues pane");
+        };
+        let editor = state.transient.editor.as_mut().expect("the editor is open");
+        let mut latest = editor
+            .base_issue
+            .clone()
+            .expect("an Edit form has its base");
+        latest.row_version = 4;
+        latest.title = "Reload Latest".to_string();
+        editor.latest_issue = Some(latest);
+        editor.stale_conflict = true;
+        editor.title = "Dirty Draft".to_string();
+        editor.dirty = true;
+    }
+
+    #[tokio::test]
+    async fn in_insert_mode_ctrl_l_does_nothing_on_a_draft_that_is_not_stale_and_is_still_the_reload_on_a_stale_one()
+     {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "abc").await;
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+        let notices = app.notifications.len();
+
+        ctrl(&mut app, 'l').await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.title, "abc", "Ctrl-L typed nothing");
+        assert_eq!(field_cursor(&app, pane_id), (0, 3));
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert_eq!(editor.error, None, "the form shows no message");
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "Ctrl-L did not move the pane focus"
+        );
+        assert_eq!(
+            app.notifications.len(),
+            notices,
+            "no notice: the key did not reach the registry's reload, which is for a stale draft"
+        );
+        assert!(
+            !app.vim_machine_pending,
+            "the key did not reach the vim keymap"
+        );
+        press(&mut app, "d").await;
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abcd");
+
+        ctrl(&mut app, 'o').await;
+        assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "(INSERT)");
+        ctrl(&mut app, 'l').await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.text.mode_label(),
+            "(INSERT)",
+            "after Ctrl-O a Ctrl-L is taken as nothing too: the one command is still awaited"
+        );
+        assert_eq!(editor.title, "abcd");
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+        assert_eq!(app.notifications.len(), notices);
+
+        let (mut app, pane_id, project_id) =
+            issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        install_issue_page(
+            &mut app,
+            pane_id,
+            fixture_issue(project_id, Uuid::new_v4(), 903, "Reload Base"),
+        );
+        app.open_issue_edit_editor(pane_id, 0);
+        make_the_edit_draft_stale_and_dirty(&mut app, pane_id);
+        press(&mut app, "x").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.title, "Dirty Draftx");
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert!(!editor.discard_armed);
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+
+        ctrl(&mut app, 'l').await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert!(
+            editor.discard_armed,
+            "on a dirty stale draft Ctrl-L typed in insert mode arms the reload"
+        );
+        assert_eq!(editor.title, "Dirty Draftx");
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+        ctrl(&mut app, 'l').await;
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            (pane_id, 1, false),
+            "the second Ctrl-L reloads: the form is closed and the pane focus has not moved"
+        );
+    }
+
+    #[tokio::test]
+    async fn at_rest_in_normal_mode_the_global_chords_run_from_the_issue_editor_as_before() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let focus_chords = [
+            ("Ctrl-H", KeyCode::Char('h')),
+            ("Ctrl-L", KeyCode::Char('l')),
+            ("Ctrl-Left", KeyCode::Left),
+            ("Ctrl-Right", KeyCode::Right),
+        ];
+        for (name, code) in focus_chords {
+            let (mut app, pane_id) = create_form_beside_a_second_pane();
+            press(&mut app, "abc<Esc>").await;
+            assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "NORMAL");
+            crate::event::step_once(&mut app, KeyEvent::new(code, KeyModifiers::CONTROL)).await;
+            assert_ne!(
+                app.active_tab().focused_pane,
+                pane_id,
+                "{name} at rest in normal mode moves the pane focus"
+            );
+            let editor = issue_editor_of(&app, pane_id);
+            assert_eq!(editor.title, "abc", "{name}: the draft is as it was");
+            assert_eq!(editor.text.mode_label(), "NORMAL", "{name}");
+        }
+
+        let jumplist_chords = [("Ctrl-O", 'o', 0), ("Ctrl-I", 'i', 2)];
+        for (name, character, cursor) in jumplist_chords {
+            let (mut app, pane_id) = create_form_beside_a_second_pane();
+            press(&mut app, "abc<Esc>").await;
+            assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "NORMAL");
+            assert_eq!(app.jumplist_cursor, 1);
+            ctrl(&mut app, character).await;
+            assert_eq!(
+                app.jumplist_cursor, cursor,
+                "{name} at rest in normal mode moves the session jumplist"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_draw_between_the_keys_ctrl_h_deletes_in_an_edit_forms_title_and_body_and_moves_the_focus_from_a_field_that_is_not_text()
+     {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, pane_id, project_id) =
+            issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        install_issue_page(
+            &mut app,
+            pane_id,
+            fixture_issue(project_id, Uuid::new_v4(), 904, "Edit title"),
+        );
+        app.open_issue_edit_editor(pane_id, 0);
+        assert!(
+            issue_editor_of(&app, pane_id).text.surface().is_none(),
+            "the Edit form is just open: no draw and no key has loaded the title's text surface"
+        );
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+        ctrl(&mut app, 'h').await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).title,
+            "Edit titl",
+            "Ctrl-H as the first key deletes the title's last character"
+        );
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+        press(&mut app, "<Tab>").await;
+        assert_eq!(issue_editor_of(&app, pane_id).active_field, 1);
+        ctrl(&mut app, 'h').await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.body, "Visible fixture bod",
+            "Ctrl-H right after Tab deletes the body's last character"
+        );
+        assert_eq!(editor.title, "Edit titl");
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+
+        let (mut app, pane_id, _) = issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        app.open_issue_filter_editor(pane_id, 1);
+        let before = focus_jumplist_and_editor(&app);
+        press(&mut app, "ab").await;
+        ctrl(&mut app, 'h').await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.dependency_text, "a",
+            "Ctrl-H deletes in the Filter form's search text"
+        );
+        let draft = editor.filter_draft.clone();
+        let saved_view = editor.filter_saved_view;
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            (&editor.filter_draft, editor.filter_saved_view),
+            (&draft, saved_view),
+            "Shift-Down in the search text reaches the form's own Down, which changes no choice from a text field"
+        );
+        assert_eq!(editor.dependency_text, "a");
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+        press(&mut app, "<Tab><Tab><Tab>").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.active_field, 4);
+        assert!(
+            editor.text_field_spec().is_none(),
+            "three Tabs reach the readiness, a choice"
+        );
+        ctrl(&mut app, 'h').await;
+        assert_ne!(
+            app.active_tab().focused_pane,
+            pane_id,
+            "Ctrl-H right after Tab to a field that is not text moves the pane focus, as before"
+        );
+
+        let (mut app, pane_id, _) = issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        app.open_issue_filter_editor(pane_id, 0);
+        assert!(issue_editor_of(&app, pane_id).text_field_spec().is_none());
+        ctrl(&mut app, 'h').await;
+        assert_ne!(
+            app.active_tab().focused_pane,
+            pane_id,
+            "Ctrl-H on the Filter form's saved view, a choice, moves the pane focus, as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_a_mutation_pending_ctrl_h_typed_in_insert_mode_still_moves_the_pane_focus() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "abc").await;
+        crate::event::step_once(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        )
+        .await;
+        assert!(
+            issues_state(&app, pane_id)
+                .transient
+                .pending_mutation
+                .is_some(),
+            "the Create request is pending"
+        );
+        assert_eq!(
+            issue_editor_of(&app, pane_id).text.mode_label(),
+            "INSERT",
+            "the title is still in insert mode"
+        );
+        ctrl(&mut app, 'h').await;
+        assert_ne!(
+            app.active_tab().focused_pane,
+            pane_id,
+            "the operator can still leave a frozen form's pane with Ctrl-H"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_ctrl_h_typed_in_the_title_still_moves_the_pane_focus() {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        turn_standard_editing_on(&mut app);
+        press(&mut app, "abc").await;
+        assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "EDIT");
+        ctrl(&mut app, 'h').await;
+        assert_ne!(
+            app.active_tab().focused_pane,
+            pane_id,
+            "in Standard editing Ctrl-H is the pane focus, as before"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_shift_up_extends_the_selection_one_line_up_in_a_body_of_three_lines_and_shift_down_takes_it_back()
+     {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        turn_standard_editing_on(&mut app);
+        press(&mut app, "<Tab>alpha<CR>bravo<CR>cargo").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.active_field, 1, "Tab moved to the body");
+        assert_eq!(editor.body, "alpha\nbravo\ncargo");
+        assert_eq!(editor.text.mode_label(), "EDIT");
+        assert_eq!(field_cursor(&app, pane_id), (2, 5));
+        assert!(!app.issue_editor_has_selection());
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+
+        arrow(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert!(
+            app.issue_editor_has_selection(),
+            "Shift-Up reached the body: it holds a selection"
+        );
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (1, 5),
+            "the selection reaches one line up"
+        );
+        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (2, 5),
+            "Shift-Down takes the selection's end back down one line"
+        );
+        assert!(
+            !app.issue_editor_has_selection(),
+            "back where it began, the selection holds no text"
+        );
+        arrow(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        arrow(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert_eq!(field_cursor(&app, pane_id), (0, 5), "two lines up");
+        assert!(app.issue_editor_has_selection());
+        assert_eq!(
+            issue_editor_of(&app, pane_id).body,
+            "alpha\nbravo\ncargo",
+            "selecting changes no text"
+        );
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "the pane focus, the session jumplist cursor and the editor are as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_shift_up_and_shift_down_leave_a_one_line_title_as_it_is() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        turn_standard_editing_on(&mut app);
+        press(&mut app, "abc").await;
+        let before = focus_jumplist_and_editor(&app);
+        assert_eq!(before, (pane_id, 1, true));
+        for code in [KeyCode::Up, KeyCode::Down] {
+            arrow(&mut app, code, KeyModifiers::SHIFT).await;
+            let editor = issue_editor_of(&app, pane_id);
+            assert_eq!(editor.title, "abc", "Shift-{code:?} changes no text");
+            assert_eq!(editor.text.mode_label(), "EDIT");
+            assert_eq!(
+                field_cursor(&app, pane_id),
+                (0, 3),
+                "Shift-{code:?}: a title has one line, so the cursor has nowhere to go"
+            );
+            assert!(
+                !app.issue_editor_has_selection(),
+                "Shift-{code:?}: no text is selected"
+            );
+            assert_eq!(focus_jumplist_and_editor(&app), before, "Shift-{code:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_shift_down_stays_with_the_global_table_on_a_field_that_is_not_text_and_with_a_mutation_pending()
+     {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (mut app, pane_id, _) = issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        turn_standard_editing_on(&mut app);
+        app.open_issue_filter_editor(pane_id, 0);
+        let editor = issue_editor_of(&app, pane_id);
+        assert!(editor.text_field_spec().is_none());
+        let saved_view = editor.filter_saved_view;
+        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).filter_saved_view,
+            saved_view,
+            "Shift-Down on the saved view is not the form's: the choice does not move"
+        );
+        arrow(&mut app, KeyCode::Down, KeyModifiers::NONE).await;
+        assert_ne!(
+            issue_editor_of(&app, pane_id).filter_saved_view,
+            saved_view,
+            "the plain Down is the form's and moves the choice"
+        );
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        turn_standard_editing_on(&mut app);
+        press(&mut app, "t<Tab>alpha<CR>bravo").await;
+        crate::event::step_once(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        )
+        .await;
+        assert!(
+            issues_state(&app, pane_id)
+                .transient
+                .pending_mutation
+                .is_some(),
+            "the Create request is pending"
+        );
+        assert_eq!(field_cursor(&app, pane_id), (1, 5));
+        let message = issue_editor_of(&app, pane_id).error.clone();
+        arrow(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (1, 5),
+            "with a mutation pending Shift-Up does not reach the body"
+        );
+        assert_eq!(
+            issue_editor_of(&app, pane_id).error,
+            message,
+            "nor the frozen form, which would answer the key with its own message"
+        );
+        assert!(!app.issue_editor_has_selection());
+        assert_eq!(issue_editor_of(&app, pane_id).body, "alpha\nbravo");
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_shift_down_in_a_filter_or_dependency_text_field_is_the_forms_own_down_and_changes_no_choice()
+     {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, pane_id, _) = issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        turn_standard_editing_on(&mut app);
+        app.open_issue_filter_editor(pane_id, 1);
+        press(&mut app, "ab").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.dependency_text, "ab");
+        let draft = editor.filter_draft.clone();
+        let saved_view = editor.filter_saved_view;
+        let before = focus_jumplist_and_editor(&app);
+        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            (&editor.filter_draft, editor.filter_saved_view),
+            (&draft, saved_view),
+            "Shift-Down in the Filter form's search text changes no choice"
+        );
+        assert_eq!(editor.dependency_text, "ab");
+        assert!(
+            !app.issue_editor_has_selection(),
+            "and it selects no text: the form took the key, not the field"
+        );
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+
+        let (mut app, pane_id, project_id) =
+            issues_pane_beside_a_second_pane_with_a_session_jumplist();
+        turn_standard_editing_on(&mut app);
+        install_issue_page(
+            &mut app,
+            pane_id,
+            fixture_issue(project_id, Uuid::new_v4(), 905, "Dependency source"),
+        );
+        app.open_issue_dependency_editor(pane_id);
+        press(&mut app, "<Tab>ab").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.active_field, 1, "Tab moved to the Dependency text");
+        assert_eq!(editor.dependency_text, "ab");
+        let direction = editor.dependency_direction;
+        let before = focus_jumplist_and_editor(&app);
+        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            (
+                editor.dependency_direction,
+                editor.dependency_selected_row,
+                editor.dependency_issue_id
+            ),
+            (direction, 0, None),
+            "Shift-Down in the Dependency text changes neither the direction nor the candidate"
+        );
+        assert_eq!(editor.dependency_text, "ab");
+        assert!(!app.issue_editor_has_selection());
+        assert_eq!(focus_jumplist_and_editor(&app), before);
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_ctrl_l_typed_in_the_title_still_moves_the_pane_focus() {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        turn_standard_editing_on(&mut app);
+        press(&mut app, "abc").await;
+        ctrl(&mut app, 'l').await;
+        assert_ne!(
+            app.active_tab().focused_pane,
+            pane_id,
+            "in Standard editing Ctrl-L on a draft that is not stale is the pane focus, as before"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
     }
 
     #[tokio::test]

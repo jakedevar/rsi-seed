@@ -3,6 +3,12 @@
 set -euo pipefail
 # #1648: BSD awk splits bytes but matches wide chars in UTF-8 locales; pin bytes everywhere.
 export LC_ALL=C
+# #1653: disable background git gc/maintenance so repack never races with tar staging.
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=gc.auto
+export GIT_CONFIG_VALUE_0=0
+export GIT_CONFIG_KEY_1=maintenance.auto
+export GIT_CONFIG_VALUE_1=false
 umask 077
 
 die() {
@@ -12,11 +18,12 @@ die() {
 
 usage() {
     cat <<'EOF'
-Usage: rehearse-export.sh [--out DIR] [--check-only] [--verify-cargo-check] [--repo DIR] [--allowlist FILE]
+Usage: rehearse-export.sh [--out DIR] [--check-only] [--verify-cargo-check] [--verify-cargo-test] [--repo DIR] [--allowlist FILE]
 
   --out DIR             Target empty-or-new directory for fresh export (or existing export dir with --check-only).
   --check-only          Validate without leaving an exported directory (or validate an existing --out directory in place).
-  --verify-cargo-check  Run offline locked `cargo check --workspace --all-targets` against the exported tree.
+  --verify-cargo-check  Run offline locked `cargo check --workspace --all-targets --offline --locked` against a staged copy of the exported tree.
+  --verify-cargo-test   Run offline locked `cargo test --workspace --lib --offline --locked` against a staged copy of the exported tree.
   --repo DIR            Source Git repository root (defaults to the repository containing this script).
   --allowlist FILE      Allowlist file (defaults to <repo>/scripts/seed/export-allowlist.txt).
   -h, --help            Show this usage text.
@@ -24,55 +31,100 @@ EOF
 }
 
 out_dir=""
+seen_out="no"
 check_only="no"
+seen_check_only="no"
 verify_cargo_check="no"
+seen_verify_cargo_check="no"
+verify_cargo_test="no"
+seen_verify_cargo_test="no"
 repo_arg=""
+seen_repo="no"
 allowlist_arg=""
+seen_allowlist="no"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --out)
             [ "$#" -ge 2 ] || die "--out requires a directory argument"
-            [ -z "$out_dir" ] || die "--out specified more than once"
+            [ "$seen_out" = "no" ] || die "--out specified more than once"
+            seen_out="yes"
             out_dir="$2"
+            [ -n "$out_dir" ] || die "--out requires a non-empty directory argument"
+            # #1653: refuse flag-like option values beginning with '-'.
+            case "$out_dir" in
+                -*) die "--out value must not start with '-': $out_dir" ;;
+            esac
             shift 2
             ;;
         --out=*)
-            [ -z "$out_dir" ] || die "--out specified more than once"
+            [ "$seen_out" = "no" ] || die "--out specified more than once"
+            seen_out="yes"
             out_dir="${1#--out=}"
             [ -n "$out_dir" ] || die "--out requires a non-empty directory argument"
+            case "$out_dir" in
+                -*) die "--out value must not start with '-': $out_dir" ;;
+            esac
             shift
             ;;
         --check-only)
+            [ "$seen_check_only" = "no" ] || die "--check-only specified more than once"
+            seen_check_only="yes"
             check_only="yes"
             shift
             ;;
         --verify-cargo-check)
+            [ "$seen_verify_cargo_check" = "no" ] || die "--verify-cargo-check specified more than once"
+            seen_verify_cargo_check="yes"
             verify_cargo_check="yes"
+            shift
+            ;;
+        --verify-cargo-test)
+            [ "$seen_verify_cargo_test" = "no" ] || die "--verify-cargo-test specified more than once"
+            seen_verify_cargo_test="yes"
+            verify_cargo_test="yes"
             shift
             ;;
         --repo)
             [ "$#" -ge 2 ] || die "--repo requires a directory argument"
-            [ -z "$repo_arg" ] || die "--repo specified more than once"
+            [ "$seen_repo" = "no" ] || die "--repo specified more than once"
+            seen_repo="yes"
             repo_arg="$2"
+            [ -n "$repo_arg" ] || die "--repo requires a non-empty directory argument"
+            case "$repo_arg" in
+                -*) die "--repo value must not start with '-': $repo_arg" ;;
+            esac
             shift 2
             ;;
         --repo=*)
-            [ -z "$repo_arg" ] || die "--repo specified more than once"
+            [ "$seen_repo" = "no" ] || die "--repo specified more than once"
+            seen_repo="yes"
             repo_arg="${1#--repo=}"
             [ -n "$repo_arg" ] || die "--repo requires a non-empty directory argument"
+            case "$repo_arg" in
+                -*) die "--repo value must not start with '-': $repo_arg" ;;
+            esac
             shift
             ;;
         --allowlist)
             [ "$#" -ge 2 ] || die "--allowlist requires a file argument"
-            [ -z "$allowlist_arg" ] || die "--allowlist specified more than once"
+            [ "$seen_allowlist" = "no" ] || die "--allowlist specified more than once"
+            seen_allowlist="yes"
             allowlist_arg="$2"
+            [ -n "$allowlist_arg" ] || die "--allowlist requires a non-empty file argument"
+            case "$allowlist_arg" in
+                -*) die "--allowlist value must not start with '-': $allowlist_arg" ;;
+            esac
             shift 2
             ;;
         --allowlist=*)
-            [ -z "$allowlist_arg" ] || die "--allowlist specified more than once"
+            [ "$seen_allowlist" = "no" ] || die "--allowlist specified more than once"
+            seen_allowlist="yes"
             allowlist_arg="${1#--allowlist=}"
             [ -n "$allowlist_arg" ] || die "--allowlist requires a non-empty file argument"
+            case "$allowlist_arg" in
+                -*) die "--allowlist value must not start with '-': $allowlist_arg" ;;
+            esac
             shift
             ;;
         -h|--help)
@@ -85,14 +137,128 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ "$check_only" = "no" ] && [ -z "$out_dir" ]; then
+if [ "$check_only" = "no" ] && [ -z "$out_dir" ] && [ "$verify_cargo_check" = "no" ] && [ "$verify_cargo_test" = "no" ]; then
     usage >&2
-    die "either --out DIR or --check-only is required"
+    die "either --out DIR, --check-only, --verify-cargo-check, or --verify-cargo-test is required"
+fi
+
+# #1653: strip trailing slashes while preserving bare '/'.
+strip_trailing_slashes() {
+    local p="$1"
+    while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+        p="${p%/}"
+    done
+    printf '%s\n' "$p"
+}
+
+# #1653: allow Darwin's root-owned /tmp, /var, /etc aliases to /private/* only when traversed as an ancestor.
+is_darwin_root_os_alias() {
+    local cur="$1"
+    local rest="$2"
+    [ -n "$rest" ] || return 1
+    case "$cur" in
+        /tmp|/var|/etc)
+            [ ! -L "/private" ] && [ -d "/private" ] || return 1
+            [ ! -L "/private${cur}" ] && [ -d "/private${cur}" ] || return 1
+            [ "$(cd "$cur" 2>/dev/null && pwd -P)" = "/private${cur}" ]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# #1653: refuse any path that is itself a symlink or traverses any symlinked path component.
+verify_no_symlink_path_components() {
+    local label="$1"
+    local raw="$2"
+    local cur="" rest="$raw" part
+    case "$rest" in
+        /*)
+            rest="${rest#/}"
+            ;;
+    esac
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*)
+                part="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                part="$rest"
+                rest=""
+                ;;
+        esac
+        [ -n "$part" ] || continue
+        if [ -n "$cur" ]; then
+            cur="${cur}/${part}"
+        elif [ "${raw#/}" != "$raw" ]; then
+            cur="/${part}"
+        else
+            cur="$part"
+        fi
+        if [ -L "$cur" ]; then
+            if ! is_darwin_root_os_alias "$cur" "$rest"; then
+                die "${label} must not be or traverse a symlink: $cur"
+            fi
+        fi
+    done
+}
+
+# #1653: non-fatal strict symlink check (zero symlink components anywhere) for physical owned directories.
+is_strict_symlink_free_path() {
+    local raw="$1"
+    local cur="" rest="$raw" part
+    [ -n "$raw" ] || return 1
+    case "$rest" in
+        /*)
+            rest="${rest#/}"
+            ;;
+    esac
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*)
+                part="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                part="$rest"
+                rest=""
+                ;;
+        esac
+        [ -n "$part" ] || continue
+        if [ -n "$cur" ]; then
+            cur="${cur}/${part}"
+        elif [ "${raw#/}" != "$raw" ]; then
+            cur="/${part}"
+        else
+            cur="$part"
+        fi
+        if [ -L "$cur" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# #1653: normalize path arguments and refuse symlinked leaves or ancestors before any git, mktemp, or cargo call.
+if [ -n "$out_dir" ]; then
+    out_dir=$(strip_trailing_slashes "$out_dir")
+    verify_no_symlink_path_components "--out" "$out_dir"
+fi
+if [ -n "$repo_arg" ]; then
+    repo_arg=$(strip_trailing_slashes "$repo_arg")
+    verify_no_symlink_path_components "--repo" "$repo_arg"
+fi
+if [ -n "$allowlist_arg" ]; then
+    allowlist_arg=$(strip_trailing_slashes "$allowlist_arg")
+    verify_no_symlink_path_components "--allowlist" "$allowlist_arg"
 fi
 
 # #9592: resolve the default source repository from this script's own physical location (portable across GNU and BSD).
 script_dir=$(cd "$(dirname "$0")" && pwd -P)
 if [ -n "$repo_arg" ]; then
+    [ ! -L "$repo_arg" ] || die "--repo must not be a symlink: $repo_arg"
     [ -d "$repo_arg" ] || die "source repository does not exist: $repo_arg"
     repo_root=$(git -C "$repo_arg" rev-parse --show-toplevel 2>/dev/null) \
         || die "not a Git repository: $repo_arg"
@@ -111,14 +277,121 @@ fi
 [ -f "$allowlist_file" ] || die "allowlist file not found: $allowlist_file"
 [ ! -L "$allowlist_file" ] || die "allowlist file must not be a symlink: $allowlist_file"
 
-# #9592: private scratch directory and optional same-filesystem sibling staging dir; always removed on exit.
-tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/rehearse-export.XXXXXX")
-sibling_stage=""
-cleanup() {
-    if [ -n "$sibling_stage" ] && [ -e "$sibling_stage" ]; then
-        rm -rf "$sibling_stage"
+# #1653: per-run random ownership token verified before any rm -rf of a temp, stage, or output directory.
+owner_marker_name=".rehearse-export-owner"
+owner_git_marker_rel=".git/.rehearse-export-owner"
+owner_token=""
+if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    owner_token=$(od -An -tx1 -N16 /dev/urandom | tr -d '[:space:]')
+fi
+if [ -z "$owner_token" ]; then
+    owner_token="pid-$$-${RANDOM}-${RANDOM}-${RANDOM}-${RANDOM}"
+fi
+owner_token="rehearse-export:${owner_token}"
+
+# #1653: stamp a directory created by this run with its per-run ownership marker file.
+mark_owned_dir() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    local marker_path marker_parent
+    [ -n "$dir" ] || die "internal error: empty directory passed to mark_owned_dir"
+    dir=$(strip_trailing_slashes "$dir")
+    [ ! -L "$dir" ] && [ -d "$dir" ] || die "refusing to mark non-directory or symlink: $dir"
+    is_strict_symlink_free_path "$dir" || die "refusing to mark path traversing a symlink: $dir"
+    marker_path="${dir}/${rel}"
+    marker_parent=$(dirname "$marker_path")
+    if [ "$marker_parent" != "$dir" ]; then
+        [ ! -L "$marker_parent" ] || die "refusing to mark through symlinked directory: $marker_parent"
+        mkdir -p "$marker_parent"
+        [ ! -L "$marker_parent" ] && [ -d "$marker_parent" ] || die "refusing to mark non-directory: $marker_parent"
     fi
-    rm -rf "$tmp_root"
+    [ ! -L "$marker_path" ] || die "refusing to overwrite symlinked ownership marker: $marker_path"
+    printf '%s\n' "$owner_token" > "$marker_path"
+}
+
+# #1653: return 0 only when dir is a non-symlink directory carrying this run's exact ownership marker.
+verify_owned_dir() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    local marker_path marker_parent actual
+    [ -n "$dir" ] || return 1
+    dir=$(strip_trailing_slashes "$dir")
+    [ "$dir" != "/" ] || return 1
+    [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
+    is_strict_symlink_free_path "$dir" || return 1
+    marker_path="${dir}/${rel}"
+    marker_parent=$(dirname "$marker_path")
+    if [ "$marker_parent" != "$dir" ]; then
+        [ ! -L "$marker_parent" ] && [ -d "$marker_parent" ] || return 1
+    fi
+    [ ! -L "$marker_path" ] && [ -f "$marker_path" ] || return 1
+    actual=$(cat "$marker_path" 2>/dev/null) || return 1
+    [ "$actual" = "$owner_token" ]
+}
+
+# #1653: remove a directory only after confirming this run's ownership marker is intact.
+remove_owned_dir() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    [ -n "$dir" ] || return 0
+    dir=$(strip_trailing_slashes "$dir")
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        return 0
+    fi
+    if verify_owned_dir "$dir" "$rel"; then
+        rm -rf "$dir"
+    else
+        printf 'rehearse-export: refusing to remove unowned directory: %s\n' "$dir" >&2
+        return 1
+    fi
+}
+
+# #1653: verify the ownership marker matches this run's nonce before removing it; fail closed without deleting anything on mismatch.
+clear_owned_marker() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    local marker_path
+    [ -n "$dir" ] || return 1
+    dir=$(strip_trailing_slashes "$dir")
+    marker_path="${dir}/${rel}"
+    if verify_owned_dir "$dir" "$rel"; then
+        rm -f "$marker_path"
+    else
+        printf 'rehearse-export: refusing to clear unowned marker in directory: %s\n' "$dir" >&2
+        return 1
+    fi
+}
+
+# #9592: private scratch directory and optional same-filesystem sibling staging dir; always removed on exit.
+# #1653: create scratch and cargo verification staging under physical /tmp (never caller TMPDIR) and validate raw mktemp output before resolution or stamping.
+[ -d /tmp ] || die "system temp directory /tmp does not exist"
+sys_tmp_root=$(cd /tmp && pwd -P)
+[ -n "$sys_tmp_root" ] && [ ! -L "$sys_tmp_root" ] && [ -d "$sys_tmp_root" ] \
+    || die "system temp root is not a valid non-symlink directory: $sys_tmp_root"
+is_strict_symlink_free_path "$sys_tmp_root" \
+    || die "system temp root traverses a symlink: $sys_tmp_root"
+
+raw_tmp_root=$(mktemp -d "${sys_tmp_root}/rehearse-export.XXXXXX")
+[ -n "$raw_tmp_root" ] && [ ! -L "$raw_tmp_root" ] && [ -d "$raw_tmp_root" ] \
+    || die "failed to create non-symlink temporary directory: $raw_tmp_root"
+is_strict_symlink_free_path "$raw_tmp_root" \
+    || die "temporary directory traverses a symlink: $raw_tmp_root"
+tmp_root=$(cd "$raw_tmp_root" && pwd -P)
+[ "$tmp_root" = "$raw_tmp_root" ] \
+    || die "temporary directory resolved unexpectedly: $raw_tmp_root -> $tmp_root"
+mark_owned_dir "$tmp_root" "$owner_marker_name"
+sibling_stage=""
+published_created_out=""
+cleanup() {
+    if [ -n "$published_created_out" ]; then
+        remove_owned_dir "$published_created_out" "$owner_git_marker_rel" || true
+    fi
+    if [ -n "$sibling_stage" ]; then
+        remove_owned_dir "$sibling_stage" "$owner_git_marker_rel" || true
+    fi
+    if [ -n "$tmp_root" ]; then
+        remove_owned_dir "$tmp_root" "$owner_marker_name" || true
+    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -564,8 +837,15 @@ verify_seed_binary_targets() {
     local meta_json="$tmp_root/cargo-metadata.json"
     local bins_file="$tmp_root/cargo-bins.txt"
 
+    [ -d "$target_dir" ] || die "exported directory does not exist: $target_dir"
+    [ ! -L "$target_dir" ] || die "exported directory must not be a symlink: $target_dir"
+    # #1653: canonicalize target_dir and pass ./Cargo.toml so relative paths never resolve twice.
+    target_dir=$(cd "$target_dir" && pwd -P)
+
     command -v cargo >/dev/null 2>&1 || die "cargo is required to verify workspace metadata and Seed binary targets"
-    cargo metadata --manifest-path "$target_dir/Cargo.toml" --no-deps --offline --format-version 1 > "$meta_json" \
+    # #1653: run cargo metadata inside target_dir so caller's .cargo/config.toml never leaks in.
+    (cd "$target_dir" && env -u GIT_PAGER -u PAGER cargo metadata \
+        --manifest-path ./Cargo.toml --no-deps --offline --format-version 1) > "$meta_json" \
         || die "cargo metadata --no-deps --offline failed on exported Cargo.toml"
 
     if command -v jq >/dev/null 2>&1; then
@@ -1118,6 +1398,8 @@ verify_tree_contents() {
 
     [ -d "$target_dir" ] || die "exported directory does not exist: $target_dir"
     [ ! -L "$target_dir" ] || die "exported directory must not be a symlink: $target_dir"
+    # #1653: canonicalize target_dir early so relative paths never double-resolve in subshells.
+    target_dir=$(cd "$target_dir" && pwd -P)
 
     # #9592: reject a symlinked or non-directory .git explicitly BEFORE pruning ./.git in find.
     if [ -L "$target_dir/.git" ]; then
@@ -1340,18 +1622,52 @@ verify_tree_contents() {
     ' "$manifests_file" "$target_dir/Cargo.toml" || exit 1
 
     verify_seed_binary_targets "$target_dir"
+}
 
-    # #9627: optionally verify offline locked compilation of the full exported workspace (--all-targets)
-    # #9627: after verify_seed_binary_targets has already confirmed all 5 Seed binaries exist in offline metadata.
-    if [ "$verify_cargo_check" = "yes" ]; then
-        local check_target="$tmp_root/cargo-check-target"
-        mkdir -p "$check_target"
-        CARGO_TARGET_DIR="$check_target" cargo check \
-            --manifest-path "$target_dir/Cargo.toml" \
-            --offline --locked \
-            --workspace --all-targets \
-            || die "cargo check --offline --locked --workspace --all-targets failed on exported tree"
-    fi
+# #1653: run offline locked cargo check on an owned disposable copy under tmp_root so stage_dir and --out stay untouched.
+run_verify_cargo_check() {
+    local target_dir="$1"
+    local check_ws="$tmp_root/cargo-check-ws"
+    local check_target="$tmp_root/cargo-check-target"
+    command -v cargo >/dev/null 2>&1 || die "cargo is required for --verify-cargo-check"
+    remove_owned_dir "$check_ws" "$owner_git_marker_rel" \
+        || die "refusing to remove unowned cargo-check workspace: $check_ws"
+    remove_owned_dir "$check_target" "$owner_marker_name" \
+        || die "refusing to remove unowned cargo-check target: $check_target"
+    mkdir -p "$check_ws" "$check_target"
+    mark_owned_dir "$check_ws" "$owner_git_marker_rel"
+    mark_owned_dir "$check_target" "$owner_marker_name"
+    (cd "$target_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$check_ws" && tar -xf -)
+    verify_owned_dir "$check_ws" "$owner_git_marker_rel" \
+        || die "refusing to run cargo check: workspace ownership marker mismatch: $check_ws"
+    # #1653: run cargo inside the staged workspace under physical /tmp with ./Cargo.toml so no caller config leaks in.
+    (cd "$check_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$check_target" cargo check \
+        --workspace --all-targets --offline --locked \
+        --manifest-path ./Cargo.toml) \
+        || die "cargo check --workspace --all-targets --offline --locked failed on exported tree"
+}
+
+# #1653: run offline locked cargo test on an owned disposable copy under tmp_root so stage_dir and --out stay untouched.
+run_verify_cargo_test() {
+    local target_dir="$1"
+    local test_ws="$tmp_root/cargo-test-ws"
+    local test_target="$tmp_root/cargo-test-target"
+    command -v cargo >/dev/null 2>&1 || die "cargo is required for --verify-cargo-test"
+    remove_owned_dir "$test_ws" "$owner_git_marker_rel" \
+        || die "refusing to remove unowned cargo-test workspace: $test_ws"
+    remove_owned_dir "$test_target" "$owner_marker_name" \
+        || die "refusing to remove unowned cargo-test target: $test_target"
+    mkdir -p "$test_ws" "$test_target"
+    mark_owned_dir "$test_ws" "$owner_git_marker_rel"
+    mark_owned_dir "$test_target" "$owner_marker_name"
+    (cd "$target_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$test_ws" && tar -xf -)
+    verify_owned_dir "$test_ws" "$owner_git_marker_rel" \
+        || die "refusing to run cargo test: workspace ownership marker mismatch: $test_ws"
+    # #1653: run cargo inside the staged workspace under physical /tmp with ./Cargo.toml so no caller config leaks in.
+    (cd "$test_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$test_target" cargo test \
+        --workspace --lib --offline --locked \
+        --manifest-path ./Cargo.toml) \
+        || die "cargo test --workspace --lib --offline --locked failed on exported tree"
 }
 
 # #9592: verify fresh single-commit orphan Git repository invariants after initialization/commit.
@@ -1403,15 +1719,26 @@ validate_allowlist
 
 # #9592: in-place validation mode when both --check-only and --out are supplied.
 if [ "$check_only" = "yes" ] && [ -n "$out_dir" ]; then
+    verify_no_symlink_path_components "--out" "$out_dir"
+    [ -d "$out_dir" ] || die "exported directory does not exist: $out_dir"
+    [ ! -L "$out_dir" ] || die "exported directory must not be a symlink: $out_dir"
+    # #1653: canonicalize --out early so relative --check-only --out paths resolve once everywhere.
+    out_dir=$(cd "$out_dir" && pwd -P)
     verify_tree_contents "$out_dir"
     verify_git_repo "$out_dir"
+    if [ "$verify_cargo_check" = "yes" ]; then
+        run_verify_cargo_check "$out_dir"
+    fi
+    if [ "$verify_cargo_test" = "yes" ]; then
+        run_verify_cargo_test "$out_dir"
+    fi
     print_clean_line "$out_dir"
     exit 0
 fi
 
 # #9592: preflight target --out WITHOUT creating or writing to it until private staging passes all checks.
 out_preexisted="no"
-if [ "$check_only" = "no" ]; then
+if [ "$check_only" = "no" ] && [ -n "$out_dir" ]; then
     if [ -L "$out_dir" ]; then
         die "--out must not be a symlink: $out_dir"
     fi
@@ -1714,8 +2041,11 @@ verify_tree_contents "$stage_dir"
 
 # #9592: initialize fresh single-commit orphan Git repository inside staging and verify Git invariants before publishing.
 git -C "$stage_dir" init --quiet --initial-branch=main --template=""
-if [ -d "$stage_dir/.git/hooks" ]; then
-    rm -rf "$stage_dir/.git/hooks"
+if [ -d "$stage_dir/.git/hooks" ] && [ ! -L "$stage_dir/.git/hooks" ]; then
+    # #1653: clear hooks under per-run ownership discipline without leaving any marker inside stage_dir.
+    mark_owned_dir "$stage_dir/.git/hooks" "$owner_marker_name"
+    remove_owned_dir "$stage_dir/.git/hooks" "$owner_marker_name" \
+        || die "refusing to remove unowned hooks directory: $stage_dir/.git/hooks"
     mkdir -p "$stage_dir/.git/hooks"
 fi
 git -C "$stage_dir" add --all
@@ -1727,11 +2057,22 @@ git -C "$stage_dir" \
     -c commit.gpgsign=false \
     -c tag.gpgsign=false \
     -c core.hooksPath=/dev/null \
+    -c gc.auto=0 \
+    -c maintenance.auto=false \
     commit --quiet --no-verify -m "Initial Seed export rehearsal"
 
 verify_git_repo "$stage_dir"
 
-if [ "$check_only" = "yes" ]; then
+# #1653: run optional cargo check/test on owned disposable copies before publishing --out.
+if [ "$verify_cargo_check" = "yes" ]; then
+    run_verify_cargo_check "$stage_dir"
+fi
+
+if [ "$verify_cargo_test" = "yes" ]; then
+    run_verify_cargo_test "$stage_dir"
+fi
+
+if [ "$check_only" = "yes" ] || [ -z "$out_dir" ]; then
     print_clean_line "$stage_dir"
     exit 0
 fi
@@ -1739,21 +2080,68 @@ fi
 # #9592: build a verified sibling staging dir on --out's own parent filesystem, then publish via atomic mv.
 out_parent=$(dirname "$out_dir")
 out_base=$(basename "$out_dir")
+# #1653: re-verify --out ancestors before and after mkdir -p so swapped symlinks never slip in.
+verify_no_symlink_path_components "--out" "$out_dir"
 mkdir -p "$out_parent"
+verify_no_symlink_path_components "--out" "$out_dir"
 out_parent_phys=$(cd "$out_parent" && pwd -P)
+is_strict_symlink_free_path "$out_parent_phys" \
+    || die "--out parent resolved through a symlink: $out_parent_phys"
 out_target="${out_parent_phys}/${out_base}"
 [ "$out_target" != "$repo_root" ] || die "--out must not be the source repository root"
 
-sibling_stage=$(mktemp -d "${out_parent_phys}/.rehearse-export-stage.XXXXXX")
-(cd "$stage_dir" && tar -cf - .) | (cd "$sibling_stage" && tar -xf -)
+raw_sibling_stage=$(mktemp -d "${out_parent_phys}/.rehearse-export-stage.XXXXXX")
+# #1653: validate raw mktemp -d output before stamping or using sibling_stage.
+[ -n "$raw_sibling_stage" ] && [ ! -L "$raw_sibling_stage" ] && [ -d "$raw_sibling_stage" ] \
+    || die "failed to create non-symlink sibling staging directory: $raw_sibling_stage"
+is_strict_symlink_free_path "$raw_sibling_stage" \
+    || die "sibling staging directory traverses a symlink: $raw_sibling_stage"
+[ "$(cd "$raw_sibling_stage" && pwd -P)" = "$raw_sibling_stage" ] \
+    || die "sibling staging directory resolved unexpectedly: $raw_sibling_stage"
+sibling_stage="$raw_sibling_stage"
+# #1653: stamp sibling_stage once immediately on creation; never re-stamp after tar or mv.
+mark_owned_dir "$sibling_stage" "$owner_git_marker_rel"
+stage_base=$(basename "$sibling_stage")
+(cd "$stage_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$sibling_stage" && tar -xf -)
+# #1653: verify original ownership marker survived tar extraction without re-stamping.
+verify_owned_dir "$sibling_stage" "$owner_git_marker_rel" \
+    || die "refusing to publish: staging ownership marker mismatch after extraction: $sibling_stage"
 verify_git_repo "$sibling_stage"
+verify_owned_dir "$sibling_stage" "$owner_git_marker_rel" \
+    || die "refusing to publish: staging ownership marker mismatch before publish: $sibling_stage"
 
 if [ "$out_preexisted" = "yes" ]; then
     # #9592: rmdir succeeds only while --out remains empty, allowing an atomic same-fs mv into place.
     rmdir "$out_target" 2>/dev/null || die "--out directory must remain empty until publication: $out_dir"
 fi
-mv "$sibling_stage" "$out_target"
+
+if [ -e "$out_target" ] || [ -L "$out_target" ]; then
+    die "refusing to publish: --out already exists at publish time: $out_dir"
+fi
+
+mv -n "$sibling_stage" "$out_target"
+if [ -e "$sibling_stage" ] || [ -L "$sibling_stage" ]; then
+    die "refusing to publish: --out appeared during publication: $out_dir"
+fi
+
+if [ -e "$out_target/$stage_base" ] || [ -L "$out_target/$stage_base" ]; then
+    remove_owned_dir "$out_target/$stage_base" "$owner_git_marker_rel" || true
+    sibling_stage=""
+    die "refusing to publish: --out existed at publish time (prevented nested move): $out_dir"
+fi
+
 sibling_stage=""
+if [ ! -d "$out_target/.git" ] || [ -L "$out_target/.git" ]; then
+    die "publish verification failed: top-level .git missing at $out_dir"
+fi
+
+if [ "$out_preexisted" = "no" ]; then
+    published_created_out="$out_target"
+fi
 
 verify_git_repo "$out_target"
+published_created_out=""
+# #1653: verify ownership marker matches this run's nonce before removing it so --out carries zero marker files.
+clear_owned_marker "$out_target" "$owner_git_marker_rel" \
+    || die "refusing to publish: ownership marker mismatch before clearing marker: $out_dir"
 print_clean_line "$out_target"

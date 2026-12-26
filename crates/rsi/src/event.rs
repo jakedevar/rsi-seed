@@ -181,6 +181,7 @@ fn global_guard_holds(app: &crate::app::App, guard: crate::key_tables::GlobalGua
             && !app.any_overlay_active()
             && !is_input_bar_insert(app)
             && !pane_vim_cmdline_open(app)
+            && !app.issue_editor_text_owns_editing_chords()
     };
     match guard {
         GlobalGuard::Always => true,
@@ -343,6 +344,7 @@ async fn step_once_with_clock<C: EventClock>(
     // Text surfaces follow the live editing mode before their first key, not
     // only at the next frame (#1628).
     app.sync_standard_surfaces();
+    app.sync_focused_issue_editor_text();
 
     // Ctrl+V clipboard paste - must come before the Press-only filter.
     // Ghostty with `performable:ctrl+v=paste_from_clipboard` sends

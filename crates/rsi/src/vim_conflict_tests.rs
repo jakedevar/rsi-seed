@@ -899,6 +899,20 @@ fn issue_editor_field(app: &App) -> Option<&InputSurface> {
     }
 }
 
+fn issue_editor_form(app: &App) -> Option<&crate::types::IssueEditorState> {
+    match app.focused_pane() {
+        Some(Pane::Issues(state)) => state.transient.editor.as_ref(),
+        _ => None,
+    }
+}
+
+/// The title holds `abc`, with the cursor after it, in insert mode.
+fn title_still_typing_abc(app: &App) -> bool {
+    issue_editor_field(app).is_some_and(|f| {
+        f.content() == "abc" && f.textarea.cursor_pos() == (0, 3) && f.mode == PopupMode::Insert
+    })
+}
+
 #[tokio::test]
 async fn form_rsi_bindings_win() {
     let mut r = Rows::new(VimSurface::Form);
@@ -917,6 +931,60 @@ async fn form_rsi_bindings_win() {
         "? (Issue editor)",
         matches!(app.overlay, OverlayState::KeybindingsHelp { .. }),
         "at rest in normal mode ? in the Issue editor opens contextual help",
+    );
+
+    let mut app = issue_editor_app().await;
+    press(&mut app, "abc").await;
+    let notices = app.notifications.len();
+    press(&mut app, "<C-l>").await;
+    r.check(
+        "CTRL-L in insert mode (Issue editor)",
+        title_still_typing_abc(&app),
+        "Ctrl-L typed in insert mode puts no character into the title, which stays in insert mode",
+    );
+    r.check(
+        "CTRL-L in insert mode (Issue editor)",
+        app.issue_editor_open() && app.notifications.len() == notices,
+        "on a draft that is not stale the editor takes Ctrl-L and does nothing: the form stays and no notice is shown",
+    );
+    let mut app = issue_editor_app().await;
+    press(&mut app, "abc").await;
+    if let Some(Pane::Issues(state)) = app.focused_pane_mut()
+        && let Some(editor) = state.transient.editor.as_mut()
+    {
+        editor.stale_conflict = true;
+    }
+    press(&mut app, "<C-l>").await;
+    r.check(
+        "CTRL-L in insert mode (Issue editor)",
+        issue_editor_form(&app).is_some_and(|e| e.discard_armed && e.title == "abc"),
+        "on a stale draft Ctrl-L typed in insert mode is the form's reload: it asks before it discards the dirty draft, and types nothing",
+    );
+
+    let mut app = issue_editor_app().await;
+    press(&mut app, "abc<Tab>").await;
+    r.check(
+        "CTRL-I / <Tab> in insert mode (Issue editor)",
+        issue_editor_form(&app)
+            .is_some_and(|e| e.active_field == 1 && e.title == "abc" && e.body.is_empty()),
+        "Tab typed in insert mode moves to the next field of the form; no tab character is typed",
+    );
+    let mut app = issue_editor_app().await;
+    for _ in 0..3 {
+        app.push_jumplist(Uuid::new_v4());
+    }
+    app.jumplist_cursor = 1;
+    press(&mut app, "abc<C-i>").await;
+    r.check(
+        "CTRL-I / <Tab> in insert mode (Issue editor)",
+        title_still_typing_abc(&app)
+            && issue_editor_form(&app).is_some_and(|e| e.active_field == 0),
+        "Ctrl-I as its own key types nothing into the title and does not move to the next field",
+    );
+    r.check(
+        "CTRL-I / <Tab> in insert mode (Issue editor)",
+        (app.session_jumplist.len(), app.jumplist_cursor) == (3, 1),
+        "Ctrl-I typed in insert mode does not move the session jumplist",
     );
 
     // CTRL-Q is the owner's: the body ignores it.

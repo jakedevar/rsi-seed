@@ -372,6 +372,24 @@ pub const VIM_CONFLICTS: &[VimConflict] = &[
         cap: None,
     },
     VimConflict {
+        key: "CTRL-L in insert mode (Issue editor)",
+        vim_meaning: "insert the character CTRL-L itself",
+        surfaces: &[VimSurface::Form],
+        rsi_binding: "the Issue editor takes Ctrl-L before its text field: on a stale draft it \
+                      is the form's reload of the latest Issue; on any other draft it does \
+                      nothing while the field is in insert mode, and no character is typed",
+        cap: None,
+    },
+    VimConflict {
+        key: "CTRL-I / <Tab> in insert mode (Issue editor)",
+        vim_meaning: "insert a <Tab>",
+        surfaces: &[VimSurface::Form],
+        rsi_binding: "Tab: the next field of the form; a Ctrl-I that arrives as its own key \
+                      types nothing and moves neither the field focus nor the session \
+                      jumplist",
+        cap: None,
+    },
+    VimConflict {
         key: "CTRL-D (insert mode)",
         vim_meaning: "remove one 'shiftwidth' of indent",
         surfaces: &[VimSurface::Form],

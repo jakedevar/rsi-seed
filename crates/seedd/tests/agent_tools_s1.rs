@@ -8,6 +8,10 @@ mod support;
 #[path = "../src/agent_controls.rs"]
 mod agent_controls;
 
+// #9649: Shared sibling-binary probe fixing Kaizen #9645 stale target-pool MCP binaries.
+#[path = "support/sibling_bins.rs"]
+mod sibling_bins;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -1199,7 +1203,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 // #9646: `agent.rs` routes child lifecycle exclusively via `agent_lifecycle` rather than operator `launch::`).
 #[test]
 fn catalog_equals_dispatch_and_seedd_source_invariants() {
-    // #9646: SEED_VERBS table invariant, expanded to 13 entries and 11 MCP tools in S6/S4c.
+    // #9649: SEED_VERBS table invariant, expanded to 17 entries and 15 MCP tools in S2b.
     let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
     assert_eq!(
         methods,
@@ -1215,6 +1219,10 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "AgentSpawnChild",
             "AgentContinueChild",
             "AgentHalt",
+            "AgentSetIssueDependency",
+            "AgentListIssueEvents",
+            "AgentArchiveIssue",
+            "AgentRestoreIssue",
             "GetHealthStatus",
             "GetDaemonCapabilities",
         ]
@@ -1234,15 +1242,19 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "rsi_control_spawn_child",
             "rsi_control_continue_child",
             "rsi_control_halt",
+            "rsi_control_set_issue_dependency",
+            "rsi_control_list_issue_events",
+            "rsi_control_archive_issue",
+            "rsi_control_restore_issue",
         ]
     );
 
-    // #9635: If sibling `seed-agent-mcp` is built beside `seedd`, spawn it with `--seed` and check `tools/list`.
-    if let Some(mcp_bin) = Path::new(env!("CARGO_BIN_EXE_seedd"))
-        .parent()
-        .map(|p| p.join(rsi_common::identity::HELPER_AGENT_MCP))
-        .filter(|p| p.is_file())
-    {
+    // #9649: Probe sibling `seed-agent-mcp --seed` first (Kaizen #9645); skip missing/stale
+    // #9649: target-pool copies cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`.
+    if let Some(mcp_bin) = sibling_bins::resolve_sibling_mcp_for_test(
+        Path::new(env!("CARGO_BIN_EXE_seedd")),
+        &expected_mcp,
+    ) {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
 
