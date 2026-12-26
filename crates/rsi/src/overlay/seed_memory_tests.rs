@@ -2514,6 +2514,206 @@ async fn a_command_line_longer_than_the_last_row_of_a_memory_form_is_cut_at_the_
     }
 }
 
+/// The lines a save is sent under. No character of `:undo` is in the text of
+/// either form. `/be` finds `beta`, so the cursor of the text box has moved
+/// when the save is sent.
+const OPEN_LINES: [(char, &str); 2] = [(':', "undo"), ('/', "be")];
+
+/// The open command line of the text box of `form`: what it holds, with its
+/// first character, and where its cursor is. `None` when no line is open.
+fn command_line(app: &App, form: TextForm) -> Option<(String, usize)> {
+    match form {
+        TextForm::Note => note_command_line(app),
+        TextForm::Correction => form_box(app)
+            .vim_state
+            .cmdline
+            .as_ref()
+            .map(|line| (line.prompt(), line.cursor)),
+    }
+}
+
+/// The saves of `form` the stub has seen.
+fn saves(stub: &MemoryStub, form: TextForm) -> Vec<Value> {
+    match form {
+        TextForm::Note => notes(stub),
+        TextForm::Correction => writes(stub),
+    }
+}
+
+/// The save of `form` as [`open_form`] leaves it on the stub of
+/// [`opened_in`], as the stub sees it.
+fn the_save(form: TextForm) -> Value {
+    match form {
+        TextForm::Note => personal_note("fact", "alpha beta"),
+        TextForm::Correction => json!({
+            "target_id": "11110000-0000-0000-0000-000000000000",
+            "text": "alpha beta gamma",
+        }),
+    }
+}
+
+/// The keys on the last row of `form` on a screen of `size`, while its text
+/// box is in the mode `mode` names.
+fn keys_of(form: TextForm, size: (u16, u16), mode: &str) -> String {
+    match (form, size) {
+        (TextForm::Note, (80, _)) => {
+            format!("{mode}  ·  Tab next row  ·  Ctrl-S save  ·  Esc cancel")
+        }
+        (TextForm::Correction, (80, _)) => format!("{mode}  ·  Ctrl-S save  ·  Esc cancel"),
+        _ => "Ctrl-S save  ·  Esc cancel".to_string(),
+    }
+}
+
+/// With the text box of `form` at rest in normal mode: `opener` opens a line
+/// and `typed` goes into it. The line is then open and is the form's last
+/// row, in place of the row that names Ctrl-S. Returns the line.
+async fn open_a_line(app: &mut App, form: TextForm, opener: char, typed: &str) -> String {
+    let line = format!("{opener}{typed}");
+    press_char(app, opener).await;
+    type_text(app, typed).await;
+    assert_eq!(
+        command_line(app, form),
+        Some((line.clone(), typed.len())),
+        "{form:?}: {line} is open"
+    );
+    for size in LINE_SIZES {
+        assert_eq!(
+            last_row(app, size),
+            (line.clone(), vec![line.len()]),
+            "{form:?} on {size:?}: the last row is {line}"
+        );
+    }
+    line
+}
+
+#[tokio::test]
+async fn in_vim_mode_ctrl_s_with_a_command_line_open_sends_the_text_alone_once_and_the_form_opens_again_with_its_keys()
+ {
+    for (form, (opener, typed)) in BOTH_FORMS
+        .into_iter()
+        .flat_map(|form| OPEN_LINES.map(|line| (form, line)))
+    {
+        let case = format!("{form:?} with {opener}{typed}");
+        crate::vim_textarea::reset_search_state();
+        let (stub, mut app) = opened_in("vim").await;
+        open_form(&mut app, form).await;
+        press(&mut app, KeyCode::Esc).await;
+        let text = form_text(&app, form);
+        open_a_line(&mut app, form, opener, typed).await;
+
+        ctrl(&mut app, 's').await;
+        assert_eq!(
+            saves(&stub, form),
+            [the_save(form)],
+            "{case}: one request, and no character of the line in it"
+        );
+        assert_eq!(the_save(form)["text"], text, "{case}: the text box's text");
+        assert_eq!(notes(&stub).len() + writes(&stub).len(), 1, "{case}");
+        assert!(!form_is_open(&app, form), "{case}: the form is closed");
+
+        assert!(settle(&mut app).await, "{case}: the list is read again");
+        assert_eq!(selected_id(&app), NEW_ID, "{case}");
+        let count = match form {
+            TextForm::Note => "2 items",
+            TextForm::Correction => "1 item",
+        };
+        let rows = view(&mut app, (80, 24));
+        assert_eq!(rows[..2], [LIST_HEAD, count], "{case}: the list is drawn");
+        assert_eq!(rows[18..], [FILTER_HINTS, MOVE_HINTS], "{case}");
+
+        let key = match form {
+            TextForm::Note => 'a',
+            TextForm::Correction => 'c',
+        };
+        press_char(&mut app, key).await;
+        assert!(form_is_open(&app, form), "{case}: the form is open again");
+        assert_eq!(command_line(&app, form), None, "{case}: no line is open");
+        for size in LINE_SIZES {
+            assert_eq!(
+                last_row(&mut app, size),
+                (keys_of(form, size, "INSERT"), Vec::new()),
+                "{case} on {size:?}: the last row is the keys"
+            );
+        }
+        assert_eq!(saves(&stub, form).len(), 1, "{case}");
+        assert_eq!(list_requests(&stub).len(), 2, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn in_vim_mode_a_save_refused_with_a_command_line_open_is_sent_once_without_the_line_and_the_line_stays_open()
+ {
+    let said = "memory_text_invalid: memory text must not contain NUL bytes";
+    for (form, (opener, typed)) in BOTH_FORMS
+        .into_iter()
+        .flat_map(|form| OPEN_LINES.map(|line| (form, line)))
+    {
+        let case = format!("{form:?} with {opener}{typed}");
+        crate::vim_textarea::reset_search_state();
+        let (stub, mut app) = opened_in("vim").await;
+        stub.script(&[Write::Refused(
+            "memory_text_invalid",
+            "memory text must not contain NUL bytes",
+        )]);
+        open_form(&mut app, form).await;
+        press(&mut app, KeyCode::Esc).await;
+        let text = form_text(&app, form);
+        let line = open_a_line(&mut app, form, opener, typed).await;
+
+        ctrl(&mut app, 's').await;
+        assert_eq!(
+            saves(&stub, form),
+            [the_save(form)],
+            "{case}: one request, and no character of the line in it"
+        );
+        assert_eq!(the_save(form)["text"], text, "{case}: the text box's text");
+        assert_eq!(notes(&stub).len() + writes(&stub).len(), 1, "{case}");
+        assert!(form_is_open(&app, form), "{case}: the form is still open");
+        assert_eq!(
+            command_line(&app, form),
+            Some((line.clone(), typed.len())),
+            "{case}: and so is the line"
+        );
+        for size in LINE_SIZES {
+            assert_eq!(
+                last_row(&mut app, size),
+                (line.clone(), vec![line.len()]),
+                "{case} on {size:?}: the last row is still the line"
+            );
+        }
+        let refused = view(&mut app, (80, 24));
+        assert_eq!(
+            refused[18..],
+            [said, line.as_str()],
+            "{case}: what the save said is on the row above the line"
+        );
+        assert!(refused.contains(&text), "{case}: {refused:?}");
+
+        press(&mut app, KeyCode::Esc).await;
+        assert_eq!(
+            command_line(&app, form),
+            None,
+            "{case}: Esc closes the line"
+        );
+        assert!(form_is_open(&app, form), "{case}: and not the form");
+        for size in LINE_SIZES {
+            assert_eq!(
+                last_row(&mut app, size),
+                (keys_of(form, size, "NORMAL"), Vec::new()),
+                "{case} on {size:?}: the keys are back"
+            );
+        }
+        assert_eq!(view(&mut app, (80, 24))[18], said, "{case}");
+        assert_eq!(form_text(&app, form), text, "{case}");
+        assert_eq!(saves(&stub, form).len(), 1, "{case}: nothing is sent again");
+        assert_eq!(
+            list_requests(&stub).len(),
+            1,
+            "{case}: a refusal reads no list"
+        );
+    }
+}
+
 /// The rows the pop-up draws between its borders on a screen of `size`, the
 /// pop-up alone on an empty screen: read as [`view`] reads them.
 fn pop_up_alone(app: &mut App, (width, height): (u16, u16)) -> Vec<String> {

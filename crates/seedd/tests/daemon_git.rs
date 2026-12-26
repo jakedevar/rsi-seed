@@ -293,6 +293,109 @@ fn the_kernel_holds_the_daemons_git_whatever_the_repository_or_the_sandbox_says(
     git(&second, &["fsck", "--full"]);
     git(&root, &["fsck", "--full"]);
 
+    // #9624: linked-worktree donor shares its common store and bind_worker fails closed on gitfile swap.
+    let linked_main = repository(&base.join("linked-main"));
+    let linked_other = repository(&base.join("linked-other"));
+    let linked_wt = base.join("linked-wt");
+    git(
+        &linked_main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let linked_objects = prepare(&linked_wt);
+    assert_eq!(prepare(&linked_main), linked_objects);
+    let for_linked =
+        |root: &Path| Domain::for_allocation(&linked_wt, root).expect("linked allocation domain");
+    let (_, linked_root, linked_made) = allocate(&linked_wt, Some(&for_linked));
+    linked_made.expect("sandbox allocated from linked worktree");
+    let linked_turn = Domain::for_turn(&linked_wt, &linked_root).expect("linked turn domain");
+    assert_eq!(linked_turn.objects(), Some(linked_objects.as_path()));
+    linked_turn
+        .bind_worker(&linked_root)
+        .expect("intact linked worktree binds worker store");
+    let (_, swapped_root, swapped_made) = allocate(&linked_wt, Some(&for_linked));
+    swapped_made.expect("second sandbox allocated from linked worktree");
+    let swapped_turn = Domain::for_turn(&linked_wt, &swapped_root).expect("swapped turn domain");
+    std::fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", linked_other.join(".git").display()),
+    )
+    .expect("swap linked worktree gitfile");
+    let swapped_err = swapped_turn
+        .bind_worker(&swapped_root)
+        .expect_err("repointed linked worktree gitfile must fail closed")
+        .to_string();
+    assert!(
+        swapped_err.contains("worker store binding does not match custody"),
+        "{swapped_err}"
+    );
+    std::fs::remove_file(linked_wt.join(".git")).expect("remove linked worktree gitfile");
+    let removed_err = swapped_turn
+        .bind_worker(&swapped_root)
+        .expect_err("removed linked worktree gitfile must fail closed")
+        .to_string();
+    assert!(
+        removed_err.contains("worker store binding does not match custody"),
+        "{removed_err}"
+    );
+    // #9624: replacing linked-worktree `.git` with a symlink to main `.git` must fail closed.
+    std::os::unix::fs::symlink(linked_main.join(".git"), linked_wt.join(".git"))
+        .expect("symlink linked worktree .git to main common .git");
+    let symlink_err = swapped_turn
+        .bind_worker(&swapped_root)
+        .expect_err("symlinked linked worktree .git to main common dir must fail closed")
+        .to_string();
+    assert!(
+        symlink_err.contains("worker store binding does not match custody"),
+        "{symlink_err}"
+    );
+    // #9624: removing `.git` on a linked worktree nested inside its main checkout must fail closed.
+    let nested_wt = linked_main.join("nested-wt");
+    git(
+        &linked_main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            nested_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let for_nested =
+        |root: &Path| Domain::for_allocation(&nested_wt, root).expect("nested allocation domain");
+    let (_, nested_root, nested_made) = allocate(&nested_wt, Some(&for_nested));
+    nested_made.expect("sandbox allocated from nested linked worktree");
+    let nested_turn = Domain::for_turn(&nested_wt, &nested_root).expect("nested turn domain");
+    assert_eq!(nested_turn.objects(), Some(linked_objects.as_path()));
+    std::fs::remove_file(nested_wt.join(".git")).expect("remove nested worktree gitfile");
+    let nested_err = nested_turn
+        .bind_worker(&nested_root)
+        .expect_err("removed nested linked worktree gitfile must not fall back to parent .git")
+        .to_string();
+    assert!(
+        nested_err.contains("worker store binding does not match custody"),
+        "{nested_err}"
+    );
+    // #9624: repointing `.git` to main `.git` via a regular gitfile must also fail on git_dir mismatch.
+    std::fs::write(
+        nested_wt.join(".git"),
+        format!("gitdir: {}\n", linked_main.join(".git").display()),
+    )
+    .expect("repoint nested worktree gitfile to main .git");
+    let repointed_common_err = nested_turn
+        .bind_worker(&nested_root)
+        .expect_err("repointed gitfile to main .git must fail on git_dir mismatch")
+        .to_string();
+    assert!(
+        repointed_common_err.contains("worker store binding does not match custody"),
+        "{repointed_common_err}"
+    );
+
     // A donor advance in the gap must fail at the ref transaction. The
     // allocator is never allowed to fetch or write the missing object.
     let advancing = repository(&base.join("advancing"));
@@ -962,6 +1065,28 @@ fn the_health_answer_counts_confined_git_and_a_shaped_sandbox_is_continued_harml
     assert!(
         health["daemon_git"]["identity_commands"].as_u64().unwrap() >= 4,
         "{health}"
+    );
+
+    // #9624: end-to-end linked worktree donor launch succeeds through bind_worker gitfile check.
+    let ordinary_linked = base.join("ordinary-linked");
+    git(
+        &ordinary,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            ordinary_linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let linked_launched: Launched = client.read(
+        "LaunchSession",
+        launch_params("say pong from linked", &ordinary_linked),
+    );
+    let linked_session = settled(&mut client, linked_launched.session_id, 1);
+    assert!(
+        linked_session.sandbox_root.is_some(),
+        "linked worktree launch must receive a sandbox"
     );
 
     // Review da6d4b66, `parse_config_comment_quote_bypass`: a quote and a

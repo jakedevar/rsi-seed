@@ -211,6 +211,11 @@ pub async fn handle(daemon: &Daemon, request: &RpcRequest) -> Result<Value> {
             Ok(json!({"ok": true}))
         }
         "ResolveSessionIdPrefix" => resolve_prefix(daemon, params(request)?).await,
-        _ => unreachable!("server dispatches only METHODS"),
+        // #9624: panic-free METHOD_NOT_FOUND fallback matching live::handle.
+        _ => Err(DaemonError::StructuredRpc {
+            rpc_code: rsi_common::rpc::METHOD_NOT_FOUND,
+            message: format!("Method not found: {}", request.method),
+            data: serde_json::Value::Null,
+        }),
     }
 }

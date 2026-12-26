@@ -288,6 +288,9 @@ fn draw_keys_or_open_line(
     text_box: Option<&InputSurface>,
     hints: &[Hint],
 ) {
+    if y >= content.y + content.height {
+        return;
+    }
     let open_line = text_box
         .filter(|surface| surface.cmdline_open())
         .and_then(|surface| {
@@ -853,6 +856,112 @@ mod tests {
         let mut seven = head.to_vec();
         seven.extend(["The hub builds.", "Not sent: memory text must not …", keys]);
         assert_eq!(rows_of(&mut inspector, (40, 11)), seven);
+    }
+
+    /// The content the last row of a form is drawn for: 12 cells by 3 rows
+    /// from column 2 and row 1 of a screen of 20 by 6. Its last row is row 3,
+    /// and row 4 is the row under it.
+    const CONTENT: Rect = Rect::new(2, 1, 12, 3);
+
+    /// Every cell of the screen that `draw` wrote: its column, its row and
+    /// what it shows.
+    fn cells_written(draw: impl FnOnce(&mut Frame)) -> Vec<(u16, u16, String)> {
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).expect("terminal");
+        terminal.draw(draw).expect("draw");
+        let buffer = terminal.backend().buffer();
+        let blank = ratatui::buffer::Cell::default();
+        (0..6u16)
+            .flat_map(|y| (0..20u16).map(move |x| (x, y)))
+            .filter(|at| buffer[*at] != blank)
+            .map(|(x, y)| (x, y, buffer[(x, y)].symbol().to_string()))
+            .collect()
+    }
+
+    /// The cells the last row of a form writes when it is drawn on row `y`.
+    fn last_row_on(text_box: Option<&InputSurface>, y: u16) -> Vec<(u16, u16, String)> {
+        let hints = [(5, "Ctrl-S save"), (4, "Esc cancel")];
+        cells_written(|frame| draw_keys_or_open_line(frame, CONTENT, y, text_box, &hints))
+    }
+
+    /// What `cells` of one row say from the content's left edge, a blank for
+    /// each cell between them that was not written, without the blanks at the
+    /// end.
+    fn said(cells: &[(u16, u16, String)]) -> String {
+        let mut text = String::new();
+        let mut next = CONTENT.x;
+        for (x, _, symbol) in cells {
+            text.push_str(&" ".repeat(usize::from(x.saturating_sub(next))));
+            text.push_str(symbol);
+            next = x + 1;
+        }
+        text.trim_end().to_string()
+    }
+
+    /// Whether every one of `cells` is on row `y`, between the content's
+    /// left and right edges.
+    fn all_on_row(cells: &[(u16, u16, String)], y: u16) -> bool {
+        let columns = CONTENT.x..CONTENT.x + CONTENT.width;
+        cells
+            .iter()
+            .all(|(x, row, _)| *row == y && columns.contains(x))
+    }
+
+    #[test]
+    fn the_last_row_of_a_form_writes_no_cell_on_the_row_under_the_content() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut field = crate::form_text::FormText::default();
+        field.load(0, "alpha beta", FieldSpec::MULTILINE, false);
+        for code in [KeyCode::Esc, KeyCode::Char(':')] {
+            field.handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                FieldSpec::MULTILINE,
+                false,
+            );
+        }
+        for key in "noh".chars() {
+            field.handle_key(
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                FieldSpec::MULTILINE,
+                false,
+            );
+        }
+        let text_box = field.surface();
+        assert!(
+            text_box.is_some_and(InputSurface::cmdline_open),
+            "the line is open"
+        );
+        let last = CONTENT.y + CONTENT.height - 1;
+        let under = CONTENT.y + CONTENT.height;
+
+        let line = last_row_on(text_box, last);
+        assert_eq!(said(&line), ":noh", "on the content's last row: the line");
+        assert!(all_on_row(&line, last), "{line:?}");
+        let keys = last_row_on(None, last);
+        assert_eq!(said(&keys), "Ctrl-S save", "with no line open: the keys");
+        assert!(all_on_row(&keys, last), "{keys:?}");
+
+        let unguarded = cells_written(|frame| {
+            frame.render_widget(
+                Paragraph::new(":noh"),
+                Rect::new(CONTENT.x, under, CONTENT.width, 1),
+            );
+        });
+        assert_eq!(
+            said(&unguarded),
+            ":noh",
+            "the screen has the row under the content, and a draw on it is seen"
+        );
+        assert_eq!(
+            last_row_on(text_box, under),
+            Vec::new(),
+            "the open line is not drawn under the content"
+        );
+        assert_eq!(
+            last_row_on(None, under),
+            Vec::new(),
+            "and neither are the keys"
+        );
+        assert_eq!(last_row_on(text_box, under + 9), Vec::new());
     }
 
     /// A pop-up that stands in the project `name` with the new-note form

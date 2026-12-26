@@ -1245,17 +1245,21 @@ fn the_test_process_coalition_is_not_restricted_by_unrelated_unreadable_processe
     );
     if class == PeerClass::JobUnit(None) {
         let coalition = LiveView.coalition(pid).unwrap();
-        let oldest = LiveView
+        let (oldest_pid, oldest) = LiveView
             .pids()
             .unwrap()
             .into_iter()
             .filter(|pid| LiveView.coalition(*pid) == Some(coalition))
-            .filter_map(|pid| LiveView.member(pid))
-            .min_by_key(|member| member.unique_id)
+            .filter_map(|pid| LiveView.member(pid).map(|member| (pid, member)))
+            .min_by_key(|(_, member)| member.unique_id)
             .unwrap();
+        // #1638: a readable launchd job wrapper with a foreign label fails closed as JobUnit(None).
         assert!(
-            !oldest.spawned_by_launchd(),
-            "restricted although the oldest readable member {oldest:?} is launchd-started"
+            !oldest.spawned_by_launchd()
+                || LiveView
+                    .procargs(oldest_pid)
+                    .is_some_and(|procargs| launchd_job_of_argv(&procargs.argv) == Some(None)),
+            "restricted although the oldest readable member {oldest:?} (pid {oldest_pid}) is launchd-started and not a foreign job wrapper"
         );
     }
 }

@@ -23,6 +23,9 @@ pub(super) struct Binding {
     root: PathBuf,
     donor: PathBuf,
     objects: PathBuf,
+    // #9624: linked-worktree `.git` gitfile and per-worktree git_dir, re-verified in bind_worker.
+    gitfile: Option<PathBuf>,
+    git_dir: PathBuf,
 }
 
 fn directory(path: &Path) -> std::result::Result<(), String> {
@@ -145,6 +148,9 @@ pub(super) fn borrow(
         root: root.to_owned(),
         donor: repository.common.join("objects"),
         objects,
+        // #9624: capture exact gitfile and per-worktree git_dir for post-custody re-verification.
+        gitfile: repository.gitfile.clone(),
+        git_dir: repository.git_dir.clone(),
     });
     Ok(domain)
 }
@@ -155,16 +161,34 @@ impl Domain {
     }
 
     pub fn bind_worker(&self, root: &Path) -> Result<()> {
-        if let Some(binding) = &self.store
-            && (root != binding.root
+        if let Some(binding) = &self.store {
+            // #9624: verify exact regular `.git` gitfile and per-worktree git_dir without ancestor fallback.
+            let gitfile_mismatch = match binding.gitfile.as_deref() {
+                Some(gf) => {
+                    !fs::symlink_metadata(gf).is_ok_and(|meta| meta.file_type().is_file())
+                        || !gf.parent().is_some_and(|top| {
+                            matches!(
+                                Repository::of(top),
+                                Ok(Some(repo))
+                                    if repo.gitfile.as_deref() == Some(gf)
+                                        && repo.git_dir == binding.git_dir
+                                        && repo.common.join("objects") == binding.donor
+                            )
+                        })
+                }
+                None => false,
+            };
+            if root != binding.root
+                || gitfile_mismatch
                 || binding.objects
                     != location_for_common(binding.donor.parent().expect("common directory"))?
                         .join("repo/objects")
-                || !bind_object_store(root, &binding.objects))
-        {
-            return Err(DaemonError::Process(
-                "worker store binding does not match custody".into(),
-            ));
+                || !bind_object_store(root, &binding.objects)
+            {
+                return Err(DaemonError::Process(
+                    "worker store binding does not match custody".into(),
+                ));
+            }
         }
         Ok(())
     }

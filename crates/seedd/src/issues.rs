@@ -247,9 +247,12 @@ pub async fn handle(daemon: &Arc<Daemon>, request: &RpcRequest) -> Result<Value>
         "OperatorTodoClose" => operator_todo_close(daemon, &request.params).await,
         "OperatorTodoReopen" => operator_todo_reopen(daemon, &request.params).await,
         "OperatorTodoNote" => operator_todo_note(daemon, &request.params).await,
-        other => Err(DaemonError::Rpc(format!(
-            "unexpected issue method: {other}"
-        ))),
+        // #9624: panic-free METHOD_NOT_FOUND fallback matching live::handle.
+        _ => Err(DaemonError::StructuredRpc {
+            rpc_code: rsi_common::rpc::METHOD_NOT_FOUND,
+            message: format!("Method not found: {}", request.method),
+            data: serde_json::Value::Null,
+        }),
     }
 }
 

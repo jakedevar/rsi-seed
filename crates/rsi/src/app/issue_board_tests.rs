@@ -12,7 +12,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rsi_common::issue_workspace::{
     IssueBoardCardV1, IssueBoardColumnPageV1, IssueBoardColumnV1, IssueBoardJobV1,
     IssueBoardMoveRefusalCodeV1, IssueBoardMoveRefusalV1, IssueBoardMoveTargetV1,
-    IssueBoardStageV1, IssueBoardV1, IssueBoardWorkerV1,
+    IssueBoardStageV1, IssueBoardV1, IssueBoardWorkerV1, IssueWorkspacePageV1,
+    IssueWorkspaceReadinessV1, IssueWorkspaceRowV1,
 };
 use rsi_common::types::IssueStatus;
 
@@ -695,4 +696,197 @@ async fn space_shift_t_opens_the_theme_picker_in_the_issues_table_and_kanban_boa
         app.overlay,
         crate::types::OverlayState::ThemePicker { .. }
     ));
+}
+
+/// A row of the table page: the Issue `number` with `labels`, blocked or
+/// ready.
+fn table_row(
+    project_id: Uuid,
+    number: i64,
+    labels: &[&str],
+    readiness: IssueWorkspaceReadinessV1,
+) -> IssueWorkspaceRowV1 {
+    let at = "2026-12-25T10:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .expect("a time");
+    IssueWorkspaceRowV1 {
+        issue: rsi_common::types::Issue {
+            id: Uuid::from_u128(number as u128),
+            project_id,
+            display_number: number,
+            title: format!("Table fixture {number}"),
+            body: String::new(),
+            status: IssueStatus::Open,
+            priority: Some(2),
+            labels: labels.iter().map(|label| (*label).to_string()).collect(),
+            assignee: None,
+            created_by_session_id: None,
+            idea_id: None,
+            source_event_id: None,
+            source_finding_ref: None,
+            created_at: at,
+            updated_at: at,
+            closed_at: None,
+            archived_at: None,
+            row_version: 4,
+        },
+        readiness,
+        open_blocker_count: u32::from(readiness == IssueWorkspaceReadinessV1::Blocked),
+        dependent_count: 0,
+    }
+}
+
+/// The table page the daemon would answer to the Local read now wanted.
+fn page_event(
+    app: &App,
+    pane_id: PaneId,
+    project_id: Uuid,
+    rows: Vec<IssueWorkspaceRowV1>,
+) -> IssueWorkspaceAsyncEvent {
+    let kind = IssueWorkspaceDataKind::LocalPage;
+    let state = state(app, pane_id);
+    IssueWorkspaceAsyncEvent {
+        pane_id,
+        project_id: Some(project_id),
+        data_kind: kind,
+        generation: state.generation(kind),
+        request_identity: state
+            .request_identity(kind)
+            .cloned()
+            .expect("a Local read is wanted"),
+        outcome: Ok(IssueWorkspaceAsyncPayload::LocalPage {
+            cursor: None,
+            direction: rsi_common::issue_workspace::PageDirectionV1::Forward,
+            page: IssueWorkspacePageV1 {
+                rows,
+                previous_cursor: None,
+                next_cursor: None,
+            },
+        }),
+    }
+}
+
+/// The rows of the whole Issues pane, drawn 180 cells wide and 20 rows high,
+/// each without the blanks at its end. Row 1 is the second row of the header;
+/// row 2 is the top border of the table or of the board, with its title.
+fn pane_rows(app: &App, pane_id: PaneId) -> Vec<String> {
+    let mut drawn = state(app, pane_id).clone();
+    let backend = ratatui::backend::TestBackend::new(180, 20);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            crate::ui::issues::render_issue_workspace(frame, area, true, &mut drawn, app);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..20u16)
+        .map(|row| {
+            let cells: String = (0..180u16)
+                .map(|column| buffer[(column, row)].symbol())
+                .collect();
+            cells.trim_end().to_string()
+        })
+        .collect()
+}
+
+/// The table page is read with the operator-only filter and holds a blocked
+/// row, a review and an operator request. A dependency is then removed
+/// elsewhere, and the page is not read again. Over the board, which is read
+/// after it and without the table's filters, the header's second row holds
+/// what the board gives and nothing of the page.
+#[tokio::test]
+async fn the_header_over_the_board_holds_nothing_counted_from_the_table_page() {
+    use IssueWorkspaceReadinessV1::{Blocked, Ready};
+    let page_kind = IssueWorkspaceDataKind::LocalPage;
+    let of_the_page = " 2 on this page · 1 review · ◆ 2 operator requests · ? 1 operator decision \
+                       · × 1 blocked · ◆ operator only";
+    let (mut app, project_id, pane_id) = board_app();
+    assert!(
+        app.handle_issue_workspace_action(ActionId::IssueOperatorFilter)
+            .await
+    );
+    assert!(state(&app, pane_id).local.filters.operator_only());
+    let page = vec![
+        table_row(project_id, 11, &["operator-request"], Blocked),
+        table_row(project_id, 12, &["review", "operator-decision"], Ready),
+        table_row(project_id, 13, &["operator-request"], Ready),
+    ];
+    let event = page_event(&app, pane_id, project_id, page.clone());
+    app.apply_issue_workspace_event(event);
+    assert_eq!(state(&app, pane_id).local.view, IssueLocalView::Table);
+    let table = pane_rows(&app, pane_id);
+    assert_eq!(table[1], of_the_page, "the table counts its own page");
+    assert!(table[2].contains("◆ operator only]"), "{}", table[2]);
+    let page_reads = state(&app, pane_id).generation(page_kind);
+
+    crate::event::step_once(&mut app, key(KeyCode::Char('v'))).await;
+    assert_eq!(
+        state(&app, pane_id).local.view,
+        IssueLocalView::Board,
+        "v switches to the board"
+    );
+    assert!(board_in_flight(&app, pane_id), "and reads it");
+    let unread = pane_rows(&app, pane_id);
+    assert_eq!(unread[1], "", "a board not read yet: an empty row");
+    assert!(unread[2].contains(" Board [Loading] "), "{}", unread[2]);
+
+    let cards = vec![
+        card(11, IssueBoardColumnV1::Ready),
+        card(12, IssueBoardColumnV1::Verifying),
+        card(13, IssueBoardColumnV1::Ready),
+    ];
+    let event = board_event(&app, pane_id, project_id, board(project_id, cards));
+    app.apply_issue_workspace_event(event);
+    let none_blocked = pane_rows(&app, pane_id);
+    assert_eq!(
+        none_blocked[1], "",
+        "nothing blocked on the board: an empty row"
+    );
+    assert!(
+        none_blocked[2].contains(" Board [Live] "),
+        "{}",
+        none_blocked[2]
+    );
+    assert!(
+        none_blocked.iter().any(|row| row.contains(" Blocked 0 ")),
+        "the Blocked column's own count: {none_blocked:?}"
+    );
+    let pane = state(&app, pane_id);
+    assert_eq!(
+        pane.generation(page_kind),
+        page_reads,
+        "the table page is not read again"
+    );
+    assert!(!pane.transient.in_flight.contains(&page_kind));
+    assert_eq!(
+        pane.transient.current_page.as_ref().map(|held| &held.rows),
+        Some(&page),
+        "and still holds its blocked row"
+    );
+
+    let own = serde_json::json!({ "project_id": project_id });
+    assert!(app.apply_push_event(push("issue_board_changed", own)));
+    let cards = vec![
+        card(11, IssueBoardColumnV1::Blocked),
+        card(12, IssueBoardColumnV1::Verifying),
+        card(13, IssueBoardColumnV1::Blocked),
+    ];
+    let event = board_event(&app, pane_id, project_id, board(project_id, cards));
+    app.apply_issue_workspace_event(event);
+    let two_blocked = pane_rows(&app, pane_id);
+    assert_eq!(two_blocked[1], " × 2 blocked", "the board's own count");
+    assert!(
+        two_blocked.iter().any(|row| row.contains(" Blocked 2 ")),
+        "{two_blocked:?}"
+    );
+    assert!(state(&app, pane_id).local.filters.operator_only());
+
+    crate::event::step_once(&mut app, key(KeyCode::Char('v'))).await;
+    assert_eq!(state(&app, pane_id).local.view, IssueLocalView::Table);
+    assert_eq!(
+        pane_rows(&app, pane_id)[1],
+        of_the_page,
+        "back in the table the row is the page's again"
+    );
 }

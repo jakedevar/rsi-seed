@@ -245,6 +245,26 @@ impl Sandboxes {
                             ),
                         )
                     })?;
+                    // #9624: check object-store identity early so missing/zero birth time fails at registration.
+                    let common =
+                        git_worktree::repository_identity_path(origin).map_err(|error| {
+                            refusal(
+                                "sandbox_allocation_failed",
+                                format!(
+                                    "cannot resolve repository common directory at {}: {error}",
+                                    origin.display()
+                                ),
+                            )
+                        })?;
+                    git_worktree::private_layout::object_store::key(&common).map_err(|error| {
+                        refusal(
+                            "sandbox_allocation_failed",
+                            format!(
+                                "cannot derive repository object-store identity at {}: {error}",
+                                origin.display()
+                            ),
+                        )
+                    })?;
                 }
                 Ok(top)
             };

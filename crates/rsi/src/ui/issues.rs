@@ -1083,37 +1083,12 @@ fn local_row_line(
     }
 }
 
-/// How many Issues the header calls blocked. The board view reads the board's
-/// own Blocked column, the data it shows below the header: the table page is
-/// not refreshed while the board is the active view, so after a dependency
-/// changed it still holds the old readiness. The table view, and a board not
-/// yet loaded, count the page's rows.
-fn blocked_issue_count(
-    state: &IssueWorkspaceState,
-    page: &rsi_common::issue_workspace::IssueWorkspacePageV1,
-) -> usize {
-    use rsi_common::issue_workspace::IssueBoardColumnV1;
-    use rsi_common::issue_workspace::IssueWorkspaceReadinessV1 as Readiness;
-    let from_page = || {
-        page.rows
-            .iter()
-            .filter(|row| row.readiness == Readiness::Blocked)
-            .count()
-    };
-    if !state.board_view() {
-        return from_page();
-    }
-    let Some(board) = state.transient.board.as_ref() else {
-        return from_page();
-    };
-    crate::types::issue_board_page(board, IssueBoardColumnV1::Blocked).map_or(0, |column| {
-        usize::try_from(column.total).unwrap_or(usize::MAX)
-    })
-}
-
-/// The second header row while no table page has loaded: the board can be
-/// opened (`v`) before the first page arrives, and then the header still says
-/// how many Issues the loaded board holds as blocked. Empty otherwise.
+/// The second header row over the board, with or without a table page: how
+/// many Issues the loaded board holds as blocked, from its own Blocked
+/// column. Empty when it holds none, and while the board is not read yet.
+/// Nothing in it is counted from the table page: the page is not refreshed
+/// while the board is the active view, and the board is not read with the
+/// table's filters.
 fn board_only_signal_line(state: &IssueWorkspaceState) -> Line<'static> {
     use rsi_common::issue_workspace::IssueBoardColumnV1;
     if state.active_tab != IssueWorkspaceTab::Local || !state.board_view() {
@@ -1139,8 +1114,13 @@ fn board_only_signal_line(state: &IssueWorkspaceState) -> Line<'static> {
 }
 
 /// The second header row: how many Issues this page holds and how many of them
-/// the operator asked for, each count beside its glyph and word.
+/// the operator asked for, each count beside its glyph and word. Over the
+/// board it is the board's own row.
 fn issue_signal_line(state: &IssueWorkspaceState) -> Line<'static> {
+    use rsi_common::issue_workspace::IssueWorkspaceReadinessV1 as Readiness;
+    if state.board_view() {
+        return board_only_signal_line(state);
+    }
     let dim = Style::default().fg(theme::dim_metadata());
     let Some(page) = state
         .transient
@@ -1148,7 +1128,7 @@ fn issue_signal_line(state: &IssueWorkspaceState) -> Line<'static> {
         .as_ref()
         .filter(|_| state.active_tab == IssueWorkspaceTab::Local)
     else {
-        return board_only_signal_line(state);
+        return Line::default();
     };
     let count = |kind| {
         page.rows
@@ -1158,7 +1138,11 @@ fn issue_signal_line(state: &IssueWorkspaceState) -> Line<'static> {
     };
     let requests = count(issue_detail::OperatorKind::Request);
     let decisions = count(issue_detail::OperatorKind::Decision);
-    let blocked = blocked_issue_count(state, page);
+    let blocked = page
+        .rows
+        .iter()
+        .filter(|row| row.readiness == Readiness::Blocked)
+        .count();
     let hot = Style::default()
         .fg(theme::warning_status())
         .add_modifier(Modifier::BOLD);
@@ -1319,6 +1303,21 @@ mod tests {
             .collect()
     }
 
+    /// The second header row of the workspace drawn `width` cells wide,
+    /// without the blanks at its end.
+    fn signal_row(app: &crate::app::App, state: &IssueWorkspaceState, width: u16) -> String {
+        let mut state = state.clone();
+        let mut terminal = Terminal::new(TestBackend::new(width, 60)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_issue_workspace(frame, frame.area(), true, &mut state, app);
+            })
+            .expect("render Issues workspace");
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
+        row.trim_end().to_string()
+    }
+
     #[test]
     fn local_table_geometry_keeps_header_cell_and_constraint_counts_exact() {
         let project_id = Uuid::new_v4();
@@ -1389,21 +1388,26 @@ mod tests {
 
         // The table counts its own page.
         assert!(render_text(&app, &state, 180).contains("× 1 blocked"));
+        assert_eq!(
+            signal_row(&app, &state, 180),
+            " 1 on this page · × 1 blocked"
+        );
 
-        // The board with nothing blocked: the header says nothing is.
+        // The board with nothing blocked: the row is empty.
         state.local.view = crate::types::IssueLocalView::Board;
         state.transient.board = Some(board(0));
         let text = render_text(&app, &state, 180);
-        assert!(text.contains("1 on this page"), "{text}");
+        assert_eq!(signal_row(&app, &state, 180), "", "{text}");
         assert!(!text.contains("blocked"), "{text}");
 
-        // The board with two blocked cards: the header says two.
+        // The board with two blocked cards: the row says two, and no more.
         state.transient.board = Some(board(2));
         assert!(render_text(&app, &state, 180).contains("× 2 blocked"));
+        assert_eq!(signal_row(&app, &state, 180), " × 2 blocked");
 
-        // A board not read yet leaves the page's count.
+        // A board not read yet: the row is empty.
         state.transient.board = None;
-        assert!(render_text(&app, &state, 180).contains("× 1 blocked"));
+        assert_eq!(signal_row(&app, &state, 180), "");
     }
 
     /// The board opened before any table page loaded: the header still counts

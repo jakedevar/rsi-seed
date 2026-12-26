@@ -74,8 +74,10 @@ fn framed_key(
     // Without birth time we cannot distinguish inode reuse. A changing
     // ctime would also strand borrowers after ordinary commits. Fail closed
     // instead of accepting a weaker identity or writing into the donor.
-    let birth =
-        birth.ok_or_else(|| error("repository filesystem must expose directory birth time"))?;
+    // #9624: reject zero-epoch sentinel (0s + 0ns) alongside missing birth time.
+    let birth = birth
+        .filter(|&stamp| stamp != std::time::UNIX_EPOCH)
+        .ok_or_else(|| error("repository filesystem must expose directory birth time"))?;
     let bytes = common.as_os_str().as_encoded_bytes();
     let mut digest = blake3::Hasher::new_derive_key("seedd repository store identity v2");
     digest.update(&(bytes.len() as u64).to_le_bytes());
@@ -251,7 +253,7 @@ pub fn receive(bare: &Path, pipe: PipeReader) -> Result<()> {
         // even the normally informational gitmodulesParse fatal.
         concat!(
             "--strict=zeroPaddedFilemode=warn,missingTaggerEntry=warn,",
-            "badTimezone=warn,gitmodulesParse=error"
+            "badTimezone=warn,gitmodulesParse=error,gitattributesSymlink=error"
         ),
         "--threads=1",
     ]);
@@ -299,11 +301,23 @@ mod tests {
     fn key_requires_birth_time_and_distinguishes_reuse() {
         use std::time::{Duration, UNIX_EPOCH};
         let path = Path::new("/repo/.git");
-        assert!(framed_key(path, 1, 2, None).is_err());
+        let missing_err = framed_key(path, 1, 2, None).unwrap_err().to_string();
+        // #9624: zero-epoch sentinel must fail closed identically to missing birth time.
+        let zero_epoch_err = framed_key(path, 1, 2, Some(UNIX_EPOCH))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(missing_err, zero_epoch_err);
+        assert!(
+            zero_epoch_err.contains("repository filesystem must expose directory birth time"),
+            "{zero_epoch_err}"
+        );
         let before = UNIX_EPOCH - Duration::from_nanos(1);
         let after = UNIX_EPOCH + Duration::from_nanos(1);
         let old = framed_key(path, 1, 2, Some(before)).unwrap();
-        assert_ne!(old, framed_key(path, 1, 2, Some(after)).unwrap());
+        let new = framed_key(path, 1, 2, Some(after)).unwrap();
+        assert_eq!(old.len(), 64);
+        assert_eq!(new.len(), 64);
+        assert_ne!(old, new);
         assert_ne!(old, framed_key(path, 1, 3, Some(before)).unwrap());
         assert_ne!(
             old,

@@ -178,6 +178,11 @@ pub async fn handle(daemon: &Daemon, request: &RpcRequest, access: Access) -> Re
             let result = commit(daemon, |store| store.seed_memory_delete(params.id)).await?;
             Ok(serde_json::to_value(result)?)
         }
-        _ => unreachable!("server dispatches only memory::METHODS"),
+        // #9624: panic-free METHOD_NOT_FOUND fallback matching live::handle.
+        _ => Err(DaemonError::StructuredRpc {
+            rpc_code: rsi_common::rpc::METHOD_NOT_FOUND,
+            message: format!("Method not found: {}", request.method),
+            data: serde_json::Value::Null,
+        }),
     }
 }

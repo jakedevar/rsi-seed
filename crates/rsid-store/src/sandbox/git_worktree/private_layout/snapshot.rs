@@ -223,6 +223,7 @@ pub(super) fn allocate(
         // Only the self-contained layout needs a full scan. The store verifies
         // every incoming pack with index-pack --strict before it becomes visible.
         // #1618: disable commit-graph alongside multiPackIndex so snapshot fsck never forks a commit-graph helper under deny process-fork.
+        // #9624: match object_store::receive strict fsck policy on the store-less fallback.
         run(
             root,
             &[
@@ -231,9 +232,18 @@ pub(super) fn allocate(
                 "-c",
                 "core.commitGraph=false",
                 "-c",
+                "fsck.zeroPaddedFilemode=warn",
+                "-c",
+                "fsck.missingTaggerEntry=warn",
+                "-c",
                 "fsck.badTimezone=warn",
+                "-c",
+                "fsck.gitmodulesParse=error",
+                "-c",
+                "fsck.gitattributesSymlink=error",
                 "fsck",
                 "--full",
+                "--strict",
                 "--no-references",
                 "--no-reflogs",
                 "--no-dangling",
@@ -351,10 +361,14 @@ mod tests {
         (dir, tip)
     }
 
-    fn copy(origin: &Path, tip: &str) -> std::path::PathBuf {
+    fn try_copy(origin: &Path, tip: &str) -> Result<std::path::PathBuf> {
         let root = origin.join(uuid::Uuid::new_v4().to_string());
-        allocate(origin, &root, "session", tip, SandboxTreeScope::Full).unwrap();
-        root
+        allocate(origin, &root, "session", tip, SandboxTreeScope::Full)?;
+        Ok(root)
+    }
+
+    fn copy(origin: &Path, tip: &str) -> std::path::PathBuf {
+        try_copy(origin, tip).unwrap()
     }
 
     #[test]
@@ -397,8 +411,8 @@ mod tests {
         Ok(())
     }
 
-    fn tree_entry(dir: &Path, entry: &[u8]) {
-        let blob = run(dir, &["hash-object", "-w", "--stdin"], Some("blob"), None).unwrap();
+    fn tree_entry_with_blob(dir: &Path, entry: &[u8], content: &str) {
+        let blob = run(dir, &["hash-object", "-w", "--stdin"], Some(content), None).unwrap();
         let mut tree = entry.to_vec();
         tree.push(0);
         for pair in blob.trim().as_bytes().chunks_exact(2) {
@@ -408,6 +422,22 @@ mod tests {
         let id = run(
             dir,
             &["hash-object", "--literally", "-w", "-t", "tree", "tree"],
+            None,
+            None,
+        )
+        .unwrap();
+        git_in(dir, &["update-ref", "refs/tags/old", id.trim()]).unwrap();
+    }
+
+    fn tree_entry(dir: &Path, entry: &[u8]) {
+        tree_entry_with_blob(dir, entry, "blob");
+    }
+
+    fn commit_ref(dir: &Path, raw: &[u8]) {
+        std::fs::write(dir.join("commit"), raw).unwrap();
+        let id = run(
+            dir,
+            &["hash-object", "--literally", "-w", "-t", "commit", "commit"],
             None,
             None,
         )
@@ -425,12 +455,89 @@ mod tests {
 
     #[test]
     fn strict_store_refuses_dotgit() {
-        let (dir, _) = donor();
+        let (dir, tip) = donor();
         tree_entry(dir.path(), b"100644 .git");
         let why = import(dir.path()).unwrap_err().to_string();
         assert!(
             why.contains("index-pack") && why.contains("hasDotgit"),
             "{why}"
+        );
+        // #9624: store-less fallback must also reject hasDotgit under fsck --strict.
+        let fallback_why = try_copy(dir.path(), &tip).unwrap_err().to_string();
+        assert!(
+            fallback_why.contains("fsck") && fallback_why.contains("hasDotgit"),
+            "{fallback_why}"
+        );
+    }
+
+    #[test]
+    fn strict_store_and_snapshot_admit_bad_timezone() {
+        // #9624: pin badTimezone admission on both object_store::receive and store-less fsck --strict.
+        let (dir, tip) = donor();
+        let tree = run_git_text(dir.path(), &["rev-parse", "HEAD^{tree}"], "tree").unwrap();
+        let commit = format!(
+            "tree {tree}\nparent {tip}\nauthor Test <test@example.org> 1700000000 +051800\n\
+             committer Test <test@example.org> 1700000000 +051800\n\nbad tz\n"
+        );
+        commit_ref(dir.path(), commit.as_bytes());
+        import(dir.path()).unwrap();
+        copy(dir.path(), &tip);
+    }
+
+    #[test]
+    fn strict_store_and_snapshot_reject_fsck_diagnostic_matrix() {
+        // #9624: verify parity between object_store::receive and store-less snapshot fsck --strict.
+        let tree_cases: &[(&str, &[u8], &str)] = &[
+            ("hasDot", b"100644 .", "blob"),
+            ("hasDotdot", b"100644 ..", "blob"),
+            ("fullPathname", b"100644 /abs/path", "blob"),
+            (
+                "gitmodulesUrl",
+                b"100644 .gitmodules",
+                "[submodule \"x\"]\n\tpath = x\n\turl = -u./payload\n",
+            ),
+            (
+                "gitmodulesParse",
+                b"100644 .gitmodules",
+                "[submodule \"broken\n",
+            ),
+            ("gitattributesSymlink", b"120000 .gitattributes", "target"),
+        ];
+        for (diagnostic, entry, blob) in tree_cases {
+            let (dir, tip) = donor();
+            tree_entry_with_blob(dir.path(), entry, blob);
+            let store_err = import(dir.path()).unwrap_err().to_string();
+            assert!(
+                store_err.contains("index-pack") && store_err.contains(diagnostic),
+                "{diagnostic} store: {store_err}"
+            );
+            let snap_err = try_copy(dir.path(), &tip).unwrap_err().to_string();
+            assert!(
+                snap_err.contains("fsck") && snap_err.contains(diagnostic),
+                "{diagnostic} snapshot: {snap_err}"
+            );
+        }
+
+        // #9624: pin nulInCommit fail-closed rejection on both object_store::receive and store-less fsck.
+        let (dir, tip) = donor();
+        let tree = run_git_text(dir.path(), &["rev-parse", "HEAD^{tree}"], "tree").unwrap();
+        let mut commit = format!(
+            "tree {tree}\nparent {tip}\nauthor Test <test@example.org> 1700000000 +0000\n\
+             committer Test <test@example.org> 1700000000 +0000\n\nhi"
+        )
+        .into_bytes();
+        commit.push(0);
+        commit.extend_from_slice(b"there\n");
+        commit_ref(dir.path(), &commit);
+        let store_err = import(dir.path()).unwrap_err().to_string();
+        assert!(
+            store_err.contains("index-pack") && store_err.contains("nulInCommit"),
+            "nulInCommit store: {store_err}"
+        );
+        let snap_err = try_copy(dir.path(), &tip).unwrap_err().to_string();
+        assert!(
+            snap_err.contains("fsck") && snap_err.contains("nulInCommit"),
+            "nulInCommit snapshot: {snap_err}"
         );
     }
 
