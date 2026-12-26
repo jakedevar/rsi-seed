@@ -9,6 +9,26 @@
 
 use tempfile::TempDir;
 
+// #1660: macOS TMPDIR (/var/folders, /tmp) traverses symlinks into /private, so fixtures canonicalize the tempdir root.
+pub struct CanonicalTempDir {
+    _dir: TempDir,
+    path: std::path::PathBuf,
+}
+
+impl CanonicalTempDir {
+    #[must_use]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+// #1660: return a temporary directory with its physical canonical path for tests that compare or pin roots.
+pub fn canonical_tempdir() -> std::io::Result<CanonicalTempDir> {
+    let dir = tempfile::tempdir()?;
+    let path = std::fs::canonicalize(dir.path())?;
+    Ok(CanonicalTempDir { _dir: dir, path })
+}
+
 /// A fresh temporary directory that is inside no Git work tree, canonical: the
 /// fixture for a project root that must not look like a repository. `$TMPDIR`
 /// and `$CARGO_TARGET_DIR` sit inside the sandbox's own checkout, so the first

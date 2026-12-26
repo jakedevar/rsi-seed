@@ -30,7 +30,7 @@
 //! start-up reconciliation of custody. A finished session keeps its sandbox,
 //! its branch, its scratch and its live custody root.
 
-mod fence_floor;
+pub(crate) mod fence_floor;
 use fence_floor::{RuntimeSandboxStatus, fence_floor};
 
 use std::collections::HashMap;

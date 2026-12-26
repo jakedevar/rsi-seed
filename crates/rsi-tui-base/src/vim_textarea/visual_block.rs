@@ -1,5 +1,5 @@
-//! Blockwise visual mode (`CTRL-Q`; `CTRL-V` is the clipboard paste on every
-//! surface), matched against neovim 0.12 (#6585 S12).
+//! Blockwise visual mode (`CTRL-Q` where enabled), matched against neovim
+//! 0.12 (#6585 S12). The surface owner decides whether `CTRL-V` pastes.
 //!
 //! The block is the rectangle between the anchor and the cursor: their rows,
 //! and the columns from the smaller to the larger of their columns, or to
@@ -396,7 +396,10 @@ pub(super) fn handle_key(
     key: KeyEvent,
     raw_count: Option<usize>,
 ) -> Option<VimAction> {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
         return None;
     }
     let KeyCode::Char(c) = key.code else {

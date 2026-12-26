@@ -1578,14 +1578,14 @@ fn isolation_unreached_equals_missing_and_parent_reaches_child_issues() {
     assert!(instance.stop().success());
 }
 
-// #9661: Verify `seed-agent-mcp --seed` `tools/list` advertises all 20 MCP tools
-// #9661: matching the 24-verb / 20-MCP-tool `SEED_VERBS` catalog (skipping stale recycled
-// #9661: target-pool sibling binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
+// #9664: Verify `seed-agent-mcp --seed` `tools/list` advertises all 24 MCP tools
+// #9664: matching the 28-verb / 24-MCP-tool `SEED_VERBS` catalog (skipping stale recycled
+// #9664: target-pool sibling binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
 #[test]
 fn seed_agent_mcp_advertises_all_six_s2_tools() {
     use std::io::{BufRead, BufReader, Write};
 
-    assert_eq!(SEED_VERBS.len(), 24);
+    assert_eq!(SEED_VERBS.len(), 28);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -1610,6 +1610,10 @@ fn seed_agent_mcp_advertises_all_six_s2_tools() {
             "rsi_control_schedule_wake",
             "rsi_control_list_wakes",
             "rsi_control_cancel_wake",
+            "rsi_control_submit_job",
+            "rsi_control_get_job",
+            "rsi_control_list_jobs",
+            "rsi_control_cancel_job",
         ]
     );
 

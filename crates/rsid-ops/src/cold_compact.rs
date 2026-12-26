@@ -366,9 +366,12 @@ mod tests {
         }
     }
 
+    // #1660: serialize tests that exercise the process-global COMPACT_ON_EXIT slot.
+    static QUIET_POINT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_helper_command_names_the_temp_directory_only_in_its_own_environment() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let plan = plan(dir.path(), COMPACT_DEADLINE);
         let command = helper_command(Path::new("/opt/rsid"), &plan);
         let args: Vec<String> = command
@@ -546,7 +549,11 @@ mod tests {
     /// this process's exit, and gives it back when the restart does not happen.
     #[test]
     fn the_quiet_point_schedules_a_requested_compaction_and_an_abandoned_restart_returns_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let _guard = QUIET_POINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // #1660: use a canonical tempdir so Store::open_test_fixture's physical db_path matches under symlinked macOS TMPDIR.
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let db = dir.path().join("seed.db");
         let store = Store::open_test_fixture(&db).unwrap();
         assert_eq!(
@@ -569,6 +576,27 @@ mod tests {
         assert_eq!(plan.db_path, db);
         assert_eq!(plan.deadline, COMPACT_DEADLINE);
         assert!(plan.tmp_dir.starts_with(dir.path().join("tmp")));
+        assert!(take_scheduled().is_none());
+    }
+
+    // #1660: verify quiet-point planning resolves a symlinked DB root to its canonical physical path.
+    #[cfg(unix)]
+    #[test]
+    fn quiet_point_plan_canonicalizes_symlinked_db_root_1660() {
+        let _guard = QUIET_POINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::test_support::canonical_tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let store = Store::open_test_fixture(&link.join("seed.db")).unwrap();
+        let requested = store.cold_request_compaction().unwrap();
+        assert_eq!(decide_at_quiet_point(&store), Some(requested));
+        let plan = take_scheduled().unwrap();
+        assert_eq!(plan.db_path, real.join("seed.db"));
+        assert!(plan.tmp_dir.starts_with(real.join("tmp")));
         assert!(take_scheduled().is_none());
     }
 }

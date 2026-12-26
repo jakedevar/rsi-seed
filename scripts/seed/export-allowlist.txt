@@ -17,6 +17,7 @@ scripts/seed/TRY-IT.md
 scripts/seed/export-allowlist-protocol.txt
 scripts/seed/export-allowlist-terminal.txt
 scripts/seed/export-allowlist.txt
+scripts/seed/prove-upgrade.sh
 scripts/seed/rehearse-export-split.sh
 scripts/seed/rehearse-export.sh
 scripts/seed/try-it.sh

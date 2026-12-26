@@ -536,11 +536,11 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     let excl_err = exchange_with_token(
         &instance.socket,
         "AgentGetAuthorityCatalog",
-        json!({"verb": "AgentSubmitJob"}),
+        json!({"verb": "AgentPublishSource"}),
         Some(&tok1),
     )
     .error
-    .expect("AgentSubmitJob excluded");
+    .expect("AgentPublishSource excluded");
     assert_eq!(excl_err.code, INVALID_REQUEST);
     assert_eq!(refusal_code(&excl_err), Some(AGENT_VERB_NOT_IN_SEED));
 
@@ -611,13 +611,13 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     }
 
     // #9635: Unimplemented Agent* verbs -> INVALID_REQUEST + agent_verb_not_in_seed.
-    // #9661: S4b shipped `AgentScheduleWake`, `AgentListWakes`, and `AgentCancelWake`;
-    // #9661: job verbs (`AgentSubmitJob`, `AgentGetJob`, `AgentCancelJob`, `AgentListJobs`) remain outside `SEED_VERBS`.
+    // #9664: S4a shipped `AgentSubmitJob`, `AgentGetJob`, `AgentListJobs`, and `AgentCancelJob`;
+    // #9664: manager/landing/source-publish verbs remain outside `SEED_VERBS`.
     for agent_method in [
-        "AgentSubmitJob",
-        "AgentGetJob",
-        "AgentCancelJob",
-        "AgentListJobs",
+        "AgentPublishSource",
+        "AgentEnqueueLandingSource",
+        "AgentEnqueueLanding",
+        "AgentListDeployments",
     ] {
         let err = exchange_with_token(&instance.socket, agent_method, json!({}), Some(&tok1))
             .error
@@ -1214,7 +1214,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 // #9646: `agent.rs` routes child lifecycle exclusively via `agent_lifecycle` rather than operator `launch::`).
 #[test]
 fn catalog_equals_dispatch_and_seedd_source_invariants() {
-    // #9661: SEED_VERBS table invariant, expanded to 24 entries (20 MCP + 2 RpcRead + 2 Hook) in S4b.
+    // #9664: SEED_VERBS table invariant, expanded to 28 entries (24 MCP + 2 RpcRead + 2 Hook) in S4a.
     let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
     assert_eq!(
         methods,
@@ -1239,6 +1239,10 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "AgentScheduleWake",
             "AgentListWakes",
             "AgentCancelWake",
+            "AgentSubmitJob",
+            "AgentGetJob",
+            "AgentListJobs",
+            "AgentCancelJob",
             "GetHealthStatus",
             "GetDaemonCapabilities",
             "ClaimBoundaryMail",
@@ -1269,6 +1273,10 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "rsi_control_schedule_wake",
             "rsi_control_list_wakes",
             "rsi_control_cancel_wake",
+            "rsi_control_submit_job",
+            "rsi_control_get_job",
+            "rsi_control_list_jobs",
+            "rsi_control_cancel_job",
         ]
     );
 

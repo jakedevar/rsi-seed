@@ -500,6 +500,10 @@ pub async fn handle_overlay_key(app: &mut App, key: KeyEvent) -> bool {
         if consumed {
             return true;
         }
+        if launch_settings::is_help_key(key) {
+            keybindings_help::open_contextual_help(app);
+            return true;
+        }
     }
 
     // --- The engine's open `/` `?` `:` line takes every key (#6673) ---
@@ -625,7 +629,7 @@ pub async fn handle_overlay_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         OverlayState::HookConflictPrompt { .. } => {
-            hook_form::handle_hook_conflict_key(app, key);
+            hook_form::handle_hook_conflict_key(app, key).await;
             return true;
         }
         OverlayState::SkillPreview { .. } => {

@@ -360,11 +360,11 @@ fn wait_for_issue_board_changed(reader: &mut BufReader<UnixStream>, project_id: 
     panic!("timed out waiting for issue_board_changed({project_id})");
 }
 
-// #9661: Verify 24-verb / 20-tool `SEED_VERBS` parity, local MCP & CLI validation across
-// #9661: all S2b verbs, and Kaizen #9645 stale/missing sibling binary detection.
+// #9664: Verify 28-verb / 24-tool `SEED_VERBS` parity, local MCP & CLI validation across
+// #9664: all S2b verbs, and Kaizen #9645 stale/missing sibling binary detection.
 #[test]
 fn seed_agent_mcp_and_rpc_s2b_parity_and_9645_stale_sibling_probe() {
-    assert_eq!(SEED_VERBS.len(), 24);
+    assert_eq!(SEED_VERBS.len(), 28);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -389,6 +389,10 @@ fn seed_agent_mcp_and_rpc_s2b_parity_and_9645_stale_sibling_probe() {
             "rsi_control_schedule_wake",
             "rsi_control_list_wakes",
             "rsi_control_cancel_wake",
+            "rsi_control_submit_job",
+            "rsi_control_get_job",
+            "rsi_control_list_jobs",
+            "rsi_control_cancel_job",
         ]
     );
 

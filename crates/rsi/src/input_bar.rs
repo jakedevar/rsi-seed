@@ -739,6 +739,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alt_d_preserves_a_ctrl_q_block_in_the_session_draft_until_plain_d() {
+        use crate::event::step_once;
+        use crate::vim_textarea::VisualMode;
+        use KeyCode::{Char, Esc};
+
+        let mut app = Box::new(crate::app::app_test_helpers::with_session_list(1));
+        let id = app.filtered_session_order[0];
+        app.focus_fetch_inflight.insert(id);
+        app.model_segments_fetch_inflight.insert(id);
+        app.poll.connected = true;
+        app.poll.authoritative_config_ready = true;
+        app.poll.sessions_authoritative = true;
+        app.clipboard_reader = |_| crate::clipboard::ClipboardContent::Text("abc".into());
+        assert!(!app.standard_editing() && !app.any_overlay_active() && !app.vim_machine_pending);
+        assert!(matches!(app.focused_pane(), Some(Pane::SessionList { .. })));
+        for press in [
+            key(Char('e')),
+            ctrl_key(Char('v')),
+            key(Esc),
+            key(Char('0')),
+            ctrl_key(Char('q')),
+            key(Char('l')),
+        ] {
+            step_once(&mut app, press).await;
+        }
+        let check = |app: &App| {
+            assert!(
+                matches!(app.focused_pane(), Some(Pane::SessionDetail { session_id }) if *session_id == id)
+            );
+            let surface = &app.sessions[&id].input_bar.surface;
+            assert_eq!(surface.content(), "abc");
+            assert_eq!(surface.mode, PopupMode::Normal);
+            assert_eq!(surface.vim_state.visual, Some(VisualMode::Block));
+            assert_eq!(surface.vim_state.visual_anchor, Some((0, 0)));
+            assert_eq!(surface.textarea.cursor_pos(), (0, 1));
+        };
+        check(&app);
+        step_once(&mut app, KeyEvent::new(Char('d'), KeyModifiers::ALT)).await;
+        check(&app);
+        step_once(&mut app, key(Char('d'))).await;
+        let surface = &app.sessions[&id].input_bar.surface;
+        assert_eq!(surface.content(), "c");
+        assert!(surface.vim_state.visual.is_none() && !app.vim_machine_pending);
+    }
+
+    #[tokio::test]
     async fn text_objects_reach_the_engine_with_a_draft() {
         let (mut app, id) = crate::app::app_test_helpers::with_session_detail();
         *app.focused_pane_mut().unwrap() = Pane::SessionDetail { session_id: id };

@@ -1870,9 +1870,57 @@ impl ProbationRpcClient {
     }
 }
 
+// #9664: Register canonical UUID & RFC3339-nanos SQLite CHECK predicates on a scratch
+// #9664: `probation_db` connection so updating `main.agent_jobs` satisfies V144/V187 CHECKs.
+fn register_probation_canonical_sql_fns(conn: &rusqlite::Connection) -> Result<(), GateFailure> {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("rsi_uuid_is_canonical", 1, flags, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Null => None,
+            rusqlite::types::ValueRef::Text(bytes) => {
+                Some(i32::from(std::str::from_utf8(bytes).is_ok_and(|raw| {
+                    raw.len() == 36
+                        && Uuid::parse_str(raw).is_ok_and(|id| id.hyphenated().to_string() == raw)
+                })))
+            }
+            _ => Some(0),
+        })
+    })
+    .map_err(|error| {
+        GateFailure::new(
+            "probation_snapshot_failed",
+            format!("cannot register rsi_uuid_is_canonical on probation DB: {error}"),
+        )
+    })?;
+    conn.create_scalar_function("rsi_rfc3339_nanos_is_canonical", 1, flags, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Null => None,
+            rusqlite::types::ValueRef::Text(bytes) => {
+                Some(i32::from(std::str::from_utf8(bytes).is_ok_and(|raw| {
+                    chrono::DateTime::parse_from_rfc3339(raw).is_ok_and(|dt| {
+                        dt.with_timezone(&Utc)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+                            == raw
+                    })
+                })))
+            }
+            _ => Some(0),
+        })
+    })
+    .map_err(|error| {
+        GateFailure::new(
+            "probation_snapshot_failed",
+            format!("cannot register rsi_rfc3339_nanos_is_canonical on probation DB: {error}"),
+        )
+    })?;
+    Ok(())
+}
+
 // #9661: Pause pre-existing settled sessions strictly inside the isolated scratch
 // #9661: `probation_db` copy so `candidate-seedd` holds any pre-existing due wakes or
-// #9661: queued mail without mutating pre-existing settled `sessions` rows (`source_db` untouched).
+// #9664: queued mail, and settle any copied `state = 'running'` rows in `main.agent_jobs`
+// #9664: (when present) to `'lost'` on the scratch DB while keeping `source_db` untouched.
 fn pause_preexisting_settled_sessions_in_probation_db(
     probation_db: &Path,
 ) -> Result<(), GateFailure> {
@@ -1885,6 +1933,7 @@ fn pause_preexisting_settled_sessions_in_probation_db(
             ),
         )
     })?;
+    register_probation_canonical_sql_fns(&conn)?;
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|error| {
             GateFailure::new(
@@ -1936,6 +1985,72 @@ fn pause_preexisting_settled_sessions_in_probation_db(
                 format!("cannot pause settled session {sid} in probation DB: {error}"),
             )
         })?;
+    }
+    // #9664: If `main.agent_jobs` exists on the copied scratch DB, settle any copied `running`
+    // #9664: rows to `'lost'` without ever creating `main.agent_jobs` or touching `source_db`.
+    let has_agent_jobs: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'agent_jobs')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            GateFailure::new(
+                "probation_snapshot_failed",
+                format!("cannot inspect agent_jobs in probation DB: {error}"),
+            )
+        })?;
+    if has_agent_jobs {
+        let cols: std::collections::HashSet<String> = {
+            let mut stmt = tx
+                .prepare("PRAGMA main.table_info('agent_jobs')")
+                .map_err(|error| {
+                    GateFailure::new(
+                        "probation_snapshot_failed",
+                        format!("cannot inspect agent_jobs columns in probation DB: {error}"),
+                    )
+                })?;
+            let mapped = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|error| {
+                    GateFailure::new(
+                        "probation_snapshot_failed",
+                        format!("cannot read agent_jobs columns in probation DB: {error}"),
+                    )
+                })?
+                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+                .map_err(|error| {
+                    GateFailure::new(
+                        "probation_snapshot_failed",
+                        format!("cannot collect agent_jobs columns in probation DB: {error}"),
+                    )
+                })?;
+            mapped
+        };
+        let mut set_parts = vec!["state = 'lost'".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if cols.contains("result_json") {
+            set_parts.push(format!("result_json = ?{}", vals.len() + 1));
+            vals.push(r#"{"reason":"probation_snapshot"}"#.to_string().into());
+        }
+        if cols.contains("finished_at") {
+            set_parts.push(format!("finished_at = ?{}", vals.len() + 1));
+            vals.push(now.clone().into());
+        }
+        if cols.contains("row_version") {
+            set_parts.push("row_version = row_version + 1".to_string());
+        }
+        let sql = format!(
+            "UPDATE main.agent_jobs SET {} WHERE state = 'running'",
+            set_parts.join(", ")
+        );
+        tx.execute(&sql, rusqlite::params_from_iter(vals))
+            .map_err(|error| {
+                GateFailure::new(
+                    "probation_snapshot_failed",
+                    format!("cannot settle copied running agent_jobs in probation DB: {error}"),
+                )
+            })?;
     }
     tx.commit().map_err(|error| {
         GateFailure::new(

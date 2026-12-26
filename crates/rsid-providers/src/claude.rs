@@ -1488,6 +1488,9 @@ impl ClaudeClient {
 
             if stdin_prompt.is_some() {
                 cmd.stdin(Stdio::piped());
+            } else {
+                // #1662: detach stdin when the prompt travels in argv so the provider CLI never inherits caller stdin.
+                cmd.stdin(Stdio::null());
             }
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
@@ -3268,6 +3271,157 @@ printf '{"type":"result","subtype":"turn_completed","usage":{"input_tokens":0,"o
         assert!(process.wait().await.unwrap().success());
         let args = read_nul_args(&tmp.path().join("claude_args.bin"));
         assert_prompt_is_final_verbatim(&args, "small prompt");
+    }
+
+    // #1662: verify argv-prompt Claude launches detach stdin when caller stdin is an open pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_launch_without_stdin_prompt_uses_null_stdin_when_caller_stdin_is_open_pipe_1662()
+     {
+        const CHILD_ENV: &str = "SEED_CLAUDE_OPEN_PIPE_STDIN_CHILD";
+        const TEST_FILTER: &str = "claude::tests::claude_launch_without_stdin_prompt_uses_null_stdin_when_caller_stdin_is_open_pipe_1662";
+
+        if rsi_common::identity::env_var(CHILD_ENV).ok().as_deref() != Some("1") {
+            let mut child = Command::new(std::env::current_exe().expect("current test exe"))
+                .args(["--exact", TEST_FILTER, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn child test with open stdin pipe");
+            // #1662: hold the pipe write end open until child exit so inherited stdin would block.
+            let keep_stdin_open = child.stdin.take().expect("child piped stdin");
+            let mut stdout = child.stdout.take().expect("child stdout");
+            let mut stderr = child.stderr.take().expect("child stderr");
+            let stdout_task = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).into_owned()
+            });
+            let stderr_task = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).into_owned()
+            });
+            let status = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                child.wait(),
+            )
+            .await
+            {
+                Ok(result) => result.expect("wait child test"),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    drop(keep_stdin_open);
+                    let out = stdout_task.await.unwrap_or_default();
+                    let err = stderr_task.await.unwrap_or_default();
+                    panic!("child test hung with open stdin pipe\nstdout:\n{out}\nstderr:\n{err}");
+                }
+            };
+            drop(keep_stdin_open);
+            let out = stdout_task.await.unwrap_or_default();
+            let err = stderr_task.await.unwrap_or_default();
+            assert!(
+                status.success(),
+                "child test failed ({status})\nstdout:\n{out}\nstderr:\n{err}"
+            );
+            return;
+        }
+
+        // #1662: confirm the child process itself sees an open, readable-blocked pipe on fd 0.
+        let mut stat: nix::libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { nix::libc::fstat(0, &mut stat) }, 0);
+        assert_eq!(
+            stat.st_mode & nix::libc::S_IFMT,
+            nix::libc::S_IFIFO,
+            "child stdin must be a pipe"
+        );
+        let mut pfd = nix::libc::pollfd {
+            fd: 0,
+            events: nix::libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { nix::libc::poll(&mut pfd, 1, 0) },
+            0,
+            "child stdin pipe must remain open without data or EOF (revents={:#x})",
+            pfd.revents
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let binary_path = tmp.path().join("fake-claude-stdin-eof");
+        fs::write(
+            &binary_path,
+            r#"#!/bin/sh
+bytes=$(wc -c | tr -d '[:space:]')
+printf '{"type":"result","subtype":"turn_completed","stdin_bytes":%s,"stdin_eof":true,"usage":{"input_tokens":0,"output_tokens":0}}\n' "$bytes"
+"#,
+        )
+        .expect("write fake claude");
+        fs::set_permissions(&binary_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = test_client(binary_path);
+        let cfg = launch_config_for_provider_test("argv prompt");
+        let (mut process, mut rx) = client
+            .launch(
+                &cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .expect("launch argv-prompt claude with open caller stdin");
+
+        let mut observed_stdin_bytes = None;
+        let mut observed_stdin_eof = false;
+        let read_result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if event.event_type == "result" {
+                    observed_stdin_bytes = event.data["stdin_bytes"].as_u64();
+                    observed_stdin_eof = event.data["stdin_eof"].as_bool().unwrap_or(false);
+                }
+            }
+        })
+        .await;
+        if read_result.is_err() {
+            let _ = process.kill().await;
+            panic!("fake claude hung reading stdin while caller stdin was an open pipe");
+        }
+        assert!(process.wait().await.expect("wait fake claude").success());
+        assert_eq!(observed_stdin_bytes, Some(0));
+        assert!(observed_stdin_eof);
+
+        // #1662: keep the oversized-prompt piped stdin path intact while caller stdin is an open pipe.
+        let large_prompt = format!("piped-head-{}", "x".repeat(128 * 1024));
+        let large_cfg = launch_config_for_provider_test(&large_prompt);
+        let (mut large_process, mut large_rx) = client
+            .launch(
+                &large_cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .expect("launch oversized-prompt claude with piped stdin");
+        let mut large_stdin_bytes = None;
+        let large_read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = large_rx.recv().await {
+                if event.event_type == "result" {
+                    large_stdin_bytes = event.data["stdin_bytes"].as_u64();
+                }
+            }
+        })
+        .await;
+        if large_read.is_err() {
+            let _ = large_process.kill().await;
+            panic!("oversized-prompt claude hung reading piped stdin");
+        }
+        assert!(
+            large_process
+                .wait()
+                .await
+                .expect("wait large claude")
+                .success()
+        );
+        assert_eq!(large_stdin_bytes, Some(large_prompt.len() as u64));
     }
 
     /// #6816: a system prompt larger than the kernel's single-argument limit

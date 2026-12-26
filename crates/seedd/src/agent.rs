@@ -163,6 +163,15 @@ async fn handle_inner(
             crate::agent_wakes::cancel_wake(daemon, session_id, invocation_id, &request.params)
                 .await
         }
+        // #9664: S4a Seed bounded jobs runner verbs strictly under R2 `seed_controls`.
+        "AgentSubmitJob" => {
+            crate::agent_jobs::submit_job(daemon, session_id, invocation_id, &request.params).await
+        }
+        "AgentGetJob" => crate::agent_jobs::get_job(daemon, session_id, &request.params).await,
+        "AgentListJobs" => crate::agent_jobs::list_jobs(daemon, session_id, &request.params).await,
+        "AgentCancelJob" => {
+            crate::agent_jobs::cancel_job(daemon, session_id, invocation_id, &request.params).await
+        }
         // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
         "GetHealthStatus" => crate::startup_calls::health(daemon).await,
         "GetDaemonCapabilities" => crate::startup_calls::capabilities(),

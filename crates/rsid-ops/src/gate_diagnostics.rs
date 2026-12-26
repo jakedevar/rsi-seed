@@ -241,23 +241,42 @@ pub fn generic_failure_lines(receipt: &Value) -> Vec<String> {
             .filter_map(|failure| failure["test"].as_str())
             .collect();
         for test in if tests.is_empty() { vec!["*"] } else { tests } {
-            let path = path
-                .map(|path| {
-                    let root = Some(rsi_common::identity::home());
-                    root.and_then(|root| {
-                        Path::new(path)
-                            .strip_prefix(root)
-                            .ok()
-                            .map(|p| format!("$SEED_HOME/{}", p.display()))
-                    })
-                    .unwrap_or_else(|| path.to_owned())
-                })
-                .unwrap_or_else(|| "unavailable".into());
+            let redacted_log = match path {
+                Some(path) => match Path::new(path).strip_prefix(rsi_common::identity::home()) {
+                    Ok(rel) => {
+                        // #1660: keep leading-slash context and redact before 512-byte truncation while keeping uppercase $SEED_HOME outside redaction.
+                        let rel = rel.display().to_string();
+                        let rel = if std::path::MAIN_SEPARATOR == '/' {
+                            rel
+                        } else {
+                            rel.replace(std::path::MAIN_SEPARATOR, "/")
+                        };
+                        let slashed = format!("/{rel}");
+                        let redacted = rsi_common::satellite_qa::redact_failure_output(
+                            newest_bytes(&slashed, 4096),
+                        );
+                        let joined = if redacted.starts_with('/') {
+                            format!("$SEED_HOME{redacted}")
+                        } else {
+                            format!("$SEED_HOME/{redacted}")
+                        };
+                        newest_bytes(&joined, 512).to_owned()
+                    }
+                    Err(_) => {
+                        // #1660: redact bounded external log paths before applying the 512-byte tail cap.
+                        let redacted = rsi_common::satellite_qa::redact_failure_output(
+                            newest_bytes(path, 4096),
+                        );
+                        newest_bytes(&redacted, 512).to_owned()
+                    }
+                },
+                None => "unavailable".into(),
+            };
             let output = format!(
                 "failing test: {}\npackage: {}\npackage_log={}\n{}",
                 rsi_common::satellite_qa::redact_failure_output(newest_bytes(test, 256)),
                 rsi_common::satellite_qa::redact_failure_output(newest_bytes(name, 256)),
-                rsi_common::satellite_qa::redact_failure_output(newest_bytes(&path, 512)),
+                redacted_log,
                 test_failure_output(test, &output)
             );
             // Redact values independently: an opaque path can otherwise absorb
@@ -304,10 +323,12 @@ mod tests {
 
     #[test]
     fn generic_receipt_keeps_each_tests_output_and_retained_log_reference() {
-        // Exercise opaque-key redaction regardless of the runner's TMPDIR.
+        // #1660: root the fixture inside identity::home() so job TMPDIR under /Users/ does not trigger user-path redaction.
+        let home = rsi_common::identity::home();
+        std::fs::create_dir_all(&home).unwrap();
         let dir = tempfile::Builder::new()
             .prefix("GateEvidence012345678901234567890123456789.")
-            .tempdir()
+            .tempdir_in(&home)
             .unwrap();
         let path = dir.path().join("demo.head.log");
         std::fs::write(&path, "---- first stdout ----\nthread 'first' panicked at demo.rs:1:1:\nfirst assertion failed\napi_key=fixture-secret\n---- second stdout ----\nthread 'second' panicked at demo.rs:2:1:\nsecond assertion failed").unwrap();
@@ -324,11 +345,151 @@ mod tests {
                 excerpt.contains(&format!("{test} assertion failed")),
                 "{excerpt}"
             );
-            assert!(excerpt.contains("package_log="), "{excerpt}");
+            assert!(
+                excerpt.contains("package_log=$SEED_HOME/[REDACTED]."),
+                "{excerpt}"
+            );
             assert!(excerpt.contains("demo.head.log"), "{excerpt}");
             assert!(excerpt.len() <= GATE_FAILURE_EXCERPT_BYTES);
         }
         assert!(lines[0].contains("[REDACTED]"));
+    }
+
+    // #1660: verify $SEED_HOME job paths survive while user, secret, and boundary-straddling paths still redact.
+    #[test]
+    fn generic_receipt_preserves_seed_home_job_log_and_redacts_external_user_path_1660() {
+        let home = rsi_common::identity::home();
+        let job_dir = home
+            .join("jobs")
+            .join("a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let log_path = job_dir.join("demo.head.log");
+        std::fs::write(
+            &log_path,
+            "---- first stdout ----\nthread 'first' panicked at demo.rs:1:1:\nfirst assertion failed",
+        )
+        .unwrap();
+        let rel = log_path
+            .strip_prefix(&home)
+            .unwrap()
+            .display()
+            .to_string()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let receipt = serde_json::json!({"ok": false, "packages": [{
+            "package": "demo", "status": "failed", "log": log_path,
+            "failed_tests": [{"test": "first"}]
+        }]});
+        let lines = generic_failure_lines(&receipt);
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir(&job_dir);
+        assert_eq!(lines.len(), 1);
+        let excerpt: String = serde_json::from_str(lines[0].split_once('=').unwrap().1).unwrap();
+        assert!(
+            excerpt.contains(&format!("package_log=$SEED_HOME/{rel}\n")),
+            "{excerpt}"
+        );
+
+        let external = serde_json::json!({"ok": false, "packages": [{
+            "package": "demo", "status": "failed", "log": "/Users/fixture/private/demo.head.log",
+            "failed_tests": [{"test": "first"}]
+        }]});
+        let external_lines = generic_failure_lines(&external);
+        let external_excerpt: String =
+            serde_json::from_str(external_lines[0].split_once('=').unwrap().1).unwrap();
+        assert!(
+            external_excerpt.contains("package_log=[REDACTED]\n"),
+            "{external_excerpt}"
+        );
+        assert!(!external_excerpt.contains("fixture"), "{external_excerpt}");
+
+        // #1660: keep leading-slash user-home redaction active under $SEED_HOME/Users and $SEED_HOME/home.
+        for user_root in ["Users", "home"] {
+            let user_log = home.join(user_root).join("alice").join("demo.log");
+            let user_receipt = serde_json::json!({"ok": false, "packages": [{
+                "package": "demo", "status": "failed", "log": user_log,
+                "failed_tests": [{"test": "first"}]
+            }]});
+            let user_lines = generic_failure_lines(&user_receipt);
+            let user_excerpt: String =
+                serde_json::from_str(user_lines[0].split_once('=').unwrap().1).unwrap();
+            assert!(!user_excerpt.contains("alice"), "{user_excerpt}");
+            assert!(
+                user_excerpt.contains("package_log=$SEED_HOME/[REDACTED]\n"),
+                "{user_excerpt}"
+            );
+        }
+
+        // #1660: redact before 512-byte truncation so a token= secret straddling the old ~501-byte cut cannot leak.
+        let mut straddle_seed = home.join("p").join("token=mysecretvalue123");
+        for _ in 0..235 {
+            straddle_seed = straddle_seed.join("a");
+        }
+        let straddle_seed = straddle_seed.join("demo.head.log");
+        let straddle_rel_len = straddle_seed
+            .strip_prefix(&home)
+            .unwrap()
+            .display()
+            .to_string()
+            .len();
+        assert!(
+            (504..=512).contains(&straddle_rel_len),
+            "expected ~505-byte relative path, got {straddle_rel_len}"
+        );
+        let straddle_receipt = serde_json::json!({"ok": false, "packages": [{
+            "package": "demo", "status": "failed", "log": straddle_seed,
+            "failed_tests": [{"test": "first"}]
+        }]});
+        let straddle_lines = generic_failure_lines(&straddle_receipt);
+        let straddle_excerpt: String =
+            serde_json::from_str(straddle_lines[0].split_once('=').unwrap().1).unwrap();
+        assert!(
+            !straddle_excerpt.contains("mysecretvalue123"),
+            "{straddle_excerpt}"
+        );
+        assert!(
+            straddle_excerpt.contains("package_log=$SEED_HOME/p/[REDACTED]\n"),
+            "{straddle_excerpt}"
+        );
+
+        // #1660: redact external paths before 512-byte truncation as well.
+        let external_straddle = format!(
+            "/tmp/p/token=mysecretvalue123/{}demo.head.log",
+            "a/".repeat(239)
+        );
+        assert!(external_straddle.len() > 512);
+        let external_straddle_receipt = serde_json::json!({"ok": false, "packages": [{
+            "package": "demo", "status": "failed", "log": external_straddle,
+            "failed_tests": [{"test": "first"}]
+        }]});
+        let external_straddle_lines = generic_failure_lines(&external_straddle_receipt);
+        let external_straddle_excerpt: String =
+            serde_json::from_str(external_straddle_lines[0].split_once('=').unwrap().1).unwrap();
+        assert!(
+            !external_straddle_excerpt.contains("mysecretvalue123"),
+            "{external_straddle_excerpt}"
+        );
+        assert!(
+            external_straddle_excerpt.contains("package_log=/tmp/p/[REDACTED]\n"),
+            "{external_straddle_excerpt}"
+        );
+
+        let secret_dir = home.join("sk-test0123456789abcdef0123456789");
+        let secret_receipt = serde_json::json!({"ok": false, "packages": [{
+            "package": "demo", "status": "failed", "log": secret_dir.join("demo.head.log"),
+            "failed_tests": [{"test": "first"}]
+        }]});
+        let secret_lines = generic_failure_lines(&secret_receipt);
+        let secret_excerpt: String =
+            serde_json::from_str(secret_lines[0].split_once('=').unwrap().1).unwrap();
+        let expected_secret_rel = Path::new("[REDACTED]")
+            .join("demo.head.log")
+            .display()
+            .to_string()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        assert!(
+            secret_excerpt.contains(&format!("package_log=$SEED_HOME/{expected_secret_rel}\n")),
+            "{secret_excerpt}"
+        );
     }
     #[test]
     fn retry_failure_evidence_names_the_failing_assertion() {

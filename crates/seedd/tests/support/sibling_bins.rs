@@ -14,9 +14,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rsi_common::seed_verbs::{
-    AGENT_ARCHIVE_INVALID_REQUEST, AGENT_ISSUE_INVALID_REQUEST, AGENT_SEND_INVALID_REQUEST,
-    AGENT_WAKE_INVALID_REQUEST, BOUNDARY_MAIL_INVALID_REQUEST, SEED_AGENT_MESSAGE_MAX_BYTES,
-    SEED_WAKE_MESSAGE_MAX_BYTES, SeedVerb, SeedVerbKind,
+    AGENT_ARCHIVE_INVALID_REQUEST, AGENT_ISSUE_INVALID_REQUEST, AGENT_JOB_INVALID_REQUEST,
+    AGENT_SEND_INVALID_REQUEST, AGENT_WAKE_INVALID_REQUEST, BOUNDARY_MAIL_INVALID_REQUEST,
+    SEED_AGENT_MESSAGE_MAX_BYTES, SEED_WAKE_MESSAGE_MAX_BYTES, SeedVerb, SeedVerbKind,
 };
 
 // #9649: Environment toggle requiring fresh sibling binaries instead of skipping stale target-pool copies.
@@ -55,6 +55,18 @@ const S4B_UNKNOWN_KEY_SENTINEL: &str = "probe_unknown_secret_key_9661";
 const S4B_SCHEDULE_UNKNOWN_KEY_PROBE_JSON: &str = r#"{"mode":"resume","in_seconds":60,"message":"probe","idempotency_key":"drop","probe_unknown_secret_key_9661":true}"#;
 const S4B_CANCEL_BOTH_PROBE_JSON: &str =
     r#"{"job_id":"12345678-1234-4123-8123-123456789abc","name":"probe"}"#;
+
+// #9664: Offline S4a behavioral probes distinguishing fresh 28-verb / 24-MCP-tool S4a sibling
+// #9664: binaries (`AgentSubmitJob`, `AgentGetJob`, `AgentListJobs`, `AgentCancelJob`, and
+// #9664: `AgentScheduleWake` `mode: "when"` `when.jobs_terminal`) from stale target-pool copies.
+const S4A_UNKNOWN_KEY_SENTINEL: &str = "probe_unknown_secret_key_9664";
+const S4A_SUBMIT_FEATURES_PROBE_JSON: &str =
+    r#"{"kind":"build","idempotency_key":"k-probe","params":{"features":["evil"]}}"#;
+const S4A_SUBMIT_FLAG_SMUGGLE_PROBE_JSON: &str =
+    r#"{"kind":"test","idempotency_key":"k-probe","params":{"filters":["--nocapture"]}}"#;
+const S4A_SUBMIT_UNKNOWN_KEY_PROBE_JSON: &str =
+    r#"{"kind":"build","idempotency_key":"k-probe","probe_unknown_secret_key_9664":true}"#;
+const S4A_WAKE_WHEN_UNKNOWN_KEY_PROBE_JSON: &str = r#"{"mode":"when","when":{"jobs_terminal":["12345678-1234-4123-8123-123456789abc"],"probe_unknown_secret_key_9664":true},"message":"probe"}"#;
 
 // #9649: Nonexistent socket path ensuring offline behavioral probes never contact any live daemon.
 const NONEXISTENT_PROBE_SOCKET: &str = "/nonexistent-seed-9645-freshness-probe.sock";
@@ -188,6 +200,11 @@ pub fn probe_sibling_mcp_with_timeout(
     let check_s4b = expected_tools.contains(&"rsi_control_schedule_wake")
         && expected_tools.contains(&"rsi_control_list_wakes")
         && expected_tools.contains(&"rsi_control_cancel_wake");
+    // #9664: Run S4a behavioral job & `when.jobs_terminal` probes when expected tools include S4a tools.
+    let check_s4a = expected_tools.contains(&"rsi_control_submit_job")
+        && expected_tools.contains(&"rsi_control_get_job")
+        && expected_tools.contains(&"rsi_control_list_jobs")
+        && expected_tools.contains(&"rsi_control_cancel_job");
     let mut child = match Command::new(mcp_bin)
         .arg("--seed")
         .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
@@ -359,6 +376,59 @@ pub fn probe_sibling_mcp_with_timeout(
             }
         });
         probe_payload.push_str(&format!("{s4b_arr_req}\n{s4b_unk_req}\n{s4b_cancel_req}\n"));
+    }
+    if check_s4a {
+        // #9664: Behavioral probe: fresh S4a binary must reject `--features`, leading-`-` filter
+        // #9664: flag smuggling, and unknown keys on `rsi_control_submit_job` and `when.*` offline
+        // #9664: without echoing unknown keys before touching `NONEXISTENT_PROBE_SOCKET`.
+        let feat_args: serde_json::Value =
+            serde_json::from_str(S4A_SUBMIT_FEATURES_PROBE_JSON).expect("valid s4a feat probe");
+        let flag_args: serde_json::Value =
+            serde_json::from_str(S4A_SUBMIT_FLAG_SMUGGLE_PROBE_JSON).expect("valid s4a flag probe");
+        let unk_args: serde_json::Value =
+            serde_json::from_str(S4A_SUBMIT_UNKNOWN_KEY_PROBE_JSON).expect("valid s4a unk probe");
+        let when_unk_args: serde_json::Value =
+            serde_json::from_str(S4A_WAKE_WHEN_UNKNOWN_KEY_PROBE_JSON)
+                .expect("valid s4a when unk probe");
+        let s4a_feat_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_submit_job",
+                "arguments": feat_args,
+            }
+        });
+        let s4a_flag_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_submit_job",
+                "arguments": flag_args,
+            }
+        });
+        let s4a_unk_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_submit_job",
+                "arguments": unk_args,
+            }
+        });
+        let s4a_when_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_schedule_wake",
+                "arguments": when_unk_args,
+            }
+        });
+        probe_payload.push_str(&format!(
+            "{s4a_feat_req}\n{s4a_flag_req}\n{s4a_unk_req}\n{s4a_when_req}\n"
+        ));
     }
     let write_res = stdin
         .write_all(probe_payload.as_bytes())
@@ -641,6 +711,79 @@ pub fn probe_sibling_mcp_with_timeout(
                                 .is_some_and(|body| {
                                     body["detail"]["code"] == AGENT_WAKE_INVALID_REQUEST
                                 })
+                    });
+            if !ok {
+                return SiblingMcpProbe::Stale {
+                    path: mcp_bin.to_path_buf(),
+                    reason: format!(
+                        "behavioral probe: `{label}` failed client validation or echoed unknown key (got {call_reply})"
+                    ),
+                };
+            }
+        }
+    }
+
+    if check_s4a {
+        // #9664: Verify S4a offline flag-smuggling, `--features`, and non-echoing unknown-key
+        // #9664: refusals on `rsi_control_submit_job` and `rsi_control_schedule_wake` (`when.*`).
+        let s4a_base = 1
+            + usize::from(check_s2b_action)
+            + (usize::from(check_s6b) * 3)
+            + (usize::from(check_s4b) * 3);
+        for (offset, expected_id, label, expected_code, check_no_echo) in [
+            (
+                0_usize,
+                9_i64,
+                "rsi_control_submit_job features",
+                AGENT_JOB_INVALID_REQUEST,
+                false,
+            ),
+            (
+                1_usize,
+                10_i64,
+                "rsi_control_submit_job flag-smuggle",
+                AGENT_JOB_INVALID_REQUEST,
+                false,
+            ),
+            (
+                2_usize,
+                11_i64,
+                "rsi_control_submit_job unknown-key",
+                AGENT_JOB_INVALID_REQUEST,
+                true,
+            ),
+            (
+                3_usize,
+                12_i64,
+                "rsi_control_schedule_wake when-unknown-key",
+                AGENT_WAKE_INVALID_REQUEST,
+                true,
+            ),
+        ] {
+            let Some(reply_line) = lines.get(s4a_base + offset) else {
+                return SiblingMcpProbe::Stale {
+                    path: mcp_bin.to_path_buf(),
+                    reason: format!("behavioral probe: missing tools/call reply for `{label}`"),
+                };
+            };
+            let call_reply: serde_json::Value = match serde_json::from_str(reply_line) {
+                Ok(value) => value,
+                Err(err) => {
+                    return SiblingMcpProbe::Stale {
+                        path: mcp_bin.to_path_buf(),
+                        reason: format!("behavioral probe: invalid `{label}` JSON: {err}"),
+                    };
+                }
+            };
+            let ok = call_reply["id"] == expected_id
+                && call_reply["result"]["isError"] == true
+                && call_reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| {
+                        (!check_no_echo || !text.contains(S4A_UNKNOWN_KEY_SENTINEL))
+                            && serde_json::from_str::<serde_json::Value>(text)
+                                .ok()
+                                .is_some_and(|body| body["detail"]["code"] == expected_code)
                     });
             if !ok {
                 return SiblingMcpProbe::Stale {
@@ -1293,6 +1436,122 @@ pub fn probe_sibling_rpc_with_timeout(
                                     .as_str()
                                     .unwrap_or("")
                                     .contains(S4B_UNKNOWN_KEY_SENTINEL))
+                    });
+            if !rejected {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!(
+                        "behavioral probe: `{method}` ({label}) failed client validation or echoed unknown key (status={probe_status})"
+                    ),
+                };
+            }
+        }
+    }
+
+    // #9664: Offline S4a probes: verify `--schema` parity for all 4 job verbs plus client-side
+    // #9664: `--features`, leading-`-` filter flag smuggling, and non-echoing unknown-key checks.
+    for job_method in [
+        "AgentSubmitJob",
+        "AgentGetJob",
+        "AgentListJobs",
+        "AgentCancelJob",
+    ] {
+        let Some(job_verb) = verbs.iter().find(|v| v.method == job_method) else {
+            continue;
+        };
+        let mut job_schema_cmd = Command::new(rpc_bin);
+        job_schema_cmd
+            .args(["--seed", job_method, "--schema"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+        let (schema_status, schema_stdout, _) =
+            match run_output_with_timeout(&mut job_schema_cmd, timeout) {
+                Ok(out) => out,
+                Err(reason) => {
+                    return SiblingRpcProbe::Stale {
+                        path: rpc_bin.to_path_buf(),
+                        reason: format!("behavioral probe `{job_method} --schema`: {reason}"),
+                    };
+                }
+            };
+        let schema_ok = schema_status.success()
+            && serde_json::from_slice::<serde_json::Value>(&schema_stdout)
+                .ok()
+                .is_some_and(|env| {
+                    env["method"] == job_method && env["parameters"] == job_verb.parameters()
+                });
+        if !schema_ok {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `{job_method} --schema` missing or mismatched (pre-S4a binary)"
+                ),
+            };
+        }
+    }
+
+    if verbs.iter().any(|v| v.method == "AgentSubmitJob") {
+        for (method, label, payload, expected_reason, check_no_echo) in [
+            (
+                "AgentSubmitJob",
+                "features",
+                S4A_SUBMIT_FEATURES_PROBE_JSON,
+                AGENT_JOB_INVALID_REQUEST,
+                false,
+            ),
+            (
+                "AgentSubmitJob",
+                "flag-smuggle",
+                S4A_SUBMIT_FLAG_SMUGGLE_PROBE_JSON,
+                AGENT_JOB_INVALID_REQUEST,
+                false,
+            ),
+            (
+                "AgentSubmitJob",
+                "unknown-key",
+                S4A_SUBMIT_UNKNOWN_KEY_PROBE_JSON,
+                AGENT_JOB_INVALID_REQUEST,
+                true,
+            ),
+            (
+                "AgentScheduleWake",
+                "when-unknown-key",
+                S4A_WAKE_WHEN_UNKNOWN_KEY_PROBE_JSON,
+                AGENT_WAKE_INVALID_REQUEST,
+                true,
+            ),
+        ] {
+            let mut job_cmd = Command::new(rpc_bin);
+            job_cmd
+                .args([
+                    "--seed",
+                    "--socket",
+                    NONEXISTENT_PROBE_SOCKET,
+                    method,
+                    "--params",
+                    payload,
+                ])
+                .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+            let (probe_status, probe_stdout, _) =
+                match run_output_with_timeout(&mut job_cmd, timeout) {
+                    Ok(out) => out,
+                    Err(reason) => {
+                        return SiblingRpcProbe::Stale {
+                            path: rpc_bin.to_path_buf(),
+                            reason: format!("behavioral probe `{method}` ({label}): {reason}"),
+                        };
+                    }
+                };
+            let rejected = probe_status.code() == Some(1)
+                && serde_json::from_slice::<serde_json::Value>(&probe_stdout)
+                    .ok()
+                    .is_some_and(|body| {
+                        body["error"]["code"] == "invalid_input"
+                            && body["error"]["reason"] == expected_reason
+                            && (!check_no_echo
+                                || !body["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .contains(S4A_UNKNOWN_KEY_SENTINEL))
                     });
             if !rejected {
                 return SiblingRpcProbe::Stale {

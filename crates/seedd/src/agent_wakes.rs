@@ -13,9 +13,9 @@ use rsi_common::daemon_message::wrap_daemon_message;
 use rsi_common::rpc::INVALID_PARAMS;
 use rsi_common::seed_verbs::{
     AGENT_WAKE_LIMIT_EXCEEDED, AGENT_WAKE_SELF_WATCH_FORBIDDEN, ParsedSeedAgentScheduleWakeRequest,
-    SEED_WAKE_MAX_ACTIVE_PER_SESSION, SEED_WAKE_RESERVED_NAME_PREFIX, SeedWakeCancelSelector,
-    SeedWakeSchedule, WAKE_NOT_FOUND, parse_cancel_wake_request, parse_list_wakes_request,
-    parse_schedule_wake_request,
+    SEED_WAKE_MAX_ACTIVE_PER_SESSION, SEED_WAKE_MAX_JOBS_TERMINAL, SEED_WAKE_MAX_TIMEOUT_SECS,
+    SEED_WAKE_RESERVED_NAME_PREFIX, SeedWakeCancelSelector, SeedWakeSchedule, WAKE_NOT_FOUND,
+    parse_cancel_wake_request, parse_list_wakes_request, parse_schedule_wake_request,
 };
 use rsi_common::session_token_redaction::{
     redact_session_tokens_exhaustive, redact_session_tokens_in_json_exhaustive,
@@ -261,6 +261,61 @@ fn is_reserved_wake_name(name: &str) -> bool {
             .starts_with(SEED_WAKE_RESERVED_NAME_PREFIX)
 }
 
+// #9664: Decoded Seed `mode: "when"` predicate metadata persisted inside `schedule_json.seed_when`.
+#[derive(Debug, Clone)]
+struct SeedWhenMetadata {
+    job_ids: Vec<Uuid>,
+    has_timeout: bool,
+    internal_job_wake: bool,
+    timeout_seconds: Option<u64>,
+}
+
+// #9664: Parse `schedule_json.seed_when` (`jobs_terminal`, `has_timeout`, `internal_job_wake`).
+fn parse_seed_when_schedule(raw: Option<&str>) -> Option<SeedWhenMetadata> {
+    let parsed: Value = serde_json::from_str(raw?).ok()?;
+    let when_obj = parsed.get("seed_when")?.as_object()?;
+    let raw_ids = when_obj.get("jobs_terminal")?.as_array()?;
+    if raw_ids.is_empty() || raw_ids.len() > SEED_WAKE_MAX_JOBS_TERMINAL {
+        return None;
+    }
+    let mut job_ids = Vec::with_capacity(raw_ids.len());
+    for entry in raw_ids {
+        let id = entry.as_str().and_then(parse_canonical_uuid)?;
+        if id.is_nil() || job_ids.contains(&id) {
+            return None;
+        }
+        job_ids.push(id);
+    }
+    let has_timeout = when_obj
+        .get("has_timeout")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let internal_job_wake = when_obj
+        .get("internal_job_wake")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeout_seconds = when_obj.get("timeout_seconds").and_then(Value::as_u64);
+    Some(SeedWhenMetadata {
+        job_ids,
+        has_timeout,
+        internal_job_wake,
+        timeout_seconds,
+    })
+}
+
+// #9664: True when a row is a Seed-owned internal `background-process-<job_id>` `when` wake
+// #9664: created by `AgentSubmitJob` `wake: "on_finish"` (hidden from user list/cancel/cap,
+// #9664: evaluated by the wakes runner and withdrawn on `AgentHalt` / `InterruptSession`).
+fn is_internal_seed_job_when_wake(
+    name: Option<&str>,
+    wake_mode: Option<&str>,
+    schedule_json: Option<&str>,
+) -> bool {
+    name.is_some_and(is_reserved_wake_name)
+        && wake_mode == Some("when")
+        && parse_seed_when_schedule(schedule_json).is_some_and(|meta| meta.internal_job_wake)
+}
+
 // #9661: True when a `main.scheduled_jobs` row is protected from agent cancellation, listing,
 // #9661: replacement, halt withdrawal, or Seed wake firing (`protected != 0`, reserved
 // #9661: `background-process-` prefix, program guard, or `main.harness_manager_watches`).
@@ -272,10 +327,25 @@ fn is_wake_protected(
     name: Option<&str>,
     protected_col: i64,
 ) -> Result<bool> {
+    is_wake_protected_inner(store, conn, schema, job_id_str, name, protected_col, true)
+}
+
+// #9664: Protection check parameterized on whether `background-process-*` reserved names count
+// #9664: as protected (true for user-facing list/cancel/cap; false for runner & halt withdrawal
+// #9664: when verified as an internal Seed `when.jobs_terminal` wake).
+fn is_wake_protected_inner(
+    store: &Store,
+    conn: &Connection,
+    schema: &ScheduledJobsSchema,
+    job_id_str: &str,
+    name: Option<&str>,
+    protected_col: i64,
+    protect_reserved_name: bool,
+) -> Result<bool> {
     if protected_col != 0 {
         return Ok(true);
     }
-    if name.is_some_and(is_reserved_wake_name) {
+    if protect_reserved_name && name.is_some_and(is_reserved_wake_name) {
         return Ok(true);
     }
     if schema.has_harness_manager_watches {
@@ -300,21 +370,145 @@ fn is_wake_protected(
 }
 
 // #9661: Decoded Seed wake mode from `main.scheduled_jobs.wake_mode`.
+// #9664: Extended with `When` for `when.jobs_terminal` waits (user `mode: "when"` and internal `on_finish`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredWakeMode {
     Resume,
     OnTerminal(Uuid),
+    When,
 }
 
-// #9661: Parse stored `wake_mode` strictly as `"resume"` or `"on_terminal:<canonical-uuid>"`.
+// #9664: Parse stored `wake_mode` strictly as `"resume"`, `"on_terminal:<canonical-uuid>"`, or `"when"`.
 fn parse_stored_wake_mode(raw: Option<&str>) -> Option<StoredWakeMode> {
     let raw = raw?;
     if raw == "resume" {
         return Some(StoredWakeMode::Resume);
     }
+    if raw == "when" {
+        return Some(StoredWakeMode::When);
+    }
     let watched_str = raw.strip_prefix("on_terminal:")?;
     let watched = parse_canonical_uuid(watched_str)?;
     (!watched.is_nil()).then_some(StoredWakeMode::OnTerminal(watched))
+}
+
+// #9664: Atomically insert an internal `background-process-<job_id>` `when.jobs_terminal` wake
+// #9664: row inside an open `AgentSubmitJob` `IMMEDIATE` transaction (`protected = 0`, excluded
+// #9664: from user wake caps/listing/cancel via the reserved `background-process-` prefix).
+pub(crate) fn insert_internal_job_finish_wake_tx(
+    tx: &Transaction<'_>,
+    caller_session_id: Uuid,
+    agent_job_id: Uuid,
+    job_name: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Uuid> {
+    let schema = ensure_scheduled_jobs_table_tx(tx)?;
+    let wake_id = Uuid::new_v4();
+    let now_str = canonical_timestamp(now);
+    let next_fire_dt = now + chrono::Duration::seconds(SEED_WAKE_MAX_TIMEOUT_SECS as i64);
+    let next_fire_str = canonical_timestamp(next_fire_dt);
+    let stored_name = format!("{SEED_WAKE_RESERVED_NAME_PREFIX}{agent_job_id}");
+    let message = match job_name {
+        Some(n) => format!("Background job {agent_job_id} ({n}) finished."),
+        None => format!("Background job {agent_job_id} finished."),
+    };
+    let schedule_val = json!({
+        "recurrence": { "type": "Once" },
+        "anchor": now_str,
+        "run_count": 0,
+        "seed_when": {
+            "jobs_terminal": [agent_job_id],
+            "has_timeout": false,
+            "internal_job_wake": true,
+        },
+    });
+    let schedule_json = serde_json::to_string(&schedule_val)?;
+    let caller_meta: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = tx
+        .query_row(
+            "SELECT working_dir, provider, model, project_id FROM sessions WHERE id = ?1",
+            params![caller_session_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let (working_dir, provider, model, project_id) =
+        caller_meta.unwrap_or((None, None, None, None));
+
+    let mut cols: Vec<&str> = vec![
+        "id",
+        "name",
+        "message",
+        "schedule_json",
+        "next_fire_at",
+        "enabled",
+        "created_at",
+        "updated_at",
+        "wake_mode",
+        "wake_session_id",
+    ];
+    let mut vals: Vec<rusqlite::types::Value> = vec![
+        wake_id.to_string().into(),
+        stored_name.into(),
+        message.into(),
+        schedule_json.into(),
+        next_fire_str.into(),
+        1_i64.into(),
+        now_str.clone().into(),
+        now_str.into(),
+        "when".to_string().into(),
+        caller_session_id.to_string().into(),
+    ];
+    if schema.has_protected {
+        cols.push("protected");
+        vals.push(0_i64.into());
+    }
+    if schema.has_run_count {
+        cols.push("run_count");
+        vals.push(0_i64.into());
+    }
+    if schema.has_working_dir {
+        cols.push("working_dir");
+        vals.push(working_dir.into());
+    }
+    if schema.has_provider {
+        cols.push("provider");
+        vals.push(provider.into());
+    }
+    if schema.has_model {
+        cols.push("model");
+        vals.push(model.into());
+    }
+    if schema.has_project_id {
+        cols.push("project_id");
+        vals.push(project_id.into());
+    }
+    let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let insert_sql = format!(
+        "INSERT INTO main.scheduled_jobs ({}) VALUES ({})",
+        cols.join(", "),
+        placeholders.join(", ")
+    );
+    tx.execute(&insert_sql, rusqlite::params_from_iter(vals))?;
+    Ok(wake_id)
+}
+
+// #9664: Disable one enabled `main.scheduled_jobs` row by `wake_id` inside an open `IMMEDIATE`
+// #9664: transaction (used by `AgentCancelJob` to disable attached `on_finish` job wakes).
+pub(crate) fn disable_wake_row_by_id_tx(
+    tx: &Transaction<'_>,
+    wake_id: Uuid,
+    now: &str,
+    reason: &str,
+) -> Result<usize> {
+    let schema = inspect_scheduled_jobs_schema(tx)?;
+    if !schema.exists || !schema.has_enabled {
+        return Ok(0);
+    }
+    disable_wake_row_tx(tx, &schema, &wake_id.to_string(), now, reason, None)
 }
 
 // #9661: Atomically disable one enabled `main.scheduled_jobs` row inside an open `IMMEDIATE`
@@ -442,22 +636,54 @@ pub(crate) fn disable_unprotected_wakes_in_tx(
     } else {
         "0"
     };
+    let mode_expr = if schema.has_wake_mode {
+        "wake_mode"
+    } else {
+        "NULL"
+    };
+    let sched_expr = if schema.has_schedule_json {
+        "schedule_json"
+    } else {
+        "NULL"
+    };
     let select_sql = format!(
-        "SELECT id, {name_expr}, {prot_expr} FROM main.scheduled_jobs \
+        "SELECT id, {name_expr}, {prot_expr}, {mode_expr}, {sched_expr} FROM main.scheduled_jobs \
          WHERE wake_session_id = ?1 AND enabled = 1"
     );
-    let rows: Vec<(String, Option<String>, i64)> = {
+    type RawDisableRow = (String, Option<String>, i64, Option<String>, Option<String>);
+    let rows: Vec<RawDisableRow> = {
         let mut stmt = tx.prepare(&select_sql)?;
         let mapped = stmt
             .query_map(params![&target_str], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         mapped
     };
     let mut disabled = 0_usize;
-    for (id_str, name_opt, prot) in rows {
-        if is_wake_protected(store, tx, &schema, &id_str, name_opt.as_deref(), prot)? {
+    for (id_str, name_opt, prot, mode_opt, sched_opt) in rows {
+        // #9664: Withdraw Seed internal `background-process-*` job wakes alongside user wakes
+        // #9664: on `AgentHalt` / `InterruptSession` while keeping protected/guard/legacy rows untouched.
+        let is_internal_job = is_internal_seed_job_when_wake(
+            name_opt.as_deref(),
+            mode_opt.as_deref(),
+            sched_opt.as_deref(),
+        );
+        if is_wake_protected_inner(
+            store,
+            tx,
+            &schema,
+            &id_str,
+            name_opt.as_deref(),
+            prot,
+            !is_internal_job,
+        )? {
             continue;
         }
         disabled += disable_wake_row_tx(tx, &schema, &id_str, now, reason, None)?;
@@ -593,8 +819,12 @@ pub(crate) fn target_has_enabled_unprotected_wake_tx(
     session_has_enabled_unprotected_wake_tx(store, tx, &schema, target_id)
 }
 
-// #9661: True iff `session_id` holds at least one enabled unprotected row in `main.scheduled_jobs`
-// #9661: (blocks parent `on_terminal` watches until the child's own wakes complete or cancel).
+// #9664: True iff `session_id` holds at least one enabled unprotected Seed wake OR enabled
+// #9664: internal `background-process-<job_id>` `when` completion wake in `main.scheduled_jobs`
+// #9664: (blocks parent `on_terminal` watches and `AgentArchiveChild` Gate 5 until the child's
+// #9664: own wakes — including pending `wake: "on_finish"` continuations — fire or cancel,
+// #9664: while `AgentListWakes`, user `AgentCancelWake`, and the user `<= 16` wake cap continue
+// #9664: hiding `background-process-*`).
 fn session_has_enabled_unprotected_wake_tx(
     store: &Store,
     tx: &Transaction<'_>,
@@ -610,21 +840,51 @@ fn session_has_enabled_unprotected_wake_tx(
     } else {
         "0"
     };
+    let mode_expr = if schema.has_wake_mode {
+        "wake_mode"
+    } else {
+        "NULL"
+    };
+    let sched_expr = if schema.has_schedule_json {
+        "schedule_json"
+    } else {
+        "NULL"
+    };
     let sql = format!(
-        "SELECT id, {name_expr}, {prot_expr} FROM main.scheduled_jobs \
+        "SELECT id, {name_expr}, {prot_expr}, {mode_expr}, {sched_expr} FROM main.scheduled_jobs \
          WHERE wake_session_id = ?1 AND enabled = 1"
     );
-    let rows: Vec<(String, Option<String>, i64)> = {
+    type RawActiveWakeRow = (String, Option<String>, i64, Option<String>, Option<String>);
+    let rows: Vec<RawActiveWakeRow> = {
         let mut stmt = tx.prepare(&sql)?;
         let mapped = stmt
             .query_map(params![session_id.to_string()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         mapped
     };
-    for (id_str, name_opt, prot) in rows {
-        if !is_wake_protected(store, tx, schema, &id_str, name_opt.as_deref(), prot)? {
+    for (id_str, name_opt, prot, mode_opt, sched_opt) in rows {
+        let is_internal_job = is_internal_seed_job_when_wake(
+            name_opt.as_deref(),
+            mode_opt.as_deref(),
+            sched_opt.as_deref(),
+        );
+        if !is_wake_protected_inner(
+            store,
+            tx,
+            schema,
+            &id_str,
+            name_opt.as_deref(),
+            prot,
+            !is_internal_job,
+        )? {
             return Ok(true);
         }
     }
@@ -679,34 +939,61 @@ async fn schedule_wake_inner(
 
             // #9661: Resolve `on_terminal` watched target strictly within caller's non-deleted
             // #9661: `seed_controls` cohort (uniform `session_not_found` for foreign/missing).
+            // #9664: Resolve `mode: "when"` `when.jobs_terminal` strictly against controlled
+            // #9664: `main.agent_jobs` rows (uniform `job_not_found` for absent/foreign jobs).
             let now = Utc::now();
             let now_str = canonical_timestamp(now);
-            let (mode_label, wake_mode_str, watch_session_id, next_fire_dt) = match req.schedule {
-                SeedWakeSchedule::ResumeInSeconds(secs) => {
-                    let fire_at = now + chrono::Duration::seconds(secs as i64);
-                    ("resume", "resume".to_string(), None, fire_at)
-                }
-                SeedWakeSchedule::ResumeAt(clamped_at) => {
-                    let fire_at = if clamped_at <= now { now } else { clamped_at };
-                    ("resume", "resume".to_string(), None, fire_at)
-                }
-                SeedWakeSchedule::OnTerminal(selector) => {
-                    let (watched_id, _) =
-                        resolve_controlled_target_id(&tx, caller_session_id, Some(&selector))?;
-                    if watched_id == caller_session_id {
-                        return Err(structured_refusal(
-                            AGENT_WAKE_SELF_WATCH_FORBIDDEN,
-                            "AgentScheduleWake mode \"on_terminal\" cannot watch the caller's own session",
-                        ));
+            let (mode_label, wake_mode_str, watch_session_id, next_fire_dt, when_spec) =
+                match req.schedule {
+                    SeedWakeSchedule::ResumeInSeconds(secs) => {
+                        let fire_at = now + chrono::Duration::seconds(secs as i64);
+                        ("resume", "resume".to_string(), None, fire_at, None)
                     }
-                    (
-                        "on_terminal",
-                        format!("on_terminal:{watched_id}"),
-                        Some(watched_id),
-                        now,
-                    )
-                }
-            };
+                    SeedWakeSchedule::ResumeAt(clamped_at) => {
+                        let fire_at = if clamped_at <= now { now } else { clamped_at };
+                        ("resume", "resume".to_string(), None, fire_at, None)
+                    }
+                    SeedWakeSchedule::OnTerminal(selector) => {
+                        let (watched_id, _) =
+                            resolve_controlled_target_id(&tx, caller_session_id, Some(&selector))?;
+                        if watched_id == caller_session_id {
+                            return Err(structured_refusal(
+                                AGENT_WAKE_SELF_WATCH_FORBIDDEN,
+                                "AgentScheduleWake mode \"on_terminal\" cannot watch the caller's own session",
+                            ));
+                        }
+                        (
+                            "on_terminal",
+                            format!("on_terminal:{watched_id}"),
+                            Some(watched_id),
+                            now,
+                            None,
+                        )
+                    }
+                    SeedWakeSchedule::WhenJobsTerminal {
+                        job_ids,
+                        timeout_seconds,
+                    } => {
+                        crate::agent_jobs::verify_controlled_jobs_exist_tx(
+                            &tx,
+                            caller_session_id,
+                            &job_ids,
+                        )?;
+                        let fire_at = match timeout_seconds {
+                            Some(secs) => now + chrono::Duration::seconds(secs as i64),
+                            None => {
+                                now + chrono::Duration::seconds(SEED_WAKE_MAX_TIMEOUT_SECS as i64)
+                            }
+                        };
+                        (
+                            "when",
+                            "when".to_string(),
+                            None,
+                            fire_at,
+                            Some((job_ids, timeout_seconds)),
+                        )
+                    }
+                };
 
             // #9661: Scrub live session bearers exhaustively BEFORE persisting into `scheduled_jobs`.
             let redacted_message = redact_session_tokens_exhaustive(&req.message).into_owned();
@@ -806,6 +1093,18 @@ async fn schedule_wake_inner(
             let mut schedule_val = serde_json::to_value(&schedule_spec)?;
             if let Value::Object(ref mut map) = schedule_val {
                 map.insert("run_count".to_string(), json!(0));
+                // #9664: Persist `seed_when` predicate metadata for `mode: "when"` wakes.
+                if let Some((ref watched_job_ids, timeout_secs)) = when_spec {
+                    map.insert(
+                        "seed_when".to_string(),
+                        json!({
+                            "jobs_terminal": watched_job_ids,
+                            "has_timeout": timeout_secs.is_some(),
+                            "internal_job_wake": false,
+                            "timeout_seconds": timeout_secs,
+                        }),
+                    );
+                }
             }
             let schedule_json = serde_json::to_string(&schedule_val)?;
 
@@ -876,7 +1175,7 @@ async fn schedule_wake_inner(
             }
             tx.commit()?;
 
-            Ok(json!({
+            let mut out = json!({
                 "job_id": job_id,
                 "session_id": caller_session_id,
                 "name": redacted_name,
@@ -885,7 +1184,17 @@ async fn schedule_wake_inner(
                 "next_fire_at": next_fire_str,
                 "enabled": true,
                 "replaced_job_ids": replaced_job_ids,
-            }))
+            });
+            if let Some((watched_job_ids, timeout_secs)) = when_spec
+                && let Value::Object(ref mut map) = out
+            {
+                map.insert(
+                    "when".to_string(),
+                    json!({ "jobs_terminal": watched_job_ids }),
+                );
+                map.insert("timeout_seconds".to_string(), json!(timeout_secs));
+            }
+            Ok(out)
         })
         .await?;
 
@@ -903,6 +1212,10 @@ struct SeedWakeView {
     name: Option<String>,
     mode: &'static str,
     watch_session_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    when: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_seconds: Option<u64>,
     message: String,
     enabled: bool,
     next_fire_at: String,
@@ -992,13 +1305,12 @@ pub async fn list_wakes(
                 (false, false) => "NULL",
             };
             // #9661: Advisory 1 + Round-3 Advisory 2 — Push protection, exact valid `wake_mode`
-            // #9661: shape (`resume` or 48-byte `on_terminal:<uuid>`), AND bounded `LIMIT`/`OFFSET`
-            // #9661: directly into SQL so unbounded disabled history is never loaded into RAM and
-            // #9661: malformed rows can never hide valid wakes.
+            // #9664: shape (`resume`, 48-byte `on_terminal:<uuid>`, or `when`), AND bounded
+            // #9664: `LIMIT`/`OFFSET` directly into SQL.
             let mut where_clauses = vec![
                 "wake_session_id = ?1".to_string(),
                 "(?2 = 1 OR enabled = 1)".to_string(),
-                "(wake_mode = 'resume' OR (wake_mode GLOB 'on_terminal:*' AND length(wake_mode) = 48))"
+                "(wake_mode = 'resume' OR wake_mode = 'when' OR (wake_mode GLOB 'on_terminal:*' AND length(wake_mode) = 48))"
                     .to_string(),
             ];
             if schema.has_protected {
@@ -1019,9 +1331,14 @@ pub async fn list_wakes(
             } else {
                 "id ASC"
             };
+            let sched_expr = if schema.has_schedule_json {
+                "schedule_json"
+            } else {
+                "NULL"
+            };
             let sql = format!(
                 "SELECT id, name, wake_mode, message, enabled, next_fire_at, created_at, \
-                        {last_run_expr}, {run_count_expr}, {disabled_reason_expr}, {prot_expr} \
+                        {last_run_expr}, {run_count_expr}, {disabled_reason_expr}, {prot_expr}, {sched_expr} \
                  FROM main.scheduled_jobs \
                  WHERE {} \
                  ORDER BY enabled DESC, \
@@ -1042,6 +1359,7 @@ pub async fn list_wakes(
                 i64,
                 Option<String>,
                 i64,
+                Option<String>,
             );
             let mut stmt = store.conn.prepare(&sql)?;
             let mut wakes = Vec::with_capacity(req.limit);
@@ -1072,6 +1390,7 @@ pub async fn list_wakes(
                                 row.get(8)?,
                                 row.get(9)?,
                                 row.get(10)?,
+                                row.get(11)?,
                             ))
                         },
                     )?
@@ -1089,6 +1408,7 @@ pub async fn list_wakes(
                     run_count,
                     disabled_reason,
                     prot,
+                    sched_json_opt,
                 ) in rows
                 {
                     if wakes.len() >= req.limit {
@@ -1103,9 +1423,23 @@ pub async fn list_wakes(
                     let Some(parsed_mode) = parse_stored_wake_mode(wake_mode_opt.as_deref()) else {
                         continue;
                     };
-                    let (mode, watch_session_id) = match parsed_mode {
-                        StoredWakeMode::Resume => ("resume", None),
-                        StoredWakeMode::OnTerminal(watched) => ("on_terminal", Some(watched)),
+                    let (mode, watch_session_id, when, timeout_seconds) = match parsed_mode {
+                        StoredWakeMode::Resume => ("resume", None, None, None),
+                        StoredWakeMode::OnTerminal(watched) => {
+                            ("on_terminal", Some(watched), None, None)
+                        }
+                        StoredWakeMode::When => {
+                            let Some(meta) = parse_seed_when_schedule(sched_json_opt.as_deref())
+                            else {
+                                continue;
+                            };
+                            (
+                                "when",
+                                None,
+                                Some(json!({ "jobs_terminal": meta.job_ids })),
+                                meta.timeout_seconds,
+                            )
+                        }
                     };
                     let enabled = enabled_int != 0;
                     wakes.push(SeedWakeView {
@@ -1114,6 +1448,8 @@ pub async fn list_wakes(
                         name: (!name.is_empty()).then_some(name),
                         mode,
                         watch_session_id,
+                        when,
+                        timeout_seconds,
                         message,
                         enabled,
                         next_fire_at,
@@ -1585,7 +1921,24 @@ fn evaluate_single_wake_tx(
     };
 
     // #9661: Re-verify `enabled = 1` and unprotected inside the `IMMEDIATE` transaction.
-    if enabled_int == 0 || is_wake_protected(store, &tx, &schema, &id_str, Some(&name), prot)? {
+    // #9664: Allow Seed-owned internal `background-process-*` `when` wakes while keeping
+    // #9664: `protected != 0`, `harness_manager_watches`, `program_guard`, and legacy rows protected.
+    let is_internal_job = is_internal_seed_job_when_wake(
+        Some(&name),
+        wake_mode_opt.as_deref(),
+        schedule_json_opt.as_deref(),
+    );
+    if enabled_int == 0
+        || is_wake_protected_inner(
+            store,
+            &tx,
+            &schema,
+            &id_str,
+            Some(&name),
+            prot,
+            !is_internal_job,
+        )?
+    {
         return Ok(WakeEvalOutcome::Held);
     }
     let Some(job_id) = parse_canonical_uuid(&id_str) else {
@@ -1702,6 +2055,7 @@ fn evaluate_single_wake_tx(
             if !watched_terminal
                 || session_has_active_invocation_tx(&tx, watched_id)?
                 || session_has_enabled_unprotected_wake_tx(store, &tx, &schema, watched_id)?
+                || crate::agent_jobs::session_has_running_jobs_tx(&tx, watched_id)?
                 || session_has_pending_mail_for_terminal_watch_tx(&tx, watched_id, watched_status)?
             {
                 return Ok(WakeEvalOutcome::Held);
@@ -1720,6 +2074,49 @@ fn evaluate_single_wake_tx(
                 )
             };
             (SEED_WAKE_SOURCE_TERMINAL, body)
+        }
+        StoredWakeMode::When => {
+            // #9664: Evaluate `when.jobs_terminal` wakes (both user `mode: "when"` and internal
+            // #9664: `background-process-*` `on_finish` wakes): fire as soon as ALL listed jobs
+            // #9664: reach `('succeeded','failed','lost')` OR optional `timeout_seconds` expires.
+            let Some(when_meta) = parse_seed_when_schedule(schedule_json_opt.as_deref()) else {
+                return Ok(WakeEvalOutcome::Held);
+            };
+            let summaries =
+                crate::agent_jobs::load_jobs_terminal_summaries_tx(&tx, &when_meta.job_ids)?;
+            let all_terminal = summaries.iter().all(|s| s.is_terminal);
+            let timed_out = !all_terminal
+                && when_meta.has_timeout
+                && parse_timestamp(&next_fire_at_str).is_ok_and(|ts| now >= ts);
+            if !all_terminal && !timed_out {
+                return Ok(WakeEvalOutcome::Held);
+            }
+            let job_entries: Vec<Value> = summaries
+                .iter()
+                .map(|summary| {
+                    let (excerpt, excerpt_truncated) =
+                        crate::agent_jobs::read_safe_job_log_tail(&daemon.home, summary.id, 1_024);
+                    json!({
+                        "id": summary.id,
+                        "state": summary.state,
+                        "exit_code": summary.exit_code,
+                        "name": summary.name,
+                        "log_excerpt": excerpt,
+                        "log_excerpt_truncated": excerpt_truncated,
+                    })
+                })
+                .collect();
+            let payload_json = serde_json::to_string(&json!({
+                "timed_out": timed_out,
+                "jobs": job_entries,
+            }))?;
+            let header = if name.is_empty() {
+                format!("[seed-wake mode=when job_id={job_id} timed_out={timed_out}]")
+            } else {
+                format!("[seed-wake mode=when name={name} job_id={job_id} timed_out={timed_out}]")
+            };
+            let body = format!("{header}\n{payload_json}\n{message}");
+            (SEED_WAKE_SOURCE_RESUME, body)
         }
     };
 
@@ -1847,7 +2244,8 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                     };
                     let mut where_clauses = vec![
                         "enabled = 1".to_string(),
-                        "(wake_mode = 'resume' OR wake_mode LIKE 'on_terminal:%')".to_string(),
+                        "(wake_mode = 'resume' OR wake_mode LIKE 'on_terminal:%' OR wake_mode = 'when')"
+                            .to_string(),
                         "NOT (wake_mode = 'resume' AND next_fire_at LIKE '%Z' AND next_fire_at > ?1)"
                             .to_string(),
                     ];
@@ -1855,8 +2253,11 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                         where_clauses.push("COALESCE(protected, 0) = 0".to_string());
                     }
                     if schema.has_name {
-                        where_clauses
-                            .push("lower(ltrim(name)) NOT LIKE 'background-process-%'".to_string());
+                        // #9664: Scan internal `background-process-*` wakes ONLY when `wake_mode = 'when'`.
+                        where_clauses.push(
+                            "(wake_mode = 'when' OR lower(ltrim(name)) NOT LIKE 'background-process-%')"
+                                .to_string(),
+                        );
                     }
                     if schema.has_harness_manager_watches {
                         where_clauses.push(
@@ -1873,8 +2274,13 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                             "({created_expr} > ?2 OR ({created_expr} = ?2 AND id > ?3))"
                         ));
                     }
+                    let sched_expr = if schema.has_schedule_json {
+                        "schedule_json"
+                    } else {
+                        "NULL"
+                    };
                     let sql = format!(
-                        "SELECT id, {name_expr}, wake_mode, next_fire_at, {created_expr}, {prot_expr} \
+                        "SELECT id, {name_expr}, wake_mode, next_fire_at, {created_expr}, {prot_expr}, {sched_expr} \
                          FROM main.scheduled_jobs \
                          WHERE {} \
                          ORDER BY {created_expr} ASC, id ASC \
@@ -1882,7 +2288,15 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                         where_clauses.join(" AND "),
                         WAKE_RUNNER_PAGE_SIZE,
                     );
-                    type RawPageRow = (String, String, Option<String>, String, String, i64);
+                    type RawPageRow = (
+                        String,
+                        String,
+                        Option<String>,
+                        String,
+                        String,
+                        i64,
+                        Option<String>,
+                    );
                     let rows: Vec<RawPageRow> = {
                         let mut stmt = store.conn.prepare(&sql)?;
                         let mapped = if let (Some(ts), Some(id)) =
@@ -1896,6 +2310,7 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                                     row.get(3)?,
                                     row.get(4)?,
                                     row.get(5)?,
+                                    row.get(6)?,
                                 ))
                             })?
                             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1908,6 +2323,7 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                                     row.get(3)?,
                                     row.get(4)?,
                                     row.get(5)?,
+                                    row.get(6)?,
                                 ))
                             })?
                             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1918,14 +2334,22 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                     let last_key = rows.last().map(|r| (r.4.clone(), r.0.clone()));
                     let mut candidates = Vec::with_capacity(fetched);
                     let mut earliest_future: Option<DateTime<Utc>> = None;
-                    for (id_str, name, wake_mode_opt, next_fire_at, created_at, prot) in rows {
-                        if is_wake_protected(
+                    for (id_str, name, wake_mode_opt, next_fire_at, created_at, prot, sched_opt) in
+                        rows
+                    {
+                        let is_internal_job = is_internal_seed_job_when_wake(
+                            Some(&name),
+                            wake_mode_opt.as_deref(),
+                            sched_opt.as_deref(),
+                        );
+                        if is_wake_protected_inner(
                             store,
                             &store.conn,
                             &schema,
                             &id_str,
                             Some(&name),
                             prot,
+                            !is_internal_job,
                         )? {
                             continue;
                         }
@@ -1945,6 +2369,20 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
                             }
                             Some(StoredWakeMode::OnTerminal(_)) => {
                                 candidates.push((id_str, created_at, next_fire_at));
+                            }
+                            Some(StoredWakeMode::When) => {
+                                if let Some(meta) = parse_seed_when_schedule(sched_opt.as_deref()) {
+                                    if meta.has_timeout
+                                        && let Ok(ts) = parse_timestamp(&next_fire_at)
+                                        && ts > page_now
+                                    {
+                                        earliest_future = Some(match earliest_future {
+                                            Some(prev) => prev.min(ts),
+                                            None => ts,
+                                        });
+                                    }
+                                    candidates.push((id_str, created_at, next_fire_at));
+                                }
                             }
                             None => {}
                         }
@@ -2038,7 +2476,12 @@ pub(crate) async fn evaluate_due_wakes_once(daemon: &Arc<Daemon>) -> Result<Wake
             let name_expr = if schema.has_name { "name" } else { "''" };
             let mut where_clauses = vec![
                 "enabled = 1".to_string(),
-                "wake_mode = 'resume'".to_string(),
+                if schema.has_schedule_json {
+                    "(wake_mode = 'resume' OR (wake_mode = 'when' AND json_valid(schedule_json) AND json_extract(schedule_json, '$.seed_when.has_timeout') = 1))"
+                        .to_string()
+                } else {
+                    "wake_mode = 'resume'".to_string()
+                },
                 "next_fire_at > ?1".to_string(),
             ];
             if schema.has_protected {

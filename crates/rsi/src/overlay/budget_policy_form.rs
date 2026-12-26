@@ -165,6 +165,8 @@ pub(super) fn handle_budget_policy_form_key(app: &mut App, key: KeyEvent) {
         KeyCode::Esc => {
             app.overlay = OverlayState::None;
         }
+        KeyCode::Char(_)
+            if focused_field == FIELD_SCOPE_ID && super::is_chord_of_a_character(key) => {}
         KeyCode::Char(c) => append_to_field(app, focused_field, c),
         KeyCode::Backspace => pop_from_field(app, focused_field),
         _ => {}
@@ -513,4 +515,112 @@ fn submit_budget_policy_form(app: &mut App) {
     app.pending_lc_actions
         .push(LcAction::SubmitBudgetPolicy { policy, replaces });
     app.overlay = OverlayState::None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::step_once;
+    use crate::settings_registry::SettingsSection;
+    use crate::types::{Pane, SettingsFocus};
+
+    fn scope_text(app: &App) -> &str {
+        let OverlayState::BudgetPolicyForm {
+            focused_field: FIELD_SCOPE_ID,
+            scope_id,
+            ..
+        } = &app.overlay
+        else {
+            panic!("expected Scope ID focus");
+        };
+        assert!(!app.vim_machine_pending && !app.overlay_leader_pending);
+        assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+        scope_id
+    }
+
+    #[tokio::test]
+    async fn budget_scope_id_ignores_chords_after_standard_edits_and_keeps_numeric_filters() {
+        use KeyCode::{Char, Enter, Esc, Right, Tab};
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let ctrl = |c| KeyEvent::new(Char(c), KeyModifiers::CONTROL);
+        let alt = |c| KeyEvent::new(Char(c), KeyModifiers::ALT);
+        for mode in ["vim", "standard"] {
+            let stub = crate::stub_daemon::StubDaemon::start().await;
+            let mut app = Box::new(crate::app::app_test_helpers::with_session_list(1));
+            app.client = stub.client();
+            app.client.connect().await.unwrap();
+            app.poll.connected = true;
+            app.poll.authoritative_config_ready = true;
+            crate::settings::DaemonFeatureEntry::update_from_json(
+                &mut app.daemon_features,
+                &serde_json::json!({"editing_mode": mode}),
+            );
+            assert_eq!(app.standard_editing(), mode == "standard");
+            assert!(matches!(app.focused_pane(), Some(Pane::SessionList { .. })));
+            assert!(!app.any_overlay_active() && !app.vim_machine_pending);
+            for code in [Char(' '), Char(','), Right, Right, Right, Enter] {
+                step_once(&mut app, plain(code)).await;
+            }
+            assert_eq!(app.settings_state.section, SettingsSection::Budgets);
+            assert_eq!(app.settings_state.focus, SettingsFocus::Items);
+            assert!(!app.settings_state.query_active && !app.settings_state.model_dropdown.open);
+            step_once(&mut app, plain(Char('a'))).await;
+            assert!(matches!(
+                app.overlay,
+                OverlayState::BudgetPolicyForm {
+                    focused_field: FIELD_SCOPE_KIND,
+                    editing: None,
+                    ..
+                }
+            ));
+            step_once(&mut app, plain(Tab)).await;
+            assert_eq!(scope_text(&app), "");
+            step_once(&mut app, alt('z')).await;
+            assert_eq!(scope_text(&app), "");
+            step_once(&mut app, plain(Char('z'))).await;
+            assert_eq!(scope_text(&app), "z");
+            step_once(&mut app, ctrl('z')).await;
+            assert_eq!(scope_text(&app), "z");
+            step_once(&mut app, KeyEvent::new(Char('A'), KeyModifiers::SHIFT)).await;
+            assert_eq!(scope_text(&app), "zA");
+            if app.standard_editing() {
+                step_once(&mut app, ctrl('a')).await;
+                for key in [alt('z'), ctrl('z')] {
+                    assert_eq!(app.field_edit.selected(scope_text(&app)), Some("zA"));
+                    step_once(&mut app, key).await;
+                    assert_eq!(app.field_edit.selected(scope_text(&app)), Some("zA"));
+                }
+                step_once(&mut app, plain(Char('b'))).await;
+                assert_eq!(scope_text(&app), "b");
+                assert!(!app.field_edit.has_selection());
+            }
+            for code in [Tab, Tab, Tab, Char('4'), Char('x'), Char('.'), Char('2')] {
+                step_once(&mut app, plain(code)).await;
+            }
+            assert!(matches!(&app.overlay, OverlayState::BudgetPolicyForm {
+                focused_field: FIELD_MAX_TOTAL_TOKENS, max_total_tokens, ..
+            } if max_total_tokens == "42"));
+            for code in [
+                Tab,
+                Tab,
+                Tab,
+                Tab,
+                Char('0'),
+                Char('.'),
+                Char('x'),
+                Char('5'),
+            ] {
+                step_once(&mut app, plain(code)).await;
+            }
+            assert!(matches!(&app.overlay, OverlayState::BudgetPolicyForm {
+                focused_field: FIELD_ALERT_THRESHOLD_RATIO, alert_threshold_ratio, ..
+            } if alert_threshold_ratio == "0.5"));
+            step_once(&mut app, plain(Esc)).await;
+            assert!(matches!(app.overlay, OverlayState::None));
+            assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+            assert_eq!(app.settings_state.section, SettingsSection::Budgets);
+            assert!(app.pending_lc_actions.is_empty());
+            assert_eq!(stub.call_count("UpdateModelControlPolicy"), 0);
+        }
+    }
 }

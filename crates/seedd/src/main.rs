@@ -15,6 +15,7 @@ mod agent; // #9635: closed SEED_VERBS agent RPC dispatcher.
 mod agent_boundary_mail; // #9655: S6c mid-turn tool-boundary mail delivery (ClaimBoundaryMail & ConfirmBoundaryMail).
 mod agent_controls; // #9635: R2 sessions.parent_id ancestry walk.
 mod agent_issues; // #9639: S2 Seed agent Issue binding, Reach/Creator authority, and handlers.
+mod agent_jobs; // #9664: S4a Seed bounded jobs runner & Agent{Submit,Get,List,Cancel}Job.
 mod agent_lifecycle; // #9646: S6/S4c Seed agent child lifecycle controls (Agent{SpawnChild,ContinueChild,Halt}).
 mod agent_reads; // #9642: S3/S5 Seed agent session status & event reads under R2 seed_controls.
 mod agent_wakes; // #9661: S4b Seed wakes runner & Agent{ScheduleWake,ListWakes,CancelWake}.

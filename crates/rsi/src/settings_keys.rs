@@ -852,6 +852,16 @@ pub async fn handle_settings_key_event(app: &mut App, key: KeyEvent) -> bool {
         return true;
     }
 
+    let key = if app.settings_state.model_dropdown.open
+        && crate::overlay::launch_settings::is_help_key(key)
+    {
+        KeyEvent {
+            modifiers: KeyModifiers::NONE,
+            ..key
+        }
+    } else {
+        key
+    };
     let context = crate::action_registry::ActionContext::from_app(app);
     if crate::action_registry::has_binding_for_key(&context, key) {
         match crate::action_registry::request_for_key(&context, key) {
@@ -1799,6 +1809,11 @@ pub fn close_settings(app: &mut App) {
                 jobs_selected_index: 0,
             };
         }
+    }
+    if app.vim_machine_pending {
+        crate::event::reset_vim_command_mode(app);
+        app.vim_machine_pending = false;
+        app.vim_machine_prefix = None;
     }
     // Leaving the panel discards edits that were never applied.
     let discarded = pending_count(app);

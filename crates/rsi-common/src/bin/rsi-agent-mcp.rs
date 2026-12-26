@@ -1410,7 +1410,7 @@ mod tests {
             .filter_map(|v| v.tool_name)
             .collect();
         assert_eq!(names, expected);
-        // #9661: S4b expands Seed MCP tools to 20 (adding wake scheduling, listing, and cancellation).
+        // #9664: S4a expands Seed MCP tools to 24 (adding bounded jobs runner verbs).
         assert_eq!(
             names,
             vec![
@@ -1434,6 +1434,10 @@ mod tests {
                 "rsi_control_schedule_wake",
                 "rsi_control_list_wakes",
                 "rsi_control_cancel_wake",
+                "rsi_control_submit_job",
+                "rsi_control_get_job",
+                "rsi_control_list_jobs",
+                "rsi_control_cancel_job",
             ]
         );
         assert!(tools.iter().all(|entry| entry.get("_meta").is_none()));
@@ -1446,7 +1450,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             printed,
-            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events","rsi_control_spawn_child","rsi_control_continue_child","rsi_control_halt","rsi_control_set_issue_dependency","rsi_control_list_issue_events","rsi_control_archive_issue","rsi_control_restore_issue","rsi_control_send_message","rsi_control_archive_child","rsi_control_schedule_wake","rsi_control_list_wakes","rsi_control_cancel_wake"]"#
+            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events","rsi_control_spawn_child","rsi_control_continue_child","rsi_control_halt","rsi_control_set_issue_dependency","rsi_control_list_issue_events","rsi_control_archive_issue","rsi_control_restore_issue","rsi_control_send_message","rsi_control_archive_child","rsi_control_schedule_wake","rsi_control_list_wakes","rsi_control_cancel_wake","rsi_control_submit_job","rsi_control_get_job","rsi_control_list_jobs","rsi_control_cancel_job"]"#
         );
 
         let ok = handle_request_for(
@@ -1482,7 +1486,7 @@ mod tests {
 
         for refused_tool in [
             "rsi_control_status",
-            "rsi_control_submit_job",
+            "rsi_control_publish_source",
             rsi_common::hook_ask::PERMISSION_TOOL,
         ] {
             let refused = handle_request_for(
@@ -1534,6 +1538,14 @@ mod tests {
             json!({"name": "rsi_control_list_wakes", "arguments": {"limit": 101}}),
             json!({"name": "rsi_control_cancel_wake", "arguments": {}}),
             json!({"name": "rsi_control_cancel_wake", "arguments": {"job_id": "12345678-1234-4123-8123-123456789abc", "name": "both"}}),
+            // #9664: Reject flag smuggling, unknown keys, and arrays on S4a job tools locally.
+            json!({"name": "rsi_control_submit_job", "arguments": ["build", "k1"]}),
+            json!({"name": "rsi_control_submit_job", "arguments": {"kind": "landing", "idempotency_key": "k1"}}),
+            json!({"name": "rsi_control_submit_job", "arguments": {"kind": "build", "idempotency_key": "k1", "params": {"features": ["foo"]}}}),
+            json!({"name": "rsi_control_submit_job", "arguments": {"kind": "test", "idempotency_key": "k1", "params": {"filters": ["--nocapture"]}}}),
+            json!({"name": "rsi_control_get_job", "arguments": {}}),
+            json!({"name": "rsi_control_list_jobs", "arguments": {"state": "queued"}}),
+            json!({"name": "rsi_control_cancel_job", "arguments": ["12345678-1234-4123-8123-123456789abc"]}),
         ] {
             let rejected = handle_request_for(
                 json!({

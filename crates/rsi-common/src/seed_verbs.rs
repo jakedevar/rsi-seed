@@ -88,6 +88,33 @@ pub const SEED_WAKE_MAX_ACTIVE_PER_SESSION: usize = 16;
 pub const SEED_WAKE_LIST_DEFAULT_LIMIT: usize = 50;
 pub const SEED_WAKE_LIST_MAX_LIMIT: usize = 100;
 pub const SEED_WAKE_RESERVED_NAME_PREFIX: &str = "background-process-";
+// #9664: S4a bounds for `AgentScheduleWake` `mode: "when"` (`when.jobs_terminal` + `timeout_seconds`).
+pub const SEED_WAKE_MAX_JOBS_TERMINAL: usize = 16;
+pub const SEED_WAKE_MIN_TIMEOUT_SECS: u64 = 1;
+pub const SEED_WAKE_MAX_TIMEOUT_SECS: u64 = 86_400;
+
+// #9664: Structured refusal codes and parameter bounds for S4a Seed bounded jobs runner verbs.
+pub const AGENT_JOB_INVALID_REQUEST: &str = "agent_job_invalid_request";
+pub const AGENT_JOB_LIMIT_EXCEEDED: &str = "agent_job_limit_exceeded";
+pub const JOB_NOT_FOUND: &str = "job_not_found";
+pub const JOB_KEY_CONFLICT: &str = "job_key_conflict";
+pub const JOB_ALREADY_TERMINAL: &str = "job_already_terminal";
+pub const SEED_JOB_NAME_MAX_BYTES: usize = 80;
+pub const SEED_JOB_DEFAULT_TIMEOUT_SECS: u64 = 600;
+pub const SEED_JOB_MIN_TIMEOUT_SECS: u64 = 1;
+pub const SEED_JOB_MAX_TIMEOUT_SECS: u64 = 1_800;
+pub const SEED_JOB_TOKEN_MAX_BYTES: usize = 64;
+pub const SEED_JOB_MAX_BINS: usize = 8;
+pub const SEED_JOB_MAX_FILTERS: usize = 32;
+pub const SEED_JOB_FILTER_MAX_BYTES: usize = 128;
+pub const SEED_JOB_MAX_TEST_THREADS: u32 = 16;
+pub const SEED_JOB_MAX_ACTIVE_PER_SESSION: usize = 8;
+pub const SEED_JOB_MAX_ACTIVE_DAEMON_WIDE: usize = 16;
+pub const SEED_JOB_LOG_MAX_BYTES: usize = 262_144;
+pub const SEED_JOB_GET_DEFAULT_LOG_TAIL_BYTES: usize = 8_192;
+pub const SEED_JOB_GET_MAX_LOG_TAIL_BYTES: usize = 65_536;
+pub const SEED_JOB_LIST_DEFAULT_LIMIT: usize = 20;
+pub const SEED_JOB_LIST_MAX_LIMIT: usize = 100;
 
 // #9646: Maximum UTF-8 byte length of agent child `query` prompts (`256 KiB`).
 pub const SEED_AGENT_QUERY_MAX_BYTES: usize = 262_144;
@@ -221,6 +248,11 @@ impl SeedVerb {
             "AgentScheduleWake" => parse_schedule_wake_request(params).map(|_| ()),
             "AgentListWakes" => parse_list_wakes_request(params).map(|_| ()),
             "AgentCancelWake" => parse_cancel_wake_request(params).map(|_| ()),
+            // #9664: Validate S4a bounded jobs verbs identically across CLI, MCP, and `seedd`.
+            "AgentSubmitJob" => parse_submit_job_request(params).map(|_| ()),
+            "AgentGetJob" => parse_get_job_request(params).map(|_| ()),
+            "AgentListJobs" => parse_list_jobs_request(params).map(|_| ()),
+            "AgentCancelJob" => parse_cancel_job_request(params).map(|_| ()),
             // #9655: Validate S6c hook-only boundary mail verbs identically across CLI and `seedd`.
             "ClaimBoundaryMail" => parse_claim_boundary_mail_request(params),
             "ConfirmBoundaryMail" => parse_confirm_boundary_mail_request(params).map(|_| ()),
@@ -252,9 +284,10 @@ impl SeedVerb {
 // #9652: S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`, for S2b
 // #9649: with `AgentSetIssueDependency`, `AgentListIssueEvents`, `AgentArchiveIssue`, and
 // #9661: `AgentRestoreIssue`, for S6b with `AgentSendMessage` and `AgentArchiveChild`, for
-// #9661: S4b with `AgentScheduleWake`, `AgentListWakes`, and `AgentCancelWake`, and for
-// #9661: S6c with hook-only `ClaimBoundaryMail` and `ConfirmBoundaryMail`
-// #9661: (24 entries total: 20 MCP tools + 2 RpcRead + 2 Hook; 22 cataloged).
+// #9664: S4b with `AgentScheduleWake`, `AgentListWakes`, and `AgentCancelWake`, for
+// #9664: S4a with `AgentSubmitJob`, `AgentGetJob`, `AgentListJobs`, and `AgentCancelJob`,
+// #9664: and for S6c with hook-only `ClaimBoundaryMail` and `ConfirmBoundaryMail`
+// #9664: (28 entries total: 24 MCP tools + 2 RpcRead + 2 Hook; 26 cataloged).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -423,13 +456,14 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         example_json: r#"{"session_id":"12345678-1234-4123-8123-123456789abc","idempotency_key":"archive-child-1"}"#,
     },
     // #9661: S4b one-shot self-wake (`resume`) or controlled child terminal watch (`on_terminal`).
+    // #9664: Extended with `mode: "when"` (`when: {"jobs_terminal": [...]}` + optional `timeout_seconds`).
     SeedVerb {
         method: "AgentScheduleWake",
         tool_name: Some("rsi_control_schedule_wake"),
         kind: SeedVerbKind::AgentControl,
-        summary: "Schedule a one-shot delayed self-wake or controlled child terminal watch.",
-        description: "Schedule one wake for this session: mode resume (default) fires once after in_seconds (1..=86400) or at (RFC3339 within now-5s..=now+86400s) once this session settles; mode on_terminal watches a controlled descendant until it settles with zero enabled wakes. Optional name replaces an existing enabled unprotected wake of the same name within the 16-wake cap.",
-        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["message"],"properties":{"mode":{"type":["string","null"],"enum":["resume","on_terminal",null],"default":"resume","description":"One-shot wake mode: resume (default delayed self-wake) or on_terminal (watch a controlled child session)."},"in_seconds":{"type":["integer","null"],"minimum":1,"maximum":86400,"default":null,"description":"Delay in seconds (1..=86400) for mode resume; mutually exclusive with at and forbidden for on_terminal."},"at":{"type":["string","null"],"format":"date-time","default":null,"description":"RFC3339 fire timestamp within (now - 5s)..=(now + 86400s) for mode resume; mutually exclusive with in_seconds and forbidden for on_terminal."},"watch_session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Controlled descendant canonical UUID or unique >=8-hex prefix required for mode on_terminal and forbidden for resume."},"name":{"type":["string","null"],"minLength":1,"maxLength":256,"default":null,"description":"Optional wake name (1..=256 bytes, trimmed non-empty, no control chars, refusing background-process- prefix); replaces an existing enabled unprotected wake of the same name."},"message":{"type":"string","minLength":1,"maxLength":16384,"description":"Required wake message (1..=16384 UTF-8 bytes, non-empty after trim, NUL-free)."}}}"#,
+        summary: "Schedule a one-shot self-wake, controlled child terminal watch, or jobs_terminal wait.",
+        description: "Schedule one wake for this session: mode resume (default) fires once after in_seconds (1..=86400) or at (RFC3339 within now-5s..=now+86400s) once this session settles; mode on_terminal watches a controlled descendant until it settles with zero enabled wakes and zero running jobs; mode when fires once every controlled job in when.jobs_terminal (1..=16 unique canonical UUIDs) reaches a terminal state or optional timeout_seconds (1..=86400) expires. Optional name replaces an existing enabled unprotected wake of the same name within the 16-wake cap.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["message"],"properties":{"mode":{"type":["string","null"],"enum":["resume","on_terminal","when",null],"default":"resume","description":"One-shot wake mode: resume (default delayed self-wake), on_terminal (watch a controlled child session), or when (wait for controlled jobs_terminal)."},"in_seconds":{"type":["integer","null"],"minimum":1,"maximum":86400,"default":null,"description":"Delay in seconds (1..=86400) for mode resume; mutually exclusive with at and forbidden for on_terminal/when."},"at":{"type":["string","null"],"format":"date-time","default":null,"description":"RFC3339 fire timestamp within (now - 5s)..=(now + 86400s) for mode resume; mutually exclusive with in_seconds and forbidden for on_terminal/when."},"watch_session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Controlled descendant canonical UUID or unique >=8-hex prefix required for mode on_terminal and forbidden for resume/when."},"when":{"type":["object","null"],"additionalProperties":false,"required":["jobs_terminal"],"properties":{"jobs_terminal":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","format":"uuid"},"description":"1..=16 unique canonical lowercase UUIDs of controlled AgentSubmitJob jobs to wait on."}},"default":null,"description":"Conditional wait predicate required for mode when and forbidden for resume/on_terminal."},"timeout_seconds":{"type":["integer","null"],"minimum":1,"maximum":86400,"default":null,"description":"Optional wall timeout in seconds (1..=86400) for mode when; forbidden for resume/on_terminal."},"name":{"type":["string","null"],"minLength":1,"maxLength":256,"default":null,"description":"Optional wake name (1..=256 bytes, trimmed non-empty, no control chars, refusing background-process- prefix); replaces an existing enabled unprotected wake of the same name."},"message":{"type":"string","minLength":1,"maxLength":16384,"description":"Required wake message (1..=16384 UTF-8 bytes, non-empty after trim, NUL-free)."}}}"#,
         example_json: r#"{"mode":"resume","in_seconds":60,"name":"check-progress","message":"Check on progress and continue."}"#,
     },
     // #9661: S4b bounded wake listing scoped strictly to caller's non-deleted `seed_controls` cohort.
@@ -451,6 +485,46 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         description: "Disable your own enabled unprotected scheduled wake by canonical job_id (idempotent cancelled_count: 0 if already disabled) or all enabled unprotected wakes matching name. Foreign or protected job_ids return uniform wake_not_found.",
         parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"job_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Canonical lowercase UUID of your own wake to disable; supply exactly one of job_id or name."},"name":{"type":["string","null"],"minLength":1,"maxLength":256,"default":null,"description":"Exact wake name to disable among your own enabled unprotected wakes (1..=256 bytes, trimmed non-empty, no control chars, refusing background-process- prefix); supply exactly one of job_id or name."}}}"#,
         example_json: r#"{"name":"check-progress"}"#,
+    },
+    // #9664: S4a confined bounded Cargo build/test job submission under R2 `seed_controls`.
+    SeedVerb {
+        method: "AgentSubmitJob",
+        tool_name: Some("rsi_control_submit_job"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Submit a confined daemon-owned Cargo build or test job.",
+        description: "Submit a bounded, worker-fenced Cargo build or test job (kind build or test only, typed Cargo selectors without raw shell or arbitrary --features) with durable idempotency, <=8 per-session and <=16 daemon-wide running caps, 256 KiB bearer-redacted log capture, and optional on_finish wake.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["kind","idempotency_key"],"properties":{"kind":{"type":"string","enum":["build","test"],"description":"Job kind: build or test only."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, trimmed non-empty, no ASCII control chars)."},"name":{"type":["string","null"],"minLength":1,"maxLength":80,"default":null,"description":"Optional human label (1..=80 UTF-8 bytes, trimmed non-empty, no ASCII control chars)."},"wake":{"type":["string","null"],"enum":["on_finish","none",null],"default":"on_finish","description":"Completion wake mode: on_finish (default) or none (use AgentScheduleWake mode when for batches)."},"source_session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Optional controlled session canonical UUID or unique >=8-hex prefix whose verified sandbox/working directory hosts the job; defaults to caller."},"timeout_seconds":{"type":["integer","null"],"minimum":1,"maximum":1800,"default":600,"description":"Wall-clock timeout in seconds (1..=1800, default 600)."},"params":{"type":["object","null"],"default":{},"description":"Typed Cargo selector object (for build: command, package, workspace, all_targets, lib, bins, test, release; for test: package, workspace, lib, test, bins, no_run, filters, test_threads, release)."}}}"#,
+        example_json: r#"{"kind":"build","idempotency_key":"job-1","params":{"command":"check","workspace":true}}"#,
+    },
+    // #9664: S4a typed job read + bearer-redacted log tail under R2 `seed_controls` (zero probing).
+    SeedVerb {
+        method: "AgentGetJob",
+        tool_name: Some("rsi_control_get_job"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Read a controlled daemon-owned job record and redacted log tail.",
+        description: "Read one daemon-owned job owned by this session or a controlled descendant by canonical lowercase UUID, returning typed state, exit_code, result, and an exhaustively bearer-redacted UTF-8 log tail (0..=65536 bytes, default 8192). Missing or uncontrolled jobs return uniform job_not_found.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{"job_id":{"type":"string","format":"uuid","description":"Canonical lowercase non-nil UUID of the controlled job to inspect."},"log_tail_bytes":{"type":["integer","null"],"minimum":0,"maximum":65536,"default":8192,"description":"Maximum UTF-8 bytes to read from the tail of the redacted job log (0..=65536, default 8192)."}}}"#,
+        example_json: r#"{"job_id":"12345678-1234-4123-8123-123456789abc"}"#,
+    },
+    // #9664: S4a bounded job listing newest first under R2 `seed_controls`.
+    SeedVerb {
+        method: "AgentListJobs",
+        tool_name: Some("rsi_control_list_jobs"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "List daemon-owned jobs for this session or a controlled descendant.",
+        description: "List daemon-owned jobs owned by this session (default) or a controlled non-deleted descendant newest first, with optional state filter (running, succeeded, failed, lost) and bounded limit (1..=100, default 20).",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Target session canonical UUID or unique >=8-hex prefix inside your controlled cohort; omit or pass null for your own session."},"state":{"type":["string","null"],"enum":["running","succeeded","failed","lost",null],"default":null,"description":"Optional job state filter: running, succeeded, failed, or lost."},"limit":{"type":["integer","null"],"minimum":1,"maximum":100,"default":20,"description":"Maximum job rows to return newest first (1..=100, default 20)."}}}"#,
+        example_json: r#"{}"#,
+    },
+    // #9664: S4a controlled running job process-group cancellation under R2 `seed_controls`.
+    SeedVerb {
+        method: "AgentCancelJob",
+        tool_name: Some("rsi_control_cancel_job"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Cancel a running daemon-owned job in your controlled cohort.",
+        description: "Stop a running daemon-owned job owned by this session or a controlled descendant by signalling its isolated process group (-SIGTERM then -SIGKILL), settling state to failed, and disabling its internal on_finish wake. Foreign or missing jobs return uniform job_not_found; already terminal controlled jobs return job_already_terminal.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{"job_id":{"type":"string","format":"uuid","description":"Canonical lowercase non-nil UUID of the controlled running job to cancel."}}}"#,
+        example_json: r#"{"job_id":"12345678-1234-4123-8123-123456789abc"}"#,
     },
     SeedVerb {
         method: "GetHealthStatus",
@@ -2058,7 +2132,8 @@ fn parse_canonical_non_nil_wake_uuid(raw: &str) -> Result<Uuid, (&'static str, S
 }
 
 // #9661: Raw wire request for S4b `AgentScheduleWake` (rejects `idempotency_key`, `every_seconds`,
-// #9661: `fresh`, `program_guard`, `when`, `timeout_seconds`, and all other unknown fields).
+// #9664: `fresh`, `program_guard`, and all other unknown fields; S4a adds `when` and `timeout_seconds`
+// #9664: strictly for `mode: "when"`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSeedAgentScheduleWakeRequest {
@@ -2071,11 +2146,23 @@ struct RawSeedAgentScheduleWakeRequest {
     #[serde(default)]
     watch_session_id: Option<String>,
     #[serde(default)]
+    when: Option<Value>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
     name: Option<String>,
     message: String,
 }
 
+// #9664: Raw wire shape of `AgentScheduleWake.when` strictly allowing only `jobs_terminal`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedWakeWhen {
+    jobs_terminal: Vec<String>,
+}
+
 // #9661: Parsed one-shot schedule or child-terminal trigger for S4b `AgentScheduleWake`.
+// #9664: Extended with S4a `WhenJobsTerminal` for `mode: "when"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeedWakeSchedule {
     // #9661: Delayed self-wake (`mode: "resume"`) scheduled relative to commit time (`1..=86_400s`).
@@ -2084,6 +2171,11 @@ pub enum SeedWakeSchedule {
     ResumeAt(DateTime<Utc>),
     // #9661: Controlled descendant terminal watch (`mode: "on_terminal"`).
     OnTerminal(SeedSessionSelector),
+    // #9664: Controlled job-batch terminal wait (`mode: "when"`, `when.jobs_terminal`).
+    WhenJobsTerminal {
+        job_ids: Vec<Uuid>,
+        timeout_seconds: Option<u64>,
+    },
 }
 
 // #9661: Validated S4b `AgentScheduleWake` request.
@@ -2139,6 +2231,12 @@ pub fn parse_schedule_wake_request_at(
                 return Err((
                     AGENT_WAKE_INVALID_REQUEST,
                     "`watch_session_id` is forbidden when `mode` is \"resume\"".to_string(),
+                ));
+            }
+            if raw.when.is_some() || raw.timeout_seconds.is_some() {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "conditional wait fields are only allowed when `mode` is \"when\"".to_string(),
                 ));
             }
             match (raw.in_seconds, raw.at.as_deref()) {
@@ -2200,6 +2298,12 @@ pub fn parse_schedule_wake_request_at(
                         .to_string(),
                 ));
             }
+            if raw.when.is_some() || raw.timeout_seconds.is_some() {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "conditional wait fields are only allowed when `mode` is \"when\"".to_string(),
+                ));
+            }
             let Some(ref raw_watch) = raw.watch_session_id else {
                 return Err((
                     AGENT_WAKE_INVALID_REQUEST,
@@ -2209,10 +2313,74 @@ pub fn parse_schedule_wake_request_at(
             let selector = parse_seed_session_selector(raw_watch, AGENT_WAKE_INVALID_REQUEST)?;
             SeedWakeSchedule::OnTerminal(selector)
         }
+        Some("when") => {
+            // #9664: Forbid timing/child-watch fields when `mode` is `"when"`.
+            if raw.in_seconds.is_some() || raw.at.is_some() || raw.watch_session_id.is_some() {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "`in_seconds`, `at`, and `watch_session_id` are forbidden when `mode` is \"when\""
+                        .to_string(),
+                ));
+            }
+            let Some(when_val) = raw.when else {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "mode \"when\" requires `when` with `jobs_terminal`".to_string(),
+                ));
+            };
+            if !when_val.is_object() {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "`when` must be a JSON object containing only `jobs_terminal`".to_string(),
+                ));
+            }
+            // #9664: Fixed non-echoing diagnostic so unsupported `when.*` keys never echo raw input.
+            let parsed_when: RawSeedWakeWhen = serde_json::from_value(when_val).map_err(|_| {
+                (
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "invalid `when` predicate: only `jobs_terminal` is supported".to_string(),
+                )
+            })?;
+            if parsed_when.jobs_terminal.is_empty()
+                || parsed_when.jobs_terminal.len() > SEED_WAKE_MAX_JOBS_TERMINAL
+            {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    format!(
+                        "`when.jobs_terminal` must contain 1..={SEED_WAKE_MAX_JOBS_TERMINAL} unique canonical UUIDs"
+                    ),
+                ));
+            }
+            let mut job_ids = Vec::with_capacity(parsed_when.jobs_terminal.len());
+            for raw_job_id in &parsed_when.jobs_terminal {
+                let id = parse_canonical_non_nil_wake_uuid(raw_job_id)?;
+                if job_ids.contains(&id) {
+                    return Err((
+                        AGENT_WAKE_INVALID_REQUEST,
+                        "`when.jobs_terminal` must not contain duplicate job IDs".to_string(),
+                    ));
+                }
+                job_ids.push(id);
+            }
+            if let Some(secs) = raw.timeout_seconds
+                && !(SEED_WAKE_MIN_TIMEOUT_SECS..=SEED_WAKE_MAX_TIMEOUT_SECS).contains(&secs)
+            {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    format!(
+                        "`timeout_seconds` must be in {SEED_WAKE_MIN_TIMEOUT_SECS}..={SEED_WAKE_MAX_TIMEOUT_SECS}"
+                    ),
+                ));
+            }
+            SeedWakeSchedule::WhenJobsTerminal {
+                job_ids,
+                timeout_seconds: raw.timeout_seconds,
+            }
+        }
         Some(_) => {
             return Err((
                 AGENT_WAKE_INVALID_REQUEST,
-                "`mode` must be \"resume\" or \"on_terminal\"".to_string(),
+                "`mode` must be \"resume\", \"on_terminal\", or \"when\"".to_string(),
             ));
         }
     };
@@ -2419,6 +2587,671 @@ pub fn parse_confirm_boundary_mail_request(
     Ok(raw)
 }
 
+// #9664: Validate a plain Cargo package/target token (`1..=64` ASCII bytes, leading `[A-Za-z0-9_]`,
+// #9664: remaining `[A-Za-z0-9_-]`; NEVER leading `-`, path separators, whitespace, or control chars).
+#[must_use]
+pub fn is_valid_seed_job_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > SEED_JOB_TOKEN_MAX_BYTES {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphanumeric() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+// #9664: Parse a canonical lowercase hyphenated non-nil UUID string for S4a job IDs.
+fn parse_canonical_non_nil_job_uuid(raw: &str) -> Result<Uuid, (&'static str, String)> {
+    let id = Uuid::parse_str(raw).map_err(|_| {
+        (
+            AGENT_JOB_INVALID_REQUEST,
+            "`job_id` must be a canonical non-nil lowercase UUID".to_string(),
+        )
+    })?;
+    if id.is_nil() || raw.len() != 36 || raw != id.hyphenated().to_string() {
+        return Err((
+            AGENT_JOB_INVALID_REQUEST,
+            "`job_id` must be a canonical non-nil lowercase UUID".to_string(),
+        ));
+    }
+    Ok(id)
+}
+
+// #9664: Validate a bounded NUL-free, control-char-free trimmed non-empty string for job fields.
+fn validate_seed_job_text(
+    raw: &str,
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<(), (&'static str, String)> {
+    if raw.is_empty()
+        || raw.len() > max_bytes
+        || raw.trim().is_empty()
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err((
+            AGENT_JOB_INVALID_REQUEST,
+            format!(
+                "`{field}` must be trimmed non-empty, free of ASCII control characters, and 1..={max_bytes} UTF-8 bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// #9664: Validate an optional `bins` array (`0..=8` unique plain Cargo target tokens).
+fn validate_seed_job_bins(bins: Vec<String>) -> Result<Vec<String>, (&'static str, String)> {
+    if bins.len() > SEED_JOB_MAX_BINS {
+        return Err((
+            AGENT_JOB_INVALID_REQUEST,
+            format!("`params.bins` must contain at most {SEED_JOB_MAX_BINS} unique tokens"),
+        ));
+    }
+    let mut out = Vec::with_capacity(bins.len());
+    for bin in bins {
+        if !is_valid_seed_job_token(&bin) {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                "`params.bins` entries must be plain Cargo target tokens (no leading `-` or path chars)"
+                    .to_string(),
+            ));
+        }
+        if out.contains(&bin) {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                "`params.bins` must not contain duplicate entries".to_string(),
+            ));
+        }
+        out.push(bin);
+    }
+    Ok(out)
+}
+
+// #9664: Completion wake policy for S4a `AgentSubmitJob`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeedJobWake {
+    #[default]
+    OnFinish,
+    None,
+}
+
+impl SeedJobWake {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnFinish => "on_finish",
+            Self::None => "none",
+        }
+    }
+}
+
+// #9664: Typed Cargo build subcommand for S4a `kind == "build"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeedJobBuildCommand {
+    #[default]
+    Check,
+    Build,
+    Clippy,
+}
+
+impl SeedJobBuildCommand {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Build => "build",
+            Self::Clippy => "clippy",
+        }
+    }
+}
+
+// #9664: Job lifecycle state filter/value for S4a `AgentListJobs` and `main.agent_jobs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedJobState {
+    Running,
+    Succeeded,
+    Failed,
+    Lost,
+}
+
+impl SeedJobState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+// #9664: Validated typed Cargo build selector for S4a `AgentSubmitJob` (`kind == "build"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedJobBuildParams {
+    pub command: SeedJobBuildCommand,
+    pub package: Option<String>,
+    pub workspace: bool,
+    pub all_targets: bool,
+    pub lib: bool,
+    pub bins: Vec<String>,
+    pub test: Option<String>,
+    pub release: bool,
+}
+
+// #9664: Validated typed Cargo test selector for S4a `AgentSubmitJob` (`kind == "test"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedJobTestParams {
+    pub package: Option<String>,
+    pub workspace: bool,
+    pub lib: bool,
+    pub test: Option<String>,
+    pub bins: Vec<String>,
+    pub no_run: bool,
+    pub filters: Vec<String>,
+    pub test_threads: Option<u32>,
+    pub release: bool,
+}
+
+// #9664: Typed job specification (`build` or `test` only) for S4a `AgentSubmitJob`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedJobSpec {
+    Build(SeedJobBuildParams),
+    Test(SeedJobTestParams),
+}
+
+impl SeedJobSpec {
+    #[must_use]
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Build(_) => "build",
+            Self::Test(_) => "test",
+        }
+    }
+
+    // #9664: Canonical JSON representation used for deterministic idempotency hashing and storage.
+    #[must_use]
+    pub fn canonical_json(&self) -> Value {
+        match self {
+            Self::Build(b) => json!({
+                "command": b.command.as_str(),
+                "package": b.package,
+                "workspace": b.workspace,
+                "all_targets": b.all_targets,
+                "lib": b.lib,
+                "bins": b.bins,
+                "test": b.test,
+                "release": b.release,
+            }),
+            Self::Test(t) => json!({
+                "package": t.package,
+                "workspace": t.workspace,
+                "lib": t.lib,
+                "test": t.test,
+                "bins": t.bins,
+                "no_run": t.no_run,
+                "filters": t.filters,
+                "test_threads": t.test_threads,
+                "release": t.release,
+            }),
+        }
+    }
+}
+
+// #9664: Raw wire request for S4a `AgentSubmitJob` (forbids unknown keys without echoing).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentSubmitJobRequest {
+    kind: String,
+    idempotency_key: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    wake: Option<String>,
+    #[serde(default)]
+    source_session_id: Option<String>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    params: Option<Value>,
+}
+
+// #9664: Raw wire shape of `AgentSubmitJob.params` when `kind == "build"`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedJobBuildParams {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    package: Option<String>,
+    #[serde(default)]
+    workspace: Option<bool>,
+    #[serde(default)]
+    all_targets: Option<bool>,
+    #[serde(default)]
+    lib: Option<bool>,
+    #[serde(default)]
+    bins: Option<Vec<String>>,
+    #[serde(default)]
+    test: Option<String>,
+    #[serde(default)]
+    release: Option<bool>,
+}
+
+// #9664: Raw wire shape of `AgentSubmitJob.params` when `kind == "test"`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedJobTestParams {
+    #[serde(default)]
+    package: Option<String>,
+    #[serde(default)]
+    workspace: Option<bool>,
+    #[serde(default)]
+    lib: Option<bool>,
+    #[serde(default)]
+    test: Option<String>,
+    #[serde(default)]
+    bins: Option<Vec<String>>,
+    #[serde(default)]
+    no_run: Option<bool>,
+    #[serde(default)]
+    filters: Option<Vec<String>>,
+    #[serde(default)]
+    test_threads: Option<u32>,
+    #[serde(default)]
+    release: Option<bool>,
+}
+
+// #9664: Validated S4a `AgentSubmitJob` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentSubmitJobRequest {
+    pub idempotency_key: String,
+    pub name: Option<String>,
+    pub wake: SeedJobWake,
+    pub source_session_id: Option<SeedSessionSelector>,
+    pub timeout_seconds: u64,
+    pub spec: SeedJobSpec,
+}
+
+// #9664: Parse and validate S4a `AgentSubmitJob` parameters identically across CLI, MCP, and `seedd`
+// #9664: with strictly non-echoing diagnostics and flag-smuggling prevention.
+pub fn parse_submit_job_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentSubmitJobRequest, (&'static str, String)> {
+    if !params.is_object() {
+        return Err((
+            AGENT_JOB_INVALID_REQUEST,
+            "AgentSubmitJob params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentSubmitJobRequest =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+                AGENT_JOB_INVALID_REQUEST,
+                "invalid AgentSubmitJob params: unexpected or malformed fields; check verb schema"
+                    .to_string(),
+            )
+        })?;
+    validate_seed_job_text(
+        &raw.idempotency_key,
+        "idempotency_key",
+        MAX_IDEMPOTENCY_KEY_BYTES,
+    )?;
+    if let Some(ref name) = raw.name {
+        validate_seed_job_text(name, "name", SEED_JOB_NAME_MAX_BYTES)?;
+    }
+    let wake = match raw.wake.as_deref() {
+        None | Some("on_finish") => SeedJobWake::OnFinish,
+        Some("none") => SeedJobWake::None,
+        Some(_) => {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                "`wake` must be \"on_finish\" or \"none\"".to_string(),
+            ));
+        }
+    };
+    let source_session_id = raw
+        .source_session_id
+        .as_deref()
+        .map(|s| parse_seed_session_selector(s, AGENT_JOB_INVALID_REQUEST))
+        .transpose()?;
+    let timeout_seconds = match raw.timeout_seconds {
+        None => SEED_JOB_DEFAULT_TIMEOUT_SECS,
+        Some(secs) if (SEED_JOB_MIN_TIMEOUT_SECS..=SEED_JOB_MAX_TIMEOUT_SECS).contains(&secs) => {
+            secs
+        }
+        Some(_) => {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                format!(
+                    "`timeout_seconds` must be in {SEED_JOB_MIN_TIMEOUT_SECS}..={SEED_JOB_MAX_TIMEOUT_SECS}"
+                ),
+            ));
+        }
+    };
+    let inner_val = match raw.params {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(val) if val.is_object() => val,
+        Some(_) => {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                "`params` must be a JSON object".to_string(),
+            ));
+        }
+    };
+
+    let spec = match raw.kind.as_str() {
+        "build" => {
+            let b: RawSeedJobBuildParams = serde_json::from_value(inner_val).map_err(|_| {
+                (
+                    AGENT_JOB_INVALID_REQUEST,
+                    "invalid build `params`: unexpected or malformed fields; check verb schema"
+                        .to_string(),
+                )
+            })?;
+            let command = match b.command.as_deref() {
+                None | Some("check") => SeedJobBuildCommand::Check,
+                Some("build") => SeedJobBuildCommand::Build,
+                Some("clippy") => SeedJobBuildCommand::Clippy,
+                Some(_) => {
+                    return Err((
+                        AGENT_JOB_INVALID_REQUEST,
+                        "`params.command` must be \"check\", \"build\", or \"clippy\"".to_string(),
+                    ));
+                }
+            };
+            let workspace = b.workspace.unwrap_or(false);
+            if let Some(ref pkg) = b.package {
+                if !is_valid_seed_job_token(pkg) {
+                    return Err((
+                        AGENT_JOB_INVALID_REQUEST,
+                        "`params.package` must be a plain Cargo package token (no leading `-` or path chars)"
+                            .to_string(),
+                    ));
+                }
+                if workspace {
+                    return Err((
+                        AGENT_JOB_INVALID_REQUEST,
+                        "`params.workspace: true` and `params.package` are mutually exclusive"
+                            .to_string(),
+                    ));
+                }
+            }
+            if let Some(ref test_name) = b.test
+                && !is_valid_seed_job_token(test_name)
+            {
+                return Err((
+                    AGENT_JOB_INVALID_REQUEST,
+                    "`params.test` must be a plain Cargo test target token (no leading `-` or path chars)"
+                        .to_string(),
+                ));
+            }
+            let bins = validate_seed_job_bins(b.bins.unwrap_or_default())?;
+            SeedJobSpec::Build(SeedJobBuildParams {
+                command,
+                package: b.package,
+                workspace,
+                all_targets: b.all_targets.unwrap_or(false),
+                lib: b.lib.unwrap_or(false),
+                bins,
+                test: b.test,
+                release: b.release.unwrap_or(false),
+            })
+        }
+        "test" => {
+            let t: RawSeedJobTestParams = serde_json::from_value(inner_val).map_err(|_| {
+                (
+                    AGENT_JOB_INVALID_REQUEST,
+                    "invalid test `params`: unexpected or malformed fields; check verb schema"
+                        .to_string(),
+                )
+            })?;
+            let workspace = t.workspace.unwrap_or(false);
+            if let Some(ref pkg) = t.package {
+                if !is_valid_seed_job_token(pkg) {
+                    return Err((
+                        AGENT_JOB_INVALID_REQUEST,
+                        "`params.package` must be a plain Cargo package token (no leading `-` or path chars)"
+                            .to_string(),
+                    ));
+                }
+                if workspace {
+                    return Err((
+                        AGENT_JOB_INVALID_REQUEST,
+                        "`params.workspace: true` and `params.package` are mutually exclusive"
+                            .to_string(),
+                    ));
+                }
+            }
+            if let Some(ref test_name) = t.test
+                && !is_valid_seed_job_token(test_name)
+            {
+                return Err((
+                    AGENT_JOB_INVALID_REQUEST,
+                    "`params.test` must be a plain Cargo test target token (no leading `-` or path chars)"
+                        .to_string(),
+                ));
+            }
+            let bins = validate_seed_job_bins(t.bins.unwrap_or_default())?;
+            let filters = t.filters.unwrap_or_default();
+            if filters.len() > SEED_JOB_MAX_FILTERS {
+                return Err((
+                    AGENT_JOB_INVALID_REQUEST,
+                    format!("`params.filters` must contain at most {SEED_JOB_MAX_FILTERS} entries"),
+                ));
+            }
+            for filter in &filters {
+                validate_seed_job_text(filter, "params.filters", SEED_JOB_FILTER_MAX_BYTES)?;
+                // #9664: Forbid leading `-` (including after whitespace) so libtest flags cannot be smuggled.
+                if filter.starts_with('-') || filter.trim_start().starts_with('-') {
+                    return Err((
+                        AGENT_JOB_INVALID_REQUEST,
+                        "`params.filters` entries must not start with `-`".to_string(),
+                    ));
+                }
+            }
+            if let Some(threads) = t.test_threads
+                && !(1..=SEED_JOB_MAX_TEST_THREADS).contains(&threads)
+            {
+                return Err((
+                    AGENT_JOB_INVALID_REQUEST,
+                    format!("`params.test_threads` must be in 1..={SEED_JOB_MAX_TEST_THREADS}"),
+                ));
+            }
+            SeedJobSpec::Test(SeedJobTestParams {
+                package: t.package,
+                workspace,
+                lib: t.lib.unwrap_or(false),
+                test: t.test,
+                bins,
+                no_run: t.no_run.unwrap_or(false),
+                filters,
+                test_threads: t.test_threads,
+                release: t.release.unwrap_or(false),
+            })
+        }
+        _ => {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                "`kind` must be \"build\" or \"test\"".to_string(),
+            ));
+        }
+    };
+
+    Ok(ParsedSeedAgentSubmitJobRequest {
+        idempotency_key: raw.idempotency_key,
+        name: raw.name,
+        wake,
+        source_session_id,
+        timeout_seconds,
+        spec,
+    })
+}
+
+// #9664: Raw wire request for S4a `AgentGetJob` (forbids unknown keys without echoing).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentGetJobRequest {
+    job_id: String,
+    #[serde(default)]
+    log_tail_bytes: Option<u64>,
+}
+
+// #9664: Validated S4a `AgentGetJob` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentGetJobRequest {
+    pub job_id: Uuid,
+    pub log_tail_bytes: usize,
+}
+
+// #9664: Parse and validate S4a `AgentGetJob` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_get_job_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentGetJobRequest, (&'static str, String)> {
+    if !params.is_object() {
+        return Err((
+            AGENT_JOB_INVALID_REQUEST,
+            "AgentGetJob params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentGetJobRequest = serde_json::from_value(params.clone()).map_err(|_| {
+        (
+            AGENT_JOB_INVALID_REQUEST,
+            "invalid AgentGetJob params: unexpected or malformed fields; check verb schema"
+                .to_string(),
+        )
+    })?;
+    let job_id = parse_canonical_non_nil_job_uuid(&raw.job_id)?;
+    let log_tail_bytes = match raw.log_tail_bytes {
+        None => SEED_JOB_GET_DEFAULT_LOG_TAIL_BYTES,
+        Some(n) if n <= SEED_JOB_GET_MAX_LOG_TAIL_BYTES as u64 => n as usize,
+        Some(_) => {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                format!("`log_tail_bytes` must be in 0..={SEED_JOB_GET_MAX_LOG_TAIL_BYTES}"),
+            ));
+        }
+    };
+    Ok(ParsedSeedAgentGetJobRequest {
+        job_id,
+        log_tail_bytes,
+    })
+}
+
+// #9664: Raw wire request for S4a `AgentListJobs` (forbids unknown keys without echoing).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentListJobsRequest {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+// #9664: Validated S4a `AgentListJobs` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentListJobsRequest {
+    pub session_id: Option<SeedSessionSelector>,
+    pub state: Option<SeedJobState>,
+    pub limit: usize,
+}
+
+// #9664: Parse and validate S4a `AgentListJobs` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_list_jobs_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentListJobsRequest, (&'static str, String)> {
+    if !params.is_null() && !params.is_object() {
+        return Err((
+            AGENT_JOB_INVALID_REQUEST,
+            "AgentListJobs params must be null or a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentListJobsRequest = if params.is_null() {
+        RawSeedAgentListJobsRequest::default()
+    } else {
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+                AGENT_JOB_INVALID_REQUEST,
+                "invalid AgentListJobs params: unexpected or malformed fields; check verb schema"
+                    .to_string(),
+            )
+        })?
+    };
+    let session_id = raw
+        .session_id
+        .as_deref()
+        .map(|s| parse_seed_session_selector(s, AGENT_JOB_INVALID_REQUEST))
+        .transpose()?;
+    let state = match raw.state.as_deref() {
+        None => None,
+        Some("running") => Some(SeedJobState::Running),
+        Some("succeeded") => Some(SeedJobState::Succeeded),
+        Some("failed") => Some(SeedJobState::Failed),
+        Some("lost") => Some(SeedJobState::Lost),
+        Some(_) => {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                "`state` must be \"running\", \"succeeded\", \"failed\", or \"lost\"".to_string(),
+            ));
+        }
+    };
+    let limit = match raw.limit {
+        None => SEED_JOB_LIST_DEFAULT_LIMIT,
+        Some(v) if (1..=SEED_JOB_LIST_MAX_LIMIT as i64).contains(&v) => v as usize,
+        Some(_) => {
+            return Err((
+                AGENT_JOB_INVALID_REQUEST,
+                format!("`limit` must be in 1..={SEED_JOB_LIST_MAX_LIMIT}"),
+            ));
+        }
+    };
+    Ok(ParsedSeedAgentListJobsRequest {
+        session_id,
+        state,
+        limit,
+    })
+}
+
+// #9664: Raw wire request for S4a `AgentCancelJob` (forbids unknown keys without echoing).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentCancelJobRequest {
+    job_id: String,
+}
+
+// #9664: Validated S4a `AgentCancelJob` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentCancelJobRequest {
+    pub job_id: Uuid,
+}
+
+// #9664: Parse and validate S4a `AgentCancelJob` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_cancel_job_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentCancelJobRequest, (&'static str, String)> {
+    if !params.is_object() {
+        return Err((
+            AGENT_JOB_INVALID_REQUEST,
+            "AgentCancelJob params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentCancelJobRequest =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+                AGENT_JOB_INVALID_REQUEST,
+                "invalid AgentCancelJob params: unexpected or malformed fields; check verb schema"
+                    .to_string(),
+            )
+        })?;
+    let job_id = parse_canonical_non_nil_job_uuid(&raw.job_id)?;
+    Ok(ParsedSeedAgentCancelJobRequest { job_id })
+}
+
 // #9635: Build the compact `AgentGetAuthorityCatalog` response derived strictly from `SEED_VERBS`.
 // #9655: Excludes `SeedVerbKind::Hook` verbs from both summary/full lists and `{"verb": ...}` lookups.
 pub fn seed_authority_catalog_response(
@@ -2496,9 +3329,9 @@ pub fn seed_authority_catalog_response(
 mod tests {
     use super::*;
 
-    // #9661: Verify `SEED_VERBS` holds all 24 S4b entries (20 MCP tools + 2 RpcRead + 2 Hook; 22 cataloged).
+    // #9664: Verify `SEED_VERBS` holds all 28 S4a entries (24 MCP tools + 2 RpcRead + 2 Hook; 26 cataloged).
     #[test]
-    fn seed_verbs_s4b_table_contains_twenty_four_entries_and_twenty_mcp_tools() {
+    fn seed_verbs_s4a_table_contains_twenty_eight_entries_and_twenty_four_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
@@ -2523,6 +3356,10 @@ mod tests {
                 "AgentScheduleWake",
                 "AgentListWakes",
                 "AgentCancelWake",
+                "AgentSubmitJob",
+                "AgentGetJob",
+                "AgentListJobs",
+                "AgentCancelJob",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
                 "ClaimBoundaryMail",
@@ -2530,7 +3367,7 @@ mod tests {
             ]
         );
         let catalog_methods: Vec<&str> = catalog_verbs().map(|v| v.method).collect();
-        assert_eq!(catalog_methods.len(), 22);
+        assert_eq!(catalog_methods.len(), 26);
         assert!(!catalog_methods.contains(&"ClaimBoundaryMail"));
         assert!(!catalog_methods.contains(&"ConfirmBoundaryMail"));
         let tools: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
@@ -2557,6 +3394,10 @@ mod tests {
                 "rsi_control_schedule_wake",
                 "rsi_control_list_wakes",
                 "rsi_control_cancel_wake",
+                "rsi_control_submit_job",
+                "rsi_control_get_job",
+                "rsi_control_list_jobs",
+                "rsi_control_cancel_job",
             ]
         );
         for verb in SEED_VERBS {
@@ -2589,9 +3430,9 @@ mod tests {
         assert_eq!(summary["pending"], false);
         assert_eq!(summary["view"], "summary");
         let controls = summary["controls"].as_array().unwrap();
-        // #9661: Hook-only verbs (`ClaimBoundaryMail`, `ConfirmBoundaryMail`) stay out of catalog responses (22 cataloged).
+        // #9664: Hook-only verbs (`ClaimBoundaryMail`, `ConfirmBoundaryMail`) stay out of catalog responses (26 cataloged).
         assert_eq!(controls.len(), catalog_verbs().count());
-        assert_eq!(controls.len(), 22);
+        assert_eq!(controls.len(), 26);
         assert!(controls.iter().all(|c| {
             !matches!(
                 c["method"].as_str(),
@@ -2641,10 +3482,19 @@ mod tests {
         assert_eq!(controls[18]["native_tool"], "rsi_control_list_wakes");
         assert_eq!(controls[19]["method"], "AgentCancelWake");
         assert_eq!(controls[19]["native_tool"], "rsi_control_cancel_wake");
-        assert_eq!(controls[20]["method"], "GetHealthStatus");
-        assert!(controls[20].get("native_tool").is_none());
-        assert_eq!(controls[21]["method"], "GetDaemonCapabilities");
-        assert!(controls[21].get("native_tool").is_none());
+        // #9664: Verify S4a job verbs occupy slots 20..=23 before RPC-only reads.
+        assert_eq!(controls[20]["method"], "AgentSubmitJob");
+        assert_eq!(controls[20]["native_tool"], "rsi_control_submit_job");
+        assert_eq!(controls[21]["method"], "AgentGetJob");
+        assert_eq!(controls[21]["native_tool"], "rsi_control_get_job");
+        assert_eq!(controls[22]["method"], "AgentListJobs");
+        assert_eq!(controls[22]["native_tool"], "rsi_control_list_jobs");
+        assert_eq!(controls[23]["method"], "AgentCancelJob");
+        assert_eq!(controls[23]["native_tool"], "rsi_control_cancel_job");
+        assert_eq!(controls[24]["method"], "GetHealthStatus");
+        assert!(controls[24].get("native_tool").is_none());
+        assert_eq!(controls[25]["method"], "GetDaemonCapabilities");
+        assert!(controls[25].get("native_tool").is_none());
 
         let full = seed_authority_catalog_response(sid, &json!({"fields": "full"})).unwrap();
         assert_eq!(full["view"], "full");
@@ -2819,6 +3669,31 @@ mod tests {
                 "AgentCancelWake",
                 "rsi_control_cancel_wake",
             ),
+            // #9664: Verify single-verb catalog lookups for S4a job verbs.
+            ("AgentSubmitJob", "AgentSubmitJob", "rsi_control_submit_job"),
+            (
+                "mcp__seed-agent__rsi_control_submit_job",
+                "AgentSubmitJob",
+                "rsi_control_submit_job",
+            ),
+            ("AgentGetJob", "AgentGetJob", "rsi_control_get_job"),
+            (
+                "mcp__seed-agent__rsi_control_get_job",
+                "AgentGetJob",
+                "rsi_control_get_job",
+            ),
+            ("AgentListJobs", "AgentListJobs", "rsi_control_list_jobs"),
+            (
+                "mcp__seed-agent__rsi_control_list_jobs",
+                "AgentListJobs",
+                "rsi_control_list_jobs",
+            ),
+            ("AgentCancelJob", "AgentCancelJob", "rsi_control_cancel_job"),
+            (
+                "mcp__seed-agent__rsi_control_cancel_job",
+                "AgentCancelJob",
+                "rsi_control_cancel_job",
+            ),
         ] {
             let detail = seed_authority_catalog_response(sid, &json!({"verb": spelling})).unwrap();
             assert_eq!(detail["control"]["method"], method);
@@ -2844,15 +3719,15 @@ mod tests {
             assert_eq!(code, AUTHORITY_CATALOG_INVALID_REQUEST, "{bad}");
         }
 
-        // #9661: Job and manager verbs remain strictly outside `SEED_VERBS`.
+        // #9664: Manager, landing, and topology verbs remain strictly outside `SEED_VERBS`.
         for excluded in [
-            "AgentSubmitJob",
-            "AgentGetJob",
-            "AgentCancelJob",
-            "AgentListJobs",
-            "rsi_control_submit_job",
+            "AgentPublishSource",
+            "AgentEnqueueLandingSource",
+            "AgentManagerWorkView",
+            "AgentTopologyUpsert",
+            "rsi_control_publish_source",
             "mcp__seed-agent__rsi_control_status",
-            "mcp__rsi-agent__rsi_control_submit_job",
+            "mcp__rsi-agent__rsi_control_publish_source",
         ] {
             let (code, _) =
                 seed_authority_catalog_response(sid, &json!({"verb": excluded})).unwrap_err();
@@ -3605,7 +4480,16 @@ mod tests {
             json!({"mode": "on_terminal", "watch_session_id": sid, "in_seconds": 10, "message": "forbidden in_seconds"}),
             json!({"mode": "on_terminal", "watch_session_id": sid, "at": at_future_ok, "message": "forbidden at"}),
             json!({"mode": "on_terminal", "watch_session_id": "--------", "message": "bad prefix"}),
-            json!({"mode": "when", "in_seconds": 10, "message": "when rejected"}),
+            json!({"mode": "when", "in_seconds": 10, "message": "when with in_seconds rejected"}),
+            json!({"mode": "when", "message": "when missing predicate"}),
+            json!({"mode": "when", "when": {}, "message": "empty when"}),
+            json!({"mode": "when", "when": {"jobs_terminal": []}, "message": "empty jobs"}),
+            json!({"mode": "when", "when": {"jobs_terminal": [job_id, job_id]}, "message": "dup jobs"}),
+            json!({"mode": "when", "when": {"jobs_terminal": [Uuid::nil()]}, "message": "nil job"}),
+            json!({"mode": "when", "when": {"shas_on_rolling": ["a".repeat(40)]}, "message": "non-jobs predicate"}),
+            json!({"mode": "when", "when": {"jobs_terminal": [job_id], sentinel: true}, "message": "unknown when key"}),
+            json!({"mode": "when", "when": {"jobs_terminal": [job_id]}, "timeout_seconds": 0, "message": "zero timeout"}),
+            json!({"mode": "when", "when": {"jobs_terminal": [job_id]}, "timeout_seconds": 86_401, "message": "over timeout"}),
             json!({"mode": "fresh", "in_seconds": 10, "message": "fresh rejected"}),
             json!({"in_seconds": 10, "message": ""}),
             json!({"in_seconds": 10, "message": "   "}),
@@ -3689,6 +4573,152 @@ mod tests {
         ] {
             let (code, msg) = cancel.validate_params(&bad).unwrap_err();
             assert_eq!(code, AGENT_WAKE_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+    }
+
+    // #9664: Verify strict narrowed schemas, flag-smuggling refusals, non-echoing unknown-key
+    // #9664: diagnostics, and `AgentScheduleWake` `mode: "when"` `jobs_terminal` bounds for S4a.
+    #[test]
+    fn s4a_job_validators_and_when_jobs_terminal_enforce_narrowed_schemas() {
+        let now = Utc::now();
+        let j1 = Uuid::new_v4();
+        let j2 = Uuid::new_v4();
+        let sentinel = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+        // #9664: Valid `AgentScheduleWake` `mode: "when"` with 1..=16 unique canonical UUIDs.
+        let max_jobs: Vec<Uuid> = (0..SEED_WAKE_MAX_JOBS_TERMINAL)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        let over_jobs: Vec<Uuid> = (0..=SEED_WAKE_MAX_JOBS_TERMINAL)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        for ok in [
+            json!({"mode": "when", "when": {"jobs_terminal": [j1]}, "message": "done"}),
+            json!({"mode": "when", "when": {"jobs_terminal": max_jobs}, "timeout_seconds": 60, "name": "batch-1", "message": "batch done"}),
+            json!({"mode": "when", "when": {"jobs_terminal": [j1, j2]}, "timeout_seconds": 86_400, "message": "max timeout"}),
+        ] {
+            assert!(
+                parse_schedule_wake_request_at(&ok, now).is_ok(),
+                "expected valid when wake: {ok}"
+            );
+        }
+        let (code, msg) = parse_schedule_wake_request_at(
+            &json!({"mode": "when", "when": {"jobs_terminal": over_jobs}, "message": "over"}),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(code, AGENT_WAKE_INVALID_REQUEST);
+        assert!(!msg.contains(sentinel));
+
+        let submit = by_method("AgentSubmitJob").unwrap();
+        assert_eq!(submit.tool_name, Some("rsi_control_submit_job"));
+        for ok in [
+            json!({"kind": "build", "idempotency_key": "k1"}),
+            json!({"kind": "build", "idempotency_key": "k2", "params": {"command": "check", "workspace": true, "all_targets": true}}),
+            json!({"kind": "build", "idempotency_key": "k3", "name": "clippy", "wake": "none", "timeout_seconds": 1_800, "source_session_id": "01234567", "params": {"command": "clippy", "package": "seedd", "bins": ["seedd"], "lib": true, "release": true}}),
+            json!({"kind": "test", "idempotency_key": "k4", "wake": "on_finish", "timeout_seconds": 1, "params": {"package": "rsi-common", "test": "rpc_cli", "filters": ["seed_mode"], "test_threads": 4}}),
+            json!({"kind": "test", "idempotency_key": "k5", "params": {"workspace": true, "no_run": true, "bins": ["seed-rpc", "seed-agent-mcp"]}}),
+        ] {
+            assert_eq!(submit.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!(["build", "k1"]),
+            json!({}),
+            json!({"kind": "landing", "idempotency_key": "k1"}),
+            json!({"kind": "cloud_gate", "idempotency_key": "k1"}),
+            json!({"kind": "build", "idempotency_key": ""}),
+            json!({"kind": "build", "idempotency_key": "   "}),
+            json!({"kind": "build", "idempotency_key": "bad\x07key"}),
+            json!({"kind": "build", "idempotency_key": "k1", "name": "bad\nname"}),
+            json!({"kind": "build", "idempotency_key": "k1", "name": "n".repeat(81)}),
+            json!({"kind": "build", "idempotency_key": "k1", "wake": "owner"}),
+            json!({"kind": "build", "idempotency_key": "k1", "timeout_seconds": 0}),
+            json!({"kind": "build", "idempotency_key": "k1", "timeout_seconds": 1_801}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": "sh -c id"}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": ["check"]}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"command": "run"}}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"features": ["e2e-seed"]}}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"-p": "seedd"}}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"package": "-p"}}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"package": "../escape"}}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"package": "seedd", "workspace": true}}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"bins": ["seedd", "seedd"]}}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {"bins": ["-evil"]}}),
+            json!({"kind": "test", "idempotency_key": "k1", "params": {"filters": ["--nocapture"]}}),
+            json!({"kind": "test", "idempotency_key": "k1", "params": {"filters": ["  --ignored"]}}),
+            json!({"kind": "test", "idempotency_key": "k1", "params": {"test_threads": 0}}),
+            json!({"kind": "test", "idempotency_key": "k1", "params": {"test_threads": 17}}),
+            json!({"kind": "test", "idempotency_key": "k1", "params": {"features": ["default"]}}),
+            json!({"kind": "build", "idempotency_key": "k1", sentinel: true}),
+            json!({"kind": "build", "idempotency_key": "k1", "params": {sentinel: true}}),
+        ] {
+            let (code, msg) = submit.validate_params(&bad).unwrap_err();
+            assert_eq!(code, AGENT_JOB_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+
+        let get = by_method("AgentGetJob").unwrap();
+        assert_eq!(get.tool_name, Some("rsi_control_get_job"));
+        for ok in [
+            json!({"job_id": j1}),
+            json!({"job_id": j1, "log_tail_bytes": 0}),
+            json!({"job_id": j1, "log_tail_bytes": 65_536}),
+        ] {
+            assert_eq!(get.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({"job_id": Uuid::nil()}),
+            json!({"job_id": j1.to_string().to_uppercase()}),
+            json!({"job_id": j1, "log_tail_bytes": 65_537}),
+            json!({"job_id": j1, sentinel: true}),
+        ] {
+            let (code, msg) = get.validate_params(&bad).unwrap_err();
+            assert_eq!(code, AGENT_JOB_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+
+        let list = by_method("AgentListJobs").unwrap();
+        assert_eq!(list.tool_name, Some("rsi_control_list_jobs"));
+        for ok in [
+            Value::Null,
+            json!({}),
+            json!({"session_id": "01234567", "state": "running", "limit": 1}),
+            json!({"state": "lost", "limit": 100}),
+        ] {
+            assert_eq!(list.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            json!([]),
+            json!({"session_id": "--------"}),
+            json!({"state": "queued"}),
+            json!({"limit": 0}),
+            json!({"limit": 101}),
+            json!({sentinel: true}),
+        ] {
+            let (code, msg) = list.validate_params(&bad).unwrap_err();
+            assert_eq!(code, AGENT_JOB_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+
+        let cancel_job = by_method("AgentCancelJob").unwrap();
+        assert_eq!(cancel_job.tool_name, Some("rsi_control_cancel_job"));
+        assert_eq!(cancel_job.validate_params(&json!({"job_id": j1})), Ok(()));
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({"job_id": Uuid::nil()}),
+            json!({"job_id": j1.to_string().to_uppercase()}),
+            json!({"job_id": j1, sentinel: true}),
+        ] {
+            let (code, msg) = cancel_job.validate_params(&bad).unwrap_err();
+            assert_eq!(code, AGENT_JOB_INVALID_REQUEST, "{bad}");
             assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
         }
     }

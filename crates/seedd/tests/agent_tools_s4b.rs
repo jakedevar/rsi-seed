@@ -381,13 +381,13 @@ fn token_is_revoked_in_registry(instance: &Instance, worker: &LiveWorker) -> boo
     }
 }
 
-// #9661: I1 — Verify 24-verb / 22-catalog / 20-MCP parity, job-verb exclusion, non-echoing
+// #9664: I1 — Verify 28-verb / 26-catalog / 24-MCP parity, non-Seed verb exclusion, non-echoing
 // #9661: unknown-field / bounds validation, and #9645 stale pre-S4b sibling binary probes (all OSes).
 #[test]
 fn seed_s4b_parity_non_echoing_validation_and_9645_sibling_probes() {
-    assert_eq!(SEED_VERBS.len(), 24);
-    assert_eq!(catalog_verbs().count(), 22);
-    assert_eq!(mcp_tools().count(), 20);
+    assert_eq!(SEED_VERBS.len(), 28);
+    assert_eq!(catalog_verbs().count(), 26);
+    assert_eq!(mcp_tools().count(), 24);
     assert_eq!(SEED_WAKE_MESSAGE_MAX_BYTES, 16_384);
     assert_eq!(SEED_WAKE_MAX_ACTIVE_PER_SESSION, 16);
 
@@ -415,6 +415,10 @@ fn seed_s4b_parity_non_echoing_validation_and_9645_sibling_probes() {
             "rsi_control_schedule_wake",
             "rsi_control_list_wakes",
             "rsi_control_cancel_wake",
+            "rsi_control_submit_job",
+            "rsi_control_get_job",
+            "rsi_control_list_jobs",
+            "rsi_control_cancel_job",
         ]
     );
     for (method, tool) in [
@@ -430,20 +434,18 @@ fn seed_s4b_parity_non_echoing_validation_and_9645_sibling_probes() {
         assert_eq!(entry.tool_name, Some(tool));
     }
 
-    // #9661: Catalog exposes all 22 cataloged verbs and refuses S4a job & manager verbs.
+    // #9664: Catalog exposes all 26 cataloged verbs and refuses non-Seed manager/landing verbs.
     let sid = Uuid::new_v4();
     let catalog = seed_authority_catalog_response(sid, &json!({})).expect("catalog response");
-    assert_eq!(catalog["controls"].as_array().unwrap().len(), 22);
+    assert_eq!(catalog["controls"].as_array().unwrap().len(), 26);
     for verb in ["AgentScheduleWake", "AgentListWakes", "AgentCancelWake"] {
         let entry = seed_authority_catalog_response(sid, &json!({ "verb": verb }))
             .expect("catalog lookup for wake verb");
         assert_eq!(entry["control"]["method"], verb);
     }
     for excluded in [
-        "AgentSubmitJob",
-        "AgentGetJob",
-        "AgentCancelJob",
-        "AgentListJobs",
+        "AgentPublishSource",
+        "AgentEnqueueLandingSource",
         "AgentEnqueueLanding",
         "AgentListDeployments",
     ] {

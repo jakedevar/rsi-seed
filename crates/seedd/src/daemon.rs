@@ -79,6 +79,8 @@ pub struct Daemon {
     pub sandboxes: crate::sandbox::Sandboxes,
     /// The turns this daemon is running.
     pub turns: Turns,
+    // #9664: S4a confined bounded jobs runner (`<= 2` concurrent processes, process-group kill).
+    pub jobs: crate::agent_jobs::SeedJobs,
     /// #9522 W4: monotonic generation bumped after every `UpdateDaemonConfig`
     /// so live turns recalculate bounds immediately without a restart and the
     /// operator-message dispatcher clears transient refusal backoffs.
@@ -302,6 +304,7 @@ impl Daemon {
             settlements,
             sandboxes,
             turns: Turns::default(),
+            jobs: crate::agent_jobs::SeedJobs::new(),
             config_watch,
             startup_preserved: std::sync::Mutex::new(HashMap::new()),
             deferred_uncertain_mail: std::sync::Mutex::new(HashSet::new()),
@@ -457,6 +460,8 @@ pub async fn run(bound: &identity::Bound) -> Res<()> {
     let _ = tokio::time::timeout(Duration::from_secs(5), dispatcher).await;
     let running = daemon.turns.count();
     daemon.turns.stop_all(&daemon.tokens).await;
+    // #9664: Stop any running Seed job process groups cleanly before barrier/exit.
+    daemon.jobs.stop_all().await;
     // #9521: every custody effect release already queued reaches the database.
     daemon.sandboxes.stop().await;
     if let Err(error) = daemon.persistence.barrier().await {

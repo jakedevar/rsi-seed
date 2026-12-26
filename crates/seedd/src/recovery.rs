@@ -1159,6 +1159,9 @@ pub async fn recover_at_startup(daemon: &Arc<Daemon>) -> Result<()> {
             "seedd start-up: settled {settled} session(s) left running by an earlier daemon, stopped {scopes_stopped} scope(s), reaped {reaped_orphans} orphan(s), closed {reconciled} invocation(s)"
         );
     }
+    // #9664: Settle any leftover `state = 'running'` rows in `main.agent_jobs` (if the table
+    // #9664: exists) to `'lost'` (`daemon_restart`) BEFORE binding the socket or starting wakes.
+    let _ = crate::agent_jobs::recover_running_jobs_at_startup(daemon).await?;
     // #1633: refresh <home>/turns/.macos-boot-uuid after startup recovery completes and before any new turn can be admitted on this boot.
     #[cfg(target_os = "macos")]
     tokio::task::block_in_place(|| {

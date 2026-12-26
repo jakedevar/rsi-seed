@@ -1,10 +1,43 @@
-//! Blockwise visual mode tables (#6585 S12). Every expected text and cursor
-//! comes from headless nvim 0.12 --clean (`set sw=4 et`), driven with the
+//! Blockwise visual mode tables (#6585 S12). The tables’ expected text and cursor
+//! come from headless nvim 0.12 --clean (`set sw=4 et`), driven with the
 //! same keys from the same start through a real input surface (insert mode
 //! included). neovim's `CTRL-Q` is its `CTRL-V` alias, so both sides type
 //! the same keys.
 
 use super::search_tests::run;
+
+#[test]
+fn block_handler_leaves_alt_and_control_to_its_caller_and_takes_plain_d() {
+    use super::tests::{make_textarea, text_content};
+    use super::{VimAction, VimState, handle_vim_normal, visual_block};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut area = make_textarea("abc\ndef");
+    let mut state = VimState::default();
+    for key in super::search_tests::parse_keys("<C-q>jl") {
+        handle_vim_normal(&mut area, &mut state, key, None);
+    }
+    let block = visual_block::active_block(&area, &state).unwrap();
+    let delete = |mods| KeyEvent::new(KeyCode::Char('d'), mods);
+    for mods in [
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ] {
+        assert_eq!(
+            visual_block::handle_key(&mut area, &mut state, delete(mods), None),
+            None
+        );
+        assert_eq!(visual_block::active_block(&area, &state), Some(block));
+        assert_eq!(text_content(&area), "abc\ndef");
+    }
+    assert_eq!(
+        visual_block::handle_key(&mut area, &mut state, delete(KeyModifiers::NONE), None),
+        Some(VimAction::Consumed)
+    );
+    assert_eq!(text_content(&area), "c\nf");
+    assert!(state.visual.is_none());
+}
 
 type Case = (
     &'static str,

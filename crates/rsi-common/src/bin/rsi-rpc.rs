@@ -1125,22 +1125,15 @@ mod tests {
         // #9655: Hook-only verbs stay out of `seed-rpc --seed agent` discovery.
         assert!(!stdout.contains("ClaimBoundaryMail"), "{stdout}");
         assert!(!stdout.contains("ConfirmBoundaryMail"), "{stdout}");
-        // #9661: S4b adds `AgentScheduleWake`, `AgentListWakes`, and `AgentCancelWake`; job verbs stay excluded.
-        assert!(stdout.contains("AgentGetStatus"), "{stdout}");
-        assert!(stdout.contains("AgentReadSessionEvents"), "{stdout}");
-        assert!(stdout.contains("AgentSpawnChild"), "{stdout}");
-        assert!(stdout.contains("AgentContinueChild"), "{stdout}");
-        assert!(stdout.contains("AgentHalt"), "{stdout}");
-        assert!(stdout.contains("AgentSetIssueDependency"), "{stdout}");
-        assert!(stdout.contains("AgentListIssueEvents"), "{stdout}");
-        assert!(stdout.contains("AgentArchiveIssue"), "{stdout}");
-        assert!(stdout.contains("AgentRestoreIssue"), "{stdout}");
-        assert!(stdout.contains("AgentSendMessage"), "{stdout}");
-        assert!(stdout.contains("AgentArchiveChild"), "{stdout}");
+        // #9664: S4a adds `AgentSubmitJob`, `AgentGetJob`, `AgentListJobs`, and `AgentCancelJob`; manager/landing verbs stay excluded.
         assert!(stdout.contains("AgentScheduleWake"), "{stdout}");
         assert!(stdout.contains("AgentListWakes"), "{stdout}");
         assert!(stdout.contains("AgentCancelWake"), "{stdout}");
-        assert!(!stdout.contains("AgentSubmitJob"), "{stdout}");
+        assert!(stdout.contains("AgentSubmitJob"), "{stdout}");
+        assert!(stdout.contains("AgentGetJob"), "{stdout}");
+        assert!(stdout.contains("AgentListJobs"), "{stdout}");
+        assert!(stdout.contains("AgentCancelJob"), "{stdout}");
+        assert!(!stdout.contains("AgentPublishSource"), "{stdout}");
 
         for verb in rsi_common::seed_verbs::SEED_VERBS {
             let (code, stdout, stderr, dispatched) =
@@ -1153,7 +1146,8 @@ mod tests {
             assert_eq!(env["parameters"], verb.parameters());
         }
 
-        let (code, _, stderr, dispatched) = run_offline(&["--seed", "AgentSubmitJob", "--schema"]);
+        let (code, _, stderr, dispatched) =
+            run_offline(&["--seed", "AgentPublishSource", "--schema"]);
         assert_eq!(code, 1);
         assert!(
             stderr.contains(rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED),
@@ -1498,8 +1492,66 @@ mod tests {
             None
         );
 
+        // #9664: Validate S4a job verbs and `AgentScheduleWake` `mode: "when"` offline via `seed-rpc --seed <Verb> --validate`.
+        for (method, ok_params, bad_params, want_reason) in [
+            (
+                "AgentSubmitJob",
+                r#"{"kind":"build","idempotency_key":"j-1","params":{"command":"check","workspace":true}}"#,
+                r#"{"kind":"build","idempotency_key":"j-1","params":{"features":["foo"],"sentinel_unknown_key_9664":true}}"#,
+                rsi_common::seed_verbs::AGENT_JOB_INVALID_REQUEST,
+            ),
+            (
+                "AgentSubmitJob",
+                r#"{"kind":"test","idempotency_key":"j-2","params":{"package":"seedd","filters":["s4a"]}}"#,
+                r#"{"kind":"test","idempotency_key":"j-2","params":{"filters":["--nocapture"]}}"#,
+                rsi_common::seed_verbs::AGENT_JOB_INVALID_REQUEST,
+            ),
+            (
+                "AgentGetJob",
+                r#"{"job_id":"12345678-1234-4123-8123-123456789abc","log_tail_bytes":4096}"#,
+                r#"{"job_id":"12345678-1234-4123-8123-123456789abc","sentinel_unknown_key_9664":true}"#,
+                rsi_common::seed_verbs::AGENT_JOB_INVALID_REQUEST,
+            ),
+            (
+                "AgentListJobs",
+                r#"{"state":"running","limit":20}"#,
+                r#"{"state":"queued","sentinel_unknown_key_9664":true}"#,
+                rsi_common::seed_verbs::AGENT_JOB_INVALID_REQUEST,
+            ),
+            (
+                "AgentCancelJob",
+                r#"{"job_id":"12345678-1234-4123-8123-123456789abc"}"#,
+                r#"["12345678-1234-4123-8123-123456789abc"]"#,
+                rsi_common::seed_verbs::AGENT_JOB_INVALID_REQUEST,
+            ),
+            (
+                "AgentScheduleWake",
+                r#"{"mode":"when","when":{"jobs_terminal":["12345678-1234-4123-8123-123456789abc"]},"timeout_seconds":30,"message":"jobs done"}"#,
+                r#"{"mode":"when","when":{"sentinel_unknown_key_9664":[]},"message":"bad when"}"#,
+                rsi_common::seed_verbs::AGENT_WAKE_INVALID_REQUEST,
+            ),
+        ] {
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", ok_params, "--validate"]);
+            assert_eq!(code, 0, "{method} ok");
+            assert!(stdout.is_empty(), "{method} ok stdout");
+            assert!(!dispatched, "{method} ok dispatched");
+
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", bad_params, "--validate"]);
+            assert_eq!(code, 1, "{method} bad");
+            assert!(!dispatched, "{method} bad dispatched");
+            let err: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(err["error"]["code"], "invalid_input", "{method} bad code");
+            assert_eq!(err["error"]["reason"], want_reason, "{method} bad reason");
+            assert!(
+                !stdout.contains("sentinel_unknown_key_9664"),
+                "{method} must not echo unknown key"
+            );
+        }
+
         // #9635: Unknown or excluded `Agent*` methods are rejected locally in `--seed` mode.
-        let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentSubmitJob"]);
+        let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentPublishSource"]);
         assert_eq!(code, 1);
         assert!(stderr.is_empty());
         assert!(!dispatched);

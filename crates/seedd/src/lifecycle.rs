@@ -948,11 +948,13 @@ impl Interrupt {
         if matches!(self.mode, InterruptMode::AgentHalt { .. }) {
             d.tokens.revoke_session(sid);
         }
+        // #9664: Stop any active background Seed jobs owned by the halted/interrupted session.
+        let cancelled_jobs = d.jobs.cancel_session_jobs(sid);
         drop((store, _res, g));
         if ok {
             self.recorded.store(2, Ordering::Release);
         }
-        if ok || disabled_wakes > 0 {
+        if ok || disabled_wakes > 0 || cancelled_jobs > 0 {
             d.notify_operator_messages();
         }
         Ok(ok)
@@ -1008,6 +1010,8 @@ impl Interrupt {
         }
         // #9635: Revoke the session's active token BEFORE signalling SIGINT/SIGKILL to the provider.
         daemon.tokens.revoke_session(session_id);
+        // #9664: Stop any active background Seed jobs owned by the halted/interrupted session.
+        let _ = daemon.jobs.cancel_session_jobs(session_id);
         daemon.turns.interrupt(session_id, slot, immediate);
         // #9646: On in-turn self-halt return immediately after token revocation + SIGINT dispatch
         // #9646: without awaiting `slot.settled.cancelled()` so MCP/RPC callers never deadlock 15s.

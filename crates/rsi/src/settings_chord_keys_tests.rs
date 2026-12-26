@@ -673,3 +673,119 @@ async fn on_the_settings_side_of_a_stacked_blank_prompt_a_chord_of_a_character_c
  {
     on_a_blank_prompts_settings_side_a_chord_of_a_character_changes_nothing(Slot::Stacked).await;
 }
+
+fn window_state(app: &App, pending: bool, prefix: Option<char>, leaves: usize) {
+    assert_eq!(
+        (app.vim_machine_pending, app.vim_machine_prefix),
+        (pending, prefix)
+    );
+    assert_eq!(app.active_tab().layout.leaf_ids().len(), leaves);
+    assert_eq!(
+        app.active_tab().focused_pane,
+        app.active_tab().layout.leaf_ids()[0]
+    );
+    assert!(!app.any_overlay_active() && !app.quit);
+}
+
+async fn one_list_leaf(open_settings: bool) -> Box<App> {
+    let mut app = Box::new(crate::app::app_test_helpers::with_session_list(1));
+    app.poll.connected = true;
+    app.poll.authoritative_config_ready = true;
+    assert!(!app.standard_editing());
+    assert!(matches!(app.focused_pane(), Some(Pane::SessionList { .. })));
+    window_state(&app, false, None, 1);
+    if open_settings {
+        press(&mut app, (KeyCode::Char(' '), NONE)).await;
+        window_state(&app, true, Some(' '), 1);
+        press(&mut app, (KeyCode::Char(','), NONE)).await;
+        window_state(&app, false, None, 1);
+        assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+        assert_eq!(app.settings_state.focus, SettingsFocus::Categories);
+        assert!(!app.settings_state.query_active && !app.settings_state.model_dropdown.open);
+    }
+    app
+}
+
+#[tokio::test]
+async fn closing_settings_cancels_ctrl_w_before_v_on_the_restored_list() {
+    for (prefix, close) in [
+        (false, Some((KeyCode::Char('q'), NONE))),
+        (true, Some((KeyCode::Char('q'), NONE))),
+        (true, Some((KeyCode::Esc, NONE))),
+        (true, Some((KeyCode::Char('q'), CTRL))),
+        (true, None),
+    ] {
+        let mut app = one_list_leaf(true).await;
+        let id = app.filtered_session_order[0];
+        if prefix {
+            press(&mut app, (KeyCode::Char('w'), CTRL)).await;
+            window_state(&app, true, None, 1);
+            assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+        }
+        if let Some(key) = close {
+            press(&mut app, key).await;
+        } else {
+            crate::settings_keys::close_settings(&mut app);
+        }
+        let restored = |app: &App| {
+            window_state(app, false, None, 1);
+            assert!(app.pre_settings_pane.is_none());
+            assert!(
+                matches!(app.focused_pane(), Some(Pane::SessionList {
+                selected_index: 0, selected_session: Some(selected), ..
+            }) if *selected == id),
+                "close {close:?} restores the selected row"
+            );
+        };
+        restored(&app);
+        press(&mut app, (KeyCode::Char('v'), NONE)).await;
+        restored(&app);
+    }
+}
+
+#[tokio::test]
+async fn uninterrupted_ctrl_w_v_splits_the_list_or_settings_vertically() {
+    use crate::types::{SplitDirection, SplitNode};
+    for settings in [false, true] {
+        let mut app = one_list_leaf(settings).await;
+        press(&mut app, (KeyCode::Char('w'), CTRL)).await;
+        window_state(&app, true, None, 1);
+        press(&mut app, (KeyCode::Char('v'), NONE)).await;
+        window_state(&app, false, None, 2);
+        assert!(matches!(
+            app.active_tab().layout,
+            SplitNode::Split {
+                direction: SplitDirection::Vertical,
+                ..
+            }
+        ));
+        assert_eq!(matches!(app.focused_pane(), Some(Pane::Settings)), settings);
+    }
+}
+
+#[tokio::test]
+async fn settings_search_owns_ctrl_w_and_esc_without_closing_the_pane() {
+    let mut app = one_list_leaf(true).await;
+    press(&mut app, (KeyCode::Char('/'), NONE)).await;
+    window_state(&app, false, None, 1);
+    assert!(!app.settings_state.query_active, "search needs Items focus");
+    press(&mut app, (KeyCode::Enter, NONE)).await;
+    window_state(&app, false, None, 1);
+    assert_eq!(app.settings_state.focus, SettingsFocus::Items);
+    for c in ['/', 'x'] {
+        press(&mut app, (KeyCode::Char(c), NONE)).await;
+        window_state(&app, false, None, 1);
+        assert!(app.settings_state.query_active);
+    }
+    press(&mut app, (KeyCode::Char('w'), CTRL)).await;
+    window_state(&app, false, None, 1);
+    assert!(app.settings_state.query_active);
+    assert_eq!(app.settings_state.query, "x");
+    press(&mut app, (KeyCode::Esc, NONE)).await;
+    window_state(&app, false, None, 1);
+    assert!(!app.settings_state.query_active);
+    assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+    press(&mut app, (KeyCode::Esc, NONE)).await;
+    window_state(&app, false, None, 1);
+    assert!(matches!(app.focused_pane(), Some(Pane::SessionList { .. })));
+}

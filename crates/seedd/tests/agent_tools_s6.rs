@@ -335,12 +335,12 @@ fn launch_root_worker(
     wait_for_worker_turn(instance, sid, 1)
 }
 
-// #9661: Verify `seed-agent-mcp --seed` advertises all 20 MCP tools matching 24-verb `SEED_VERBS`
+// #9664: Verify `seed-agent-mcp --seed` advertises all 24 MCP tools matching 28-verb `SEED_VERBS`
 // #9661: and locally refuses container kinds, dropped fields, and targetless `AgentHalt`
 // #9661: (skipping stale recycled target-pool binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
 #[test]
 fn seed_agent_mcp_advertises_all_eleven_s6_tools_and_validates_narrowed_schemas() {
-    assert_eq!(SEED_VERBS.len(), 24);
+    assert_eq!(SEED_VERBS.len(), 28);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -365,6 +365,10 @@ fn seed_agent_mcp_advertises_all_eleven_s6_tools_and_validates_narrowed_schemas(
             "rsi_control_schedule_wake",
             "rsi_control_list_wakes",
             "rsi_control_cancel_wake",
+            "rsi_control_submit_job",
+            "rsi_control_get_job",
+            "rsi_control_list_jobs",
+            "rsi_control_cancel_job",
         ]
     );
 

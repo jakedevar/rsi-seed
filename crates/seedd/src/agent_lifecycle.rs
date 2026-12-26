@@ -1453,8 +1453,21 @@ async fn archive_child_inner(
                 ));
             }
 
-            // #9661: Safety gate 5 — refuse archiving a child that still holds ANY enabled
-            // #9661: unprotected wake (`resume` or `on_terminal`) until it is cancelled or fires.
+            // #9664: Safety gate 5 (jobs) — refuse archiving a child while it still owns any
+            // #9664: `state = 'running'` row in `main.agent_jobs` (`child_not_settled`).
+            if crate::agent_jobs::session_has_running_jobs_tx(&tx, target_id)? {
+                return Err(structured_refusal(
+                    "child_not_settled",
+                    format!(
+                        "session {target_id} still owns a running background job; wait for or cancel it before archiving"
+                    ),
+                ));
+            }
+
+            // #9664: Safety gate 5 (wakes) — refuse archiving a child that still holds ANY enabled
+            // #9664: unprotected wake (`resume`, `on_terminal`, `when`) OR enabled internal
+            // #9664: `background-process-<job_id>` `on_finish` wake until it fires or cancels
+            // #9664: (queued/dispatching `seed_wake_fire:*` mail is also blocked by Safety gate 3).
             if crate::agent_wakes::target_has_enabled_unprotected_wake_tx(&store, &tx, target_id)? {
                 return Err(structured_refusal(
                     "child_has_active_wake",

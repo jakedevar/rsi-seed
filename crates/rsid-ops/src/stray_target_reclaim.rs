@@ -1137,8 +1137,9 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3600);
 
-    fn sandbox_with_target() -> (tempfile::TempDir, PathBuf) {
-        let base = tempfile::tempdir().unwrap();
+    // #1660: use canonical tempdir roots so macOS PinnedSandboxRoot never rejects symlinked TMPDIR ancestors.
+    fn sandbox_with_target() -> (crate::test_support::CanonicalTempDir, PathBuf) {
+        let base = crate::test_support::canonical_tempdir().unwrap();
         let sandbox = add_sandbox(base.path(), 7);
         (base, sandbox)
     }
@@ -1160,8 +1161,8 @@ mod tests {
     }
 
     /// Three stray sandboxes under one base, as one pass would list them.
-    fn three_strays() -> (tempfile::TempDir, Vec<StrayCandidate>) {
-        let base = tempfile::tempdir().unwrap();
+    fn three_strays() -> (crate::test_support::CanonicalTempDir, Vec<StrayCandidate>) {
+        let base = crate::test_support::canonical_tempdir().unwrap();
         let candidates = [21, 22, 23]
             .map(|id| {
                 candidate(
@@ -1420,7 +1421,7 @@ mod tests {
 
     #[test]
     fn a_symlinked_target_is_never_followed() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::test_support::canonical_tempdir().unwrap();
         let sandbox = base.path().join(Uuid::from_u128(9).to_string());
         let elsewhere = base.path().join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
@@ -2052,7 +2053,7 @@ mod tests {
         };
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         let new = old + HOUR;
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::test_support::canonical_tempdir().unwrap();
         let target = base.path().join("target");
         let unit = target.join("debug/build/rsid/0123456789abcdef");
         let flat = target.join("debug/.fingerprint/rsid-fedcba9876543210");
@@ -2191,7 +2192,8 @@ mod tests {
     /// stray stays named in the sample, and the totals count every stray.
     #[test]
     fn the_sample_cap_keeps_every_deadline_cut_entry() {
-        let base = tempfile::tempdir().unwrap();
+        // #1660: canonicalize the tempdir root so walked macOS candidates measure instead of failing closed on symlinked TMPDIR.
+        let base = crate::test_support::canonical_tempdir().unwrap();
         let walked = SANDBOX_STRAY_TARGETS_SAMPLES_MAX;
         let candidates = (0..walked + 2)
             .map(|index| {
@@ -2221,6 +2223,38 @@ mod tests {
         // #908: the report counts every incomplete stray.
         assert_eq!(report.incomplete_count, 2, "{report:?}");
         report.validate_wire().unwrap();
+    }
+
+    // #1660: verify macOS stray sizing fails closed through an explicit symlinked base while a canonical base sizes cleanly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_symlinked_base_fails_closed_while_canonical_base_sizes_1660() {
+        let root = crate::test_support::canonical_tempdir().unwrap();
+        let real_base = root.path().join("real");
+        fs::create_dir(&real_base).unwrap();
+        let link_base = root.path().join("link");
+        std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
+
+        let real_sandbox = add_sandbox(&real_base, 1660);
+        let linked_sandbox = link_base.join(real_sandbox.file_name().unwrap());
+
+        let via_link = reclaim_strays(
+            &[candidate(&linked_sandbox, SandboxStrayTargetKind::Orphan)],
+            &params(5, true, true),
+        );
+        assert_eq!(via_link.total_count, 1, "{via_link:?}");
+        assert_eq!(via_link.incomplete_count, 1, "{via_link:?}");
+        assert_eq!(via_link.entries[0].measured_bytes, 0, "{via_link:?}");
+        assert!(via_link.entries[0].measured_truncated, "{via_link:?}");
+
+        let via_real = reclaim_strays(
+            &[candidate(&real_sandbox, SandboxStrayTargetKind::Orphan)],
+            &params(5, true, true),
+        );
+        assert_eq!(via_real.total_count, 1, "{via_real:?}");
+        assert_eq!(via_real.incomplete_count, 0, "{via_real:?}");
+        assert!(via_real.entries[0].measured_bytes >= 8192, "{via_real:?}");
+        assert!(!via_real.entries[0].measured_truncated, "{via_real:?}");
     }
 
     /// One sampled entry of each kind #908 counts: complete, cut by the pass

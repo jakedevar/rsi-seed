@@ -472,6 +472,316 @@ mod tests {
         assert_eq!(log.lock().unwrap()[1].0, "ListClaudeHooks");
     }
 
+    mod hook_conflict {
+        use super::*;
+        use crate::action_registry::ActionId;
+        use crate::event::step_once;
+        use crate::modalkit_types::LcAction;
+        use crate::types::{InputMode, Pane, SettingsFocus, SettingsSection};
+        use crossterm::event::{
+            KeyCode::{self, Char, Enter, Esc, Tab},
+            KeyEvent, KeyModifiers,
+        };
+        use serde_json::{Value, json};
+
+        const BEFORE: [&str; 3] = ["GetDaemonCapabilities", "PutClaudeHooks", "ListClaudeHooks"];
+
+        fn ours() -> Value {
+            json!({"PreToolUse": [{"hooks": [{"type": "command", "command": "x"}]}]})
+        }
+
+        fn theirs() -> Value {
+            json!({"Stop": [{"hooks": [{"type": "command", "command": "theirs.sh", "timeout": 17}]}]})
+        }
+
+        fn merged() -> Value {
+            json!({"PreToolUse": ours()["PreToolUse"], "Stop": theirs()["Stop"]})
+        }
+
+        fn view(revision: &str, hooks: Value) -> Value {
+            json!({"path": "/fixture/settings.json", "exists": true, "revision": revision, "hooks": hooks})
+        }
+
+        fn requests(log: &Log, expected: &[&str]) {
+            let entries = log.lock().unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        fn cached(app: &App, revision: &str, hooks: Value) {
+            let current = app.cached_claude_hooks.as_ref().unwrap();
+            assert_eq!(current.revision, revision);
+            assert_eq!(serde_json::to_value(&current.hooks).unwrap(), hooks);
+        }
+
+        async fn press(app: &mut App, code: KeyCode) {
+            step_once(app, KeyEvent::new(code, KeyModifiers::NONE)).await;
+        }
+
+        async fn palette(listed: Option<bool>) -> (tempfile::TempDir, Log, Box<App>) {
+            let (dir, log, app) = app_with_daemon(move |method, params| match method {
+                "GetDaemonCapabilities" => {
+                    let mut caps = json!({"version":"1.0.0", "incremental_polling":false, "batch_fetch":false, "health_status":false});
+                    if let Some(hooks) = listed {
+                        caps["served_methods"] = if hooks {
+                            json!(["ListClaudeHooks", "PutClaudeHooks", "ListSkills"])
+                        } else {
+                            json!(["ListSkills"])
+                        };
+                    }
+                    Ok(caps)
+                }
+                "PutClaudeHooks" if params["expected_revision"] == "r1" => Err(json!({
+                    "code":"claude_hooks_conflict", "current_revision":"r2"
+                })),
+                "ListClaudeHooks" => Ok(view("r2", theirs())),
+                "PutClaudeHooks" => Ok(view("r3", params["hooks"].clone())),
+                "ListSkills" => Ok(json!({"skills_dir":"/fixture/skills", "skills":[],
+                    "truncated":false, "skipped_outside_root":0})),
+                other => panic!("unexpected {other} {params}"),
+            }).await;
+            let mut app = Box::new(app);
+            app.client.get_daemon_capabilities().await.unwrap();
+            let path = app.client.socket_path();
+            for method in ["ListClaudeHooks", "PutClaudeHooks"] {
+                assert_eq!(crate::served_methods::method_listed(path, method), listed);
+            }
+            let visible = listed != Some(false);
+            assert_eq!(
+                crate::settings_keys::hidden_sections(path).contains(&SettingsSection::ClaudeHooks),
+                !visible
+            );
+            if visible {
+                app.set_claude_hooks(serde_json::from_value(view("r1", json!({}))).unwrap());
+            }
+            assert!(matches!(app.focused_pane(), Some(Pane::SessionList { .. })));
+            assert_eq!(app.input_mode, InputMode::Normal);
+            assert!(
+                !app.standard_editing() && !app.any_overlay_active() && !app.vim_machine_pending
+            );
+            assert!(!app.settings_state.query_active && app.pending_lc_actions.is_empty());
+            for ch in " ;hooks".chars() {
+                press(&mut app, Char(ch)).await;
+            }
+            let OverlayState::CommandPalette { query, results, .. } = &app.overlay else {
+                panic!("expected command palette");
+            };
+            assert_eq!(query, "hooks");
+            assert_eq!(results.contains(&ActionId::Hooks), visible);
+            press(&mut app, Enter).await;
+            assert!(matches!(app.overlay, OverlayState::None));
+            assert!(app.pending_lc_actions.is_empty() && !app.vim_machine_pending);
+            requests(&log, &["GetDaemonCapabilities"]);
+            if visible {
+                assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+                assert_eq!(app.settings_state.section, SettingsSection::ClaudeHooks);
+                assert_eq!(app.settings_state.focus, SettingsFocus::Items);
+            } else {
+                assert!(matches!(app.focused_pane(), Some(Pane::SessionList { .. })));
+                assert!(
+                    app.notifications
+                        .iter()
+                        .any(|n| n.message == crate::action_registry::NOT_SERVED_REASON)
+                );
+            }
+            (dir, log, app)
+        }
+
+        #[tokio::test]
+        async fn hooks_are_hidden_when_omitted_and_available_without_a_method_list() {
+            for listed in [Some(false), None] {
+                let (_dir, log, mut app) = palette(listed).await;
+                if listed.is_none() {
+                    press(&mut app, Char('a')).await;
+                    assert!(matches!(app.overlay, OverlayState::HookForm { .. }));
+                    press(&mut app, Esc).await;
+                    assert!(matches!(app.overlay, OverlayState::None));
+                }
+                requests(&log, &["GetDaemonCapabilities"]);
+                crate::served_methods::forget_served_methods(app.client.socket_path());
+            }
+        }
+
+        fn conflict(app: &App) {
+            let OverlayState::HookConflictPrompt { pending } = &app.overlay else {
+                panic!("expected the overwrite / reload / cancel prompt");
+            };
+            assert_eq!(pending.revision, "r2");
+            assert_eq!(serde_json::to_value(&pending.hooks).unwrap(), merged());
+            cached(app, "r2", theirs());
+            assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+            assert_eq!(app.settings_state.focus, SettingsFocus::Categories);
+            assert!(!app.vim_machine_pending && !app.overlay_leader_pending);
+        }
+
+        async fn stale_save() -> (tempfile::TempDir, Log, Box<App>) {
+            let (dir, log, mut app) = palette(Some(true)).await;
+            press(&mut app, Char('a')).await;
+            assert!(
+                matches!(&app.overlay, OverlayState::HookForm { focused_field:0, snapshot_revision, .. } if snapshot_revision == "r1")
+            );
+            for code in [Tab, Tab, Char('x'), Enter] {
+                press(&mut app, code).await;
+            }
+            assert!(
+                matches!(&app.overlay, OverlayState::HookForm { focused_field:2, command, .. } if command == "x")
+            );
+            let save = LcAction::SaveClaudeHooks {
+                expected_revision: "r1".into(),
+                hooks: serde_json::from_value(ours()).unwrap(),
+                edit: HookEdit::Upsert {
+                    editing: None,
+                    event: HookEvent::Known(KnownHookEvent::PreToolUse),
+                    matcher: None,
+                    command: HookCommand {
+                        kind: "command".into(),
+                        command: "x".into(),
+                        timeout: 60,
+                    },
+                },
+            };
+            assert_eq!(app.pending_lc_actions, [save.clone()]);
+            press(&mut app, Esc).await;
+            assert!(matches!(app.overlay, OverlayState::None));
+            assert_eq!(app.pending_lc_actions, [save]);
+            requests(&log, &["GetDaemonCapabilities"]);
+            press(&mut app, Char('h')).await;
+            conflict(&app);
+            assert!(app.pending_lc_actions.is_empty());
+            requests(&log, &BEFORE);
+            assert_eq!(
+                log.lock().unwrap()[1].1,
+                json!({"expected_revision":"r1", "hooks":ours()})
+            );
+            (dir, log, app)
+        }
+
+        async fn simulate_push_drain(app: &mut App) {
+            app.apply_notification_stream_event(
+                crate::notification_stream::NotificationStreamEvent::Bus(
+                    rsi_common::rpc::BusEvent {
+                        event_type: "fixture".into(),
+                        data: Value::Null,
+                        timestamp: chrono::Utc::now(),
+                    },
+                ),
+            );
+            for action in std::mem::take(&mut app.pending_lc_actions) {
+                crate::action_handler::dispatch_lc_action(app, action).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn modified_hook_choices_and_cancel_leave_no_overwrite_for_settings_or_push() {
+            for (mods, choices, cancel) in [
+                (KeyModifiers::ALT, "o", Esc),
+                (KeyModifiers::CONTROL, "o", Char('c')),
+                (KeyModifiers::ALT, "rc", Char('c')),
+                (KeyModifiers::CONTROL, "rc", Esc),
+            ] {
+                let (_dir, log, mut app) = stale_save().await;
+                app.pending_lc_actions.push(LcAction::RefreshClaudeSkills);
+                for ch in choices.chars() {
+                    step_once(&mut app, KeyEvent::new(Char(ch), mods)).await;
+                    if ch == 'c' && mods == KeyModifiers::CONTROL {
+                        assert!(
+                            app.notifications
+                                .iter()
+                                .any(|n| n.message.contains("Ctrl-C does not quit"))
+                        );
+                    }
+                    conflict(&app);
+                    assert_eq!(app.pending_lc_actions, [LcAction::RefreshClaudeSkills]);
+                    requests(&log, &BEFORE);
+                }
+                press(&mut app, cancel).await;
+                assert!(matches!(app.overlay, OverlayState::None));
+                assert!(
+                    app.notifications
+                        .iter()
+                        .any(|n| n.message.contains("Save canceled"))
+                );
+                assert_eq!(app.pending_lc_actions, [LcAction::RefreshClaudeSkills]);
+                requests(&log, &BEFORE);
+                if cancel == Char('c') {
+                    simulate_push_drain(&mut app).await;
+                    assert!(app.pending_lc_actions.is_empty());
+                    requests(&log, &[&BEFORE[..], &["ListSkills"]].concat());
+                }
+                press(&mut app, Char('l')).await;
+                assert_eq!(app.settings_state.focus, SettingsFocus::Items);
+                assert!(app.pending_lc_actions.is_empty());
+                simulate_push_drain(&mut app).await;
+                requests(&log, &[&BEFORE[..], &["ListSkills"]].concat());
+                assert!(app.cached_user_skills.is_some());
+                cached(&app, "r2", theirs());
+                assert!(matches!(app.overlay, OverlayState::None));
+                crate::served_methods::forget_served_methods(app.client.socket_path());
+            }
+        }
+
+        #[tokio::test]
+        async fn overwrite_commits_the_merged_hooks_once_before_a_second_o() {
+            let (_dir, log, mut app) = stale_save().await;
+            app.pending_lc_actions.push(LcAction::RefreshClaudeSkills);
+            press(&mut app, Char('o')).await;
+            requests(&log, &[&BEFORE[..], &["PutClaudeHooks"]].concat());
+            assert_eq!(
+                log.lock().unwrap()[3].1,
+                json!({"expected_revision":"r2", "hooks":merged()})
+            );
+            assert!(matches!(app.overlay, OverlayState::None));
+            assert!(
+                app.notifications
+                    .iter()
+                    .any(|n| n.message.contains("Saved. Applies to new Claude sessions."))
+            );
+            cached(&app, "r3", merged());
+            assert_eq!(app.pending_lc_actions, [LcAction::RefreshClaudeSkills]);
+            press(&mut app, Char('o')).await;
+            assert!(matches!(app.overlay, OverlayState::None));
+            assert!(matches!(app.focused_pane(), Some(Pane::Settings)));
+            assert_eq!(app.pending_lc_actions, [LcAction::RefreshClaudeSkills]);
+            requests(&log, &[&BEFORE[..], &["PutClaudeHooks"]].concat());
+            simulate_push_drain(&mut app).await;
+            press(&mut app, Char('l')).await;
+            requests(
+                &log,
+                &[&BEFORE[..], &["PutClaudeHooks", "ListSkills"]].concat(),
+            );
+            assert!(app.pending_lc_actions.is_empty());
+            assert!(matches!(app.overlay, OverlayState::None));
+            cached(&app, "r3", merged());
+            crate::served_methods::forget_served_methods(app.client.socket_path());
+        }
+
+        #[tokio::test]
+        async fn reload_discards_the_edit_and_lists_once_on_the_next_settings_key() {
+            let (_dir, log, mut app) = stale_save().await;
+            press(&mut app, Char('r')).await;
+            assert!(matches!(app.overlay, OverlayState::None));
+            assert!(
+                app.notifications
+                    .iter()
+                    .any(|n| n.message.contains("Reloading Claude hooks"))
+            );
+            assert!(app.cached_claude_hooks.is_none());
+            assert_eq!(app.pending_lc_actions, [LcAction::RefreshClaudeHooks]);
+            requests(&log, &BEFORE);
+            press(&mut app, Char('l')).await;
+            assert_eq!(app.settings_state.focus, SettingsFocus::Items);
+            assert!(app.pending_lc_actions.is_empty());
+            cached(&app, "r2", theirs());
+            requests(&log, &[&BEFORE[..], &["ListClaudeHooks"]].concat());
+            crate::served_methods::forget_served_methods(app.client.socket_path());
+        }
+    }
+
     /// Local #91: the TUI's skills rows are the daemon's (`ListSkills user`),
     /// and the confirmed delete is `DeleteSkill`, whose trash path the notice
     /// names, followed by a fresh listing.

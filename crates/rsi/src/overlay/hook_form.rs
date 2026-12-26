@@ -320,18 +320,26 @@ fn submit_hook_form(app: &mut App) {
 }
 
 /// Three-choice handler for the external-edit conflict prompt.
-pub(super) fn handle_hook_conflict_key(app: &mut App, key: KeyEvent) {
+pub(super) async fn handle_hook_conflict_key(app: &mut App, key: KeyEvent) {
+    if matches!(key.code, KeyCode::Char(_)) && !KeyModifiers::SHIFT.contains(key.modifiers) {
+        return;
+    }
     match key.code {
         KeyCode::Char('o') | KeyCode::Char('O') => {
             let pending = match &app.overlay {
                 OverlayState::HookConflictPrompt { pending } => (**pending).clone(),
                 _ => return,
             };
-            app.pending_lc_actions.push(LcAction::SaveClaudeHooks {
-                expected_revision: pending.revision,
-                hooks: pending.hooks,
-                edit: pending.edit,
-            });
+            // #1380: Resolve this confirmation before another key can cancel or repeat it.
+            crate::action_handler::dispatch_lc_action(
+                app,
+                LcAction::SaveClaudeHooks {
+                    expected_revision: pending.revision,
+                    hooks: pending.hooks,
+                    edit: pending.edit,
+                },
+            )
+            .await;
         }
         KeyCode::Char('r') | KeyCode::Char('R') => {
             app.overlay = OverlayState::None;

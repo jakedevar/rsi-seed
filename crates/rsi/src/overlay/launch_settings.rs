@@ -121,6 +121,7 @@ pub(crate) fn handle_prompt_launch_keys(app: &mut App, slot: PromptSlot, key: Ke
         surface,
         purpose,
         launch,
+        model_dropdown,
         ..
     }) = slot.get(app)
     else {
@@ -132,7 +133,7 @@ pub(crate) fn handle_prompt_launch_keys(app: &mut App, slot: PromptSlot, key: Ke
     // half-typed: `f?` still searches for `?`.
     let idle_normal = surface.mode == PopupMode::Normal && surface.vim_state.is_idle();
 
-    if is_help_key(key) && (settings_side || idle_normal) {
+    if is_help_key(key) && (model_dropdown.open || settings_side || idle_normal) {
         super::keybindings_help::open_contextual_help(app);
         return true;
     }

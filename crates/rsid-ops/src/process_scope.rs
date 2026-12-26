@@ -744,7 +744,8 @@ mod tests {
 
     #[tokio::test]
     async fn wrapped_provider_preserves_argv_environment_and_cwd() {
-        let dir = tempfile::tempdir().unwrap();
+        // #1660: use a canonical tempdir so sh's physical $PWD matches under symlinked macOS TMPDIR.
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let mut inner = Command::new("sh");
         inner
             .args(["-c", "printf '%s|%s' \"$SEED_TEST_SCOPE_ARG\" \"$PWD\""])
@@ -759,6 +760,32 @@ mod tests {
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
             format!("alpha beta|{}", dir.path().display())
+        );
+    }
+
+    // #1660: verify wrapped provider $PWD resolves to the canonical physical path when cwd traverses a symlink.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapped_provider_resolves_symlinked_cwd_to_canonical_path_1660() {
+        let dir = crate::test_support::canonical_tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut inner = Command::new("sh");
+        inner
+            .args(["-c", "printf '%s|%s' \"$SEED_TEST_SCOPE_ARG\" \"$PWD\""])
+            .env("SEED_TEST_SCOPE_ARG", "alpha beta")
+            .current_dir(&link);
+        let output = ScopedWorkerCommand::wrap_unspawned(&inner, Uuid::new_v4())
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("alpha beta|{}", real.display())
         );
     }
 
