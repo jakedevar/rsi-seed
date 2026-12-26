@@ -232,20 +232,261 @@ resolve_allowlist_for() {
 allowlist_file=$(resolve_allowlist_for "$target")
 protocol_allowlist_file=$(resolve_allowlist_for "protocol")
 
+# #1650: per-run random ownership token verified before any rm -rf of a temp, stage, or output directory.
+owner_marker_name=".rehearse-export-split-owner"
+owner_git_marker_rel=".git/.rehearse-export-split-owner"
+owner_token=""
+if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    owner_token=$(od -An -tx1 -N16 /dev/urandom | tr -d '[:space:]')
+fi
+if [ -z "$owner_token" ]; then
+    owner_token="pid-$$-${RANDOM}-${RANDOM}-${RANDOM}-${RANDOM}"
+fi
+owner_token="rehearse-export-split:${owner_token}"
+
+# #1650: stamp a directory created by this run with its per-run ownership marker file.
+mark_owned_dir() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    local marker_path marker_parent
+    [ -n "$dir" ] || die "internal error: empty directory passed to mark_owned_dir"
+    dir=$(strip_trailing_slashes "$dir")
+    [ ! -L "$dir" ] && [ -d "$dir" ] || die "refusing to mark non-directory or symlink: $dir"
+    marker_path="${dir}/${rel}"
+    marker_parent=$(dirname "$marker_path")
+    if [ "$marker_parent" != "$dir" ]; then
+        [ ! -L "$marker_parent" ] || die "refusing to mark through symlinked directory: $marker_parent"
+        mkdir -p "$marker_parent"
+        [ ! -L "$marker_parent" ] && [ -d "$marker_parent" ] || die "refusing to mark non-directory: $marker_parent"
+    fi
+    [ ! -L "$marker_path" ] || die "refusing to overwrite symlinked ownership marker: $marker_path"
+    printf '%s\n' "$owner_token" > "$marker_path"
+}
+
+# #1650: return 0 only when dir is a non-symlink directory carrying this run's exact ownership marker.
+verify_owned_dir() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    local marker_path marker_parent actual
+    [ -n "$dir" ] || return 1
+    dir=$(strip_trailing_slashes "$dir")
+    [ "$dir" != "/" ] || return 1
+    [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
+    marker_path="${dir}/${rel}"
+    marker_parent=$(dirname "$marker_path")
+    if [ "$marker_parent" != "$dir" ]; then
+        [ ! -L "$marker_parent" ] && [ -d "$marker_parent" ] || return 1
+    fi
+    [ ! -L "$marker_path" ] && [ -f "$marker_path" ] || return 1
+    actual=$(cat "$marker_path" 2>/dev/null) || return 1
+    [ "$actual" = "$owner_token" ]
+}
+
+# #1650: remove a directory only after confirming this run's ownership marker is intact.
+remove_owned_dir() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    [ -n "$dir" ] || return 0
+    dir=$(strip_trailing_slashes "$dir")
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        return 0
+    fi
+    if verify_owned_dir "$dir" "$rel"; then
+        rm -rf "$dir"
+    else
+        printf 'rehearse-export-split: refusing to remove unowned directory: %s\n' "$dir" >&2
+        return 1
+    fi
+}
+
+# #1650: verify the ownership marker matches this run's nonce before removing it; fail closed without deleting anything on mismatch.
+clear_owned_marker() {
+    local dir="$1"
+    local rel="${2:-$owner_marker_name}"
+    local marker_path
+    [ -n "$dir" ] || return 1
+    dir=$(strip_trailing_slashes "$dir")
+    marker_path="${dir}/${rel}"
+    if verify_owned_dir "$dir" "$rel"; then
+        rm -f "$marker_path"
+    else
+        printf 'rehearse-export-split: refusing to clear unowned marker in directory: %s\n' "$dir" >&2
+        return 1
+    fi
+}
+
 # #1649: private scratch directory, optional sibling staging dir, and publish-owned dir; always cleaned on exit.
 tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/rehearse-export-split.XXXXXX")
+# #1650: stamp tmp_root immediately so cleanup verifies ownership before rm -rf.
+mark_owned_dir "$tmp_root" "$owner_marker_name"
 sibling_stage=""
 published_created_out=""
 cleanup() {
-    if [ -n "$published_created_out" ] && [ -e "$published_created_out" ]; then
-        rm -rf "$published_created_out"
+    if [ -n "$published_created_out" ]; then
+        remove_owned_dir "$published_created_out" "$owner_git_marker_rel" || true
     fi
-    if [ -n "$sibling_stage" ] && [ -e "$sibling_stage" ]; then
-        rm -rf "$sibling_stage"
+    if [ -n "$sibling_stage" ]; then
+        remove_owned_dir "$sibling_stage" "$owner_git_marker_rel" || true
     fi
-    rm -rf "$tmp_root"
+    if [ -n "$tmp_root" ]; then
+        remove_owned_dir "$tmp_root" "$owner_marker_name" || true
+    fi
 }
 trap cleanup EXIT INT TERM
+
+# #1650: shared POSIX awk helpers for quote-aware TOML header comments, metadata tables, and quoted/bare target dependency headers.
+AWK_TOML_META_LIB='
+    function strip_toml_comment(s,    sq, len, i, ch, in_dq, in_sq, esc) {
+        sq = sprintf("%c", 39)
+        len = length(s)
+        in_dq = 0
+        in_sq = 0
+        esc = 0
+        for (i = 1; i <= len; i++) {
+            ch = substr(s, i, 1)
+            if (in_dq) {
+                if (esc) {
+                    esc = 0
+                } else if (ch == "\\") {
+                    esc = 1
+                } else if (ch == "\"") {
+                    in_dq = 0
+                }
+            } else if (in_sq) {
+                if (ch == sq) {
+                    in_sq = 0
+                }
+            } else {
+                if (ch == "\"") {
+                    in_dq = 1
+                } else if (ch == sq) {
+                    in_sq = 1
+                } else if (ch == "#") {
+                    s = (i > 1) ? substr(s, 1, i - 1) : ""
+                    break
+                }
+            }
+        }
+        sub(/[[:space:]]+$/, "", s)
+        return s
+    }
+    function normalize_toml_header(s) {
+        s = strip_toml_comment(s)
+        sub(/^[[:space:]]+/, "", s)
+        sub(/[[:space:]]+$/, "", s)
+        return s
+    }
+    function is_metadata_header(h,    inner, sq) {
+        sq = sprintf("%c", 39)
+        if (h ~ /^\[\[.*\]\]$/) {
+            inner = substr(h, 3, length(h) - 4)
+        } else if (h ~ /^\[.*\]$/) {
+            inner = substr(h, 2, length(h) - 2)
+        } else {
+            return 0
+        }
+        sub(/^[[:space:]]+/, "", inner)
+        sub(/[[:space:]]+$/, "", inner)
+        gsub("\"", "", inner)
+        gsub(sq, "", inner)
+        return (inner ~ /^(package|workspace)[[:space:]]*\.[[:space:]]*metadata([[:space:]]*\.|$)/)
+    }
+    function strip_target_key_prefix(inner,    sq, rest, tq_dq, tq_sq) {
+        sq = sprintf("%c", 39)
+        tq_dq = "\"target\""
+        tq_sq = sq "target" sq
+        rest = inner
+        if (substr(rest, 1, length(tq_dq)) == tq_dq) {
+            rest = substr(rest, length(tq_dq) + 1)
+        } else if (substr(rest, 1, length(tq_sq)) == tq_sq) {
+            rest = substr(rest, length(tq_sq) + 1)
+        } else if (substr(rest, 1, 6) == "target") {
+            rest = substr(rest, 7)
+        } else {
+            return ""
+        }
+        if (rest !~ /^[[:space:]]*\./) {
+            return ""
+        }
+        sub(/^[[:space:]]*\./, "", rest)
+        return rest
+    }
+    function unquote_toml_ident(tok,    sq) {
+        sq = sprintf("%c", 39)
+        sub(/^[[:space:]]+/, "", tok)
+        sub(/[[:space:]]+$/, "", tok)
+        if (length(tok) >= 2 && ((substr(tok, 1, 1) == "\"" && substr(tok, length(tok), 1) == "\"") \
+            || (substr(tok, 1, 1) == sq && substr(tok, length(tok), 1) == sq))) {
+            tok = substr(tok, 2, length(tok) - 2)
+        }
+        return tok
+    }
+    function parse_dep_header(h,    inner, rest, cand) {
+        dep_section = ""
+        dep_subpkg = ""
+        if (is_metadata_header(h) || h !~ /^\[.*\]$/ || h ~ /^\[\[/) {
+            return 0
+        }
+        inner = substr(h, 2, length(h) - 2)
+        sub(/^[[:space:]]+/, "", inner)
+        sub(/[[:space:]]+$/, "", inner)
+        rest = strip_target_key_prefix(inner)
+        if (rest != "") {
+            if (rest ~ /^.+\.[[:space:]]*dependencies$/) {
+                dep_section = "dep"
+                return 1
+            }
+            if (rest ~ /^.+\.[[:space:]]*dev-dependencies$/) {
+                dep_section = "dev"
+                return 1
+            }
+            if (rest ~ /^.+\.[[:space:]]*build-dependencies$/) {
+                dep_section = "build"
+                return 1
+            }
+            if (rest ~ /^.+\.[[:space:]]*(dependencies|dev-dependencies|build-dependencies)[[:space:]]*\.[[:space:]]*[^[:space:].]+$/) {
+                cand = rest
+                sub(/^.*\./, "", cand)
+                cand = unquote_toml_ident(cand)
+                if (cand ~ /^[A-Za-z0-9_-]+$/) {
+                    if (rest ~ /\.[[:space:]]*dev-dependencies[[:space:]]*\.[[:space:]]*[^[:space:].]+$/) {
+                        dep_section = "dev"
+                    } else if (rest ~ /\.[[:space:]]*build-dependencies[[:space:]]*\.[[:space:]]*[^[:space:].]+$/) {
+                        dep_section = "build"
+                    } else {
+                        dep_section = "dep"
+                    }
+                    dep_subpkg = cand
+                    return 1
+                }
+            }
+            return 0
+        }
+        if (inner == "dependencies") {
+            dep_section = "dep"
+            return 1
+        }
+        if (inner == "dev-dependencies") {
+            dep_section = "dev"
+            return 1
+        }
+        if (inner == "build-dependencies") {
+            dep_section = "build"
+            return 1
+        }
+        if (inner ~ /^(dependencies|dev-dependencies|build-dependencies)[[:space:]]*\.[[:space:]]*[^[:space:].]+$/) {
+            cand = inner
+            sub(/^.*\./, "", cand)
+            cand = unquote_toml_ident(cand)
+            if (cand ~ /^[A-Za-z0-9_-]+$/) {
+                dep_section = (inner ~ /^dev-dependencies/ ? "dev" : (inner ~ /^build-dependencies/ ? "build" : "dep"))
+                dep_subpkg = cand
+                return 1
+            }
+        }
+        return 0
+    }
+'
 
 # #1649: extract sorted crates/<name> member paths from a split allowlist file.
 extract_allowlist_members() {
@@ -425,11 +666,12 @@ collect_required_workspace_deps() {
     while IFS= read -r member; do
         [ -n "$member" ] || continue
         [ -f "$target_dir/$member/Cargo.toml" ] || die "expected workspace member missing: $member/Cargo.toml"
-        awk '
-            /^\[/ {
-                hdr = $0
-                sub(/[[:space:]]*#.*$/, "", hdr)
-                in_deps = (hdr ~ /^\[(.*\.)?(dependencies|dev-dependencies|build-dependencies)\][[:space:]]*$/)
+        awk "$AWK_TOML_META_LIB"'
+            /^[[:space:]]*\[/ {
+                # #1650: strip comments quote-aware, ignore metadata tables, and match bare or quoted target dependency tables.
+                hdr = normalize_toml_header($0)
+                in_deps = parse_dep_header(hdr)
+                sub_dep = dep_subpkg
                 next
             }
             !in_deps { next }
@@ -437,6 +679,12 @@ collect_required_workspace_deps() {
                 line = $0
                 sub(/[[:space:]]*#.*$/, "", line)
                 if (line ~ /^[[:space:]]*$/) {
+                    next
+                }
+                if (sub_dep != "") {
+                    if (line ~ /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true([[:space:]]|$)/) {
+                        print sub_dep
+                    }
                     next
                 }
                 if (line ~ /^[[:space:]]*[A-Za-z0-9_-]+\.workspace[[:space:]]*=[[:space:]]*true([[:space:]]|$)/) {
@@ -795,12 +1043,23 @@ rewrite_terminal_protocol_paths() {
         [ -n "$member" ] || continue
         manifest="$target_dir/$member/Cargo.toml"
         out_file="$tmp_root/manifest.rewritten"
-        awk -v proto_base="$proto_base_depth2" '
+        awk -v proto_base="$proto_base_depth2" "$AWK_TOML_META_LIB"'
             NR == FNR {
                 if ($0 != "") {
                     n_proto++
                     proto[n_proto] = $0
                 }
+                next
+            }
+            /^[[:space:]]*\[/ {
+                # #1650: strip comments quote-aware and never rewrite lines inside [package.metadata.*] or [workspace.metadata.*].
+                hdr = normalize_toml_header($0)
+                in_metadata = is_metadata_header(hdr)
+                print $0
+                next
+            }
+            in_metadata {
+                print $0
                 next
             }
             {
@@ -917,7 +1176,7 @@ verify_terminal_protocol_paths() {
         manifest="$target_dir/$member/Cargo.toml"
         [ ! -L "$manifest" ] || die "terminal manifest must not be a symlink: $member/Cargo.toml"
         [ -f "$manifest" ] || die "terminal manifest missing: $member/Cargo.toml"
-        awk -v exp_base="$exp_base_depth2" -v shown="$member/Cargo.toml" -v c_common="$proto_common_crate" '
+        awk -v exp_base="$exp_base_depth2" -v shown="$member/Cargo.toml" -v c_common="$proto_common_crate" "$AWK_TOML_META_LIB"'
             function extract_path_val(s,    rest, p_end) {
                 rest = s
                 if (!match(rest, /path[[:space:]]*=[[:space:]]*"[^"]*"/)) {
@@ -936,23 +1195,20 @@ verify_terminal_protocol_paths() {
                 }
                 next
             }
-            /^\[/ {
-                hdr = $0
-                sub(/[[:space:]]*#.*$/, "", hdr)
-                section = ""
-                sub_pkg = ""
-                if (hdr ~ /^\[(.*\.)?dependencies\][[:space:]]*$/) {
-                    section = "dep"
-                } else if (hdr ~ /^\[(.*\.)?dev-dependencies\][[:space:]]*$/) {
-                    section = "dev"
-                } else if (hdr ~ /^\[(.*\.)?build-dependencies\][[:space:]]*$/) {
-                    section = "build"
-                } else if (hdr ~ /^\[(.*\.)?(dependencies|dev-dependencies|build-dependencies)\.[A-Za-z0-9_-]+\][[:space:]]*$/) {
-                    section = (hdr ~ /dev-dependencies\./ ? "dev" : (hdr ~ /build-dependencies\./ ? "build" : "dep"))
-                    sub_pkg = hdr
-                    sub(/^.*\./, "", sub_pkg)
-                    sub(/\][[:space:]]*$/, "", sub_pkg)
+            /^[[:space:]]*\[/ {
+                # #1650: strip comments quote-aware, ignore metadata tables, and match bare or quoted target dependency headers.
+                hdr = normalize_toml_header($0)
+                in_metadata = is_metadata_header(hdr)
+                if (!in_metadata && parse_dep_header(hdr)) {
+                    section = dep_section
+                    sub_pkg = dep_subpkg
+                } else {
+                    section = ""
+                    sub_pkg = ""
                 }
+                next
+            }
+            in_metadata {
                 next
             }
             {
@@ -1125,9 +1381,16 @@ run_verify_cargo_check() {
     local check_ws="$tmp_root/cargo-check-ws"
     local check_target="$tmp_root/cargo-check-target"
     command -v cargo >/dev/null 2>&1 || die "cargo is required for --verify-cargo-check"
-    rm -rf "$check_ws" "$check_target"
+    # #1650: verify ownership marker before clearing disposable cargo-check directories.
+    remove_owned_dir "$check_ws" "$owner_git_marker_rel" || die "refusing to remove unowned cargo-check workspace: $check_ws"
+    remove_owned_dir "$check_target" "$owner_marker_name" || die "refusing to remove unowned cargo-check target: $check_target"
     mkdir -p "$check_ws" "$check_target"
-    (cd "$target_dir" && tar -cf - .) | (cd "$check_ws" && tar -xf -)
+    mark_owned_dir "$check_ws" "$owner_git_marker_rel"
+    mark_owned_dir "$check_target" "$owner_marker_name"
+    (cd "$target_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$check_ws" && tar -xf -)
+    # #1650: verify original ownership marker survived extraction without re-stamping.
+    verify_owned_dir "$check_ws" "$owner_git_marker_rel" \
+        || die "refusing to run cargo check: workspace ownership marker mismatch: $check_ws"
     CARGO_TARGET_DIR="$check_target" cargo check \
         --manifest-path "$check_ws/Cargo.toml" \
         --workspace --all-targets --offline \
@@ -1137,10 +1400,15 @@ run_verify_cargo_check() {
 # #1649: initialize ONE deterministic fresh orphan commit using rehearse-export.sh identity and pinned UTC dates.
 commit_deterministic_orphan() {
     local target_dir="$1"
-    rm -rf "$target_dir/.git"
+    # #1650: verify this run owns target_dir/.git before replacing it with the deterministic orphan repo.
+    remove_owned_dir "$target_dir/.git" "$owner_marker_name" \
+        || die "refusing to replace unowned .git directory: $target_dir/.git"
     git -C "$target_dir" init --quiet --initial-branch=main --template=""
-    if [ -d "$target_dir/.git/hooks" ]; then
-        rm -rf "$target_dir/.git/hooks"
+    mark_owned_dir "$target_dir" "$owner_git_marker_rel"
+    if [ -d "$target_dir/.git/hooks" ] && [ ! -L "$target_dir/.git/hooks" ]; then
+        mark_owned_dir "$target_dir/.git/hooks" "$owner_marker_name"
+        remove_owned_dir "$target_dir/.git/hooks" "$owner_marker_name" \
+            || die "refusing to remove unowned hooks directory: $target_dir/.git/hooks"
         mkdir -p "$target_dir/.git/hooks"
     fi
     git -C "$target_dir" add --all
@@ -1213,6 +1481,8 @@ fi
 # #1649: drive rehearse-export.sh (via split driver) to stage allowlisted files and strip excluded members/lockfile.
 stage_dir="$tmp_root/stage"
 SPLIT_PROTO_OVERRIDE="" /bin/bash "$split_driver" --repo "$repo_root" --allowlist "$allowlist_file" --out "$stage_dir" >/dev/null
+# #1650: stamp stage_dir before commit_deterministic_orphan replaces stage_dir/.git.
+mark_owned_dir "$stage_dir" "$owner_git_marker_rel"
 
 # #1649: prune unused workspace deps/profile overrides, validate root manifest, and apply terminal protocol path rewrites.
 prune_split_root_manifest "$stage_dir"
@@ -1261,9 +1531,18 @@ out_target="${out_parent_phys}/${out_base}"
 [ "$out_target" != "$repo_root" ] || die "--out must not be the source repository root"
 
 sibling_stage=$(mktemp -d "${out_parent_phys}/.rehearse-export-split-stage.XXXXXX")
+# #1650: stamp sibling_stage once immediately on creation; never re-stamp after tar or mv.
+mark_owned_dir "$sibling_stage" "$owner_git_marker_rel"
 stage_base=$(basename "$sibling_stage")
-(cd "$stage_dir" && tar -cf - .) | (cd "$sibling_stage" && tar -xf -)
+(cd "$stage_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$sibling_stage" && tar -xf -)
+# #1650: verify original ownership marker survived tar extraction without re-stamping.
+verify_owned_dir "$sibling_stage" "$owner_git_marker_rel" \
+    || die "refusing to publish: staging ownership marker mismatch after extraction: $sibling_stage"
 SPLIT_PROTO_OVERRIDE="$protocol_dir_resolved" /bin/bash "$split_driver" --repo "$repo_root" --allowlist "$allowlist_file" --check-only --out "$sibling_stage" >/dev/null
+
+# #1650: verify staging ownership marker still matches this run's nonce before rmdir or mv.
+verify_owned_dir "$sibling_stage" "$owner_git_marker_rel" \
+    || die "refusing to publish: staging ownership marker mismatch before publish: $sibling_stage"
 
 if [ "$out_preexisted" = "yes" ]; then
     rmdir "$out_target" 2>/dev/null || die "--out directory must remain empty until publication: $out_dir"
@@ -1280,7 +1559,8 @@ if [ -e "$sibling_stage" ] || [ -L "$sibling_stage" ]; then
 fi
 
 if [ -e "$out_target/$stage_base" ] || [ -L "$out_target/$stage_base" ]; then
-    rm -rf "$out_target/$stage_base"
+    # #1650: remove nested staging dir only after verifying this run's ownership marker.
+    remove_owned_dir "$out_target/$stage_base" "$owner_git_marker_rel" || true
     sibling_stage=""
     die "refusing to publish: --out existed at publish time (prevented nested move): $out_dir"
 fi
@@ -1300,4 +1580,7 @@ if [ "$target" = "terminal" ]; then
     verify_terminal_protocol_paths "$out_target" "$out_target"
 fi
 published_created_out=""
+# #1650: verify ownership marker matches this run's nonce before removing it; fail closed without deleting anything on mismatch.
+clear_owned_marker "$out_target" "$owner_git_marker_rel" \
+    || die "refusing to publish: ownership marker mismatch before clearing marker: $out_dir"
 print_split_clean_line "$out_target"

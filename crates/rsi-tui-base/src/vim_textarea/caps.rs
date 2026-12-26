@@ -126,6 +126,7 @@ mod tests {
     use super::super::tests::{key, make_textarea, text_content};
     use super::super::{FileEditorCtx, VimAction, VimState, handle_vim_normal, move_cursor_to};
     use super::*;
+    use crate::textarea_cursor::CursorPos;
     use crossterm::event::KeyCode;
 
     /// A surface whose RSI binding pre-empts `X` leaves the key to that binding.
@@ -191,11 +192,14 @@ mod tests {
         assert_eq!(
             VimCaps::for_surface(VimSurface::Form),
             VimCaps::ALL
-                .without(VimCap::SearchBackward)
                 .without(VimCap::InsertLiteral)
                 .without(VimCap::VisualBlock)
         );
-        for surface in [VimSurface::InputModal, VimSurface::PromptCreator] {
+        for surface in [
+            VimSurface::InputModal,
+            VimSurface::PromptCreator,
+            VimSurface::Form,
+        ] {
             let caps = VimCaps::for_surface(surface);
             assert!(
                 caps.has(VimCap::Search) && caps.has(VimCap::SearchBackward),
@@ -209,5 +213,59 @@ mod tests {
         assert!(!prompt.has(VimCap::VisualBlock));
         assert!(viewer.has(VimCap::Search) && viewer.has(VimCap::CmdLine));
         assert_eq!(VimCaps::default(), VimCaps::ALL);
+    }
+
+    #[test]
+    fn a_form_opens_the_backward_search_line_and_enter_goes_to_the_match_before_the_cursor() {
+        super::super::search::reset_search_state();
+        let mut ta = make_textarea("alpha beta alpha beta");
+        let mut state = VimState::default();
+        move_cursor_to(&mut ta, 0, 14);
+        let lines: Vec<String> = ta.lines().to_vec();
+        let ctx = FileEditorCtx {
+            indent_style: crate::types::IndentStyle::default(),
+            lines: &lines,
+            wrap_width: None,
+            caps: VimCaps::for_surface(VimSurface::Form),
+        };
+        let press =
+            |ta: &mut ratatui_textarea::TextArea<'static>, state: &mut VimState, code: KeyCode| {
+                handle_vim_normal(ta, state, key(code), Some(&ctx))
+            };
+
+        assert_eq!(
+            press(&mut ta, &mut state, KeyCode::Char('?')),
+            VimAction::Consumed
+        );
+        let line = state.cmdline.as_ref().expect("`?` opens a line");
+        assert_eq!((line.prefix(), line.prompt().as_str()), ('?', "?"));
+        assert_eq!(ta.cursor_pos(), (0, 14), "an empty line moves nothing");
+
+        for ch in "beta".chars() {
+            assert_eq!(
+                press(&mut ta, &mut state, KeyCode::Char(ch)),
+                VimAction::Consumed
+            );
+        }
+        let line = state.cmdline.as_ref().expect("the line is open");
+        assert_eq!(line.prompt(), "?beta");
+        assert_eq!(
+            ta.cursor_pos(),
+            (0, 6),
+            "'incsearch' previews the match before the cursor, not the one after it"
+        );
+
+        let _ = press(&mut ta, &mut state, KeyCode::Enter);
+        assert!(state.cmdline.is_none(), "Enter closes the line");
+        assert_eq!(ta.cursor_pos(), (0, 6));
+        assert_eq!(text_content(&ta), "alpha beta alpha beta");
+
+        assert_eq!(
+            press(&mut ta, &mut state, KeyCode::Char('?')),
+            VimAction::Consumed
+        );
+        let _ = press(&mut ta, &mut state, KeyCode::Esc);
+        assert!(state.cmdline.is_none(), "Esc closes the line");
+        assert_eq!(ta.cursor_pos(), (0, 6), "and the cursor stays where it was");
     }
 }

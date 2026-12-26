@@ -102,6 +102,18 @@ pub fn untrack_live_verifier(verifier: &[u8; 32]) {
 /// Text without one, and every text while no bearer is registered, is
 /// returned borrowed, byte-identical.
 pub fn redact_session_tokens(text: &str) -> Cow<'_, str> {
+    redact_session_tokens_inner(text, false)
+}
+
+// #9639: Exhaustively scan every 64-byte lowercase-hex window across any hex run >= 64 bytes
+// #9639: (without the 80-char interior skip) for bounded agent Issue inputs; skips in O(1) when
+// #9639: `LIVE_COUNT == 0`.
+pub fn redact_session_tokens_exhaustive(input: &str) -> Cow<'_, str> {
+    redact_session_tokens_inner(input, true)
+}
+
+// #9639: Shared scanner supporting both stream-bounded and exhaustive 64-hex window modes.
+fn redact_session_tokens_inner(text: &str, exhaustive: bool) -> Cow<'_, str> {
     if LIVE_COUNT.load(Ordering::Acquire) == 0 || text.len() < BEARER_LEN {
         return Cow::Borrowed(text);
     }
@@ -123,29 +135,43 @@ pub fn redact_session_tokens(text: &str) -> Cow<'_, str> {
         if run < BEARER_LEN {
             continue;
         }
-        let mut hits = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut offset = 0;
         let last = run - BEARER_LEN;
         while offset <= last {
             let from = start + offset;
             if live.contains_key(&digest(&bytes[from..from + BEARER_LEN])) {
-                hits.push(from);
-                offset += BEARER_LEN;
+                let end = from + BEARER_LEN;
+                // #9639: Coalesce strictly overlapping spans (`from < prev_end`) into one
+                // #9639: marker while keeping back-to-back adjacent bearers (`from == prev_end`)
+                // #9639: as distinct markers.
+                if let Some((_, prev_end)) = spans.last_mut()
+                    && from < *prev_end
+                {
+                    *prev_end = (*prev_end).max(end);
+                } else {
+                    spans.push((from, end));
+                }
+                offset = if exhaustive {
+                    offset + 1
+                } else {
+                    offset + BEARER_LEN
+                };
                 continue;
             }
-            offset = if run <= FULL_WINDOW_SCAN_MAX_RUN || offset == last {
+            offset = if exhaustive || run <= FULL_WINDOW_SCAN_MAX_RUN || offset == last {
                 offset + 1
             } else {
-                // Only the two ends of a long run.
+                // #9639: Stream-bounded mode checks only the two ends of a long run.
                 last
             };
         }
-        for from in hits {
+        for (span_start, span_end) in spans {
             let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            // Hex digits are ASCII, so every offset is a char boundary.
-            out.push_str(&text[copied..from]);
+            // #9639: Hex digits are ASCII, so every offset is a char boundary.
+            out.push_str(&text[copied..span_start]);
             out.push_str(SESSION_TOKEN_MARKER);
-            copied = from + BEARER_LEN;
+            copied = span_end;
         }
     }
     match out {
@@ -276,5 +302,53 @@ mod tests {
         assert!(transport_verifier(&FAKE[..63]).is_none());
         assert!(transport_verifier(&FAKE.to_uppercase()).is_none());
         assert!(transport_verifier(FAKE).is_some());
+    }
+
+    // #9639: Verify `redact_session_tokens_exhaustive` catches bearers embedded inside >80-char hex runs.
+    #[test]
+    fn exhaustive_redaction_catches_bearer_inside_long_hex_runs() {
+        let v1 = live(FAKE);
+        let v2 = live(FAKE_B);
+        let prefix = "a".repeat(28);
+        let suffix = "b".repeat(28);
+        let embedded = format!("{prefix}{FAKE}{suffix}");
+        assert_eq!(embedded.len(), 120);
+        let redacted = redact_session_tokens_exhaustive(&embedded);
+        assert_eq!(redacted, format!("{prefix}{SESSION_TOKEN_MARKER}{suffix}"));
+
+        // #9639: Multiple bearers inside one long hex run are all redacted.
+        let multi = format!("{prefix}{FAKE}{}{FAKE_B}{suffix}", "c".repeat(24));
+        assert_eq!(
+            redact_session_tokens_exhaustive(&multi),
+            format!(
+                "{prefix}{SESSION_TOKEN_MARKER}{}{SESSION_TOKEN_MARKER}{suffix}",
+                "c".repeat(24)
+            )
+        );
+
+        // #9639: Overlapping bearers (`FAKE` + `&FAKE_B[1..]`, sharing trailing/leading `'f'`)
+        // #9639: coalesce into a single marker with zero bearer bytes remaining, while back-to-back
+        // #9639: adjacent bearers still emit two distinct markers.
+        let overlapped = format!("{FAKE}{}", &FAKE_B[1..]);
+        assert_eq!(overlapped.len(), 127);
+        assert_eq!(
+            redact_session_tokens_exhaustive(&overlapped),
+            SESSION_TOKEN_MARKER
+        );
+        let adjacent = format!("{FAKE}{FAKE_B}");
+        assert_eq!(
+            redact_session_tokens_exhaustive(&adjacent),
+            format!("{SESSION_TOKEN_MARKER}{SESSION_TOKEN_MARKER}")
+        );
+
+        // #9639: Long non-live hex runs remain borrowed byte-identical.
+        let benign = "d".repeat(200);
+        assert!(matches!(
+            redact_session_tokens_exhaustive(&benign),
+            Cow::Borrowed(text) if text == benign
+        ));
+
+        untrack_live_verifier(&v1);
+        untrack_live_verifier(&v2);
     }
 }

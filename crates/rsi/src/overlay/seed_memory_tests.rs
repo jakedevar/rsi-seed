@@ -2277,11 +2277,11 @@ fn last_row(app: &mut App, size: (u16, u16)) -> (String, Vec<usize>) {
     (text.trim_end().to_string(), reversed)
 }
 
-/// With the text box of `form` at rest in normal mode: each of `:` and `/`
-/// opens a line that takes the form's last row, with the cursor's cell
+/// With the text box of `form` at rest in normal mode: each of `:`, `/` and
+/// `?` opens a line that takes the form's last row, with the cursor's cell
 /// reversed, and moves no other row; Esc closes the line and the form is
-/// drawn as it was at rest, still open. `?` opens no line: the text box of a
-/// form has no backward search (`VimSurface::Form`).
+/// drawn as it was at rest, still open. `?` is the backward search line: the
+/// text box of a form has it since #1380 (`VimSurface::Form`).
 async fn the_open_line_takes_only_the_last_row(
     app: &mut App,
     form: TextForm,
@@ -2299,7 +2299,7 @@ async fn the_open_line_takes_only_the_last_row(
         (at_rest[last].clone(), Vec::new()),
         "{case}: no cell of the keys is reversed"
     );
-    for (opener, typed) in [(':', "noh"), ('/', "be")] {
+    for (opener, typed) in [(':', "noh"), ('/', "be"), ('?', "be")] {
         let line = format!("{opener}{typed}");
         press_char(app, opener).await;
         type_text(app, typed).await;
@@ -2326,13 +2326,6 @@ async fn the_open_line_takes_only_the_last_row(
         );
         assert!(form_is_open(app, form), "{case}: the form is still open");
     }
-    press_char(app, '?').await;
-    assert_eq!(
-        last_row(app, size),
-        (at_rest[last].clone(), Vec::new()),
-        "{case}: `?` opens no line and the keys stay"
-    );
-    assert!(form_is_open(app, form), "{case}: the form is still open");
     at_rest
 }
 
@@ -2536,6 +2529,52 @@ async fn a_command_line_longer_than_the_last_row_of_a_memory_form_keeps_its_curs
         press(&mut app, KeyCode::Esc).await;
         assert_eq!(view(&mut app, size), at_rest, "{form:?}");
         assert!(form_is_open(&app, form));
+    }
+}
+
+#[tokio::test]
+async fn a_backward_search_line_longer_than_the_last_row_of_a_memory_form_ends_on_its_cursor() {
+    let size = (40, 10);
+    for form in BOTH_FORMS {
+        crate::vim_textarea::reset_search_state();
+        let (_stub, mut app) = opened_in("vim").await;
+        open_form(&mut app, form).await;
+        press(&mut app, KeyCode::Esc).await;
+        let text = form_text(&app, form);
+        let at_rest = view(&mut app, size);
+        let last = at_rest.len() - 1;
+        let stood = corners(&mut app, size);
+
+        press_char(&mut app, '?').await;
+        type_text(&mut app, "be").await;
+        assert_eq!(
+            last_row(&mut app, size),
+            ("?be".to_string(), vec![3]),
+            "{form:?}: a line that fits is drawn from its start, its cursor after it"
+        );
+        type_text(&mut app, &"x".repeat(38)).await;
+        let open = view(&mut app, size);
+        assert_eq!(
+            open[last],
+            format!("?…{}", "x".repeat(29)),
+            "{form:?}: the line's first character, the mark, and the 29 cells before the cursor"
+        );
+        assert_eq!(open[..last], at_rest[..last], "{form:?}");
+        assert_eq!(
+            corners(&mut app, size),
+            stood,
+            "{form:?}: the border is whole"
+        );
+        assert_eq!(
+            last_row(&mut app, size).1,
+            [31],
+            "{form:?}: the cursor's blank is the row's last cell"
+        );
+
+        press(&mut app, KeyCode::Esc).await;
+        assert_eq!(view(&mut app, size), at_rest, "{form:?}");
+        assert!(form_is_open(&app, form));
+        assert_eq!(form_text(&app, form), text, "{form:?}");
     }
 }
 

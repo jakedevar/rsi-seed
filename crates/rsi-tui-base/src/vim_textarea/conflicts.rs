@@ -4,7 +4,9 @@
 //! the RSI binding that wins there. Rows with a [`VimCap`] switch that engine
 //! feature off on those surfaces ([`super::VimCaps::for_surface`]); rows
 //! without one document a neovim key the engine does not implement on that
-//! surface yet. Seeded from the slice-1 research (#6585, section 4); each
+//! surface yet, or one its owner takes before the engine in one state only
+//! (an empty draft, the Issue editor among the forms: #1380). Seeded from
+//! the slice-1 research (#6585, section 4); each
 //! slice appends its rows. The manual renders the table as the generated
 //! region `vim-omitted-keys` of `docs/keybindings.md` (`omitted_keys_table`),
 //! and every row is driven through its surface's real key handler: the
@@ -198,13 +200,17 @@ pub const VIM_CONFLICTS: &[VimConflict] = &[
     VimConflict {
         key: "?",
         vim_meaning: "search backward",
-        surfaces: &[
-            VimSurface::SessionInputBar,
-            VimSurface::PromptOverlay,
-            VimSurface::Form,
-        ],
-        rsi_binding: "?: contextual help (in the Issue editor too)",
+        surfaces: &[VimSurface::SessionInputBar, VimSurface::PromptOverlay],
+        rsi_binding: "?: contextual help",
         cap: Some(VimCap::SearchBackward),
+    },
+    VimConflict {
+        key: "? (Issue editor)",
+        vim_meaning: "search backward",
+        surfaces: &[VimSurface::Form],
+        rsi_binding: "the Issue editor takes ? before its text field: contextual help (in \
+                      every other form ? opens the backward search line)",
+        cap: None,
     },
     VimConflict {
         key: "n / N",

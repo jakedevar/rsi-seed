@@ -3,7 +3,9 @@
 //! cmdline-editing`): Left/Right, Home/End, `CTRL-B`/`CTRL-E`, Backspace and
 //! Delete, `CTRL-W`, `CTRL-U`, `CTRL-R {reg}` and `CTRL-R CTRL-W`, history
 //! recall with Up/Down (matching the typed prefix), Enter to run, Esc or
-//! `CTRL-C` to cancel. A search previews its match while it is typed
+//! `CTRL-C` to cancel. Left, Right, Backspace, `CTRL-H`, Delete and `CTRL-W`
+//! move and delete by whole grapheme cluster of the typed text (#1380). A
+//! search previews its match while it is typed
 //! ('incsearch'). Surfaces draw the line from [`CmdLine::prompt`].
 
 use super::motions::move_cursor_to;
@@ -14,6 +16,7 @@ use super::state::{VimAction, VimState};
 use crate::textarea_cursor::CursorPos;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui_textarea::TextArea;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// What the command line was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +104,56 @@ impl CmdLine {
         let (a, b) = (self.byte(from), self.byte(to));
         self.text.replace_range(a..b, "");
         self.cursor = from;
+    }
+
+    /// Each grapheme cluster of the typed text (extended; the `/`, `?` or
+    /// `:` is not part of it): the character it starts at, the character
+    /// after its last, and its first character (#1380).
+    fn clusters(&self) -> impl Iterator<Item = (usize, usize, char)> + '_ {
+        self.text.graphemes(true).scan(0, |at, cluster| {
+            let start = *at;
+            *at += cluster.chars().count();
+            Some((start, *at, cluster.chars().next().unwrap_or(' ')))
+        })
+    }
+
+    /// The nearest cluster boundary below the cursor, in characters; 0 at
+    /// the start of the line.
+    fn boundary_below(&self) -> usize {
+        self.clusters()
+            .map(|(start, _, _)| start)
+            .take_while(|start| *start < self.cursor)
+            .last()
+            .unwrap_or(0)
+    }
+
+    /// The nearest cluster boundary above the cursor, in characters; the
+    /// end of the line when the cursor is there.
+    fn boundary_above(&self) -> usize {
+        self.clusters()
+            .map(|(_, end, _)| end)
+            .find(|end| *end > self.cursor)
+            .unwrap_or(self.cursor)
+    }
+
+    /// Where `CTRL-W` deletes from: the blanks before the cursor, then the
+    /// run of clusters of one class (word, or other), a cluster taking the
+    /// class of its first character. Always a cluster boundary.
+    fn word_start(&self) -> usize {
+        let heads: Vec<(usize, char)> = self
+            .clusters()
+            .map(|(start, _, first)| (start, first))
+            .take_while(|(start, _)| *start < self.cursor)
+            .collect();
+        let mut from = heads.len();
+        while from > 0 && heads[from - 1].1.is_whitespace() {
+            from -= 1;
+        }
+        let word = from > 0 && is_word(heads[from - 1].1);
+        while from > 0 && !heads[from - 1].1.is_whitespace() && is_word(heads[from - 1].1) == word {
+            from -= 1;
+        }
+        heads.get(from).map_or(self.cursor, |(start, _)| *start)
     }
 }
 
@@ -200,27 +253,18 @@ pub(super) fn handle_key(
                 return cancel(textarea, state, &line);
             }
             if line.cursor > 0 {
-                line.delete(line.cursor - 1, line.cursor);
+                line.delete(line.boundary_below(), line.cursor);
             }
             true
         }
         KeyCode::Delete => {
             if line.cursor < line.text.chars().count() {
-                line.delete(line.cursor, line.cursor + 1);
+                line.delete(line.cursor, line.boundary_above());
             }
             true
         }
         KeyCode::Char('w') if ctrl => {
-            let chars: Vec<char> = line.text.chars().collect();
-            let mut from = line.cursor;
-            while from > 0 && chars[from - 1].is_whitespace() {
-                from -= 1;
-            }
-            let word = from > 0 && is_word(chars[from - 1]);
-            while from > 0 && !chars[from - 1].is_whitespace() && is_word(chars[from - 1]) == word {
-                from -= 1;
-            }
-            line.delete(from, line.cursor);
+            line.delete(line.word_start(), line.cursor);
             true
         }
         KeyCode::Char('u') if ctrl => {
@@ -232,11 +276,11 @@ pub(super) fn handle_key(
             false
         }
         KeyCode::Left => {
-            line.cursor = line.cursor.saturating_sub(1);
+            line.cursor = line.boundary_below();
             false
         }
         KeyCode::Right => {
-            line.cursor = (line.cursor + 1).min(line.text.chars().count());
+            line.cursor = line.boundary_above();
             false
         }
         KeyCode::Home => {
@@ -466,5 +510,255 @@ mod tests {
         assert_eq!(ta.cursor_pos(), (0, 8));
         assert_eq!(search::hlsearch_pattern().as_deref(), Some("\\Va.b"));
         assert!(!paste_into_cmdline(&mut ta, &mut state, "x"));
+    }
+
+    /// An accented letter typed as two characters, a stop sign with its
+    /// variation selector, a ZWJ family and a flag.
+    const CLUSTERS: [&str; 4] = [
+        "e\u{0301}",
+        "\u{23F9}\u{FE0F}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{1F1EF}\u{1F1F5}",
+    ];
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    /// A `:` line with `text` typed one character a key, then `keys`, then
+    /// the cursor set on character `cursor` when one is given.
+    fn line_with(text: &str, keys: &[KeyEvent], cursor: Option<usize>) -> Line {
+        reset_search_state();
+        let mut ta = make_textarea("alpha beta");
+        let mut state = VimState::default();
+        let opened: Vec<KeyEvent> = format!(":{text}")
+            .chars()
+            .map(|c| key(KeyCode::Char(c)))
+            .collect();
+        typed(&mut ta, &mut state, &opened);
+        typed(&mut ta, &mut state, keys);
+        if let Some(cursor) = cursor {
+            state.cmdline.as_mut().expect("the line is open").cursor = cursor;
+        }
+        Line { ta, state }
+    }
+
+    struct Line {
+        ta: TextArea<'static>,
+        state: VimState,
+    }
+
+    impl Line {
+        fn press(&mut self, keys: &[KeyEvent]) -> (String, usize) {
+            typed(&mut self.ta, &mut self.state, keys);
+            self.said()
+        }
+
+        /// The typed text and the cursor, in characters.
+        fn said(&self) -> (String, usize) {
+            let line = self.state.cmdline.as_ref().expect("the line is open");
+            assert!(line.cursor <= line.text.chars().count(), "{line:?}");
+            (line.text.clone(), line.cursor)
+        }
+    }
+
+    #[test]
+    fn left_and_right_step_over_a_whole_cluster() {
+        for cluster in CLUSTERS {
+            let n = cluster.chars().count();
+            let text = format!("ab{cluster}cd");
+            let mut line = line_with(&text, &[], None);
+            assert_eq!(line.said(), (text.clone(), 4 + n), "{cluster:?}");
+            for at in [3 + n, 2 + n, 2, 1, 0, 0] {
+                assert_eq!(
+                    line.press(&[key(KeyCode::Left)]),
+                    (text.clone(), at),
+                    "{cluster:?}: Left"
+                );
+            }
+            for at in [1, 2, 2 + n, 3 + n, 4 + n, 4 + n] {
+                assert_eq!(
+                    line.press(&[key(KeyCode::Right)]),
+                    (text.clone(), at),
+                    "{cluster:?}: Right"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backspace_ctrl_h_and_delete_remove_a_whole_cluster() {
+        let left = key(KeyCode::Left);
+        for cluster in CLUSTERS {
+            let n = cluster.chars().count();
+            let text = format!("ab{cluster}cd");
+            for erase in [key(KeyCode::Backspace), ctrl('h')] {
+                let mut line = line_with(&text, &[left, left], None);
+                assert_eq!(line.said(), (text.clone(), 2 + n), "{cluster:?}");
+                assert_eq!(
+                    line.press(&[erase]),
+                    ("abcd".to_string(), 2),
+                    "{cluster:?}: {erase:?} after the cluster"
+                );
+                assert_eq!(line.press(&[erase]), ("acd".to_string(), 1), "{cluster:?}");
+            }
+            let mut line = line_with(&text, &[left, left, left], None);
+            assert_eq!(line.said(), (text.clone(), 2), "{cluster:?}");
+            assert_eq!(
+                line.press(&[key(KeyCode::Delete)]),
+                ("abcd".to_string(), 2),
+                "{cluster:?}: Delete on the cluster"
+            );
+            assert_eq!(
+                line.press(&[key(KeyCode::Delete)]),
+                ("abd".to_string(), 2),
+                "{cluster:?}"
+            );
+            let mut line = line_with(&text, &[], None);
+            assert_eq!(
+                line.press(&[key(KeyCode::Delete)]),
+                (text.clone(), 4 + n),
+                "{cluster:?}: Delete at the end of the line"
+            );
+            assert_eq!(
+                line.press(&[key(KeyCode::Char('x'))]),
+                (format!("{text}x"), 5 + n),
+                "{cluster:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_w_takes_whole_clusters_by_the_class_of_their_first_character() {
+        let left = key(KeyCode::Left);
+        let flag_and_family = format!("ab {}{}", CLUSTERS[3], CLUSTERS[2]);
+        let cases: [(&str, &[KeyEvent], &str, usize); 7] = [
+            ("ab cafe\u{0301}", &[], "ab ", 3),
+            ("ab cafe\u{0301}  ", &[], "ab ", 3),
+            ("a\u{0301}b\u{0301}", &[], "", 0),
+            ("foo.e\u{0301}", &[], "foo.", 4),
+            ("foo..e\u{0301}", &[left], "fooe\u{0301}", 3),
+            ("cafe\u{0301} x", &[left, left], " x", 0),
+            (flag_and_family.as_str(), &[], "ab ", 3),
+        ];
+        for (text, keys, left_over, cursor) in cases {
+            let mut line = line_with(text, keys, None);
+            assert_eq!(
+                line.press(&[ctrl('w')]),
+                (left_over.to_string(), cursor),
+                "CTRL-W in {text:?} after {} Left",
+                keys.len()
+            );
+        }
+    }
+
+    #[test]
+    fn from_inside_a_cluster_the_keys_work_to_the_nearest_boundary() {
+        for cluster in CLUSTERS {
+            let n = cluster.chars().count();
+            let text = format!("ab{cluster}cd");
+            for k in 1..n {
+                let case = format!("{cluster:?}, the cursor on its character {k}");
+                let head: String = cluster.chars().take(k).collect();
+                let tail: String = cluster.chars().skip(k).collect();
+                let inside = || line_with(&text, &[], Some(2 + k));
+
+                assert_eq!(
+                    inside().press(&[key(KeyCode::Left)]),
+                    (text.clone(), 2),
+                    "{case}: Left"
+                );
+                assert_eq!(
+                    inside().press(&[key(KeyCode::Right)]),
+                    (text.clone(), 2 + n),
+                    "{case}: Right"
+                );
+                for erase in [key(KeyCode::Backspace), ctrl('h')] {
+                    let mut line = inside();
+                    assert_eq!(
+                        line.press(&[erase]),
+                        (format!("ab{tail}cd"), 2),
+                        "{case}: {erase:?}"
+                    );
+                    assert_eq!(
+                        line.press(&[key(KeyCode::Char('x'))]),
+                        (format!("abx{tail}cd"), 3),
+                        "{case}: a character typed after {erase:?}"
+                    );
+                }
+                let mut line = inside();
+                assert_eq!(
+                    line.press(&[key(KeyCode::Delete)]),
+                    (format!("ab{head}cd"), 2 + k),
+                    "{case}: Delete"
+                );
+                assert_eq!(
+                    line.press(&[key(KeyCode::Char('x'))]),
+                    (format!("ab{head}xcd"), 3 + k),
+                    "{case}: a character typed after Delete"
+                );
+                let word = cluster.starts_with('e');
+                let kept = if word { "" } else { "ab" };
+                assert_eq!(
+                    inside().press(&[ctrl('w')]),
+                    (format!("{kept}{tail}cd"), kept.len()),
+                    "{case}: CTRL-W"
+                );
+                assert_eq!(
+                    inside().press(&[ctrl('u')]),
+                    (format!("{tail}cd"), 0),
+                    "{case}: CTRL-U"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn in_a_line_of_one_character_clusters_every_key_does_what_it_did_by_character() {
+        let text = "s/alpha  beta/東京 x_y.z/g";
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let without = |from: usize, to: usize| -> String {
+            chars[..from].iter().chain(&chars[to..]).collect()
+        };
+        for at in 0..=n {
+            let case = format!("the cursor on character {at}");
+            let here = || line_with(text, &[], Some(at));
+            assert_eq!(
+                here().press(&[key(KeyCode::Left)]),
+                (text.to_string(), at.saturating_sub(1)),
+                "{case}: Left"
+            );
+            assert_eq!(
+                here().press(&[key(KeyCode::Right)]),
+                (text.to_string(), (at + 1).min(n)),
+                "{case}: Right"
+            );
+            for erase in [key(KeyCode::Backspace), ctrl('h')] {
+                assert_eq!(
+                    here().press(&[erase]),
+                    (without(at.saturating_sub(1), at), at.saturating_sub(1)),
+                    "{case}: {erase:?}"
+                );
+            }
+            assert_eq!(
+                here().press(&[key(KeyCode::Delete)]),
+                (without(at, (at + 1).min(n)), at),
+                "{case}: Delete"
+            );
+            let mut from = at;
+            while from > 0 && chars[from - 1].is_whitespace() {
+                from -= 1;
+            }
+            let word = from > 0 && is_word(chars[from - 1]);
+            while from > 0 && !chars[from - 1].is_whitespace() && is_word(chars[from - 1]) == word {
+                from -= 1;
+            }
+            assert_eq!(
+                here().press(&[ctrl('w')]),
+                (without(from, at), from),
+                "{case}: CTRL-W"
+            );
+        }
     }
 }

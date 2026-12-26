@@ -41,7 +41,11 @@ fn require_rehearsal_script() -> Option<PathBuf> {
 
 fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Output {
     let mut cmd = Command::new(program);
-    cmd.args(args);
+    // #1650: pin UTF-8 locale explicitly on every test Command so non-UTF-8 shells cannot mask locale bugs.
+    cmd.args(args)
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -78,6 +82,9 @@ fn commit_all(repo: &Path, msg: &str) {
             msg,
         ])
         .current_dir(repo)
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
         .env("GIT_AUTHOR_NAME", "Seed Test")
         .env("GIT_AUTHOR_EMAIL", "seed-test@localhost")
         .env("GIT_COMMITTER_NAME", "Seed Test")
@@ -1431,6 +1438,9 @@ path = \"src/main.rs\"
             decoy_out.to_str().expect("utf8 decoy out"),
         ])
         .env("PATH", &shim_bin)
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
         .output()
         .expect("run rehearse-export.sh without jq");
     assert!(
@@ -2124,5 +2134,161 @@ fn regression_multibyte_utf8_rust_source_passes_check_only_in_a_utf8_locale_1648
     assert!(
         stdout.contains("rehearse-export: clean") || stderr.contains("rehearse-export: clean"),
         "expected `rehearse-export: clean` in output:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
+fn regression_has_personal_path_prefix_gap_and_placeholders_1650() {
+    // #1650: skip script-invoking test only in standalone 2-crate workspaces lacking crates/seedd.
+    let Some(script) = require_rehearsal_script() else {
+        return;
+    };
+    let out_parent = tempfile::tempdir().expect("create personal-path prefix tempdir");
+    let allow_file = out_parent.path().join("allowlist.txt");
+    std::fs::write(&allow_file, SYNTHETIC_ALLOWLIST).expect("write allowlist");
+
+    // #1650: verify /Users/<handle> and /home/<handle> are refused regardless of preceding character.
+    let refused_cases: [(&str, String); 10] = [
+        (
+            "key_eq_users",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("key=/", "Users", "/alice/x")
+            ),
+        ),
+        (
+            "quoted_users",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("/", "Users", "/alice")
+            ),
+        ),
+        (
+            "alnum_prefix_users",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("abc/", "Users", "/alice/x")
+            ),
+        ),
+        (
+            "colon_prefix_users",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("foo:/", "Users", "/alice/x")
+            ),
+        ),
+        (
+            "at_prefix_users",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("p@/", "Users", "/alice/x")
+            ),
+        ),
+        (
+            "key_eq_home",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("key=/", "home", "/alice/x")
+            ),
+        ),
+        (
+            "quoted_home",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("/", "home", "/alice")
+            ),
+        ),
+        (
+            "alnum_prefix_home",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("abc/", "home", "/alice/x")
+            ),
+        ),
+        (
+            "demo_home_real_user",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("$DEMO/", "home", "/alice/x")
+            ),
+        ),
+        (
+            "non_demo_home_grown",
+            format!(
+                "pub const V: &str = \"{}\";\n",
+                concat!("abc/", "home", "/grown/x")
+            ),
+        ),
+    ];
+    for (label, rust_body) in refused_cases {
+        let src = init_synthetic_seed_repo(&[], "", &[("crates/seed-bins/src/lib.rs", &rust_body)]);
+        let res = run_cmd(
+            script.to_str().expect("utf8 script"),
+            &[
+                "--repo",
+                src.path().to_str().expect("utf8 src"),
+                "--allowlist",
+                allow_file.to_str().expect("utf8 allow"),
+                "--check-only",
+            ],
+            None,
+        );
+        assert!(
+            !res.status.success(),
+            "rehearse-export.sh must refuse `{label}`"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("personal path"),
+            "expected `personal path` diagnostic for `{label}`, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("alice") && !stderr.contains("grown"),
+            "diagnostic must not leak handle for `{label}`: {stderr}"
+        );
+    }
+
+    // #1650: verify placeholder users and documented $DEMO/home/<seed-state> paths remain allowed.
+    let allowed_body = format!(
+        "pub const P1: &str = \"{}\";\n\
+         pub const P2: &str = \"{}\";\n\
+         pub const P3: &str = \"{}\";\n\
+         pub const P4: &str = \"{}\";\n\
+         pub const P5: &str = \"{}\";\n\
+         pub const D1: &str = \"{}\";\n\
+         pub const D2: &str = \"{}\";\n\
+         pub const D3: &str = \"{}\";\n",
+        concat!("/", "Users", "/op/x"),
+        concat!("key=/", "Users", "/op/x"),
+        concat!("abc/", "Users", "/op/x"),
+        concat!("/", "Users", "/user/x"),
+        concat!("/", "home", "/user/x"),
+        concat!("$DEMO/", "home", "/grown/policy"),
+        concat!("$DEMO/", "home", "/daemon.sock"),
+        concat!("$DEMO/", "home", "/seed.db"),
+    );
+    let allowed_src =
+        init_synthetic_seed_repo(&[], "", &[("crates/seed-bins/src/lib.rs", &allowed_body)]);
+    let ok = run_cmd(
+        script.to_str().expect("utf8 script"),
+        &[
+            "--repo",
+            allowed_src.path().to_str().expect("utf8 allowed src"),
+            "--allowlist",
+            allow_file.to_str().expect("utf8 allow"),
+            "--check-only",
+        ],
+        None,
+    );
+    assert!(
+        ok.status.success(),
+        "placeholders and $DEMO/home paths must remain allowed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("rehearse-export: clean ("),
+        "expected clean output for allowed placeholders, got: {}",
+        String::from_utf8_lossy(&ok.stdout)
     );
 }

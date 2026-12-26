@@ -257,6 +257,8 @@ impl Daemon {
         );
 
         let bus = Arc::new(EventBus::new(config.event_buffer_size.max(1)));
+        // #9639: Route SQLite `BoardCommit` Issue board notifications onto `daemon.bus`.
+        store.set_issue_board_notifier(Arc::clone(&bus));
         let (live_reset, _) = tokio::sync::watch::channel(());
         let store = Arc::new(crate::live::observe(
             store,

@@ -331,6 +331,7 @@ fn snap_launch_session_request() {
         auto_resume: None,
         evidence_only: None,
         required_mcp_connectors: None,
+        issue: None,
     };
     let request = RpcRequest::new("LaunchSession", serde_json::to_value(&params).unwrap());
     insta::assert_json_snapshot!(request);

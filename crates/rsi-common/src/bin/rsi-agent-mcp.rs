@@ -1410,7 +1410,18 @@ mod tests {
             .filter_map(|v| v.tool_name)
             .collect();
         assert_eq!(names, expected);
-        assert_eq!(names, vec!["rsi_control_authority_catalog"]);
+        // #9639: S2 expands Seed MCP tools to 6 (`rsi_control_authority_catalog` + 5 Issue tools).
+        assert_eq!(
+            names,
+            vec![
+                "rsi_control_authority_catalog",
+                "rsi_control_get_issue",
+                "rsi_control_list_issues",
+                "rsi_control_create_issue",
+                "rsi_control_update_issue",
+                "rsi_control_update_issue_status",
+            ]
+        );
         assert!(tools.iter().all(|entry| entry.get("_meta").is_none()));
 
         let printed = listed_tool_names(&[
@@ -1419,7 +1430,10 @@ mod tests {
             rsi_common::hook_ask::GATEWAY_PRINT_ARG.to_string(),
         ])
         .unwrap();
-        assert_eq!(printed, r#"["rsi_control_authority_catalog"]"#);
+        assert_eq!(
+            printed,
+            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status"]"#
+        );
 
         let ok = handle_request_for(
             json!({
@@ -1454,7 +1468,7 @@ mod tests {
 
         for refused_tool in [
             "rsi_control_status",
-            "rsi_control_get_issue",
+            "rsi_control_submit_job",
             rsi_common::hook_ask::PERMISSION_TOOL,
         ] {
             let refused = handle_request_for(

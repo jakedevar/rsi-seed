@@ -1,6 +1,8 @@
 // #9635: Comprehensive S1 integration and unit tests for Seed agent token lifecycle,
 // #9635: peer-bound R1/R2 authority, `SEED_VERBS` catalog = dispatch, and source invariants.
 
+// #9639: Gate `support` and Linux-only imports so Darwin builds emit zero unused warnings.
+#[cfg(target_os = "linux")]
 mod support;
 
 #[path = "../src/agent_controls.rs"]
@@ -11,7 +13,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-use rsi_common::seed_verbs::{AGENT_VERB_NOT_IN_SEED, SEED_VERBS, mcp_tools};
+#[cfg(target_os = "linux")]
+use rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED;
+use rsi_common::seed_verbs::{SEED_VERBS, mcp_tools};
 use rsi_common::types::{SessionProvider, SessionStatus};
 use rsid_providers::claude::LaunchConfig;
 use rsid_providers::starting_session::build_starting_session;
@@ -525,11 +529,11 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     let excl_err = exchange_with_token(
         &instance.socket,
         "AgentGetAuthorityCatalog",
-        json!({"verb": "AgentGetIssue"}),
+        json!({"verb": "AgentSubmitJob"}),
         Some(&tok1),
     )
     .error
-    .expect("AgentGetIssue excluded");
+    .expect("AgentSubmitJob excluded");
     assert_eq!(excl_err.code, INVALID_REQUEST);
     assert_eq!(refusal_code(&excl_err), Some(AGENT_VERB_NOT_IN_SEED));
 
@@ -597,12 +601,8 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     }
 
     // #9635: Unimplemented Agent* verbs -> INVALID_REQUEST + agent_verb_not_in_seed.
-    for agent_method in [
-        "AgentGetIssue",
-        "AgentGetStatus",
-        "AgentSpawnChild",
-        "AgentSubmitJob",
-    ] {
+    // #9639: S2 shipped Issue verbs; `AgentSubmitJob` remains outside `SEED_VERBS`.
+    for agent_method in ["AgentGetStatus", "AgentSpawnChild", "AgentSubmitJob"] {
         let err = exchange_with_token(&instance.socket, agent_method, json!({}), Some(&tok1))
             .error
             .unwrap_or_else(|| panic!("tokened call served unimplemented {agent_method}"));
@@ -1197,18 +1197,33 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 // #9635: and static source guards (`seedd/src/` never calls `update_session_parent`, `agent.rs` never calls `crate::launch::`).
 #[test]
 fn catalog_equals_dispatch_and_seedd_source_invariants() {
-    // #9635: S1 SEED_VERBS table invariant.
+    // #9639: SEED_VERBS table invariant, expanded to 8 entries and 6 MCP tools in S2.
     let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
     assert_eq!(
         methods,
         vec![
             "AgentGetAuthorityCatalog",
+            "AgentGetIssue",
+            "AgentListIssues",
+            "AgentCreateIssue",
+            "AgentUpdateIssue",
+            "AgentUpdateIssueStatus",
             "GetHealthStatus",
             "GetDaemonCapabilities",
         ]
     );
     let expected_mcp: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
-    assert_eq!(expected_mcp, vec!["rsi_control_authority_catalog"]);
+    assert_eq!(
+        expected_mcp,
+        vec![
+            "rsi_control_authority_catalog",
+            "rsi_control_get_issue",
+            "rsi_control_list_issues",
+            "rsi_control_create_issue",
+            "rsi_control_update_issue",
+            "rsi_control_update_issue_status",
+        ]
+    );
 
     // #9635: If sibling `seed-agent-mcp` is built beside `seedd`, spawn it with `--seed` and check `tools/list`.
     if let Some(mcp_bin) = Path::new(env!("CARGO_BIN_EXE_seedd"))

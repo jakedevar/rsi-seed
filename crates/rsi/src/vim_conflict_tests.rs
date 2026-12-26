@@ -880,17 +880,45 @@ fn form_body(app: &App) -> Option<&InputSurface> {
     }
 }
 
+/// The Issues workspace with its Create form open on the Title field, in
+/// insert mode.
+async fn issue_editor_app() -> Box<App> {
+    let mut app = Box::new(crate::app::app_test_helpers::with_session_list(0));
+    app.tabs[app.active_tab].project_id = Some(Uuid::new_v4());
+    app.open_or_focus_issues();
+    app.handle_issue_workspace_action(crate::action_registry::ActionId::IssueNew)
+        .await;
+    assert!(app.issue_editor_open(), "the Create form is open");
+    app
+}
+
+fn issue_editor_field(app: &App) -> Option<&InputSurface> {
+    match app.focused_pane() {
+        Some(Pane::Issues(state)) => state.transient.editor.as_ref()?.text.surface(),
+        _ => None,
+    }
+}
+
 #[tokio::test]
 async fn form_rsi_bindings_win() {
     let mut r = Rows::new(VimSurface::Form);
 
-    // ? is contextual help in the form's normal mode.
-    let mut app = form_app().await;
-    press(&mut app, "iabc<Esc>?").await;
+    // ? is contextual help in the Issue editor, which takes the key before
+    // its text field; the other forms open the backward search line.
+    let mut app = issue_editor_app().await;
+    press(&mut app, "abc<Esc>").await;
+    let at_rest = issue_editor_field(&app)
+        .is_some_and(|f| untouched(f, "abc", (0, 2)) && f.mode == PopupMode::Normal);
+    press(&mut app, "?").await;
     r.check(
-        "?",
-        form_body(&app).is_some_and(|b| untouched(b, "abc", (0, 2))),
-        "? starts no backward search in the body",
+        "? (Issue editor)",
+        at_rest && issue_editor_field(&app).is_some_and(|f| untouched(f, "abc", (0, 2))),
+        "? starts no backward search in the Issue editor's text field",
+    );
+    r.check(
+        "? (Issue editor)",
+        matches!(app.overlay, OverlayState::KeybindingsHelp { .. }),
+        "? opens contextual help",
     );
 
     // CTRL-Q is the owner's: the body ignores it.

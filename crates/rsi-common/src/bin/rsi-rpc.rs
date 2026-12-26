@@ -1120,7 +1120,7 @@ mod tests {
             assert_eq!(env["parameters"], verb.parameters());
         }
 
-        let (code, _, stderr, dispatched) = run_offline(&["--seed", "AgentGetIssue", "--schema"]);
+        let (code, _, stderr, dispatched) = run_offline(&["--seed", "AgentSubmitJob", "--schema"]);
         assert_eq!(code, 1);
         assert!(
             stderr.contains(rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED),
@@ -1151,8 +1151,32 @@ mod tests {
         assert!(stdout.is_empty());
         assert!(!dispatched);
 
+        // #9639: Validate S2 Issue verbs offline via `seed-rpc --seed <Verb> --validate`.
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentGetIssue",
+            "--params",
+            r#"{"id":1}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 0);
+        assert!(stdout.is_empty());
+        assert!(!dispatched);
+
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentCreateIssue",
+            "--params",
+            r#"{"title":"x","idempotency_key":"k1","assignee":"operator"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 1);
+        assert!(!dispatched);
+        let err: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(err["error"]["code"], "invalid_input");
+
         // #9635: Unknown or excluded `Agent*` methods are rejected locally in `--seed` mode.
-        let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentGetIssue"]);
+        let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentSubmitJob"]);
         assert_eq!(code, 1);
         assert!(stderr.is_empty());
         assert!(!dispatched);

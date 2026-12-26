@@ -189,8 +189,11 @@ AWK_REDACT_LIB='
                 parts[i] = "[REDACTED-NAME]"
             }
         }
-        if (n >= 2 && (parts[1] == "home" || parts[1] == "Users") && parts[2] != "" && !is_placeholder_user(parts[2])) {
-            parts[2] = "[REDACTED-NAME]"
+        # #1650: redact personal usernames after any home/ or Users/ segment, not only at the root.
+        for (i = 1; i < n; i++) {
+            if ((parts[i] == "home" || parts[i] == "Users") && parts[i + 1] != "" && !is_placeholder_user(parts[i + 1])) {
+                parts[i + 1] = "[REDACTED-NAME]"
+            }
         }
         for (i = 1; i <= n; i++) {
             out = (i == 1 ? parts[i] : out "/" parts[i])
@@ -327,22 +330,25 @@ scan_tree_content() {
                 || rel == "crates/rsi-common/src/identity/old_harness.rs" \
                 || rel == "crates/rsi-scoped-receipt/tests/golden/receipts.jsonl")
         }
-        function has_personal_path(line,    rest, prefix, u, prev_char) {
+        # #1650: allow documented $DEMO/home/<seed-state> paths in scripts/seed/TRY-IT.md without relaxing personal-path detection.
+        function is_demo_home_path(before, prefix, u) {
+            return (prefix ~ /^\/home\// \
+                && before ~ /(^|[^A-Za-z0-9_])\$DEMO$/ \
+                && (u == "daemon.sock" || u == "grown" || u == "seed.db"))
+        }
+        # #1650: catch /Users/<handle> and /home/<handle> regardless of preceding character, keeping placeholder allowances.
+        function has_personal_path(line,    rest, pos, before, prefix, u) {
             rest = line
+            pos = 1
             while (match(rest, /\/(home|Users)\/[A-Za-z0-9._-]+/)) {
-                if (RSTART > 1) {
-                    prev_char = substr(rest, RSTART - 1, 1)
-                    if (prev_char ~ /[A-Za-z0-9_.\-\/\\]/) {
-                        rest = substr(rest, RSTART + 1)
-                        continue
-                    }
-                }
+                before = (pos + RSTART > 2) ? substr(line, 1, pos + RSTART - 2) : ""
                 prefix = substr(rest, RSTART, RLENGTH)
                 u = prefix
                 sub(/^\/(home|Users)\//, "", u)
-                if (!is_placeholder_user(u)) {
+                if (!is_placeholder_user(u) && !is_demo_home_path(before, prefix, u)) {
                     return 1
                 }
+                pos += RSTART + RLENGTH - 1
                 rest = substr(rest, RSTART + RLENGTH)
             }
             return 0

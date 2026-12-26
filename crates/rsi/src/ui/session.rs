@@ -14634,6 +14634,21 @@ mod tests {
         &field.surface().expect("the text box").vim_state
     }
 
+    /// The Vim state of a form's text box with `opener` pressed, `typed`
+    /// typed into the line it opens and the line's cursor set on character
+    /// `at`: the line's own keys stop only between grapheme clusters, and a
+    /// cursor can come to stand inside one (a paste, `CTRL-R`).
+    fn line_state_with_the_cursor_on(
+        opener: char,
+        typed: &str,
+        at: usize,
+    ) -> crate::vim_textarea::VimState {
+        let field = text_box_with_a_line(opener, typed, 0);
+        let mut state = line_state(&field).clone();
+        state.cmdline.as_mut().expect("the line is open").cursor = at;
+        state
+    }
+
     /// `line` drawn as a row of `width` cells: what the cells show, which of
     /// them are bold and which are reversed. A character two cells wide is in
     /// its first cell, and the cell it covers shows a blank.
@@ -14920,14 +14935,16 @@ mod tests {
             format!("a{STOP}b{FAMILY}c{FLAG}d{ACCENTED}").repeat(3),
         ];
         for typed in &lines {
+            let characters = typed.chars().count();
             for back in 0..=7 {
-                let field = text_box_with_a_line(':', typed, back);
-                let state = line_state(&field);
+                let state = &line_state_with_the_cursor_on(':', typed, characters - back);
                 let as_today = cmdline_line(state, background).expect("the line is open");
                 let before_cells = display_width(&as_today.spans[0].content);
                 let cursor_cells = display_width(&as_today.spans[1].content);
                 for width in 0..=20u16 {
-                    let case = format!(":{typed}, Left {back} times, in {width} cells");
+                    let case = format!(
+                        ":{typed}, the cursor {back} characters from the end, in {width} cells"
+                    );
                     let cells = usize::from(width);
                     let row = cmdline_row(state, background, cells).expect("the line is open");
                     if width < 3 || before_cells + cursor_cells.max(1) <= cells {
@@ -15035,10 +15052,9 @@ mod tests {
             let long = format!("0123456789{cluster}cd");
             for on in 0..characters {
                 let case = format!("the cursor on character {on} of {cluster:?}");
-                let back = 2 + characters - on;
 
-                let field = text_box_with_a_line(':', &typed, back);
-                let line = cmdline_line(line_state(&field), background).expect("the line is open");
+                let state = line_state_with_the_cursor_on(':', &typed, 2 + on);
+                let line = cmdline_line(&state, background).expect("the line is open");
                 assert_eq!(spans_said(&line), [":ab", cluster, "cd"], "{case}");
                 let base = Style::default().fg(theme::text()).bg(background);
                 let styles: Vec<Style> = line.spans.iter().map(|span| span.style).collect();
@@ -15055,8 +15071,8 @@ mod tests {
                 assert_eq!(bold, [0, 1, 2], "{case}");
                 assert_eq!(reversed, [3], "{case}: the cluster's first cell");
 
-                let field = text_box_with_a_line(':', &long, back);
-                let row = cmdline_row(line_state(&field), background, 6).expect("the line is open");
+                let state = line_state_with_the_cursor_on(':', &long, 10 + on);
+                let row = cmdline_row(&state, background, 6).expect("the line is open");
                 let run = &"0123456789"[10 - (4 - cluster_cells)..];
                 assert_eq!(
                     spans_said(&row),
@@ -15118,10 +15134,10 @@ mod tests {
         ];
         for typed in &lines {
             let characters = typed.chars().count();
-            for back in 0..=characters {
-                let case = format!(":{typed:?}, Left {back} times");
-                let field = text_box_with_a_line(':', typed, back);
-                let line = cmdline_line(line_state(&field), background).expect("the line is open");
+            for at in 0..=characters {
+                let case = format!(":{typed:?}, the cursor on character {at}");
+                let state = line_state_with_the_cursor_on(':', typed, at);
+                let line = cmdline_line(&state, background).expect("the line is open");
                 let reversed_spans: Vec<usize> = (0..line.spans.len())
                     .filter(|at| {
                         line.spans[*at]
@@ -15164,6 +15180,59 @@ mod tests {
                 [opener_and_mark.as_str(), "a", "b"],
                 "{mark:?}: with the cursor past it the mark is text before the cursor"
             );
+        }
+    }
+
+    #[test]
+    fn a_scrolled_command_line_ends_on_the_blank_that_carries_a_cluster_of_no_width_in_mid_line() {
+        use crate::ui::navigator_layout::display_width;
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let field = text_box_with_a_line('/', "abcdefgh\u{200B}xyz", 4);
+        let state = line_state(&field);
+        assert_eq!(
+            state.cmdline.as_ref().map(|line| line.cursor),
+            Some(8),
+            "the cursor is on U+200B"
+        );
+        let whole = cmdline_line(state, background).expect("the line is open");
+        assert_eq!(spans_said(&whole), ["/abcdefgh", " \u{200B}", "xyz"]);
+
+        for (width, run) in [
+            (3u16, ""),
+            (4, "h"),
+            (5, "gh"),
+            (6, "fgh"),
+            (7, "efgh"),
+            (8, "defgh"),
+            (9, "cdefgh"),
+        ] {
+            let case = format!("in {width} cells");
+            let cells = usize::from(width);
+            let row = cmdline_row(state, background, cells).expect("the line is open");
+            assert_eq!(spans_said(&row), ["/", "…", run, " \u{200B}"], "{case}");
+            let span_by_span: usize = row.spans.iter().map(|s| display_width(&s.content)).sum();
+            assert_eq!(span_by_span, cells, "{case}: the spans fill the row");
+            assert_eq!(row.spans[3], whole.spans[1], "{case}: the cursor's span");
+            let (text, bold, reversed) = row_cells(row, width);
+            assert_eq!(text, format!("/…{run} "), "{case}");
+            assert_eq!(
+                bold,
+                [0].into_iter().chain(2..width - 1).collect::<Vec<_>>(),
+                "{case}: the opener and the run"
+            );
+            assert_eq!(reversed, [width - 1], "{case}: the row's last cell");
+        }
+
+        for width in [10u16, 11, 13, 20] {
+            let case = format!("in {width} cells");
+            let row = cmdline_row(state, background, usize::from(width)).expect("the line is open");
+            assert_eq!(row, whole, "{case}: the line from its start");
+            let (text, bold, reversed) = row_cells(row, width);
+            let drawn: String = "/abcdefgh xyz".chars().take(usize::from(width)).collect();
+            assert_eq!(text.trim_end(), drawn.trim_end(), "{case}");
+            assert_eq!(bold, (0..=8).collect::<Vec<_>>(), "{case}");
+            assert_eq!(reversed, [9], "{case}: the blank that carries U+200B");
         }
     }
 }

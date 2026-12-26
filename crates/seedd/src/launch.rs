@@ -1005,7 +1005,9 @@ enum FailedRow {
     Keep(bool),
     Settle(Session, SessionStatus, String, bool),
 }
-struct FailedStart(Uuid, Option<PathBuf>, AdmissionPermit, FailedRow);
+// #9639: Final bool marks fresh-launch failures whose `seed_issue_binding:<session_id>` row
+// #9639: must be removed on cleanup (false for continued turns so existing bindings stay intact).
+struct FailedStart(Uuid, Option<PathBuf>, AdmissionPermit, FailedRow, bool);
 
 pub(crate) async fn settle_row(d: &Daemon, s: &Session) -> Result<()> {
     settle_row_full(d, s, None, false).await
@@ -1024,7 +1026,7 @@ async fn settle_row_full(
         .await
 }
 
-async fn apply_failed(d: &Daemon, FailedStart(_, _, permit, row): FailedStart) -> Result<()> {
+async fn apply_failed(d: &Daemon, FailedStart(_, _, permit, row, _): FailedStart) -> Result<()> {
     match row {
         FailedRow::Keep(sp) => close_failed(d, &permit, sp).await,
         FailedRow::Settle(mut s, st, why, sp) => {
@@ -1037,13 +1039,13 @@ async fn apply_failed(d: &Daemon, FailedStart(_, _, permit, row): FailedStart) -
 
 async fn unstart(d: &Daemon, p: AdmissionPermit, r: &Res, e: DaemonError) -> DaemonError {
     p.release_dispatch_hold();
-    let f = FailedStart(r.session_id, None, p, FailedRow::Keep(false));
+    let f = FailedStart(r.session_id, None, p, FailedRow::Keep(false), false);
     let out = fail_start(d, f, &r.slot, Ok(false)).await;
     out.err().unwrap_or(e)
 }
 
 async fn fail_start(d: &Daemon, f: FailedStart, s: &Arc<TurnSlot>, p: Clear<bool>) -> Result<()> {
-    let (sid, inv) = (f.0, f.2.invocation_id());
+    let (sid, inv, clear_binding) = (f.0, f.2.invocation_id(), f.4);
     let mut out = clear_clean(d, sid, inv, f.1.as_deref(), p).await;
     let _gate = d.sandboxes.hold_spawns().await;
     let _commit = s.commit.lock().await;
@@ -1051,6 +1053,16 @@ async fn fail_start(d: &Daemon, f: FailedStart, s: &Arc<TurnSlot>, p: Clear<bool
         && let Err(e) = apply_failed(d, f).await
     {
         out = Err(preserve(d, sid, Some(inv), e.to_string()).await);
+    }
+    // #9639: Remove any `seed_issue_binding:<session_id>` written during a failed fresh launch
+    // #9639: and surface any cleanup failure into `out` when `fail_start` was otherwise clean.
+    if clear_binding
+        && let Err(e) = d
+            .write(move |db| crate::agent_issues::remove_session_issue_binding(&db.conn, sid))
+            .await
+        && out.is_ok()
+    {
+        out = Err(e);
     }
     d.turns.release(sid, s);
     out
@@ -1944,6 +1956,28 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     if daemon.shutdown.is_cancelled() {
         return Err(refusal("daemon_stopping", "this daemon is stopping"));
     }
+    // #9639: Resolve optional `LaunchSession.issue` inside `project_id` before admission.
+    let bound_issue = if let Some(issue_ref) = params.issue {
+        let Some(pid) = project_id else {
+            return Err(refusal(
+                "launch_issue_requires_project",
+                "`issue` requires a resolved `project_id`",
+            ));
+        };
+        let issue = daemon
+            .read(move |store| {
+                crate::agent_issues::resolve_unarchived_issue_in_project(
+                    &store.conn,
+                    pid,
+                    issue_ref,
+                )
+            })
+            .await?
+            .ok_or_else(|| refusal("issue_not_found", "bound issue not found in project"))?;
+        Some((issue.id, issue.display_number))
+    } else {
+        None
+    };
 
     let session_id = Uuid::new_v4();
     let original_query = params.query;
@@ -1969,6 +2003,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         rsi_session_id: Some(session_id),
         rsi_socket: Some(daemon.listen_path.clone()),
         effort: params.effort,
+        issue_identifier: bound_issue.map(|(_, display_number)| format!("#{display_number}")),
         tags,
         inject_harness_preamble: false,
         ..LaunchConfig::for_query(original_query.clone())
@@ -2118,7 +2153,18 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     let provenance_recorded = {
         let store = daemon.store.lock().await;
         tokio::task::block_in_place(|| {
-            store.record_session_launch_provenance(session_id, &launch_working_dir, project_id)
+            store.record_session_launch_provenance(session_id, &launch_working_dir, project_id)?;
+            // #9639: Record `seed_issue_binding:<session_id> -> <issue_uuid>` in `daemon_settings`
+            // #9639: atomically with launch provenance before spawning the provider.
+            if let (Some(pid), Some((issue_id, _))) = (project_id, bound_issue) {
+                crate::agent_issues::record_session_issue_binding_tx(
+                    &store.conn,
+                    session_id,
+                    pid,
+                    issue_id,
+                )?;
+            }
+            Ok::<(), DaemonError>(())
         })
     };
     drop(registration);
@@ -2127,7 +2173,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         let root = session.sandbox_root.clone();
         let stop = format!("launch_provenance_failed: {error}");
         let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
-        let failed = FailedStart(session_id, root, permit, row);
+        let failed = FailedStart(session_id, root, permit, row, true);
         fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
         return Err(error);
     }
@@ -2144,7 +2190,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                 let root = session.sandbox_root.clone();
                 let stop = format!("policy_tail_failed: {error}");
                 let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
-                let failed = FailedStart(session_id, root, permit, row);
+                let failed = FailedStart(session_id, root, permit, row, true);
                 fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
                 return Err(error);
             }
@@ -2258,7 +2304,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
             let root = session.sandbox_root.clone();
             let stop = format!("provider_spawn_failed: {}", f.error);
             let row = FailedRow::Settle(session, SessionStatus::Failed, stop, f.spawned);
-            let failed = FailedStart(session_id, root, permit, row);
+            let failed = FailedStart(session_id, root, permit, row, true);
             if let Some(rx) = f.quarantined {
                 spawn_quarantine(daemon, rx, failed, f.error.to_string(), redaction_guard);
                 return Err(f.error);
@@ -2670,7 +2716,7 @@ async fn fail_op_spawn(
     } else {
         FailedRow::Keep(false)
     };
-    let failed = FailedStart(sid, root, p, row);
+    let failed = FailedStart(sid, root, p, row, false);
     if let Some(rx) = f.quarantined {
         spawn_quarantine(d, rx, failed, f.error.to_string(), redaction_guard);
         return if committed || !op {
@@ -3025,7 +3071,7 @@ async fn start_continued_turn(
             let root = session.sandbox_root.clone();
             let stop = format!("turn_cut_off: {error}");
             let row = FailedRow::Settle(session, SessionStatus::Interrupted, stop, true);
-            let failed = FailedStart(session_id, root, permit, row);
+            let failed = FailedStart(session_id, root, permit, row, false);
             if !escalate_kill(&mut process, false).await.is_settled() {
                 let (d, slot) = (Arc::clone(daemon), reservation.slot.clone());
                 let (tx, rx) = oneshot::channel();

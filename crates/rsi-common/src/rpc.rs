@@ -243,6 +243,70 @@ pub const REMOTE_BUSY: i32 = -32001;
 /// `retry_after_ms`, and nothing partial was returned.
 pub const STORE_BUSY: &str = "store_busy";
 
+// #9639: Untagged Seed Issue reference accepting a canonical non-nil UUID string or positive display_number >= 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SeedIssueRef {
+    Id(Uuid),
+    Number(i64),
+}
+
+impl<'de> Deserialize<'de> for SeedIssueRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SeedIssueRefVisitor;
+
+        impl serde::de::Visitor<'_> for SeedIssueRefVisitor {
+            type Value = SeedIssueRef;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a canonical non-nil UUID string or a positive integer >= 1")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let id = Uuid::parse_str(value).map_err(|_| {
+                    E::custom("issue id string must be a canonical non-nil lowercase UUID")
+                })?;
+                if id.is_nil() || value.len() != 36 || value != id.hyphenated().to_string() {
+                    return Err(E::custom(
+                        "issue id string must be a canonical non-nil lowercase UUID",
+                    ));
+                }
+                Ok(SeedIssueRef::Id(id))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value < 1 {
+                    return Err(E::custom("issue display_number must be >= 1"));
+                }
+                Ok(SeedIssueRef::Number(value))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value < 1 {
+                    return Err(E::custom("issue display_number must be >= 1"));
+                }
+                let number = i64::try_from(value)
+                    .map_err(|_| E::custom("issue display_number exceeds i64::MAX"))?;
+                Ok(SeedIssueRef::Number(number))
+            }
+        }
+
+        deserializer.deserialize_any(SeedIssueRefVisitor)
+    }
+}
+
 /// RPC Method Parameters
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchSessionParams {
@@ -362,6 +426,9 @@ pub struct LaunchSessionParams {
     // #8740: refuse launch before creating a session if any named MCP connector is not configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_mcp_connectors: Option<Vec<String>>,
+    // #9639: Optional project Issue to bind this launched session to (`seed_issue_binding:<session_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<SeedIssueRef>,
 }
 
 impl LaunchSessionParams {
@@ -3356,6 +3423,67 @@ mod tests {
         let params2: LaunchSessionParams = serde_json::from_value(json2).unwrap();
         assert_eq!(params2.tags, vec!["ci"]);
         assert!(params2.workflow_id_override.is_none());
+        assert!(params2.issue.is_none());
+    }
+
+    // #9639: Verify `SeedIssueRef` and `LaunchSessionParams.issue` accept canonical UUIDs and positive integers only.
+    #[test]
+    fn seed_issue_ref_and_launch_session_params_issue_round_trip() {
+        let issue_id = Uuid::new_v4();
+        let by_uuid: LaunchSessionParams = serde_json::from_value(serde_json::json!({
+            "query": "work on issue",
+            "tags": ["s2"],
+            "issue": issue_id,
+        }))
+        .unwrap();
+        assert_eq!(by_uuid.issue, Some(SeedIssueRef::Id(issue_id)));
+        assert_eq!(
+            serde_json::to_value(&by_uuid).unwrap()["issue"],
+            serde_json::json!(issue_id)
+        );
+
+        let by_num: LaunchSessionParams = serde_json::from_value(serde_json::json!({
+            "query": "work on issue",
+            "tags": ["s2"],
+            "issue": 42,
+        }))
+        .unwrap();
+        assert_eq!(by_num.issue, Some(SeedIssueRef::Number(42)));
+        assert_eq!(
+            serde_json::to_value(&by_num).unwrap()["issue"],
+            serde_json::json!(42)
+        );
+
+        let omitted: LaunchSessionParams = serde_json::from_value(serde_json::json!({
+            "query": "no issue",
+            "tags": ["s2"],
+        }))
+        .unwrap();
+        assert!(omitted.issue.is_none());
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("issue")
+                .is_none()
+        );
+
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-5),
+            serde_json::json!(1.5),
+            serde_json::json!("42"),
+            serde_json::json!("not-a-uuid"),
+            serde_json::json!(Uuid::nil()),
+            serde_json::json!(issue_id.to_string().to_uppercase()),
+            serde_json::json!(issue_id.simple().to_string()),
+            serde_json::json!(true),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                serde_json::from_value::<SeedIssueRef>(bad.clone()).is_err(),
+                "expected invalid SeedIssueRef for {bad}"
+            );
+        }
     }
 
     /// AC5a: CreateContainerParams with both new fields round-trips correctly.

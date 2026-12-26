@@ -578,6 +578,77 @@ async fn on_a_narrow_screen_a_line_typed_past_the_create_entity_forms_body_row_e
     assert_eq!(entity_body(&app).content(), "alpha beta");
 }
 
+// ---- `?` in the text box of a form ----
+
+#[tokio::test]
+async fn a_question_mark_opens_the_backward_search_line_in_the_create_entity_forms_body() {
+    let _theme = fresh_search_state();
+    let mut app = entity_form_app().await;
+    press(&mut app, &format!("i{TEXT}<Esc>")).await;
+    assert_eq!(entity_body(&app).textarea.cursor_pos(), (0, 22));
+    assert!(entity_body(&app).vim_state.cmdline.is_none());
+
+    press(&mut app, "?").await;
+    let line = entity_body(&app).vim_state.cmdline.as_ref();
+    assert_eq!(
+        line.map(|line| (line.prefix(), line.text.as_str())),
+        Some(('?', "")),
+        "`?` at rest in normal mode opens the backward search line"
+    );
+    assert_eq!(entity_body(&app).content(), TEXT, "and types nothing");
+
+    press(&mut app, "alpha").await;
+    let screen = draw(&mut app);
+    check(drawn(&screen, "?alpha"), "the ? line is drawn", &screen);
+    check(
+        highlighted(&screen, "alpha"),
+        "'incsearch' highlights the typed pattern",
+        &screen,
+    );
+
+    press(&mut app, "<CR>").await;
+    assert!(entity_body(&app).vim_state.cmdline.is_none());
+    assert_eq!(
+        entity_body(&app).textarea.cursor_pos(),
+        (0, 18),
+        "Enter goes to the match before the cursor"
+    );
+    let screen = draw(&mut app);
+    check(
+        highlighted(&screen, "alpha"),
+        "'hlsearch' keeps the matches highlighted",
+        &screen,
+    );
+    press(&mut app, "?alpha<CR>").await;
+    assert_eq!(
+        entity_body(&app).textarea.cursor_pos(),
+        (0, 6),
+        "and again, to the one before that"
+    );
+
+    // Esc cancels the line; at rest in normal mode it would close the form.
+    press(&mut app, "?zq<Esc>").await;
+    assert!(entity_body(&app).vim_state.cmdline.is_none());
+    assert_eq!(entity_body(&app).textarea.cursor_pos(), (0, 6));
+    assert_eq!(entity_body(&app).content(), TEXT);
+}
+
+#[tokio::test]
+async fn on_a_narrow_screen_a_backward_search_typed_past_the_create_entity_forms_body_row_ends_on_its_cursor()
+ {
+    let _theme = fresh_search_state();
+    let mut app = entity_form_app().await;
+    press(&mut app, "ialpha beta<Esc>").await;
+
+    let case = fifty_digits_after("?zq", "  Body: -- NORMAL --  ", 24);
+    assert_eq!(case.row, "?…901234567890123456789 ");
+    typed_past_its_cells_the_line_ends_on_its_cursor(&mut app, &case).await;
+
+    press(&mut app, "<Esc>").await;
+    assert!(entity_body(&app).vim_state.cmdline.is_none());
+    assert_eq!(entity_body(&app).content(), "alpha beta");
+}
+
 // ---- a line longer than the cells a form's border has for it ----
 
 fn draw_on(app: &mut App, (width, height): (u16, u16)) -> Buffer {
@@ -889,24 +960,53 @@ async fn the_cursor_of_the_input_modals_line_is_seen_on_an_accented_letter_typed
         dump(&typed)
     );
 
-    for presses in 1..=2 {
-        crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Left)).await;
-        let screen = draw_narrow(&mut app);
-        assert_eq!(
-            row(&screen),
-            (":abe\u{0301} ".to_string(), vec![x + 3]),
-            "after Left {presses} time(s) the cursor is the accented letter's cell\n{}",
-            dump(&screen)
-        );
-    }
+    crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Left)).await;
+    let screen = draw_narrow(&mut app);
+    assert_eq!(
+        row(&screen),
+        (":abe\u{0301} ".to_string(), vec![x + 3]),
+        "after one Left the cursor is the accented letter's cell\n{}",
+        dump(&screen)
+    );
 
     crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Left)).await;
     let screen = draw_narrow(&mut app);
     assert_eq!(
         row(&screen),
         (":abe\u{0301} ".to_string(), vec![x + 2]),
-        "a third Left moves the cursor onto `b`\n{}",
+        "a second Left moves the cursor onto `b`: the letter is crossed in one press\n{}",
         dump(&screen)
+    );
+
+    crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Right)).await;
+    let screen = draw_narrow(&mut app);
+    assert_eq!(
+        row(&screen),
+        (":abe\u{0301} ".to_string(), vec![x + 3]),
+        "Right moves the cursor back onto the accented letter\n{}",
+        dump(&screen)
+    );
+    crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Right)).await;
+    let screen = draw_narrow(&mut app);
+    assert_eq!(
+        row(&screen),
+        (":abe\u{0301} ".to_string(), vec![x + 4]),
+        "a second Right moves it past the letter, onto the blank at the end\n{}",
+        dump(&screen)
+    );
+
+    press(&mut app, "<BS>").await;
+    let screen = draw_narrow(&mut app);
+    assert_eq!(
+        (cells(&screen, y, x, x + 4), reversed(&screen, y, x, x + 36)),
+        (":ab ".to_string(), vec![x + 3]),
+        "one Backspace removes the letter and its accent\n{}",
+        dump(&screen)
+    );
+    let line = modal_surface(&app).vim_state.cmdline.as_ref();
+    assert_eq!(
+        line.map(|line| (line.text.as_str(), line.cursor)),
+        Some(("ab", 2))
     );
 
     press(&mut app, "<Esc>").await;

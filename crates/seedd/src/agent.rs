@@ -39,6 +39,22 @@ pub async fn handle(
                     data: json!({ "code": code, "detail": detail }),
                 }
             }),
+        // #9639: S2 Seed agent Issue verbs dispatched strictly under `Reach` / `CreatorReach`.
+        "AgentGetIssue" => {
+            crate::agent_issues::get_issue(daemon, session_id, &request.params).await
+        }
+        "AgentListIssues" => {
+            crate::agent_issues::list_issues(daemon, session_id, &request.params).await
+        }
+        "AgentCreateIssue" => {
+            crate::agent_issues::create_issue(daemon, session_id, &request.params).await
+        }
+        "AgentUpdateIssue" => {
+            crate::agent_issues::update_issue(daemon, session_id, &request.params).await
+        }
+        "AgentUpdateIssueStatus" => {
+            crate::agent_issues::update_issue_status(daemon, session_id, &request.params).await
+        }
         // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
         "GetHealthStatus" => crate::startup_calls::health(daemon).await,
         "GetDaemonCapabilities" => crate::startup_calls::capabilities(),

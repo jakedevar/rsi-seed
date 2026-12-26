@@ -7,6 +7,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::rpc::SeedIssueRef;
+use crate::types::{IssueStatus, validate_issue_status_note};
+
 // #9635: Envelope version of the Seed authority catalog response.
 pub const SEED_AUTHORITY_CATALOG_SCHEMA_VERSION: u32 = 1;
 
@@ -18,6 +21,23 @@ pub const AUTHORITY_CATALOG_INVALID_REQUEST: &str = "authority_catalog_invalid_r
 
 // #9635: Structured refusal code when `verb` names neither a `SEED_VERBS` entry nor an Agent* verb.
 pub const AUTHORITY_CATALOG_UNKNOWN_VERB: &str = "authority_catalog_unknown_verb";
+
+// #9639: Structured refusal code for malformed S2 `Agent*Issue*` params.
+pub const AGENT_ISSUE_INVALID_REQUEST: &str = "agent_issue_invalid_request";
+
+// #9639: Default and maximum page limits for `AgentListIssues`.
+pub const SEED_AGENT_LIST_ISSUES_DEFAULT_LIMIT: usize = 50;
+pub const SEED_AGENT_LIST_ISSUES_MAX_LIMIT: usize = 100;
+
+// #9639: Maximum lengths enforced across S2 Issue requests.
+const MAX_TITLE_LEN: usize = 512;
+const MAX_BODY_BYTES: usize = 65_536;
+const MAX_HANDOFF_BYTES: usize = 65_536;
+const MAX_LABELS_COUNT: usize = 64;
+const MAX_LABEL_BYTES: usize = 128;
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+const MAX_TITLE_CONTAINS_BYTES: usize = 512;
+const MAX_CURSOR_BYTES: usize = 128;
 
 // #9635: Prefix Claude Code prepends to Seed MCP server tools (`mcp__seed-agent__`).
 const SEED_MCP_TOOL_PREFIX: &str = "mcp__seed-agent__";
@@ -76,9 +96,15 @@ impl SeedVerb {
     }
 
     // #9635: Validate request parameters against this verb's narrowed S1 schema.
+    // #9639: Extended to validate all 5 S2 `Agent*Issue*` verbs identically across CLI, MCP, and `seedd`.
     pub fn validate_params(&self, params: &Value) -> Result<(), (&'static str, String)> {
         match self.method {
             "AgentGetAuthorityCatalog" => parse_catalog_request(params).map(|_| ()),
+            "AgentGetIssue" => parse_get_issue_request(params).map(|_| ()),
+            "AgentListIssues" => parse_list_issues_request(params).map(|_| ()),
+            "AgentCreateIssue" => parse_create_issue_request(params).map(|_| ()),
+            "AgentUpdateIssue" => parse_update_issue_request(params).map(|_| ()),
+            "AgentUpdateIssueStatus" => parse_update_issue_status_request(params).map(|_| ()),
             "GetHealthStatus" | "GetDaemonCapabilities" => {
                 if params.is_null() {
                     return Ok(());
@@ -102,8 +128,8 @@ impl SeedVerb {
     }
 }
 
-// #9635: S1 Seed verb table (`catalog = dispatch` invariant: ONLY the 3 methods `seedd`
-// #9635: dispatches for tokened sessions right now).
+// #9639: Closed Seed verb table (`catalog = dispatch` invariant), expanded for S2 with the
+// #9639: 5 Issue verbs (8 entries total, 6 MCP tools).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -113,6 +139,51 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         description: "Inspect the Seed agent verbs available to this session. Pass {} for the summary catalog, {\"fields\": \"full\"} for full descriptions, or {\"verb\": \"<name>\"} for one verb's schema and example.",
         parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"fields":{"type":"string","enum":["summary","full"],"description":"Catalog detail level: summary (default) or full."},"verb":{"type":"string","description":"Optional Agent* method, rsi_control_* tool name, or mcp__seed-agent__* spelling for one verb's schema and example."}}}"#,
         example_json: r#"{}"#,
+    },
+    SeedVerb {
+        method: "AgentGetIssue",
+        tool_name: Some("rsi_control_get_issue"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Read one reachable project Issue by id or display_number.",
+        description: "Read one unarchived project Issue reachable from this session (bound to or created by this session or a controlled descendant), including bounded handoffs and reachable dependency refs.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"id":{"oneOf":[{"type":"string","format":"uuid"},{"type":"integer","minimum":1}],"description":"Issue UUID string or positive display_number."},"issue_id":{"type":"string","format":"uuid","description":"Alternative Issue UUID selector when id is omitted."},"display_number":{"type":"integer","minimum":1,"description":"Alternative positive display_number selector when id is omitted."},"handoffs_before_sequence":{"type":"integer","minimum":1,"description":"Optional exclusive upper bound to page older handoff records."}}}"#,
+        example_json: r#"{"id":1}"#,
+    },
+    SeedVerb {
+        method: "AgentListIssues",
+        tool_name: Some("rsi_control_list_issues"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "List reachable unarchived Issues in this session's project.",
+        description: "List unarchived Issues reachable from this session in its project, applying Reach before limit and cursor pagination, with optional status, labels, and case-insensitive title_contains filters.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["Open","InProgress","Closed","Cancelled"]},"labels":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":64},"title_contains":{"type":"string","maxLength":512},"limit":{"type":"integer","minimum":1,"maximum":100,"default":50},"cursor":{"type":"string","minLength":1,"maxLength":128}}}"#,
+        example_json: r#"{"limit":50}"#,
+    },
+    SeedVerb {
+        method: "AgentCreateIssue",
+        tool_name: Some("rsi_control_create_issue"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Create a new Issue in this session's project.",
+        description: "Create a new unassigned Issue in this session's project with durable idempotency, redacting live session tokens and creating zero automatic dependency edges.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["title","idempotency_key"],"properties":{"title":{"type":"string","minLength":1,"maxLength":512},"body":{"type":"string","maxLength":65536},"priority":{"type":"integer","minimum":1,"maximum":4},"labels":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":64},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}}"#,
+        example_json: r#"{"title":"Follow-up task","idempotency_key":"create-1"}"#,
+    },
+    SeedVerb {
+        method: "AgentUpdateIssue",
+        tool_name: Some("rsi_control_update_issue"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Update a reachable Issue or append a handoff record.",
+        description: "Idempotently update title, append-only body, labels, and/or append a handoff record on a reachable unarchived Issue using expected_row_version CAS.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["expected_row_version","idempotency_key"],"properties":{"id":{"oneOf":[{"type":"string","format":"uuid"},{"type":"integer","minimum":1}]},"issue_id":{"type":"string","format":"uuid"},"display_number":{"type":"integer","minimum":1},"expected_row_version":{"type":"integer","minimum":1},"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":512},"body":{"type":"string","maxLength":65536},"labels":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":64},"handoff":{"type":"string","minLength":1,"maxLength":65536},"include_issue":{"type":"boolean","default":false}}}"#,
+        example_json: r#"{"id":1,"expected_row_version":1,"idempotency_key":"update-1","handoff":"Checkpoint: progress"}"#,
+    },
+    SeedVerb {
+        method: "AgentUpdateIssueStatus",
+        tool_name: Some("rsi_control_update_issue_status"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Update status on a reachable Issue created by this session or its descendants.",
+        description: "Idempotently transition status on an unarchived Issue with CreatorReach using expected_row_version CAS and an optional status note.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["status","expected_row_version","idempotency_key"],"properties":{"id":{"oneOf":[{"type":"string","format":"uuid"},{"type":"integer","minimum":1}]},"issue_id":{"type":"string","format":"uuid"},"display_number":{"type":"integer","minimum":1},"status":{"type":"string","enum":["Open","InProgress","Closed","Cancelled"]},"expected_row_version":{"type":"integer","minimum":1},"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"note":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        example_json: r#"{"id":1,"status":"Closed","expected_row_version":1,"idempotency_key":"status-1","note":"Done"}"#,
     },
     SeedVerb {
         method: "GetHealthStatus",
@@ -234,6 +305,507 @@ fn parse_catalog_request(
     })
 }
 
+// #9639: Validate exactly one Issue selector (`id`, `issue_id`, or `display_number`).
+fn resolve_issue_selector(
+    id: Option<SeedIssueRef>,
+    issue_id: Option<Uuid>,
+    display_number: Option<i64>,
+) -> Result<SeedIssueRef, (&'static str, String)> {
+    let count = usize::from(id.is_some())
+        + usize::from(issue_id.is_some())
+        + usize::from(display_number.is_some());
+    if count != 1 {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "must supply exactly one of `id`, `issue_id`, or `display_number`".to_string(),
+        ));
+    }
+    if let Some(selected) = id {
+        return Ok(selected);
+    }
+    if let Some(uuid) = issue_id {
+        if uuid.is_nil() {
+            return Err((
+                AGENT_ISSUE_INVALID_REQUEST,
+                "`issue_id` must not be the nil UUID".to_string(),
+            ));
+        }
+        return Ok(SeedIssueRef::Id(uuid));
+    }
+    let number = display_number.expect("selector count checked");
+    if number < 1 {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`display_number` must be >= 1".to_string(),
+        ));
+    }
+    Ok(SeedIssueRef::Number(number))
+}
+
+// #9639: Validate a Seed Issue title (non-empty trimmed, <= 512 chars and bytes, NUL-free).
+fn validate_title(title: &str) -> Result<(), (&'static str, String)> {
+    if title.trim().is_empty()
+        || title.chars().count() > MAX_TITLE_LEN
+        || title.len() > MAX_TITLE_LEN
+        || title.contains('\0')
+    {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("`title` must be non-empty, NUL-free, and at most {MAX_TITLE_LEN} chars/bytes"),
+        ));
+    }
+    Ok(())
+}
+
+// #9639: Validate a Seed Issue body (<= 65536 bytes, NUL-free).
+fn validate_body(body: &str) -> Result<(), (&'static str, String)> {
+    if body.len() > MAX_BODY_BYTES || body.contains('\0') {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("`body` must be NUL-free and at most {MAX_BODY_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+// #9639: Validate a Seed Issue handoff record (1..=65536 bytes, non-empty trimmed, NUL-free).
+fn validate_handoff(handoff: &str) -> Result<(), (&'static str, String)> {
+    if handoff.trim().is_empty()
+        || handoff.is_empty()
+        || handoff.len() > MAX_HANDOFF_BYTES
+        || handoff.contains('\0')
+    {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("`handoff` must be non-empty, NUL-free, and 1..={MAX_HANDOFF_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+// #9639: Validate a Seed Issue label list (<= 64 labels, each non-empty trimmed, <= 128 bytes, NUL-free).
+fn validate_labels(labels: &[String]) -> Result<(), (&'static str, String)> {
+    if labels.len() > MAX_LABELS_COUNT {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("`labels` must contain at most {MAX_LABELS_COUNT} entries"),
+        ));
+    }
+    for label in labels {
+        if label.trim().is_empty() || label.len() > MAX_LABEL_BYTES || label.contains('\0') {
+            return Err((
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("each label must be non-empty, NUL-free, and <= {MAX_LABEL_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// #9639: Validate a Seed Issue mutation idempotency key (1..=128 bytes, non-empty trimmed, NUL-free).
+fn validate_idempotency_key(key: &str) -> Result<(), (&'static str, String)> {
+    if key.trim().is_empty()
+        || key.is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || key.contains('\0')
+    {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!(
+                "`idempotency_key` must be non-empty, NUL-free, and 1..={MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// #9639: Format deterministic `AgentListIssues` pagination cursor `v1:<display_number>:<uuid>`.
+#[must_use]
+pub fn format_seed_issue_list_cursor(display_number: i64, id: Uuid) -> String {
+    format!("v1:{display_number}:{id}")
+}
+
+// #9639: Parse deterministic `AgentListIssues` pagination cursor `v1:<display_number>:<uuid>`.
+pub fn parse_seed_issue_list_cursor(cursor: &str) -> Result<(i64, Uuid), (&'static str, String)> {
+    if cursor.is_empty() || cursor.len() > MAX_CURSOR_BYTES || cursor.contains('\0') {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`cursor` is invalid".to_string(),
+        ));
+    }
+    let Some(rest) = cursor.strip_prefix("v1:") else {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`cursor` has invalid version prefix".to_string(),
+        ));
+    };
+    let Some((num_str, id_str)) = rest.split_once(':') else {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`cursor` has invalid format".to_string(),
+        ));
+    };
+    let number: i64 = num_str.parse().map_err(|_| {
+        (
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`cursor` has invalid display_number".to_string(),
+        )
+    })?;
+    if number < 1 {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`cursor` display_number must be >= 1".to_string(),
+        ));
+    }
+    let id = Uuid::parse_str(id_str).map_err(|_| {
+        (
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`cursor` has invalid uuid".to_string(),
+        )
+    })?;
+    if id.is_nil() || id_str.len() != 36 || id_str != id.hyphenated().to_string() {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`cursor` uuid must be canonical non-nil lowercase".to_string(),
+        ));
+    }
+    Ok((number, id))
+}
+
+// #9639: Raw wire request for S2 `AgentGetIssue` (rejects `project_id`, `review_assignment_id`, unknown fields).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentGetIssueRequest {
+    #[serde(default)]
+    id: Option<SeedIssueRef>,
+    #[serde(default)]
+    issue_id: Option<Uuid>,
+    #[serde(default)]
+    display_number: Option<i64>,
+    #[serde(default)]
+    handoffs_before_sequence: Option<u64>,
+}
+
+// #9639: Validated S2 `AgentGetIssue` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentGetIssueRequest {
+    pub selector: SeedIssueRef,
+    pub handoffs_before_sequence: Option<i64>,
+}
+
+// #9639: Parse and validate S2 `AgentGetIssue` parameters.
+pub fn parse_get_issue_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentGetIssueRequest, (&'static str, String)> {
+    let raw: RawSeedAgentGetIssueRequest = serde_json::from_value(params.clone()).map_err(|e| {
+        (
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("invalid AgentGetIssue params: {e}"),
+        )
+    })?;
+    let selector = resolve_issue_selector(raw.id, raw.issue_id, raw.display_number)?;
+    let handoffs_before_sequence = match raw.handoffs_before_sequence {
+        Some(seq) => {
+            if seq < 1 {
+                return Err((
+                    AGENT_ISSUE_INVALID_REQUEST,
+                    "`handoffs_before_sequence` must be >= 1".to_string(),
+                ));
+            }
+            let seq_i64 = i64::try_from(seq).map_err(|_| {
+                (
+                    AGENT_ISSUE_INVALID_REQUEST,
+                    "`handoffs_before_sequence` exceeds i64::MAX".to_string(),
+                )
+            })?;
+            Some(seq_i64)
+        }
+        None => None,
+    };
+    Ok(ParsedSeedAgentGetIssueRequest {
+        selector,
+        handoffs_before_sequence,
+    })
+}
+
+// #9639: Raw wire request for S2 `AgentListIssues` (rejects `project_id`, `archive`, `ready`, unknown fields).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentListIssuesRequest {
+    #[serde(default)]
+    status: Option<IssueStatus>,
+    #[serde(default)]
+    labels: Option<Vec<String>>,
+    #[serde(default)]
+    title_contains: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+// #9639: Validated S2 `AgentListIssues` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentListIssuesRequest {
+    pub status: Option<IssueStatus>,
+    pub labels: Vec<String>,
+    pub title_contains: Option<String>,
+    pub limit: usize,
+    pub cursor: Option<(i64, Uuid)>,
+}
+
+// #9639: Parse and validate S2 `AgentListIssues` parameters.
+pub fn parse_list_issues_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentListIssuesRequest, (&'static str, String)> {
+    let raw: RawSeedAgentListIssuesRequest = if params.is_null() {
+        RawSeedAgentListIssuesRequest::default()
+    } else {
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("invalid AgentListIssues params: {e}"),
+            )
+        })?
+    };
+    let labels = raw.labels.unwrap_or_default();
+    validate_labels(&labels)?;
+    if let Some(ref title_contains) = raw.title_contains
+        && (title_contains.len() > MAX_TITLE_CONTAINS_BYTES || title_contains.contains('\0'))
+    {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!(
+                "`title_contains` must be NUL-free and at most {MAX_TITLE_CONTAINS_BYTES} bytes"
+            ),
+        ));
+    }
+    let limit = raw.limit.unwrap_or(SEED_AGENT_LIST_ISSUES_DEFAULT_LIMIT);
+    if !(1..=SEED_AGENT_LIST_ISSUES_MAX_LIMIT).contains(&limit) {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            format!("`limit` must be in 1..={SEED_AGENT_LIST_ISSUES_MAX_LIMIT}"),
+        ));
+    }
+    let cursor = raw
+        .cursor
+        .as_deref()
+        .map(parse_seed_issue_list_cursor)
+        .transpose()?;
+    Ok(ParsedSeedAgentListIssuesRequest {
+        status: raw.status,
+        labels,
+        title_contains: raw.title_contains,
+        limit,
+        cursor,
+    })
+}
+
+// #9639: Raw wire request for S2 `AgentCreateIssue` (rejects `project_id`, `assignee`, `harness`, `source_issue`, `distinct_from`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentCreateIssueRequest {
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    priority: Option<i32>,
+    #[serde(default)]
+    labels: Option<Vec<String>>,
+    idempotency_key: String,
+}
+
+// #9639: Validated S2 `AgentCreateIssue` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentCreateIssueRequest {
+    pub title: String,
+    pub body: String,
+    pub priority: Option<u8>,
+    pub labels: Vec<String>,
+    pub idempotency_key: String,
+}
+
+// #9639: Parse and validate S2 `AgentCreateIssue` parameters.
+pub fn parse_create_issue_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentCreateIssueRequest, (&'static str, String)> {
+    let raw: RawSeedAgentCreateIssueRequest =
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("invalid AgentCreateIssue params: {e}"),
+            )
+        })?;
+    validate_title(&raw.title)?;
+    let body = raw.body.unwrap_or_default();
+    validate_body(&body)?;
+    let priority = match raw.priority {
+        Some(p) if (1..=4).contains(&p) => Some(p as u8),
+        Some(_) => {
+            return Err((
+                AGENT_ISSUE_INVALID_REQUEST,
+                "`priority` must be in 1..=4".to_string(),
+            ));
+        }
+        None => None,
+    };
+    let labels = raw.labels.unwrap_or_default();
+    validate_labels(&labels)?;
+    validate_idempotency_key(&raw.idempotency_key)?;
+    Ok(ParsedSeedAgentCreateIssueRequest {
+        title: raw.title,
+        body,
+        priority,
+        labels,
+        idempotency_key: raw.idempotency_key,
+    })
+}
+
+// #9639: Raw wire request for S2 `AgentUpdateIssue` (rejects `project_id`, `assignee`, `replace_body`, `priority`, `auto_dispatch`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentUpdateIssueRequest {
+    #[serde(default)]
+    id: Option<SeedIssueRef>,
+    #[serde(default)]
+    issue_id: Option<Uuid>,
+    #[serde(default)]
+    display_number: Option<i64>,
+    expected_row_version: i64,
+    idempotency_key: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    labels: Option<Vec<String>>,
+    #[serde(default)]
+    handoff: Option<String>,
+    #[serde(default)]
+    include_issue: Option<bool>,
+}
+
+// #9639: Validated S2 `AgentUpdateIssue` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentUpdateIssueRequest {
+    pub selector: SeedIssueRef,
+    pub expected_row_version: i64,
+    pub idempotency_key: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub handoff: Option<String>,
+    pub include_issue: bool,
+}
+
+// #9639: Parse and validate S2 `AgentUpdateIssue` parameters.
+pub fn parse_update_issue_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentUpdateIssueRequest, (&'static str, String)> {
+    let raw: RawSeedAgentUpdateIssueRequest =
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("invalid AgentUpdateIssue params: {e}"),
+            )
+        })?;
+    let selector = resolve_issue_selector(raw.id, raw.issue_id, raw.display_number)?;
+    if raw.expected_row_version < 1 {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`expected_row_version` must be >= 1".to_string(),
+        ));
+    }
+    validate_idempotency_key(&raw.idempotency_key)?;
+    if raw.title.is_none() && raw.body.is_none() && raw.labels.is_none() && raw.handoff.is_none() {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "AgentUpdateIssue requires at least one of `title`, `body`, `labels`, or `handoff`"
+                .to_string(),
+        ));
+    }
+    if let Some(ref title) = raw.title {
+        validate_title(title)?;
+    }
+    if let Some(ref body) = raw.body {
+        validate_body(body)?;
+    }
+    if let Some(ref labels) = raw.labels {
+        validate_labels(labels)?;
+    }
+    if let Some(ref handoff) = raw.handoff {
+        validate_handoff(handoff)?;
+    }
+    Ok(ParsedSeedAgentUpdateIssueRequest {
+        selector,
+        expected_row_version: raw.expected_row_version,
+        idempotency_key: raw.idempotency_key,
+        title: raw.title,
+        body: raw.body,
+        labels: raw.labels,
+        handoff: raw.handoff,
+        include_issue: raw.include_issue.unwrap_or(false),
+    })
+}
+
+// #9639: Raw wire request for S2 `AgentUpdateIssueStatus` (rejects `project_id`, unknown fields).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentUpdateIssueStatusRequest {
+    #[serde(default)]
+    id: Option<SeedIssueRef>,
+    #[serde(default)]
+    issue_id: Option<Uuid>,
+    #[serde(default)]
+    display_number: Option<i64>,
+    status: IssueStatus,
+    expected_row_version: i64,
+    idempotency_key: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+// #9639: Validated S2 `AgentUpdateIssueStatus` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentUpdateIssueStatusRequest {
+    pub selector: SeedIssueRef,
+    pub status: IssueStatus,
+    pub expected_row_version: i64,
+    pub idempotency_key: String,
+    pub note: Option<String>,
+}
+
+// #9639: Parse and validate S2 `AgentUpdateIssueStatus` parameters.
+pub fn parse_update_issue_status_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentUpdateIssueStatusRequest, (&'static str, String)> {
+    let raw: RawSeedAgentUpdateIssueStatusRequest = serde_json::from_value(params.clone())
+        .map_err(|e| {
+            (
+                AGENT_ISSUE_INVALID_REQUEST,
+                format!("invalid AgentUpdateIssueStatus params: {e}"),
+            )
+        })?;
+    let selector = resolve_issue_selector(raw.id, raw.issue_id, raw.display_number)?;
+    if raw.expected_row_version < 1 {
+        return Err((
+            AGENT_ISSUE_INVALID_REQUEST,
+            "`expected_row_version` must be >= 1".to_string(),
+        ));
+    }
+    validate_idempotency_key(&raw.idempotency_key)?;
+    if let Some(ref note) = raw.note {
+        validate_issue_status_note(note).map_err(|detail| (AGENT_ISSUE_INVALID_REQUEST, detail))?;
+    }
+    Ok(ParsedSeedAgentUpdateIssueStatusRequest {
+        selector,
+        status: raw.status,
+        expected_row_version: raw.expected_row_version,
+        idempotency_key: raw.idempotency_key,
+        note: raw.note,
+    })
+}
+
 // #9635: Build the compact `AgentGetAuthorityCatalog` response derived strictly from `SEED_VERBS`.
 pub fn seed_authority_catalog_response(
     session_id: Uuid,
@@ -310,21 +882,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seed_verbs_s1_table_contains_exactly_three_entries_and_one_mcp_tool() {
+    fn seed_verbs_s2_table_contains_eight_entries_and_six_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
             vec![
                 "AgentGetAuthorityCatalog",
+                "AgentGetIssue",
+                "AgentListIssues",
+                "AgentCreateIssue",
+                "AgentUpdateIssue",
+                "AgentUpdateIssueStatus",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
             ]
         );
         let tools: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
-        assert_eq!(tools, vec!["rsi_control_authority_catalog"]);
+        assert_eq!(
+            tools,
+            vec![
+                "rsi_control_authority_catalog",
+                "rsi_control_get_issue",
+                "rsi_control_list_issues",
+                "rsi_control_create_issue",
+                "rsi_control_update_issue",
+                "rsi_control_update_issue_status",
+            ]
+        );
         for verb in SEED_VERBS {
             assert!(verb.parameters().is_object());
             assert!(verb.example().is_object());
+            // #9639: Every catalog example must pass its own `validate_params`.
+            assert_eq!(
+                verb.validate_params(&verb.example()),
+                Ok(()),
+                "example failed validate_params for {}",
+                verb.method
+            );
             let env: Value = serde_json::from_str(&verb.envelope_json()).unwrap();
             assert_eq!(env["schema_version"], 1);
             assert_eq!(env["method"], verb.method);
@@ -348,10 +942,12 @@ mod tests {
         assert_eq!(controls.len(), SEED_VERBS.len());
         assert_eq!(controls[0]["method"], "AgentGetAuthorityCatalog");
         assert_eq!(controls[0]["native_tool"], "rsi_control_authority_catalog");
-        assert_eq!(controls[1]["method"], "GetHealthStatus");
-        assert!(controls[1].get("native_tool").is_none());
-        assert_eq!(controls[2]["method"], "GetDaemonCapabilities");
-        assert!(controls[2].get("native_tool").is_none());
+        assert_eq!(controls[1]["method"], "AgentGetIssue");
+        assert_eq!(controls[1]["native_tool"], "rsi_control_get_issue");
+        assert_eq!(controls[6]["method"], "GetHealthStatus");
+        assert!(controls[6].get("native_tool").is_none());
+        assert_eq!(controls[7]["method"], "GetDaemonCapabilities");
+        assert!(controls[7].get("native_tool").is_none());
 
         let full = seed_authority_catalog_response(sid, &json!({"fields": "full"})).unwrap();
         assert_eq!(full["view"], "full");
@@ -384,6 +980,14 @@ mod tests {
             assert_eq!(detail["control"]["parameters"], SEED_VERBS[0].parameters());
         }
 
+        let get_issue = seed_authority_catalog_response(
+            sid,
+            &json!({"verb": "mcp__seed-agent__rsi_control_get_issue"}),
+        )
+        .unwrap();
+        assert_eq!(get_issue["control"]["method"], "AgentGetIssue");
+        assert_eq!(get_issue["control"]["native_tool"], "rsi_control_get_issue");
+
         let health =
             seed_authority_catalog_response(sid, &json!({"verb": "GetHealthStatus"})).unwrap();
         assert_eq!(health["control"]["method"], "GetHealthStatus");
@@ -404,9 +1008,9 @@ mod tests {
         }
 
         for excluded in [
-            "AgentGetIssue",
+            "AgentSubmitJob",
             "AgentSpawnChild",
-            "rsi_control_get_issue",
+            "rsi_control_submit_job",
             "mcp__seed-agent__rsi_control_status",
             "mcp__rsi-agent__rsi_control_submit_job",
         ] {
@@ -419,6 +1023,108 @@ mod tests {
             let (code, _) =
                 seed_authority_catalog_response(sid, &json!({"verb": unknown})).unwrap_err();
             assert_eq!(code, AUTHORITY_CATALOG_UNKNOWN_VERB, "{unknown}");
+        }
+    }
+
+    // #9639: Verify strict validation and `deny_unknown_fields` across all 5 S2 Issue verbs.
+    #[test]
+    fn s2_issue_verb_validators_accept_valid_and_reject_disallowed_fields() {
+        let issue_id = Uuid::new_v4();
+        let get = by_method("AgentGetIssue").unwrap();
+        assert!(get.validate_params(&json!({"id": 7})).is_ok());
+        assert!(get.validate_params(&json!({"id": issue_id})).is_ok());
+        assert!(get.validate_params(&json!({"issue_id": issue_id})).is_ok());
+        assert!(
+            get.validate_params(&json!({"display_number": 7, "handoffs_before_sequence": 2}))
+                .is_ok()
+        );
+        for bad in [
+            json!({}),
+            json!({"id": 0}),
+            json!({"id": 7, "display_number": 7}),
+            json!({"issue_id": issue_id, "display_number": 7}),
+            json!({"id": 7, "handoffs_before_sequence": 0}),
+            json!({"id": 7, "project_id": Uuid::new_v4()}),
+            json!({"id": 7, "review_assignment_id": Uuid::new_v4()}),
+        ] {
+            assert_eq!(
+                get.validate_params(&bad).unwrap_err().0,
+                AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let list = by_method("AgentListIssues").unwrap();
+        let cursor = format_seed_issue_list_cursor(5, issue_id);
+        assert!(list.validate_params(&json!({})).is_ok());
+        assert!(list.validate_params(&Value::Null).is_ok());
+        assert!(list.validate_params(&json!({"status": "Open", "labels": ["s2"], "title_contains": "foo", "limit": 100, "cursor": cursor})).is_ok());
+        for bad in [
+            json!({"limit": 0}),
+            json!({"limit": 101}),
+            json!({"cursor": "bad-cursor"}),
+            json!({"project_id": Uuid::new_v4()}),
+            json!({"archive": "All"}),
+            json!({"ready": true}),
+        ] {
+            assert_eq!(
+                list.validate_params(&bad).unwrap_err().0,
+                AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let create = by_method("AgentCreateIssue").unwrap();
+        assert!(create.validate_params(&json!({"title": "Subtask", "body": "Details", "priority": 2, "labels": ["s2"], "idempotency_key": "k1"})).is_ok());
+        for bad in [
+            json!({"title": "   ", "idempotency_key": "k1"}),
+            json!({"title": "ok", "idempotency_key": ""}),
+            json!({"title": "ok", "priority": 0, "idempotency_key": "k1"}),
+            json!({"title": "ok", "priority": 5, "idempotency_key": "k1"}),
+            json!({"title": "ok", "idempotency_key": "k1", "project_id": Uuid::new_v4()}),
+            json!({"title": "ok", "idempotency_key": "k1", "assignee": "operator"}),
+            json!({"title": "ok", "idempotency_key": "k1", "harness": true}),
+            json!({"title": "ok", "idempotency_key": "k1", "source_issue": 1}),
+            json!({"title": "ok", "idempotency_key": "k1", "distinct_from": [1]}),
+        ] {
+            assert_eq!(
+                create.validate_params(&bad).unwrap_err().0,
+                AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let update = by_method("AgentUpdateIssue").unwrap();
+        assert!(update.validate_params(&json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1", "handoff": "done", "include_issue": true})).is_ok());
+        for bad in [
+            json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1"}),
+            json!({"id": 1, "expected_row_version": 0, "idempotency_key": "u1", "title": "x"}),
+            json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1", "handoff": ""}),
+            json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1", "title": "x", "project_id": Uuid::new_v4()}),
+            json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1", "title": "x", "assignee": "operator"}),
+            json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1", "body": "x", "replace_body": true}),
+            json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1", "title": "x", "priority": 1}),
+            json!({"id": 1, "expected_row_version": 1, "idempotency_key": "u1", "title": "x", "auto_dispatch": true}),
+        ] {
+            assert_eq!(
+                update.validate_params(&bad).unwrap_err().0,
+                AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let status = by_method("AgentUpdateIssueStatus").unwrap();
+        assert!(status.validate_params(&json!({"id": 1, "status": "Closed", "expected_row_version": 1, "idempotency_key": "s1", "note": "resolved"})).is_ok());
+        for bad in [
+            json!({"id": 1, "status": "Closed", "expected_row_version": 0, "idempotency_key": "s1"}),
+            json!({"id": 1, "status": "Closed", "expected_row_version": 1, "idempotency_key": "s1", "note": "   "}),
+            json!({"id": 1, "status": "Closed", "expected_row_version": 1, "idempotency_key": "s1", "project_id": Uuid::new_v4()}),
+        ] {
+            assert_eq!(
+                status.validate_params(&bad).unwrap_err().0,
+                AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
         }
     }
 }

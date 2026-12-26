@@ -223,7 +223,18 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         .filter_map(|verb| verb.tool_name)
         .collect();
     assert_eq!(tool_names, expected);
-    assert_eq!(tool_names, vec!["rsi_control_authority_catalog"]);
+    // #9639: S2 expands Seed MCP tools to 6 (`rsi_control_authority_catalog` + 5 Issue tools).
+    assert_eq!(
+        tool_names,
+        vec![
+            "rsi_control_authority_catalog",
+            "rsi_control_get_issue",
+            "rsi_control_list_issues",
+            "rsi_control_create_issue",
+            "rsi_control_update_issue",
+            "rsi_control_update_issue_status",
+        ]
+    );
 
     let refused = exchange(serde_json::json!({
         "jsonrpc": "2.0",
