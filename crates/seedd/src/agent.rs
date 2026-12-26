@@ -55,6 +55,13 @@ pub async fn handle(
         "AgentUpdateIssueStatus" => {
             crate::agent_issues::update_issue_status(daemon, session_id, &request.params).await
         }
+        // #9642: S3/S5 Seed agent session status & event reads strictly under R2 `seed_controls`.
+        "AgentGetStatus" => {
+            crate::agent_reads::get_status(daemon, session_id, &request.params).await
+        }
+        "AgentReadSessionEvents" => {
+            crate::agent_reads::read_session_events(daemon, session_id, &request.params).await
+        }
         // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
         "GetHealthStatus" => crate::startup_calls::health(daemon).await,
         "GetDaemonCapabilities" => crate::startup_calls::capabilities(),

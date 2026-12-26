@@ -601,8 +601,9 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     }
 
     // #9635: Unimplemented Agent* verbs -> INVALID_REQUEST + agent_verb_not_in_seed.
-    // #9639: S2 shipped Issue verbs; `AgentSubmitJob` remains outside `SEED_VERBS`.
-    for agent_method in ["AgentGetStatus", "AgentSpawnChild", "AgentSubmitJob"] {
+    // #9642: S3/S5 shipped `AgentGetStatus` and `AgentReadSessionEvents`; `AgentSpawnChild`,
+    // #9642: `AgentSubmitJob`, and `AgentScheduleWake` remain outside `SEED_VERBS`.
+    for agent_method in ["AgentSpawnChild", "AgentSubmitJob", "AgentScheduleWake"] {
         let err = exchange_with_token(&instance.socket, agent_method, json!({}), Some(&tok1))
             .error
             .unwrap_or_else(|| panic!("tokened call served unimplemented {agent_method}"));
@@ -1197,7 +1198,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 // #9635: and static source guards (`seedd/src/` never calls `update_session_parent`, `agent.rs` never calls `crate::launch::`).
 #[test]
 fn catalog_equals_dispatch_and_seedd_source_invariants() {
-    // #9639: SEED_VERBS table invariant, expanded to 8 entries and 6 MCP tools in S2.
+    // #9642: SEED_VERBS table invariant, expanded to 10 entries and 8 MCP tools in S3/S5.
     let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
     assert_eq!(
         methods,
@@ -1208,6 +1209,8 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "AgentCreateIssue",
             "AgentUpdateIssue",
             "AgentUpdateIssueStatus",
+            "AgentGetStatus",
+            "AgentReadSessionEvents",
             "GetHealthStatus",
             "GetDaemonCapabilities",
         ]
@@ -1222,6 +1225,8 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "rsi_control_create_issue",
             "rsi_control_update_issue",
             "rsi_control_update_issue_status",
+            "rsi_control_get_status",
+            "rsi_control_read_session_events",
         ]
     );
 

@@ -223,7 +223,7 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         .filter_map(|verb| verb.tool_name)
         .collect();
     assert_eq!(tool_names, expected);
-    // #9639: S2 expands Seed MCP tools to 6 (`rsi_control_authority_catalog` + 5 Issue tools).
+    // #9642: S3/S5 expands Seed MCP tools to 8 (catalog + 5 Issue tools + status + read events).
     assert_eq!(
         tool_names,
         vec![
@@ -233,6 +233,8 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
             "rsi_control_create_issue",
             "rsi_control_update_issue",
             "rsi_control_update_issue_status",
+            "rsi_control_get_status",
+            "rsi_control_read_session_events",
         ]
     );
 

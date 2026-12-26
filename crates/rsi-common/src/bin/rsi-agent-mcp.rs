@@ -1410,7 +1410,7 @@ mod tests {
             .filter_map(|v| v.tool_name)
             .collect();
         assert_eq!(names, expected);
-        // #9639: S2 expands Seed MCP tools to 6 (`rsi_control_authority_catalog` + 5 Issue tools).
+        // #9642: S3/S5 expands Seed MCP tools to 8 (catalog + 5 Issue tools + status + read events).
         assert_eq!(
             names,
             vec![
@@ -1420,6 +1420,8 @@ mod tests {
                 "rsi_control_create_issue",
                 "rsi_control_update_issue",
                 "rsi_control_update_issue_status",
+                "rsi_control_get_status",
+                "rsi_control_read_session_events",
             ]
         );
         assert!(tools.iter().all(|entry| entry.get("_meta").is_none()));
@@ -1432,7 +1434,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             printed,
-            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status"]"#
+            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events"]"#
         );
 
         let ok = handle_request_for(
@@ -1482,6 +1484,25 @@ mod tests {
             )
             .unwrap();
             assert_eq!(refused["result"]["isError"], true, "{refused_tool}");
+        }
+
+        // #9642: Dropped legacy `AgentReadSessionEvents` params and malformed prefixes are rejected locally.
+        for bad_call in [
+            json!({"name": "rsi_control_get_status", "arguments": {"session_id": "--------"}}),
+            json!({"name": "rsi_control_read_session_events", "arguments": {"session_id": "12345678", "final_message_full": true}}),
+            json!({"name": "rsi_control_read_session_events", "arguments": {"session_id": "12345678", "full_fields": true}}),
+        ] {
+            let rejected = handle_request_for(
+                json!({
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": bad_call,
+                }),
+                |_, _| unreachable!("invalid S3/S5 params must be rejected before dispatch"),
+                seed_listing,
+            )
+            .unwrap();
+            assert_eq!(rejected["result"]["isError"], true);
         }
     }
 }

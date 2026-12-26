@@ -2401,6 +2401,33 @@ impl App {
         )
     }
 
+    /// Whether a help key (`?`) belongs to the Issue editor's focused text
+    /// field: the field is a text field with no mutation pending, and
+    /// Standard editing is on or the field is not at rest in normal mode
+    /// (insert or replace mode, a half-typed command, a selection). The text
+    /// is synced first, so a field no key has reached yet is judged by the
+    /// mode it is drawn in (#1380).
+    fn issue_editor_text_takes_help_key(&mut self, pane_id: PaneId) -> bool {
+        let standard = self.standard_editing();
+        let Some(Pane::Issues(state)) = self.active_tab_mut().layout.find_pane_mut(pane_id) else {
+            return false;
+        };
+        if state.transient.pending_mutation.is_some() {
+            return false;
+        }
+        let Some(editor) = state.transient.editor.as_mut() else {
+            return false;
+        };
+        if editor.text_field_spec().is_none() {
+            return false;
+        }
+        editor.sync_text(standard);
+        let at_rest = editor.text.surface().is_some_and(|surface| {
+            surface.mode == crate::types::PopupMode::Normal && surface.vim_state.is_idle()
+        });
+        standard || !at_rest
+    }
+
     pub async fn handle_issue_workspace_editor_key(
         &mut self,
         key: crossterm::event::KeyEvent,
@@ -2421,7 +2448,9 @@ impl App {
             self.mark_dirty();
             return true;
         }
-        if key.code == KeyCode::Char('?') && key.modifiers == KeyModifiers::NONE {
+        if crate::overlay::launch_settings::is_help_key(key)
+            && !self.issue_editor_text_takes_help_key(pane_id)
+        {
             if let Some(Pane::Issues(state)) = self.active_tab_mut().layout.find_pane_mut(pane_id)
                 && let Some(editor) = &mut state.transient.editor
             {
@@ -3981,6 +4010,7 @@ mod tests {
     use super::*;
     use crate::action_registry::ActionContextFromApp;
     use crate::app::app_test_helpers::with_session_list;
+    use crate::vim_conflict_tests::press;
     use rsi_common::issue_workspace::{IssueWorkspaceReadinessV1, IssueWorkspaceRowV1};
     use rsi_common::types::IssueEventV1;
 
@@ -5417,6 +5447,13 @@ mod tests {
             editor.title = "Dirty Draft".to_string();
             editor.dirty = true;
         }
+        crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Esc)).await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).text.mode_label(),
+            "NORMAL",
+            "Esc after the direct writes leaves the title at rest in normal mode, where ? is the editor's help"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "Dirty Draft");
         let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
         crate::event::step_once(&mut app, ctrl_l).await;
         assert!(matches!(
@@ -5431,6 +5468,11 @@ mod tests {
             ))
             .await
         );
+        assert!(
+            !issue_editor_of(&app, pane_id).discard_armed,
+            "? at rest clears the discard arm"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "Dirty Draft");
         crate::overlay::keybindings_help::open_contextual_help(&mut app);
         assert!(matches!(
             app.overlay,
@@ -8113,5 +8155,431 @@ mod tests {
             issue_editor_of(&app, pane_id).body.chars().count(),
             limit + 50
         );
+    }
+
+    fn create_form_app() -> (App, PaneId) {
+        let mut app = with_session_list(0);
+        app.tabs[app.active_tab].project_id = Some(Uuid::new_v4());
+        let pane_id = app.open_or_focus_issues();
+        if let Some(Pane::Issues(state)) = app.active_tab_mut().layout.find_pane_mut(pane_id) {
+            state.transient.in_flight.clear();
+        }
+        app.open_issue_create_editor(pane_id);
+        (app, pane_id)
+    }
+
+    fn selected_issue_app(title: &str) -> (App, PaneId) {
+        let mut app = with_session_list(0);
+        let project_id = Uuid::new_v4();
+        app.tabs[app.active_tab].project_id = Some(project_id);
+        let pane_id = app.open_or_focus_issues();
+        install_issue_page(
+            &mut app,
+            pane_id,
+            fixture_issue(project_id, Uuid::new_v4(), 901, title),
+        );
+        (app, pane_id)
+    }
+
+    async fn question_mark_with_shift(app: &mut App) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        crate::event::step_once(app, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT)).await;
+    }
+
+    async fn ctrl_alt_g(app: &mut App) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        crate::event::step_once(
+            app,
+            KeyEvent::new(
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+        )
+        .await;
+    }
+
+    fn help_is_open(app: &App) -> bool {
+        matches!(
+            app.overlay,
+            crate::types::OverlayState::KeybindingsHelp { .. }
+        )
+    }
+
+    fn no_overlay_is_open(app: &App) -> bool {
+        matches!(app.overlay, crate::types::OverlayState::None)
+    }
+
+    fn field_cursor(app: &App, pane_id: PaneId) -> (usize, usize) {
+        use rsi_tui_base::textarea_cursor::CursorPos;
+        issue_editor_of(app, pane_id)
+            .text
+            .surface()
+            .expect("the focused field has its text surface")
+            .textarea
+            .cursor_pos()
+    }
+
+    fn open_line_prefix(app: &App, pane_id: PaneId) -> Option<char> {
+        issue_editor_of(app, pane_id)
+            .text
+            .surface()
+            .and_then(|surface| surface.vim_state.cmdline.as_ref())
+            .map(|line| line.prefix())
+    }
+
+    #[tokio::test]
+    async fn a_question_mark_pressed_first_in_a_fresh_create_form_is_typed_into_the_title() {
+        let (mut app, pane_id) = create_form_app();
+        assert!(
+            issue_editor_of(&app, pane_id).text.surface().is_none(),
+            "no key has reached the title yet: its text surface is not loaded"
+        );
+        press(&mut app, "?").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.title, "?",
+            "a fresh title is drawn in insert mode, so its first ? is text"
+        );
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert!(no_overlay_is_open(&app), "no help opens");
+    }
+
+    #[tokio::test]
+    async fn in_insert_and_replace_mode_a_question_mark_with_or_without_shift_is_typed_into_the_title()
+     {
+        let (mut app, pane_id) = create_form_app();
+        press(&mut app, "is it? yes?").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.title, "is it? yes?");
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert!(no_overlay_is_open(&app), "a plain ? opens no help");
+
+        let (mut app, pane_id) = create_form_app();
+        press(&mut app, "is it").await;
+        question_mark_with_shift(&mut app).await;
+        press(&mut app, " yes").await;
+        question_mark_with_shift(&mut app).await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.title, "is it? yes?",
+            "a ? that carries Shift is typed like the plain one"
+        );
+        assert_eq!(editor.text.mode_label(), "INSERT");
+        assert_eq!(
+            open_line_prefix(&app, pane_id),
+            None,
+            "and opens no search line"
+        );
+        assert!(no_overlay_is_open(&app), "a ? with Shift opens no help");
+
+        let (mut app, pane_id) = create_form_app();
+        press(&mut app, "abc<Esc>0R?").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.text.mode_label(), "REPLACE");
+        assert_eq!(
+            editor.title, "?bc",
+            "in replace mode ? replaces the character under the cursor"
+        );
+        assert!(no_overlay_is_open(&app), "replace mode opens no help");
+    }
+
+    #[tokio::test]
+    async fn a_question_mark_pressed_first_after_tab_into_the_body_is_typed_into_the_body() {
+        let (mut app, pane_id) = create_form_app();
+        press(&mut app, "<Tab>?").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.active_field, 1, "Tab moved to the body");
+        assert_eq!(
+            editor.body, "?",
+            "the body just reached with Tab is drawn in insert mode, so ? is text"
+        );
+        assert_eq!(editor.title, "");
+        assert!(no_overlay_is_open(&app), "no help opens");
+    }
+
+    #[tokio::test]
+    async fn at_rest_in_normal_mode_a_question_mark_with_or_without_shift_opens_help_and_leaves_the_title()
+     {
+        let (mut app, pane_id) = create_form_app();
+        press(&mut app, "abc<Esc>").await;
+        assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "NORMAL");
+        assert_eq!(field_cursor(&app, pane_id), (0, 2));
+
+        press(&mut app, "?").await;
+        assert!(
+            help_is_open(&app),
+            "a plain ? at rest opens contextual help"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+        assert_eq!(field_cursor(&app, pane_id), (0, 2));
+        assert_eq!(open_line_prefix(&app, pane_id), None);
+
+        crate::overlay::keybindings_help::close_keybindings_help(&mut app);
+        assert!(no_overlay_is_open(&app));
+        question_mark_with_shift(&mut app).await;
+        assert!(
+            help_is_open(&app),
+            "a ? that carries Shift at rest opens contextual help too"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+        assert_eq!(field_cursor(&app, pane_id), (0, 2));
+        assert_eq!(
+            open_line_prefix(&app, pane_id),
+            None,
+            "a ? that carries Shift opens no backward search line in the title"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "NORMAL");
+    }
+
+    #[tokio::test]
+    async fn a_question_mark_that_completes_a_half_typed_command_goes_to_the_title_and_opens_no_help()
+     {
+        let (mut app, pane_id) = create_form_app();
+        press(&mut app, "ab?cd<Esc>").await;
+        assert_eq!(issue_editor_of(&app, pane_id).title, "ab?cd");
+        assert_eq!(field_cursor(&app, pane_id), (0, 4));
+
+        press(&mut app, "0f?").await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (0, 2),
+            "f? puts the cursor on the ?"
+        );
+        assert!(no_overlay_is_open(&app), "f? opens no help");
+
+        press(&mut app, "0t?").await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            (0, 1),
+            "t? puts the cursor before the ?"
+        );
+        assert!(no_overlay_is_open(&app), "t? opens no help");
+
+        press(&mut app, "0r?").await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).title,
+            "?b?cd",
+            "r? replaces the character under the cursor with ?"
+        );
+        assert!(no_overlay_is_open(&app), "r? opens no help");
+
+        press(&mut app, "$d?").await;
+        assert_eq!(
+            open_line_prefix(&app, pane_id),
+            Some('?'),
+            "d? opens the backward search line for the motion of d, as in Vim"
+        );
+        assert!(no_overlay_is_open(&app), "d? opens no help");
+        assert_eq!(issue_editor_of(&app, pane_id).title, "?b?cd");
+        press(&mut app, "b<CR>").await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).title,
+            "?d",
+            "d?b and Enter delete from the b before the cursor up to the cursor, as in Vim"
+        );
+        assert_eq!(open_line_prefix(&app, pane_id), None);
+        assert!(no_overlay_is_open(&app));
+    }
+
+    #[tokio::test]
+    async fn with_a_selection_a_question_mark_opens_the_backward_search_line_and_no_help() {
+        let (mut app, pane_id) = create_form_app();
+        press(&mut app, "abc<Esc>v").await;
+        assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "VISUAL");
+        press(&mut app, "?").await;
+        assert_eq!(
+            open_line_prefix(&app, pane_id),
+            Some('?'),
+            "with a selection the engine has the ?: its backward search line is open"
+        );
+        assert!(app.issue_editor_cmdline_open());
+        assert!(no_overlay_is_open(&app), "no help opens");
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_a_question_mark_is_typed_and_ctrl_alt_g_opens_help_from_the_editor()
+     {
+        let (mut app, pane_id) = create_form_app();
+        crate::settings::DaemonFeatureEntry::update_from_json(
+            &mut app.daemon_features,
+            &serde_json::json!({ "editing_mode": "standard" }),
+        );
+        assert!(app.standard_editing(), "Standard editing is on");
+        press(&mut app, "a?b").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.title, "a?b", "Standard editing types the ?");
+        assert_eq!(editor.text.mode_label(), "EDIT");
+        assert!(no_overlay_is_open(&app), "a typed ? opens no help");
+        ctrl_alt_g(&mut app).await;
+        assert!(
+            help_is_open(&app),
+            "Ctrl-Alt-G opens contextual help from the editor in Standard editing"
+        );
+        assert_eq!(
+            issue_editor_of(&app, pane_id).title,
+            "a?b",
+            "and leaves the draft as it was"
+        );
+
+        let (mut app, pane_id) = create_form_app();
+        assert!(!app.standard_editing(), "Vim editing is on");
+        press(&mut app, "ab").await;
+        ctrl_alt_g(&mut app).await;
+        assert!(
+            help_is_open(&app),
+            "Ctrl-Alt-G opens contextual help from insert mode in Vim editing"
+        );
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.title, "ab");
+        assert_eq!(editor.text.mode_label(), "INSERT");
+    }
+
+    #[tokio::test]
+    async fn on_a_field_that_is_not_text_a_question_mark_with_or_without_shift_opens_help() {
+        let (mut app, pane_id) = create_form_app();
+        app.open_issue_filter_editor(pane_id, 0);
+        let choice = issue_editor_of(&app, pane_id).dependency_text.clone();
+        assert!(
+            issue_editor_of(&app, pane_id).text_field_spec().is_none(),
+            "the saved view of the Filter form is a choice, not text"
+        );
+        press(&mut app, "?").await;
+        assert!(help_is_open(&app), "a plain ? on the choice opens help");
+        crate::overlay::keybindings_help::close_keybindings_help(&mut app);
+        question_mark_with_shift(&mut app).await;
+        assert!(
+            help_is_open(&app),
+            "a ? with Shift on the choice opens help"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).dependency_text, choice);
+
+        let (mut app, pane_id) = selected_issue_app("Status identity");
+        app.open_issue_status_editor(pane_id);
+        assert!(
+            matches!(
+                issue_editor_of(&app, pane_id).mode,
+                IssueEditorMode::Status { .. }
+            ),
+            "the Status form is open; it has no text field"
+        );
+        press(&mut app, "?").await;
+        assert!(
+            help_is_open(&app),
+            "a plain ? in the Status form opens help"
+        );
+        crate::overlay::keybindings_help::close_keybindings_help(&mut app);
+        question_mark_with_shift(&mut app).await;
+        assert!(
+            help_is_open(&app),
+            "a ? with Shift in the Status form opens help"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "Status identity");
+    }
+
+    #[tokio::test]
+    async fn a_question_mark_is_typed_into_a_filter_text_field_and_into_the_dependency_text() {
+        let (mut app, pane_id) = create_form_app();
+        app.open_issue_filter_editor(pane_id, 1);
+        press(&mut app, "a?b").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.dependency_text, "a?b",
+            "the Filter form's search text takes the ?"
+        );
+        assert_eq!(
+            editor
+                .filter_draft
+                .as_ref()
+                .and_then(|filters| filters.query.as_deref()),
+            Some("a?b")
+        );
+        assert!(
+            no_overlay_is_open(&app),
+            "no help opens over the Filter form"
+        );
+
+        let (mut app, pane_id) = selected_issue_app("Dependency source identity");
+        app.open_issue_dependency_editor(pane_id);
+        press(&mut app, "<Tab>a?b").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert!(matches!(editor.mode, IssueEditorMode::Dependency { .. }));
+        assert_eq!(editor.active_field, 1, "Tab moved to the Dependency text");
+        assert_eq!(
+            editor.dependency_text, "a?b",
+            "the Dependency text takes the ?"
+        );
+        assert!(
+            no_overlay_is_open(&app),
+            "no help opens over the Dependency form"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_a_mutation_pending_the_editor_leaves_a_question_mark_to_help_even_in_insert_mode()
+    {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_app();
+        editor_keys(&mut app, "abc<C-Enter>").await;
+        assert!(
+            issues_state(&app, pane_id)
+                .transient
+                .pending_mutation
+                .is_some(),
+            "the Create request is pending"
+        );
+        assert_eq!(
+            issue_editor_of(&app, pane_id).text.mode_label(),
+            "INSERT",
+            "the title is still in insert mode"
+        );
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            assert!(
+                !app.handle_issue_workspace_editor_key(KeyEvent::new(
+                    KeyCode::Char('?'),
+                    modifiers
+                ))
+                .await,
+                "with a mutation pending the editor does not take ? ({modifiers:?})"
+            );
+            assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_mark_typed_in_insert_mode_clears_the_discard_arm() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (mut app, pane_id) = selected_issue_app("Reload Base");
+        app.open_issue_edit_editor(pane_id, 0);
+        if let Some(Pane::Issues(state)) = app.active_tab_mut().layout.find_pane_mut(pane_id)
+            && let Some(editor) = &mut state.transient.editor
+        {
+            let mut latest = editor.base_issue.clone().unwrap();
+            latest.row_version = 4;
+            latest.title = "Reload Latest".to_string();
+            editor.latest_issue = Some(latest);
+            editor.stale_conflict = true;
+            editor.title = "Dirty Draft".to_string();
+            editor.dirty = true;
+        }
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        crate::event::step_once(&mut app, ctrl_l).await;
+        assert!(
+            issue_editor_of(&app, pane_id).discard_armed,
+            "Ctrl-L on a dirty stale draft arms the discard"
+        );
+        press(&mut app, "?").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            editor.title, "Dirty Draft?",
+            "the title was never left, so it is in insert mode and takes the ?"
+        );
+        assert!(
+            !editor.discard_armed,
+            "a ? typed in insert mode clears the discard arm"
+        );
+        assert!(no_overlay_is_open(&app), "no help opens");
     }
 }

@@ -88,7 +88,7 @@ pub(crate) fn setting_rows(purpose: &PromptPurpose) -> Vec<LaunchSettingRow> {
     ]
 }
 
-fn is_help_key(key: KeyEvent) -> bool {
+pub(crate) fn is_help_key(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('?')
         && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
 }

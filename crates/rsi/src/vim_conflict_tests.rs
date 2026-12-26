@@ -903,8 +903,6 @@ fn issue_editor_field(app: &App) -> Option<&InputSurface> {
 async fn form_rsi_bindings_win() {
     let mut r = Rows::new(VimSurface::Form);
 
-    // ? is contextual help in the Issue editor, which takes the key before
-    // its text field; the other forms open the backward search line.
     let mut app = issue_editor_app().await;
     press(&mut app, "abc<Esc>").await;
     let at_rest = issue_editor_field(&app)
@@ -913,12 +911,12 @@ async fn form_rsi_bindings_win() {
     r.check(
         "? (Issue editor)",
         at_rest && issue_editor_field(&app).is_some_and(|f| untouched(f, "abc", (0, 2))),
-        "? starts no backward search in the Issue editor's text field",
+        "at rest in normal mode the Issue editor takes ? before its text field: no backward search line opens there, as it does in every other form",
     );
     r.check(
         "? (Issue editor)",
         matches!(app.overlay, OverlayState::KeybindingsHelp { .. }),
-        "? opens contextual help",
+        "at rest in normal mode ? in the Issue editor opens contextual help",
     );
 
     // CTRL-Q is the owner's: the body ignores it.

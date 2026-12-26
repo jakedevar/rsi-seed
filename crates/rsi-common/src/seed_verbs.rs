@@ -7,8 +7,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::agent_session_events::{
+    AGENT_READ_EVENTS_DEFAULT_LIMIT, AGENT_READ_EVENTS_DEFAULT_MAX_BYTES,
+    AGENT_READ_EVENTS_MAX_BYTES_CEILING, AGENT_READ_EVENTS_MAX_LIMIT, AGENT_READ_EVENTS_MIN_BYTES,
+};
+use crate::agent_status::AgentStatusFields;
 use crate::rpc::SeedIssueRef;
-use crate::types::{IssueStatus, validate_issue_status_note};
+use crate::types::{EventType, IssueStatus, validate_issue_status_note};
 
 // #9635: Envelope version of the Seed authority catalog response.
 pub const SEED_AUTHORITY_CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -24,6 +29,24 @@ pub const AUTHORITY_CATALOG_UNKNOWN_VERB: &str = "authority_catalog_unknown_verb
 
 // #9639: Structured refusal code for malformed S2 `Agent*Issue*` params.
 pub const AGENT_ISSUE_INVALID_REQUEST: &str = "agent_issue_invalid_request";
+
+// #9642: Structured refusal code for malformed S3/S5 `AgentGetStatus` params.
+pub const AGENT_STATUS_INVALID_REQUEST: &str = "agent_status_invalid_request";
+
+// #9642: Structured refusal code for malformed S3/S5 `AgentReadSessionEvents` params.
+pub const AGENT_READ_EVENTS_INVALID_REQUEST: &str = "agent_read_events_invalid_request";
+
+// #9642: Uniform structured refusal when target session is missing, deleted, or uncontrolled.
+pub const SEED_SESSION_NOT_FOUND: &str = "session_not_found";
+
+// #9642: Structured refusal when an >=8-hex prefix matches >1 controlled non-deleted session.
+pub const SEED_AMBIGUOUS_SESSION_PREFIX: &str = "ambiguous_session_prefix";
+
+// #9642: Minimum ASCII hex digits required for a Seed `session_id` prefix.
+pub const SEED_SESSION_ID_PREFIX_MIN_HEX: usize = 8;
+
+// #9642: Maximum `event_types` filter entries accepted by `AgentReadSessionEvents`.
+pub const SEED_READ_EVENTS_MAX_EVENT_TYPES: usize = 8;
 
 // #9639: Default and maximum page limits for `AgentListIssues`.
 pub const SEED_AGENT_LIST_ISSUES_DEFAULT_LIMIT: usize = 50;
@@ -97,6 +120,7 @@ impl SeedVerb {
 
     // #9635: Validate request parameters against this verb's narrowed S1 schema.
     // #9639: Extended to validate all 5 S2 `Agent*Issue*` verbs identically across CLI, MCP, and `seedd`.
+    // #9642: Extended to validate `AgentGetStatus` and `AgentReadSessionEvents` identically across CLI, MCP, and `seedd`.
     pub fn validate_params(&self, params: &Value) -> Result<(), (&'static str, String)> {
         match self.method {
             "AgentGetAuthorityCatalog" => parse_catalog_request(params).map(|_| ()),
@@ -105,6 +129,8 @@ impl SeedVerb {
             "AgentCreateIssue" => parse_create_issue_request(params).map(|_| ()),
             "AgentUpdateIssue" => parse_update_issue_request(params).map(|_| ()),
             "AgentUpdateIssueStatus" => parse_update_issue_status_request(params).map(|_| ()),
+            "AgentGetStatus" => parse_get_status_request(params).map(|_| ()),
+            "AgentReadSessionEvents" => parse_read_session_events_request(params).map(|_| ()),
             "GetHealthStatus" | "GetDaemonCapabilities" => {
                 if params.is_null() {
                     return Ok(());
@@ -129,7 +155,8 @@ impl SeedVerb {
 }
 
 // #9639: Closed Seed verb table (`catalog = dispatch` invariant), expanded for S2 with the
-// #9639: 5 Issue verbs (8 entries total, 6 MCP tools).
+// #9642: 5 Issue verbs and for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`
+// #9642: (10 entries total, 8 MCP tools).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -184,6 +211,26 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         description: "Idempotently transition status on an unarchived Issue with CreatorReach using expected_row_version CAS and an optional status note.",
         parameters_json: r#"{"type":"object","additionalProperties":false,"required":["status","expected_row_version","idempotency_key"],"properties":{"id":{"oneOf":[{"type":"string","format":"uuid"},{"type":"integer","minimum":1}]},"issue_id":{"type":"string","format":"uuid"},"display_number":{"type":"integer","minimum":1},"status":{"type":"string","enum":["Open","InProgress","Closed","Cancelled"]},"expected_row_version":{"type":"integer","minimum":1},"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"note":{"type":"string","minLength":1,"maxLength":2048}}}"#,
         example_json: r#"{"id":1,"status":"Closed","expected_row_version":1,"idempotency_key":"status-1","note":"Done"}"#,
+    },
+    // #9642: S3/S5 status read scoped strictly to caller's non-deleted `seed_controls` cohort.
+    SeedVerb {
+        method: "AgentGetStatus",
+        tool_name: Some("rsi_control_get_status"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Read bounded status, direct children, and bound Issue for this session or a controlled descendant.",
+        description: "Read status for this session (default) or a controlled non-deleted descendant by canonical UUID or unique >=8-hex prefix. Live bearers are exhaustively redacted before summary 512-byte clipping; pass fields:\"full\" for full redacted text.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Target session canonical UUID or unique prefix containing at least 8 ASCII hex digits inside your controlled cohort; omit or pass null for your own session."},"fields":{"type":["string","null"],"enum":["summary","full",null],"default":"summary","description":"Detail level: summary (default, 512-byte clipped after redaction) or full (full redacted session)."}}}"#,
+        example_json: r#"{}"#,
+    },
+    // #9642: S3/S5 conversation event read scoped strictly to caller's non-deleted `seed_controls` cohort.
+    SeedVerb {
+        method: "AgentReadSessionEvents",
+        tool_name: Some("rsi_control_read_session_events"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Read a byte-bounded, redacted page of conversation events for this session or a controlled descendant.",
+        description: "Read a bounded page of conversation events for this session or a controlled non-deleted descendant by canonical UUID or unique >=8-hex prefix. Live bearers are exhaustively redacted before 2000-char field clipping and max_bytes page budgeting.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["session_id"],"properties":{"session_id":{"type":"string","pattern":"^[0-9a-fA-F-]{8,36}$","description":"Target session canonical UUID or unique prefix containing at least 8 ASCII hex digits inside your controlled cohort."},"after_sequence":{"type":["integer","null"],"minimum":0,"default":null,"description":"Forward page: return events with sequence > after_sequence ascending. Omit or pass null for the tail page (newest matching events, ascending)."},"limit":{"type":["integer","null"],"minimum":1,"maximum":100,"default":20,"description":"Maximum matching events to return (1..=100, default 20)."},"event_types":{"type":["array","null"],"maxItems":8,"items":{"type":"string","enum":["Message","ToolUse","ToolResult","System","Thinking","Compressed","CompletionGate"]},"default":null,"description":"Optional event_type filter list (max 8 entries)."},"max_bytes":{"type":["integer","null"],"minimum":1024,"maximum":262144,"default":32768,"description":"Page byte budget over serialized events (1024..=262144, default 32768); always returns at least 1 event when matching events exist."}}}"#,
+        example_json: r#"{"session_id":"12345678-1234-4123-8123-123456789abc"}"#,
     },
     SeedVerb {
         method: "GetHealthStatus",
@@ -806,6 +853,253 @@ pub fn parse_update_issue_status_request(
     })
 }
 
+// #9642: Parsed session target selector for `AgentGetStatus` and `AgentReadSessionEvents`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedSessionSelector {
+    // #9642: Full parsed UUID (canonical hyphenated or 32-hex form).
+    Full(Uuid),
+    // #9642: Lowercase ASCII hex prefix (8..=31 digits, hyphens removed).
+    Prefix(String),
+}
+
+// #9642: Validate a Seed `session_id` string as a canonical UUID or >=8-hex prefix matching
+// #9642: `^[0-9a-fA-F-]{8,36}$`, rejecting degenerate hyphen-only strings like `"--------"`.
+pub fn parse_seed_session_selector(
+    raw: &str,
+    error_code: &'static str,
+) -> Result<SeedSessionSelector, (&'static str, String)> {
+    if raw.len() < SEED_SESSION_ID_PREFIX_MIN_HEX
+        || raw.len() > 36
+        || !raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return Err((
+            error_code,
+            "`session_id` must match ^[0-9a-fA-F-]{8,36}$ with at least 8 ASCII hex digits"
+                .to_string(),
+        ));
+    }
+    if raw.contains('-') {
+        // #9642: When hyphens are present, require canonical UUID hyphen positions (8, 13, 18, 23).
+        for (idx, byte) in raw.bytes().enumerate() {
+            let hyphen_slot = matches!(idx, 8 | 13 | 18 | 23);
+            if hyphen_slot {
+                if byte != b'-' {
+                    return Err((
+                        error_code,
+                        "`session_id` hyphens must appear only at canonical UUID positions"
+                            .to_string(),
+                    ));
+                }
+            } else if !byte.is_ascii_hexdigit() {
+                return Err((
+                    error_code,
+                    "`session_id` must contain only ASCII hex digits outside canonical hyphen positions"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    let hex: String = raw
+        .bytes()
+        .filter(|b| *b != b'-')
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect();
+    if hex.len() < SEED_SESSION_ID_PREFIX_MIN_HEX {
+        return Err((
+            error_code,
+            format!(
+                "`session_id` must contain at least {SEED_SESSION_ID_PREFIX_MIN_HEX} ASCII hex digits"
+            ),
+        ));
+    }
+    if hex.len() > 32 {
+        return Err((
+            error_code,
+            "`session_id` must contain at most 32 ASCII hex digits".to_string(),
+        ));
+    }
+    if hex.len() == 32 {
+        let uuid = Uuid::parse_str(raw).map_err(|_| {
+            (
+                error_code,
+                "`session_id` is not a valid canonical UUID".to_string(),
+            )
+        })?;
+        return Ok(SeedSessionSelector::Full(uuid));
+    }
+    Ok(SeedSessionSelector::Prefix(hex))
+}
+
+// #9642: Raw wire request for S3/S5 `AgentGetStatus`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentGetStatusRequest {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    fields: Option<AgentStatusFields>,
+}
+
+// #9642: Validated S3/S5 `AgentGetStatus` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentGetStatusRequest {
+    pub session_id: Option<SeedSessionSelector>,
+    pub fields: AgentStatusFields,
+}
+
+// #9642: Parse and validate S3/S5 `AgentGetStatus` parameters.
+pub fn parse_get_status_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentGetStatusRequest, (&'static str, String)> {
+    let raw: RawSeedAgentGetStatusRequest = if params.is_null() {
+        RawSeedAgentGetStatusRequest::default()
+    } else {
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_STATUS_INVALID_REQUEST,
+                format!("invalid AgentGetStatus params: {e}"),
+            )
+        })?
+    };
+    let session_id = raw
+        .session_id
+        .as_deref()
+        .map(|s| parse_seed_session_selector(s, AGENT_STATUS_INVALID_REQUEST))
+        .transpose()?;
+    Ok(ParsedSeedAgentGetStatusRequest {
+        session_id,
+        fields: raw.fields.unwrap_or_default(),
+    })
+}
+
+// #9642: Parse one allowed `AgentReadSessionEvents` event type literal.
+fn parse_seed_read_event_type(raw: &str) -> Result<EventType, (&'static str, String)> {
+    match raw {
+        "Message" => Ok(EventType::Message),
+        "ToolUse" => Ok(EventType::ToolUse),
+        "ToolResult" => Ok(EventType::ToolResult),
+        "System" => Ok(EventType::System),
+        "Thinking" => Ok(EventType::Thinking),
+        "Compressed" => Ok(EventType::Compressed),
+        "CompletionGate" => Ok(EventType::CompletionGate),
+        other => Err((
+            AGENT_READ_EVENTS_INVALID_REQUEST,
+            format!("unsupported event_type `{other}`"),
+        )),
+    }
+}
+
+// #9642: Raw wire request for S3/S5 `AgentReadSessionEvents` (drops `final_message_full` and `full_fields`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentReadSessionEventsRequest {
+    session_id: String,
+    #[serde(default)]
+    after_sequence: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    event_types: Option<Vec<String>>,
+    #[serde(default)]
+    max_bytes: Option<i64>,
+}
+
+// #9642: Validated S3/S5 `AgentReadSessionEvents` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentReadSessionEventsRequest {
+    pub session_id: SeedSessionSelector,
+    pub after_sequence: Option<i32>,
+    pub limit: u32,
+    pub event_types: Option<Vec<EventType>>,
+    pub max_bytes: u32,
+}
+
+// #9642: Parse and validate S3/S5 `AgentReadSessionEvents` parameters.
+pub fn parse_read_session_events_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentReadSessionEventsRequest, (&'static str, String)> {
+    let raw: RawSeedAgentReadSessionEventsRequest = serde_json::from_value(params.clone())
+        .map_err(|e| {
+            (
+                AGENT_READ_EVENTS_INVALID_REQUEST,
+                format!("invalid AgentReadSessionEvents params: {e}"),
+            )
+        })?;
+    let session_id =
+        parse_seed_session_selector(&raw.session_id, AGENT_READ_EVENTS_INVALID_REQUEST)?;
+    let after_sequence = match raw.after_sequence {
+        Some(seq) if seq >= 0 => {
+            let seq_i32 = i32::try_from(seq).map_err(|_| {
+                (
+                    AGENT_READ_EVENTS_INVALID_REQUEST,
+                    "`after_sequence` exceeds i32::MAX".to_string(),
+                )
+            })?;
+            Some(seq_i32)
+        }
+        Some(_) => {
+            return Err((
+                AGENT_READ_EVENTS_INVALID_REQUEST,
+                "`after_sequence` must be >= 0".to_string(),
+            ));
+        }
+        None => None,
+    };
+    let limit = match raw.limit {
+        Some(v) if (1..=i64::from(AGENT_READ_EVENTS_MAX_LIMIT)).contains(&v) => v as u32,
+        Some(_) => {
+            return Err((
+                AGENT_READ_EVENTS_INVALID_REQUEST,
+                format!("`limit` must be in 1..={AGENT_READ_EVENTS_MAX_LIMIT}"),
+            ));
+        }
+        None => AGENT_READ_EVENTS_DEFAULT_LIMIT,
+    };
+    let event_types = match raw.event_types {
+        Some(items) => {
+            if items.len() > SEED_READ_EVENTS_MAX_EVENT_TYPES {
+                return Err((
+                    AGENT_READ_EVENTS_INVALID_REQUEST,
+                    format!(
+                        "`event_types` must contain at most {SEED_READ_EVENTS_MAX_EVENT_TYPES} entries"
+                    ),
+                ));
+            }
+            let parsed = items
+                .iter()
+                .map(|item| parse_seed_read_event_type(item))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    let max_bytes = match raw.max_bytes {
+        Some(v)
+            if (i64::from(AGENT_READ_EVENTS_MIN_BYTES)
+                ..=i64::from(AGENT_READ_EVENTS_MAX_BYTES_CEILING))
+                .contains(&v) =>
+        {
+            v as u32
+        }
+        Some(_) => {
+            return Err((
+                AGENT_READ_EVENTS_INVALID_REQUEST,
+                format!(
+                    "`max_bytes` must be in {AGENT_READ_EVENTS_MIN_BYTES}..={AGENT_READ_EVENTS_MAX_BYTES_CEILING}"
+                ),
+            ));
+        }
+        None => AGENT_READ_EVENTS_DEFAULT_MAX_BYTES,
+    };
+    Ok(ParsedSeedAgentReadSessionEventsRequest {
+        session_id,
+        after_sequence,
+        limit,
+        event_types,
+        max_bytes,
+    })
+}
+
 // #9635: Build the compact `AgentGetAuthorityCatalog` response derived strictly from `SEED_VERBS`.
 pub fn seed_authority_catalog_response(
     session_id: Uuid,
@@ -881,8 +1175,9 @@ pub fn seed_authority_catalog_response(
 mod tests {
     use super::*;
 
+    // #9642: Verify `SEED_VERBS` holds all 10 S3/S5 entries and 8 MCP tools.
     #[test]
-    fn seed_verbs_s2_table_contains_eight_entries_and_six_mcp_tools() {
+    fn seed_verbs_s3_table_contains_ten_entries_and_eight_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
@@ -893,6 +1188,8 @@ mod tests {
                 "AgentCreateIssue",
                 "AgentUpdateIssue",
                 "AgentUpdateIssueStatus",
+                "AgentGetStatus",
+                "AgentReadSessionEvents",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
             ]
@@ -907,6 +1204,8 @@ mod tests {
                 "rsi_control_create_issue",
                 "rsi_control_update_issue",
                 "rsi_control_update_issue_status",
+                "rsi_control_get_status",
+                "rsi_control_read_session_events",
             ]
         );
         for verb in SEED_VERBS {
@@ -944,10 +1243,18 @@ mod tests {
         assert_eq!(controls[0]["native_tool"], "rsi_control_authority_catalog");
         assert_eq!(controls[1]["method"], "AgentGetIssue");
         assert_eq!(controls[1]["native_tool"], "rsi_control_get_issue");
-        assert_eq!(controls[6]["method"], "GetHealthStatus");
-        assert!(controls[6].get("native_tool").is_none());
-        assert_eq!(controls[7]["method"], "GetDaemonCapabilities");
-        assert!(controls[7].get("native_tool").is_none());
+        // #9642: Verify S3/S5 entries occupy slots 6 and 7 before RPC-only reads.
+        assert_eq!(controls[6]["method"], "AgentGetStatus");
+        assert_eq!(controls[6]["native_tool"], "rsi_control_get_status");
+        assert_eq!(controls[7]["method"], "AgentReadSessionEvents");
+        assert_eq!(
+            controls[7]["native_tool"],
+            "rsi_control_read_session_events"
+        );
+        assert_eq!(controls[8]["method"], "GetHealthStatus");
+        assert!(controls[8].get("native_tool").is_none());
+        assert_eq!(controls[9]["method"], "GetDaemonCapabilities");
+        assert!(controls[9].get("native_tool").is_none());
 
         let full = seed_authority_catalog_response(sid, &json!({"fields": "full"})).unwrap();
         assert_eq!(full["view"], "full");
@@ -987,6 +1294,30 @@ mod tests {
         .unwrap();
         assert_eq!(get_issue["control"]["method"], "AgentGetIssue");
         assert_eq!(get_issue["control"]["native_tool"], "rsi_control_get_issue");
+
+        // #9642: Verify single-verb catalog lookups for `AgentGetStatus` and `AgentReadSessionEvents`.
+        for (spelling, method, tool) in [
+            ("AgentGetStatus", "AgentGetStatus", "rsi_control_get_status"),
+            (
+                "mcp__seed-agent__rsi_control_get_status",
+                "AgentGetStatus",
+                "rsi_control_get_status",
+            ),
+            (
+                "AgentReadSessionEvents",
+                "AgentReadSessionEvents",
+                "rsi_control_read_session_events",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_read_session_events",
+                "AgentReadSessionEvents",
+                "rsi_control_read_session_events",
+            ),
+        ] {
+            let detail = seed_authority_catalog_response(sid, &json!({"verb": spelling})).unwrap();
+            assert_eq!(detail["control"]["method"], method);
+            assert_eq!(detail["control"]["native_tool"], tool);
+        }
 
         let health =
             seed_authority_catalog_response(sid, &json!({"verb": "GetHealthStatus"})).unwrap();
@@ -1123,6 +1454,79 @@ mod tests {
             assert_eq!(
                 status.validate_params(&bad).unwrap_err().0,
                 AGENT_ISSUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+    }
+
+    // #9642: Verify strict validation, >=8-hex prefix rules, and dropped fields on
+    // #9642: `AgentGetStatus` and `AgentReadSessionEvents`.
+    #[test]
+    fn s3_status_and_read_events_validators_enforce_narrowed_schemas() {
+        let sid = Uuid::new_v4();
+        let status = by_method("AgentGetStatus").unwrap();
+        for ok in [
+            Value::Null,
+            json!({}),
+            json!({"session_id": null, "fields": null}),
+            json!({"session_id": sid, "fields": "summary"}),
+            json!({"session_id": sid.to_string().to_uppercase(), "fields": "full"}),
+            json!({"session_id": "01234567"}),
+            json!({"session_id": "01234567-89ab"}),
+            json!({"session_id": "0123456789abcdef0123456789abcdef"}),
+        ] {
+            assert_eq!(status.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            json!({"session_id": ""}),
+            json!({"session_id": "1234567"}),
+            json!({"session_id": "--------"}),
+            json!({"session_id": "1234567-"}),
+            json!({"session_id": "12345678----"}),
+            json!({"session_id": "1234-5678"}),
+            json!({"session_id": "1234567g"}),
+            json!({"session_id": "0123456789abcdef0123456789abcdef0"}),
+            json!({"fields": "compact"}),
+            json!({"caller_session_id": sid}),
+            json!({"unknown": true}),
+        ] {
+            assert_eq!(
+                status.validate_params(&bad).unwrap_err().0,
+                AGENT_STATUS_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let events = by_method("AgentReadSessionEvents").unwrap();
+        for ok in [
+            json!({"session_id": sid}),
+            json!({"session_id": "01234567", "after_sequence": 0, "limit": 1, "event_types": ["Message"], "max_bytes": 1024}),
+            json!({"session_id": "01234567-89AB", "after_sequence": null, "limit": null, "event_types": null, "max_bytes": null}),
+            json!({"session_id": sid, "event_types": []}),
+            json!({"session_id": sid, "limit": 100, "max_bytes": 262_144, "event_types": ["Message","ToolUse","ToolResult","System","Thinking","Compressed","CompletionGate"]}),
+        ] {
+            assert_eq!(events.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            json!({}),
+            json!({"session_id": null}),
+            json!({"session_id": "--------"}),
+            json!({"session_id": "1234567"}),
+            json!({"session_id": sid, "after_sequence": -1}),
+            json!({"session_id": sid, "limit": 0}),
+            json!({"session_id": sid, "limit": 101}),
+            json!({"session_id": sid, "max_bytes": 1023}),
+            json!({"session_id": sid, "max_bytes": 262_145}),
+            json!({"session_id": sid, "event_types": ["Plan"]}),
+            json!({"session_id": sid, "event_types": ["CanvasPublished"]}),
+            json!({"session_id": sid, "event_types": ["Message","ToolUse","ToolResult","System","Thinking","Compressed","CompletionGate","Message","Message"]}),
+            json!({"session_id": sid, "final_message_full": true}),
+            json!({"session_id": sid, "full_fields": true}),
+            json!({"session_id": sid, "caller_session_id": sid}),
+        ] {
+            assert_eq!(
+                events.validate_params(&bad).unwrap_err().0,
+                AGENT_READ_EVENTS_INVALID_REQUEST,
                 "{bad}"
             );
         }

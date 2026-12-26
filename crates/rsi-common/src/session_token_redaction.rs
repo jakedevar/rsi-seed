@@ -187,14 +187,27 @@ fn redact_session_tokens_inner(text: &str, exhaustive: bool) -> Cow<'_, str> {
 /// key; `None` when nothing changed. (The store reaches the same effect through
 /// `redact_aws_credentials_in_json`, which calls this per string and key.)
 pub fn redact_session_tokens_in_json(value: &Value) -> Option<Value> {
+    redact_session_tokens_in_json_inner(value, false)
+}
+
+// #9642: Exhaustively redact live session bearers across every JSON string and object key
+// #9642: (scanning interior 64-hex windows of >80-char hex runs) before any clipping occurs.
+pub fn redact_session_tokens_in_json_exhaustive(value: &Value) -> Option<Value> {
+    redact_session_tokens_in_json_inner(value, true)
+}
+
+// #9642: Shared recursive JSON redactor supporting stream-bounded and exhaustive modes.
+fn redact_session_tokens_in_json_inner(value: &Value, exhaustive: bool) -> Option<Value> {
     match value {
-        Value::String(text) => match redact_session_tokens(text) {
+        Value::String(text) => match redact_session_tokens_inner(text, exhaustive) {
             Cow::Owned(redacted) => Some(Value::String(redacted)),
             Cow::Borrowed(_) => None,
         },
         Value::Array(items) => {
-            let redacted: Vec<Option<Value>> =
-                items.iter().map(redact_session_tokens_in_json).collect();
+            let redacted: Vec<Option<Value>> = items
+                .iter()
+                .map(|item| redact_session_tokens_in_json_inner(item, exhaustive))
+                .collect();
             if redacted.iter().all(Option::is_none) {
                 return None;
             }
@@ -210,13 +223,14 @@ pub fn redact_session_tokens_in_json(value: &Value) -> Option<Value> {
             let mut changed = false;
             let mut out = serde_json::Map::new();
             for (key, item) in map {
-                let new_key = redact_session_tokens(key);
-                let new_item = redact_session_tokens_in_json(item);
+                let new_key = redact_session_tokens_inner(key, exhaustive);
+                let new_item = redact_session_tokens_in_json_inner(item, exhaustive);
                 changed |= matches!(new_key, Cow::Owned(_)) || new_item.is_some();
-                let mut name = new_key.into_owned();
+                let base_name = new_key.into_owned();
+                let mut name = base_name.clone();
                 let mut ordinal = 2_u64;
                 while out.contains_key(&name) {
-                    name = format!("{}#{ordinal}", redact_session_tokens(key));
+                    name = format!("{base_name}#{ordinal}");
                     ordinal += 1;
                 }
                 out.insert(name, new_item.unwrap_or_else(|| item.clone()));
@@ -350,5 +364,33 @@ mod tests {
 
         untrack_live_verifier(&v1);
         untrack_live_verifier(&v2);
+    }
+
+    // #9642: Verify `redact_session_tokens_in_json_exhaustive` catches bearers inside >80-char
+    // #9642: hex runs in nested JSON values and object keys while leaving benign JSON unchanged.
+    #[test]
+    fn exhaustive_json_redaction_catches_long_hex_runs_in_keys_and_values() {
+        let v1 = live(FAKE);
+        let pad_a = "a".repeat(32);
+        let pad_b = "b".repeat(32);
+        let embedded = format!("{pad_a}{FAKE}{pad_b}");
+        let expected = format!("{pad_a}{SESSION_TOKEN_MARKER}{pad_b}");
+        let input = json!({
+            embedded.clone(): {
+                "nested": [embedded, NOT_LIVE]
+            }
+        });
+        let redacted =
+            redact_session_tokens_in_json_exhaustive(&input).expect("embedded bearer redacted");
+        assert_eq!(
+            redacted,
+            json!({
+                expected.clone(): {
+                    "nested": [expected, NOT_LIVE]
+                }
+            })
+        );
+        assert!(redact_session_tokens_in_json_exhaustive(&json!({"ok": NOT_LIVE})).is_none());
+        untrack_live_verifier(&v1);
     }
 }

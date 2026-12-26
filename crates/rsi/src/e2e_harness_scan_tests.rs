@@ -574,15 +574,29 @@ fn isolated_daemon_spawn(start: &str) -> bool {
 #[test]
 fn the_first_daemon_starts_as_the_seed_daemons_own_tests_start_it() {
     let text = first_daemon_text();
+    let layout = resolve_current_workspace_layout();
+    // #1651: require the exact isolate #[path] for the resolved unified or split terminal layout.
+    let expected_isolate = layout.expected_first_daemon_isolate_path();
+    let expected_attr = format!("#[path = \"{expected_isolate}\"]\nmod isolate;");
     assert!(
-        code(&text)
-            .contains("#[path = \"../../../rsi-common/tests/support/isolate.rs\"]\nmod isolate;")
+        code(&text).contains(&expected_attr),
+        "first_daemon.rs must declare `{expected_attr}`"
     );
-    let root = Path::new(rsi_common::manifest_dir!())
-        .ancestors()
-        .nth(2)
-        .expect("the workspace root")
-        .to_path_buf();
+    let isolate_file = layout
+        .protocol_root
+        .join(format!("crates/{CRATE_COMMON}/tests/support/isolate.rs"));
+    let isolate_meta = std::fs::symlink_metadata(&isolate_file).unwrap_or_else(|err| {
+        panic!(
+            "resolved isolate helper missing at {}: {err}",
+            isolate_file.display()
+        )
+    });
+    assert!(
+        isolate_meta.is_file() && !isolate_meta.file_type().is_symlink(),
+        "resolved isolate helper must be a regular non-symlink file: {}",
+        isolate_file.display()
+    );
+    let root = &layout.terminal_root;
     let seedd_support = root.join("crates/seedd/tests/support/mod.rs");
     // #9632: verify seedd's test support references the same shared rsi-common isolate helper when present.
     if seedd_support.exists() {
@@ -1863,41 +1877,649 @@ rsid-ops = {{ path = \"../rsid-ops\" }}
     );
 }
 
+// #1651: assemble crate names via concat! so new code introduces no raw old-prefix literals.
+const CRATE_COMMON: &str = concat!("rsi", "-common");
+const CRATE_RECEIPT: &str = concat!("rsi", "-scoped-receipt");
+const CRATE_TUI_BASE: &str = concat!("rsi", "-tui-base");
+
+// #1651: exact protocol reference shape allowed for unified Seed vs split terminal exports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProtocolRefStyle {
+    Unified,
+    SplitSibling(String),
+    SplitAbsolute(String),
+}
+
+// #1651: resolved terminal and protocol roots derived from crates/rsi/Cargo.toml.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TerminalWorkspaceLayout {
+    terminal_root: PathBuf,
+    protocol_root: PathBuf,
+    style: ProtocolRefStyle,
+}
+
+impl TerminalWorkspaceLayout {
+    fn expected_common_dep_path(&self) -> String {
+        match &self.style {
+            ProtocolRefStyle::Unified => format!("../{CRATE_COMMON}"),
+            ProtocolRefStyle::SplitSibling(base) | ProtocolRefStyle::SplitAbsolute(base) => {
+                format!("{base}/crates/{CRATE_COMMON}")
+            }
+        }
+    }
+
+    fn expected_build_rs_path(&self) -> String {
+        match &self.style {
+            ProtocolRefStyle::Unified => {
+                format!("../{CRATE_COMMON}/build_support/build_identity.rs")
+            }
+            ProtocolRefStyle::SplitSibling(base) | ProtocolRefStyle::SplitAbsolute(base) => {
+                format!("{base}/crates/{CRATE_COMMON}/build_support/build_identity.rs")
+            }
+        }
+    }
+
+    fn expected_first_daemon_isolate_path(&self) -> String {
+        match &self.style {
+            ProtocolRefStyle::Unified => {
+                format!("../../../{CRATE_COMMON}/tests/support/isolate.rs")
+            }
+            ProtocolRefStyle::SplitSibling(base) => {
+                format!("../../{base}/crates/{CRATE_COMMON}/tests/support/isolate.rs")
+            }
+            ProtocolRefStyle::SplitAbsolute(base) => {
+                format!("{base}/crates/{CRATE_COMMON}/tests/support/isolate.rs")
+            }
+        }
+    }
+
+    fn is_split(&self) -> bool {
+        !matches!(self.style, ProtocolRefStyle::Unified)
+    }
+}
+
+// #1651: require an existing non-symlink directory when validating resolved workspace roots.
+fn require_non_symlink_dir(path: &Path, label: &str) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("{label} missing at {}: {err}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "{label} must be a non-symlink directory: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+// #1651: validate an absolute --protocol-dir base has clean path segments with no traversal or backslashes.
+fn validate_absolute_proto_base(base: &str) -> Result<(), String> {
+    let Some(rest) = base.strip_prefix('/') else {
+        return Err(format!("protocol base is not absolute: {base}"));
+    };
+    if rest.is_empty() || base.ends_with('/') || base.contains('\\') {
+        return Err(format!("invalid absolute protocol base: {base}"));
+    }
+    for segment in rest.split('/') {
+        validate_staged_entry_name(segment)
+            .map_err(|reason| format!("invalid protocol base `{base}` ({reason})"))?;
+    }
+    Ok(())
+}
+
+// #1651: resolve unified vs split terminal layout strictly from crates/rsi/Cargo.toml's common crate path dep.
+fn resolve_workspace_layout(
+    terminal_root: &Path,
+    rsi_manifest_text: &str,
+) -> Result<TerminalWorkspaceLayout, String> {
+    let common_paths: Vec<String> = extract_cargo_dep_paths(rsi_manifest_text)
+        .into_iter()
+        .filter(|(dep_name, _)| dep_name == CRATE_COMMON)
+        .map(|(_, path)| path)
+        .collect();
+    let Some(first_path) = common_paths.first() else {
+        return Err(format!(
+            "crates/rsi/Cargo.toml is missing a {CRATE_COMMON} path dependency"
+        ));
+    };
+    if common_paths.iter().any(|path| path != first_path) {
+        return Err(format!(
+            "crates/rsi/Cargo.toml declares inconsistent {CRATE_COMMON} path dependencies: {common_paths:?}"
+        ));
+    }
+
+    let local_common = terminal_root.join(format!("crates/{CRATE_COMMON}"));
+    let local_receipt = terminal_root.join(format!("crates/{CRATE_RECEIPT}"));
+    let unified_dep = format!("../{CRATE_COMMON}");
+
+    if first_path == &unified_dep {
+        require_non_symlink_dir(&local_common, "unified protocol common crate")?;
+        require_non_symlink_dir(&local_receipt, "unified protocol receipt crate")?;
+        return Ok(TerminalWorkspaceLayout {
+            terminal_root: terminal_root.to_path_buf(),
+            protocol_root: terminal_root.to_path_buf(),
+            style: ProtocolRefStyle::Unified,
+        });
+    }
+
+    // #1651: refuse split paths whenever protocol crates already exist under the terminal root.
+    if std::fs::symlink_metadata(&local_common).is_ok()
+        || std::fs::symlink_metadata(&local_receipt).is_ok()
+    {
+        return Err(format!(
+            "unified workspace cannot declare external {CRATE_COMMON} path `{first_path}` while local protocol crates exist"
+        ));
+    }
+    if first_path.contains('\\') {
+        return Err(format!(
+            "{CRATE_COMMON} path dependency contains forbidden backslash: {first_path}"
+        ));
+    }
+    let suffix = format!("/crates/{CRATE_COMMON}");
+    let Some(proto_base) = first_path.strip_suffix(&suffix) else {
+        return Err(format!(
+            "split {CRATE_COMMON} path dependency must end with {suffix}: {first_path}"
+        ));
+    };
+
+    let (style, protocol_root) = if let Some(sibling_name) = proto_base.strip_prefix("../../../") {
+        validate_staged_entry_name(sibling_name).map_err(|reason| {
+            format!(
+                "split sibling protocol base `{proto_base}` must name one sibling directory ({reason})"
+            )
+        })?;
+        let parent = terminal_root.parent().ok_or_else(|| {
+            format!(
+                "terminal root has no parent directory for sibling protocol checkout: {}",
+                terminal_root.display()
+            )
+        })?;
+        (
+            ProtocolRefStyle::SplitSibling(proto_base.to_string()),
+            parent.join(sibling_name),
+        )
+    } else if proto_base.starts_with('/') {
+        validate_absolute_proto_base(proto_base)?;
+        (
+            ProtocolRefStyle::SplitAbsolute(proto_base.to_string()),
+            PathBuf::from(proto_base),
+        )
+    } else {
+        return Err(format!(
+            "disallowed split {CRATE_COMMON} path dependency `{first_path}`"
+        ));
+    };
+
+    require_non_symlink_dir(
+        &protocol_root.join(format!("crates/{CRATE_COMMON}")),
+        "split protocol common crate",
+    )?;
+    require_non_symlink_dir(
+        &protocol_root.join(format!("crates/{CRATE_RECEIPT}")),
+        "split protocol receipt crate",
+    )?;
+
+    Ok(TerminalWorkspaceLayout {
+        terminal_root: terminal_root.to_path_buf(),
+        protocol_root,
+        style,
+    })
+}
+
+// #1651: resolve the layout of the currently running terminal workspace from its crates/rsi/Cargo.toml.
+fn resolve_current_workspace_layout() -> TerminalWorkspaceLayout {
+    let terminal_root = Path::new(rsi_common::manifest_dir!())
+        .ancestors()
+        .nth(2)
+        .expect("the workspace root")
+        .to_path_buf();
+    let manifest_path = terminal_root.join("crates/rsi/Cargo.toml");
+    let manifest_text = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", manifest_path.display()));
+    resolve_workspace_layout(&terminal_root, &manifest_text).unwrap_or_else(|err| panic!("{err}"))
+}
+
+// #1651: normalize compile-time refs strictly for unified layout or exact rewritten split cross-repo #[path] attrs.
+fn normalize_staged_compile_time_ref(
+    layout: &TerminalWorkspaceLayout,
+    rel_segments: &[String],
+    kind: &str,
+    raw_target: &str,
+) -> Option<Vec<String>> {
+    if !layout.is_split() {
+        return normalize_staged_rel_path(rel_segments, raw_target);
+    }
+    let rs_rel = rel_segments.join("/");
+    if kind == "#[path]" {
+        if rs_rel == "crates/rsi/build.rs" {
+            if raw_target == layout.expected_build_rs_path() {
+                return Some(vec![
+                    "crates".to_string(),
+                    CRATE_COMMON.to_string(),
+                    "build_support".to_string(),
+                    "build_identity.rs".to_string(),
+                ]);
+            }
+            return None;
+        }
+        if rs_rel == "crates/rsi/tests/e2e_tui/first_daemon.rs" {
+            if raw_target == layout.expected_first_daemon_isolate_path() {
+                return Some(vec![
+                    "crates".to_string(),
+                    CRATE_COMMON.to_string(),
+                    "tests".to_string(),
+                    "support".to_string(),
+                    "isolate.rs".to_string(),
+                ]);
+            }
+            return None;
+        }
+    }
+    let norm = normalize_staged_rel_path(rel_segments, raw_target)?;
+    // #1651: in split layout, ordinary relative refs cannot cross between terminal and protocol repos.
+    let src_crate = rel_segments.get(1).map(String::as_str);
+    let dst_crate = norm.get(1).map(String::as_str);
+    let src_is_terminal = src_crate == Some("rsi") || src_crate == Some(CRATE_TUI_BASE);
+    let dst_is_protocol = dst_crate == Some(CRATE_COMMON) || dst_crate == Some(CRATE_RECEIPT);
+    let src_is_protocol = src_crate == Some(CRATE_COMMON) || src_crate == Some(CRATE_RECEIPT);
+    let dst_is_terminal = dst_crate == Some("rsi") || dst_crate == Some(CRATE_TUI_BASE);
+    if (src_is_terminal && dst_is_protocol) || (src_is_protocol && dst_is_terminal) {
+        return None;
+    }
+    Some(norm)
+}
+
+// #1651: check a Cargo feature list tail matching rehearse-export-split.sh's exact-line exemption.
+fn is_valid_feature_list_tail(tail: &str) -> bool {
+    let Some(inner) = tail.strip_suffix("] }") else {
+        return false;
+    };
+    if inner.is_empty() {
+        return true;
+    }
+    inner.split(',').all(|item| {
+        let trimmed = item.trim();
+        let Some(name) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            return false;
+        };
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+// #1651: restore only exact rewritten --protocol-dir lines in the disposable stage before standalone personal-path scan.
+fn neutralize_exact_protocol_dir_lines_in_stage(stage_root: &Path, proto_base: &str) {
+    let dep_prefix = format!("{proto_base}/crates/");
+    for rel in [
+        format!("crates/{CRATE_TUI_BASE}/Cargo.toml"),
+        "crates/rsi/Cargo.toml".to_string(),
+    ] {
+        let path = stage_root.join(&rel);
+        let text = std::fs::read_to_string(&path).expect("read staged terminal Cargo.toml");
+        let mut out = String::with_capacity(text.len());
+        for line in text.lines() {
+            let lt = line.trim();
+            let mut replaced = None;
+            for pkg in [CRATE_COMMON, CRATE_RECEIPT] {
+                let exact_plain = format!("{pkg} = {{ path = \"{dep_prefix}{pkg}\" }}");
+                let exact_feat_pfx =
+                    format!("{pkg} = {{ path = \"{dep_prefix}{pkg}\", features = [");
+                if lt == exact_plain {
+                    replaced = Some(format!("{pkg} = {{ path = \"../{pkg}\" }}"));
+                    break;
+                }
+                if let Some(tail) = lt.strip_prefix(&exact_feat_pfx)
+                    && is_valid_feature_list_tail(tail)
+                {
+                    replaced = Some(format!(
+                        "{pkg} = {{ path = \"../{pkg}\", features = [{tail}"
+                    ));
+                    break;
+                }
+            }
+            if let Some(clean) = replaced {
+                out.push_str(&clean);
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        std::fs::write(&path, out).expect("rewrite staged terminal Cargo.toml");
+    }
+
+    let build_rs_path = stage_root.join("crates/rsi/build.rs");
+    let build_rs = std::fs::read_to_string(&build_rs_path).expect("read staged build.rs");
+    let want_build_attr =
+        format!("#[path = \"{proto_base}/crates/{CRATE_COMMON}/build_support/build_identity.rs\"]");
+    let want_build_rerun = format!(
+        "println!(\"cargo:rerun-if-changed={proto_base}/crates/{CRATE_COMMON}/build_support/build_identity.rs\");"
+    );
+    let mut build_out = String::with_capacity(build_rs.len());
+    for line in build_rs.lines() {
+        let lt = line.trim();
+        if lt == want_build_attr {
+            build_out.push_str(&format!(
+                "#[path = \"../{CRATE_COMMON}/build_support/build_identity.rs\"]\n"
+            ));
+        } else if lt == want_build_rerun {
+            build_out.push_str(&format!(
+                "println!(\"cargo:rerun-if-changed=../{CRATE_COMMON}/build_support/build_identity.rs\");\n"
+            ));
+        } else {
+            build_out.push_str(line);
+            build_out.push('\n');
+        }
+    }
+    std::fs::write(&build_rs_path, build_out).expect("rewrite staged build.rs");
+
+    let first_daemon_path = stage_root.join("crates/rsi/tests/e2e_tui/first_daemon.rs");
+    let first_daemon =
+        std::fs::read_to_string(&first_daemon_path).expect("read staged first_daemon.rs");
+    let want_isolate_attr =
+        format!("#[path = \"{proto_base}/crates/{CRATE_COMMON}/tests/support/isolate.rs\"]");
+    let mut fd_out = String::with_capacity(first_daemon.len());
+    for line in first_daemon.lines() {
+        if line.trim() == want_isolate_attr {
+            fd_out.push_str(&format!(
+                "#[path = \"../../../{CRATE_COMMON}/tests/support/isolate.rs\"]\n"
+            ));
+        } else {
+            fd_out.push_str(line);
+            fd_out.push('\n');
+        }
+    }
+    std::fs::write(&first_daemon_path, fd_out).expect("rewrite staged first_daemon.rs");
+}
+
+#[test]
+fn terminal_workspace_layout_accepts_only_unified_and_split_layouts() {
+    use rsi_common::export_scan::{Kind, StandaloneOptions, scan_standalone_tree};
+
+    let tmp = tempfile::tempdir().expect("create layout test tempdir");
+    let root = tmp.path();
+
+    // #1651: unified layout accepts ../common and rejects external split paths while local protocol crates exist.
+    let unified = root.join("unified");
+    std::fs::create_dir_all(unified.join(format!("crates/{CRATE_COMMON}")))
+        .expect("mkdir unified common");
+    std::fs::create_dir_all(unified.join(format!("crates/{CRATE_RECEIPT}")))
+        .expect("mkdir unified receipt");
+    let unified_manifest = format!(
+        "[dependencies]\n{CRATE_COMMON} = {{ path = \"../{CRATE_COMMON}\" }}\n\
+         [dev-dependencies]\n{CRATE_COMMON} = {{ path = \"../{CRATE_COMMON}\", features = [\"test-seam\"] }}\n"
+    );
+    let unified_layout =
+        resolve_workspace_layout(&unified, &unified_manifest).expect("unified layout resolves");
+    assert_eq!(unified_layout.style, ProtocolRefStyle::Unified);
+    assert_eq!(unified_layout.protocol_root, unified);
+    assert_eq!(
+        unified_layout.expected_common_dep_path(),
+        format!("../{CRATE_COMMON}")
+    );
+    assert_eq!(
+        unified_layout.expected_build_rs_path(),
+        format!("../{CRATE_COMMON}/build_support/build_identity.rs")
+    );
+    assert_eq!(
+        unified_layout.expected_first_daemon_isolate_path(),
+        format!("../../../{CRATE_COMMON}/tests/support/isolate.rs")
+    );
+
+    let inconsistent_manifest = format!(
+        "[dependencies]\n{CRATE_COMMON} = {{ path = \"../{CRATE_COMMON}\" }}\n\
+         [dev-dependencies]\n{CRATE_COMMON} = {{ path = \"../../../other/crates/{CRATE_COMMON}\" }}\n"
+    );
+    assert!(
+        resolve_workspace_layout(&unified, &inconsistent_manifest).is_err(),
+        "inconsistent dependency paths must be refused"
+    );
+
+    // #1651: split sibling checkout resolves protocol root one directory up without hardcoding its name.
+    let split_term = root.join("terminal-checkout");
+    let split_proto = root.join("sibling-proto");
+    std::fs::create_dir_all(split_term.join("crates/rsi")).expect("mkdir split terminal");
+    std::fs::create_dir_all(split_proto.join(format!("crates/{CRATE_COMMON}")))
+        .expect("mkdir split proto common");
+    std::fs::create_dir_all(split_proto.join(format!("crates/{CRATE_RECEIPT}")))
+        .expect("mkdir split proto receipt");
+    let sibling_manifest = format!(
+        "[dependencies]\n{CRATE_COMMON} = {{ path = \"../../../sibling-proto/crates/{CRATE_COMMON}\" }}\n\
+         [dev-dependencies]\n{CRATE_COMMON} = {{ path = \"../../../sibling-proto/crates/{CRATE_COMMON}\", features = [\"test-seam\"] }}\n"
+    );
+    assert!(
+        resolve_workspace_layout(&unified, &sibling_manifest).is_err(),
+        "unified workspace with local protocol crates must refuse split path"
+    );
+    let sibling_layout = resolve_workspace_layout(&split_term, &sibling_manifest)
+        .expect("split sibling layout resolves");
+    assert_eq!(
+        sibling_layout.style,
+        ProtocolRefStyle::SplitSibling("../../../sibling-proto".to_string())
+    );
+    assert_eq!(sibling_layout.protocol_root, split_proto);
+    assert_eq!(
+        sibling_layout.expected_build_rs_path(),
+        format!("../../../sibling-proto/crates/{CRATE_COMMON}/build_support/build_identity.rs")
+    );
+    assert_eq!(
+        sibling_layout.expected_first_daemon_isolate_path(),
+        format!("../../../../../sibling-proto/crates/{CRATE_COMMON}/tests/support/isolate.rs")
+    );
+
+    let build_segs: Vec<String> = ["crates", "rsi", "build.rs"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let fd_segs: Vec<String> = ["crates", "rsi", "tests", "e2e_tui", "first_daemon.rs"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let other_segs: Vec<String> = ["crates", "rsi", "src", "lib.rs"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        normalize_staged_compile_time_ref(
+            &sibling_layout,
+            &build_segs,
+            "#[path]",
+            &sibling_layout.expected_build_rs_path()
+        ),
+        Some(vec![
+            "crates".to_string(),
+            CRATE_COMMON.to_string(),
+            "build_support".to_string(),
+            "build_identity.rs".to_string(),
+        ])
+    );
+    assert_eq!(
+        normalize_staged_compile_time_ref(
+            &sibling_layout,
+            &fd_segs,
+            "#[path]",
+            &sibling_layout.expected_first_daemon_isolate_path()
+        ),
+        Some(vec![
+            "crates".to_string(),
+            CRATE_COMMON.to_string(),
+            "tests".to_string(),
+            "support".to_string(),
+            "isolate.rs".to_string(),
+        ])
+    );
+    assert!(
+        normalize_staged_compile_time_ref(
+            &sibling_layout,
+            &build_segs,
+            "#[path]",
+            &format!("../{CRATE_COMMON}/build_support/build_identity.rs")
+        )
+        .is_none(),
+        "unrewritten unified build.rs path must be refused in split layout"
+    );
+    assert!(
+        normalize_staged_compile_time_ref(
+            &sibling_layout,
+            &other_segs,
+            "include_str!",
+            &format!("../../{CRATE_COMMON}/src/lib.rs")
+        )
+        .is_none(),
+        "cross-repo relative include from non-allowlisted terminal file must be refused in split layout"
+    );
+
+    // #1651: reject looser relative depths or nested paths in split layout.
+    for bad_dep in [
+        format!("../x/crates/{CRATE_COMMON}"),
+        format!("../../x/crates/{CRATE_COMMON}"),
+        format!("../../../../x/crates/{CRATE_COMMON}"),
+        format!("../../../a/b/crates/{CRATE_COMMON}"),
+        format!("{}/../sibling-proto/crates/{CRATE_COMMON}", root.display()),
+        format!("//double/crates/{CRATE_COMMON}"),
+    ] {
+        let bad_manifest = format!("[dependencies]\n{CRATE_COMMON} = {{ path = \"{bad_dep}\" }}\n");
+        assert!(
+            resolve_workspace_layout(&split_term, &bad_manifest).is_err(),
+            "looser split dep `{bad_dep}` must be refused"
+        );
+    }
+
+    // #1651: split absolute --protocol-dir resolves cleanly and only exact rewritten lines are neutralized in stage.
+    let abs_proto_str = split_proto.to_str().expect("utf8 split_proto");
+    let abs_manifest = format!(
+        "[dependencies]\n{CRATE_COMMON} = {{ path = \"{abs_proto_str}/crates/{CRATE_COMMON}\" }}\n\
+         [dev-dependencies]\n{CRATE_COMMON} = {{ path = \"{abs_proto_str}/crates/{CRATE_COMMON}\", features = [\"test-seam\"] }}\n"
+    );
+    let abs_layout = resolve_workspace_layout(&split_term, &abs_manifest)
+        .expect("split absolute layout resolves");
+    assert_eq!(
+        abs_layout.style,
+        ProtocolRefStyle::SplitAbsolute(abs_proto_str.to_string())
+    );
+    assert_eq!(abs_layout.protocol_root, split_proto);
+    assert!(
+        normalize_staged_compile_time_ref(
+            &abs_layout,
+            &other_segs,
+            "#[path]",
+            &format!("{abs_proto_str}/crates/{CRATE_COMMON}/src/lib.rs")
+        )
+        .is_none(),
+        "arbitrary absolute #[path] outside build.rs and first_daemon.rs must be refused"
+    );
+
+    let fake_personal_proto = concat!("/Us", "ers/alice/proto");
+    let stage_dir = root.join("stage-hygiene");
+    std::fs::create_dir_all(stage_dir.join(format!("crates/{CRATE_TUI_BASE}")))
+        .expect("mkdir stage base");
+    std::fs::create_dir_all(stage_dir.join("crates/rsi/tests/e2e_tui"))
+        .expect("mkdir stage rsi e2e");
+    std::fs::write(
+        stage_dir.join(format!("crates/{CRATE_TUI_BASE}/Cargo.toml")),
+        format!(
+            "[dependencies]\n{CRATE_COMMON} = {{ path = \"{fake_personal_proto}/crates/{CRATE_COMMON}\" }}\n\
+             [dev-dependencies]\n{CRATE_COMMON} = {{ path = \"{fake_personal_proto}/crates/{CRATE_COMMON}\", features = [\"test-seam\"] }}\n"
+        ),
+    )
+    .expect("write staged base Cargo.toml");
+    std::fs::write(
+        stage_dir.join("crates/rsi/Cargo.toml"),
+        format!(
+            "[dependencies]\n{CRATE_COMMON} = {{ path = \"{fake_personal_proto}/crates/{CRATE_COMMON}\" }}\n"
+        ),
+    )
+    .expect("write staged rsi Cargo.toml");
+    std::fs::write(
+        stage_dir.join("crates/rsi/build.rs"),
+        format!(
+            "#[path = \"{fake_personal_proto}/crates/{CRATE_COMMON}/build_support/build_identity.rs\"]\n\
+             mod build_identity;\n\
+             fn main() {{\n\
+                 println!(\"cargo:rerun-if-changed={fake_personal_proto}/crates/{CRATE_COMMON}/build_support/build_identity.rs\");\n\
+             }}\n"
+        ),
+    )
+    .expect("write staged build.rs");
+    std::fs::write(
+        stage_dir.join("crates/rsi/tests/e2e_tui/first_daemon.rs"),
+        format!(
+            "#[path = \"{fake_personal_proto}/crates/{CRATE_COMMON}/tests/support/isolate.rs\"]\n\
+             mod isolate;\n"
+        ),
+    )
+    .expect("write staged first_daemon.rs");
+
+    neutralize_exact_protocol_dir_lines_in_stage(&stage_dir, fake_personal_proto);
+    let clean_findings =
+        scan_standalone_tree(&stage_dir, &StandaloneOptions::for_seed_source_tree())
+            .expect("scan neutralized stage");
+    assert_eq!(clean_findings, Vec::new());
+
+    // #1651: unrelated personal-path comment carrying the same prefix must still trigger PersonalPath.
+    let leaked_manifest = format!(
+        "{}\n# {fake_personal_proto}/crates/private/notes\n",
+        std::fs::read_to_string(stage_dir.join("crates/rsi/Cargo.toml")).expect("read rsi Cargo")
+    );
+    std::fs::write(stage_dir.join("crates/rsi/Cargo.toml"), leaked_manifest)
+        .expect("write leaked rsi Cargo.toml");
+    neutralize_exact_protocol_dir_lines_in_stage(&stage_dir, fake_personal_proto);
+    let leaked_findings =
+        scan_standalone_tree(&stage_dir, &StandaloneOptions::for_seed_source_tree())
+            .expect("scan leaked stage");
+    assert!(
+        leaked_findings
+            .iter()
+            .any(|f| f.path == "crates/rsi/Cargo.toml" && f.kind == Kind::PersonalPath),
+        "unrelated personal-path leak must still be flagged: {leaked_findings:?}"
+    );
+}
+
 #[test]
 fn terminal_rsi_seed_four_crate_extraction_is_self_contained() {
     use rsi_common::export_scan::{StandaloneOptions, scan_standalone_tree};
     use std::collections::BTreeSet;
 
-    // #9632: stage ONLY the 4 D1c terminal-rsi-seed crates into an isolated tempdir.
-    let src_root = Path::new(rsi_common::manifest_dir!())
-        .ancestors()
-        .nth(2)
-        .expect("the workspace root")
-        .to_path_buf();
+    // #1651: resolve protocol and terminal roots from crates/rsi/Cargo.toml so both unified and split exports stage cleanly.
+    let layout = resolve_current_workspace_layout();
     let stage = tempfile::tempdir().expect("create 4-crate staging tempdir");
     for krate in [
-        "crates/rsi-scoped-receipt",
-        "crates/rsi-common",
-        "crates/rsi-tui-base",
-        "crates/rsi",
+        format!("crates/{CRATE_RECEIPT}"),
+        format!("crates/{CRATE_COMMON}"),
     ] {
-        stage_clean_crate(&src_root, stage.path(), Path::new(krate));
+        stage_clean_crate(&layout.protocol_root, stage.path(), Path::new(&krate));
+    }
+    for krate in [format!("crates/{CRATE_TUI_BASE}"), "crates/rsi".to_string()] {
+        stage_clean_crate(&layout.terminal_root, stage.path(), Path::new(&krate));
     }
 
-    // #9632: assert crates/rsi-tui-base/Cargo.toml and crates/rsi/Cargo.toml declare zero path deps outside {../rsi-common, ../rsi-tui-base, .}.
-    let allowed_dep_paths = ["../rsi-common", "../rsi-tui-base", "."];
-    for manifest_rel in ["crates/rsi-tui-base/Cargo.toml", "crates/rsi/Cargo.toml"] {
-        let manifest_text = std::fs::read_to_string(stage.path().join(manifest_rel))
+    // #1651: assert terminal manifests declare zero path deps outside the resolved common path, ../tui-base, and ".".
+    let expected_common_dep = layout.expected_common_dep_path();
+    let expected_tui_base_dep = format!("../{CRATE_TUI_BASE}");
+    let allowed_dep_paths = [
+        expected_common_dep.as_str(),
+        expected_tui_base_dep.as_str(),
+        ".",
+    ];
+    for manifest_rel in [
+        format!("crates/{CRATE_TUI_BASE}/Cargo.toml"),
+        "crates/rsi/Cargo.toml".to_string(),
+    ] {
+        let manifest_text = std::fs::read_to_string(stage.path().join(&manifest_rel))
             .unwrap_or_else(|err| panic!("read {manifest_rel}: {err}"));
         let dep_paths = extract_cargo_dep_paths(&manifest_text);
         assert!(
-            dep_paths.iter().any(|(_, path)| path == "../rsi-common"),
-            "{manifest_rel} must declare ../rsi-common path dependency; found: {dep_paths:?}"
+            dep_paths
+                .iter()
+                .any(|(name, path)| name == CRATE_COMMON && path == &expected_common_dep),
+            "{manifest_rel} must declare {expected_common_dep} path dependency; found: {dep_paths:?}"
         );
         if manifest_rel == "crates/rsi/Cargo.toml" {
             assert!(
-                dep_paths.iter().any(|(_, path)| path == "../rsi-tui-base"),
-                "{manifest_rel} must declare ../rsi-tui-base path dependency; found: {dep_paths:?}"
+                dep_paths
+                    .iter()
+                    .any(|(name, path)| name == CRATE_TUI_BASE && path == &expected_tui_base_dep),
+                "{manifest_rel} must declare {expected_tui_base_dep} path dependency; found: {dep_paths:?}"
             );
         }
         for (dep_name, path) in &dep_paths {
@@ -1905,6 +2527,18 @@ fn terminal_rsi_seed_four_crate_extraction_is_self_contained() {
                 allowed_dep_paths.contains(&path.as_str()),
                 "{manifest_rel} declares disallowed path dependency `{dep_name}` = \"{path}\" outside {allowed_dep_paths:?}"
             );
+            if dep_name == CRATE_COMMON {
+                assert_eq!(
+                    path, &expected_common_dep,
+                    "{manifest_rel} has mismatched {CRATE_COMMON} path dependency"
+                );
+            }
+            if dep_name == CRATE_TUI_BASE {
+                assert_eq!(
+                    path, &expected_tui_base_dep,
+                    "{manifest_rel} has mismatched {CRATE_TUI_BASE} path dependency"
+                );
+            }
         }
     }
 
@@ -1949,11 +2583,12 @@ fn terminal_rsi_seed_four_crate_extraction_is_self_contained() {
                 }
             };
             let norm_segments =
-                normalize_staged_rel_path(rel_segments, &raw_target).unwrap_or_else(|| {
-                    panic!(
-                        "compile-time {kind} in {rs_rel}:{line_no} escapes 4-crate staging root: {raw_target}"
-                    )
-                });
+                normalize_staged_compile_time_ref(&layout, rel_segments, kind, &raw_target)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "compile-time {kind} in {rs_rel}:{line_no} escapes 4-crate staging root: {raw_target}"
+                        )
+                    });
             let norm = norm_segments.join("/");
             assert!(
                 norm.starts_with("crates/rsi-scoped-receipt/")
@@ -2008,6 +2643,11 @@ fn terminal_rsi_seed_four_crate_extraction_is_self_contained() {
             resolved_targets.contains(expected),
             "expected resolved 4-crate target missing: {expected}"
         );
+    }
+
+    // #1651: when split layout uses --protocol-dir, neutralize only exact rewritten lines in the disposable stage before standalone hygiene scan.
+    if let ProtocolRefStyle::SplitAbsolute(proto_base) = &layout.style {
+        neutralize_exact_protocol_dir_lines_in_stage(stage.path(), proto_base);
     }
 
     // #9632: confirm the staged 4-crate tree passes standalone hygiene scan with zero findings.

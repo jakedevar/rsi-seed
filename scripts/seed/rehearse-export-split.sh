@@ -18,13 +18,14 @@ die() {
 
 usage() {
     cat <<'EOF'
-Usage: rehearse-export-split.sh --target <protocol|terminal> [--out DIR] [--protocol-dir DIR] [--check-only] [--verify-cargo-check] [--repo DIR]
+Usage: rehearse-export-split.sh --target <protocol|terminal> [--out DIR] [--protocol-dir DIR] [--check-only] [--verify-cargo-check] [--verify-cargo-test] [--repo DIR]
 
   --target TARGET       Split export target: protocol or terminal (required).
   --out DIR             Target empty-or-new directory for export (or existing export dir with --check-only).
-  --protocol-dir DIR    Exported protocol checkout path for terminal dependency rewrite (required with --verify-cargo-check for terminal).
+  --protocol-dir DIR    Exported protocol checkout path for terminal dependency rewrite (required with --verify-cargo-check or --verify-cargo-test for terminal).
   --check-only          Validate without leaving an exported directory (or validate an existing --out directory in place).
   --verify-cargo-check  Run offline `cargo check --workspace --all-targets --offline` against the exported workspace.
+  --verify-cargo-test   Run offline `cargo test --workspace --lib --offline` against the exported workspace.
   --repo DIR            Source Git repository root (defaults to the repository containing this script).
   -h, --help            Show this usage text.
 EOF
@@ -40,6 +41,8 @@ check_only="no"
 seen_check_only="no"
 verify_cargo_check="no"
 seen_verify_cargo_check="no"
+verify_cargo_test="no"
+seen_verify_cargo_test="no"
 repo_arg=""
 seen_repo="no"
 
@@ -102,6 +105,12 @@ while [ "$#" -gt 0 ]; do
             verify_cargo_check="yes"
             shift
             ;;
+        --verify-cargo-test)
+            [ "$seen_verify_cargo_test" = "no" ] || die "--verify-cargo-test specified more than once"
+            seen_verify_cargo_test="yes"
+            verify_cargo_test="yes"
+            shift
+            ;;
         --repo)
             [ "$#" -ge 2 ] || die "--repo requires a directory argument"
             [ "$seen_repo" = "no" ] || die "--repo specified more than once"
@@ -133,9 +142,9 @@ case "$target" in
     *) die "unknown target: $target (expected protocol or terminal)" ;;
 esac
 
-if [ "$check_only" = "no" ] && [ -z "$out_dir" ] && [ "$verify_cargo_check" = "no" ]; then
+if [ "$check_only" = "no" ] && [ -z "$out_dir" ] && [ "$verify_cargo_check" = "no" ] && [ "$verify_cargo_test" = "no" ]; then
     usage >&2
-    die "either --out DIR, --check-only, or --verify-cargo-check is required"
+    die "either --out DIR, --check-only, --verify-cargo-check, or --verify-cargo-test is required"
 fi
 
 if [ "$target" = "protocol" ] && [ -n "$protocol_dir_arg" ]; then
@@ -144,6 +153,10 @@ fi
 
 if [ "$target" = "terminal" ] && [ "$verify_cargo_check" = "yes" ] && [ -z "$protocol_dir_arg" ]; then
     die "--verify-cargo-check with --target terminal requires --protocol-dir pointing at an exported protocol tree"
+fi
+
+if [ "$target" = "terminal" ] && [ "$verify_cargo_test" = "yes" ] && [ -z "$protocol_dir_arg" ]; then
+    die "--verify-cargo-test with --target terminal requires --protocol-dir pointing at an exported protocol tree"
 fi
 
 # #1649: strip trailing slashes while preserving bare '/'.
@@ -1391,10 +1404,34 @@ run_verify_cargo_check() {
     # #1650: verify original ownership marker survived extraction without re-stamping.
     verify_owned_dir "$check_ws" "$owner_git_marker_rel" \
         || die "refusing to run cargo check: workspace ownership marker mismatch: $check_ws"
-    CARGO_TARGET_DIR="$check_target" cargo check \
+    # #1651: run cargo inside the staged workspace so Cargo discovers only the exported .cargo/config.toml and never the caller's.
+    (cd "$check_ws" && CARGO_TARGET_DIR="$check_target" cargo check \
         --manifest-path "$check_ws/Cargo.toml" \
-        --workspace --all-targets --offline \
+        --workspace --all-targets --offline) \
         || die "cargo check --workspace --all-targets --offline failed on exported $target workspace"
+}
+
+# #1651: run offline cargo test on an owned disposable copy under tmp_root so the exported repo tree and Cargo.lock stay untouched.
+run_verify_cargo_test() {
+    local target_dir="$1"
+    local test_ws="$tmp_root/cargo-test-ws"
+    local test_target="$tmp_root/cargo-test-target"
+    command -v cargo >/dev/null 2>&1 || die "cargo is required for --verify-cargo-test"
+    # #1651: verify ownership marker before clearing disposable cargo-test directories.
+    remove_owned_dir "$test_ws" "$owner_git_marker_rel" || die "refusing to remove unowned cargo-test workspace: $test_ws"
+    remove_owned_dir "$test_target" "$owner_marker_name" || die "refusing to remove unowned cargo-test target: $test_target"
+    mkdir -p "$test_ws" "$test_target"
+    mark_owned_dir "$test_ws" "$owner_git_marker_rel"
+    mark_owned_dir "$test_target" "$owner_marker_name"
+    (cd "$target_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$test_ws" && tar -xf -)
+    # #1651: verify original ownership marker survived extraction without re-stamping.
+    verify_owned_dir "$test_ws" "$owner_git_marker_rel" \
+        || die "refusing to run cargo test: workspace ownership marker mismatch: $test_ws"
+    # #1651: run cargo inside the staged workspace so Cargo discovers only the exported .cargo/config.toml and never the caller's.
+    (cd "$test_ws" && CARGO_TARGET_DIR="$test_target" cargo test \
+        --manifest-path "$test_ws/Cargo.toml" \
+        --workspace --lib --offline) \
+        || die "cargo test --workspace --lib --offline failed on exported $target workspace"
 }
 
 # #1649: initialize ONE deterministic fresh orphan commit using rehearse-export.sh identity and pinned UTC dates.
@@ -1448,6 +1485,9 @@ if [ "$check_only" = "yes" ] && [ -n "$out_dir" ]; then
     fi
     if [ "$verify_cargo_check" = "yes" ]; then
         run_verify_cargo_check "$out_dir"
+    fi
+    if [ "$verify_cargo_test" = "yes" ]; then
+        run_verify_cargo_test "$out_dir"
     fi
     print_split_clean_line "$out_dir"
     exit 0
@@ -1515,6 +1555,10 @@ fi
 
 if [ "$verify_cargo_check" = "yes" ]; then
     run_verify_cargo_check "$stage_dir"
+fi
+
+if [ "$verify_cargo_test" = "yes" ]; then
+    run_verify_cargo_test "$stage_dir"
 fi
 
 if [ "$check_only" = "yes" ] || [ -z "$out_dir" ]; then

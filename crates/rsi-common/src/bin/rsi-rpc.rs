@@ -1106,7 +1106,9 @@ mod tests {
         for verb in rsi_common::seed_verbs::SEED_VERBS {
             assert!(stdout.contains(verb.method), "{stdout}");
         }
-        assert!(!stdout.contains("AgentGetStatus"), "{stdout}");
+        // #9642: S3/S5 added `AgentGetStatus` and `AgentReadSessionEvents`; `AgentSpawnChild` stays excluded.
+        assert!(stdout.contains("AgentGetStatus"), "{stdout}");
+        assert!(stdout.contains("AgentReadSessionEvents"), "{stdout}");
         assert!(!stdout.contains("AgentSpawnChild"), "{stdout}");
 
         for verb in rsi_common::seed_verbs::SEED_VERBS {
@@ -1168,6 +1170,30 @@ mod tests {
             "AgentCreateIssue",
             "--params",
             r#"{"title":"x","idempotency_key":"k1","assignee":"operator"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 1);
+        assert!(!dispatched);
+        let err: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(err["error"]["code"], "invalid_input");
+
+        // #9642: Validate S3/S5 status and event read verbs offline via `seed-rpc --seed <Verb> --validate`.
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentGetStatus",
+            "--params",
+            r#"{"session_id":"01234567","fields":"summary"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 0);
+        assert!(stdout.is_empty());
+        assert!(!dispatched);
+
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentReadSessionEvents",
+            "--params",
+            r#"{"session_id":"01234567","final_message_full":true}"#,
             "--validate",
         ]);
         assert_eq!(code, 1);

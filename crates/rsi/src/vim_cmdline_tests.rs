@@ -578,8 +578,6 @@ async fn on_a_narrow_screen_a_line_typed_past_the_create_entity_forms_body_row_e
     assert_eq!(entity_body(&app).content(), "alpha beta");
 }
 
-// ---- `?` in the text box of a form ----
-
 #[tokio::test]
 async fn a_question_mark_opens_the_backward_search_line_in_the_create_entity_forms_body() {
     let _theme = fresh_search_state();
@@ -626,9 +624,11 @@ async fn a_question_mark_opens_the_backward_search_line_in_the_create_entity_for
         "and again, to the one before that"
     );
 
-    // Esc cancels the line; at rest in normal mode it would close the form.
     press(&mut app, "?zq<Esc>").await;
-    assert!(entity_body(&app).vim_state.cmdline.is_none());
+    assert!(
+        entity_body(&app).vim_state.cmdline.is_none(),
+        "Esc cancels the open line; at rest in normal mode it would close the form"
+    );
     assert_eq!(entity_body(&app).textarea.cursor_pos(), (0, 6));
     assert_eq!(entity_body(&app).content(), TEXT);
 }
@@ -647,6 +647,145 @@ async fn on_a_narrow_screen_a_backward_search_typed_past_the_create_entity_forms
     press(&mut app, "<Esc>").await;
     assert!(entity_body(&app).vim_state.cmdline.is_none());
     assert_eq!(entity_body(&app).content(), "alpha beta");
+}
+
+const A_WORD_TWICE: &str = "alpha beta alpha beta";
+
+#[tokio::test]
+async fn a_question_mark_opens_the_backward_search_line_on_the_provider_forms_hint_row() {
+    let _theme = fresh_search_state();
+    let mut app = Box::new(crate::app::app_test_helpers::with_session_list(1));
+    crate::overlay::provider_form::open_provider_form(&mut app, None);
+    press(&mut app, &format!("{A_WORD_TWICE}<Esc>")).await;
+    assert!(
+        provider_name(&app).mode == crate::types::PopupMode::Normal,
+        "the Name field opens in insert mode and Esc leaves it at rest in normal mode"
+    );
+    assert_eq!(provider_name(&app).textarea.cursor_pos(), (0, 20));
+    assert!(provider_name(&app).vim_state.cmdline.is_none());
+
+    press(&mut app, "?").await;
+    let line = provider_name(&app).vim_state.cmdline.as_ref();
+    assert_eq!(
+        line.map(|line| (line.prefix(), line.text.as_str())),
+        Some(('?', "")),
+        "`?` at rest in normal mode opens the backward search line"
+    );
+    assert_eq!(
+        provider_name(&app).content(),
+        A_WORD_TWICE,
+        "and types nothing"
+    );
+
+    press(&mut app, "alpha").await;
+    let screen = draw_narrow(&mut app);
+    let (x, y) = drawn_at(&screen, "?alpha");
+    check(
+        cells(&screen, y, x - 2, x) == "│ " && screen[(x - 2, y + 1)].symbol() == "└",
+        "the ? line is on the form's hint row: the border and a blank are left of it and the \
+         bottom border is under it",
+        &screen,
+    );
+    assert_eq!(
+        reversed(&screen, y, x, x + 46),
+        [x + 6],
+        "the cursor is the cell after the word typed\n{}",
+        dump(&screen)
+    );
+
+    press(&mut app, "<CR>").await;
+    assert!(
+        provider_name(&app).vim_state.cmdline.is_none(),
+        "Enter closes the line"
+    );
+    assert_eq!(
+        provider_name(&app).textarea.cursor_pos(),
+        (0, 11),
+        "Enter goes to the match before the cursor"
+    );
+
+    press(&mut app, "?zq<Esc>").await;
+    let name = provider_name(&app);
+    assert!(
+        name.vim_state.cmdline.is_none(),
+        "Esc cancels the open line; the form stays open"
+    );
+    assert_eq!(name.textarea.cursor_pos(), (0, 11));
+    assert_eq!(name.content(), A_WORD_TWICE);
+}
+
+fn project_field(app: &App) -> &InputSurface {
+    crate::overlay::project_form::focused_surface(&app.overlay)
+        .expect("expected the project form to stay open on a text field")
+}
+
+#[tokio::test]
+async fn a_question_mark_opens_the_backward_search_line_in_the_project_forms_border() {
+    const BEFORE: &str = "┌ New Project  NORMAL  ";
+
+    let _theme = fresh_search_state();
+    let mut app = Box::new(crate::app::app_test_helpers::with_session_list(0));
+    app.overlay = OverlayState::ProjectForm {
+        focused_field: 0,
+        name: String::new(),
+        path: "/srv/app".to_string(),
+        color_index: 0,
+        editing_id: None,
+        text: Default::default(),
+    };
+    crate::overlay::project_form::sync_project_text(&mut app);
+    press(&mut app, &format!("{A_WORD_TWICE}<Esc>")).await;
+    assert_eq!(project_name(&app), A_WORD_TWICE);
+    assert!(
+        project_field(&app).mode == crate::types::PopupMode::Normal,
+        "the Name field is loaded in insert mode and Esc leaves it at rest in normal mode"
+    );
+    assert_eq!(project_field(&app).textarea.cursor_pos(), (0, 20));
+    assert!(project_field(&app).vim_state.cmdline.is_none());
+
+    press(&mut app, "?").await;
+    let line = project_field(&app).vim_state.cmdline.as_ref();
+    assert_eq!(
+        line.map(|line| (line.prefix(), line.text.as_str())),
+        Some(('?', "")),
+        "`?` at rest in normal mode opens the backward search line"
+    );
+    assert_eq!(project_name(&app), A_WORD_TWICE, "and types nothing");
+
+    press(&mut app, "alpha").await;
+    let screen = draw_narrow(&mut app);
+    let (x, y) = drawn_at(&screen, "?alpha");
+    let before = u16::try_from(BEFORE.chars().count()).unwrap();
+    check(
+        cells(&screen, y, x - before, x) == BEFORE,
+        "the ? line is in the title of the form's border, after the form's name and the mode",
+        &screen,
+    );
+    assert_eq!(
+        reversed(&screen, y, x, x + 24),
+        [x + 6],
+        "the cursor is the cell after the word typed\n{}",
+        dump(&screen)
+    );
+
+    press(&mut app, "<CR>").await;
+    assert!(
+        project_field(&app).vim_state.cmdline.is_none(),
+        "Enter closes the line; the form does not save and stays open"
+    );
+    assert_eq!(
+        project_field(&app).textarea.cursor_pos(),
+        (0, 11),
+        "Enter goes to the match before the cursor"
+    );
+
+    press(&mut app, "?zq<Esc>").await;
+    assert!(
+        project_field(&app).vim_state.cmdline.is_none(),
+        "Esc cancels the open line; the form stays open"
+    );
+    assert_eq!(project_field(&app).textarea.cursor_pos(), (0, 11));
+    assert_eq!(project_name(&app), A_WORD_TWICE);
 }
 
 // ---- a line longer than the cells a form's border has for it ----

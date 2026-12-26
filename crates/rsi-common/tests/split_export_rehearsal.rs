@@ -2076,3 +2076,713 @@ fn regression_quote_aware_toml_header_comments_1650() {
         String::from_utf8_lossy(&recheck.stderr)
     );
 }
+
+#[test]
+fn verify_cargo_test_cli_validation_and_wiring_1651() {
+    let Some(script) = require_split_rehearsal_script() else {
+        return;
+    };
+    let script_str = script.to_str().expect("utf8 script path");
+
+    // #1651: usage text advertises --verify-cargo-test.
+    let help = run_cmd(script_str, &["--help"], Some(&workspace_root()));
+    assert!(
+        help.status.success(),
+        "--help failed:\n{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("--verify-cargo-test"),
+        "--help must mention --verify-cargo-test:\n{help_stdout}"
+    );
+
+    // #1651: CLI validation refuses repeated --verify-cargo-test, terminal without --protocol-dir, and invalid forms.
+    let bad_cli_cases: [(&str, &[&str], &str); 8] = [
+        (
+            "repeated_verify_cargo_test",
+            &[
+                "--target",
+                "protocol",
+                "--verify-cargo-test",
+                "--verify-cargo-test",
+            ],
+            "more than once",
+        ),
+        (
+            "terminal_cargo_test_without_protocol_dir",
+            &["--target", "terminal", "--verify-cargo-test"],
+            "requires --protocol-dir",
+        ),
+        (
+            "terminal_cargo_test_with_check_only_without_protocol_dir",
+            &[
+                "--target",
+                "terminal",
+                "--check-only",
+                "--verify-cargo-test",
+            ],
+            "requires --protocol-dir",
+        ),
+        (
+            "protocol_dir_on_protocol_with_verify_cargo_test",
+            &[
+                "--target",
+                "protocol",
+                "--protocol-dir",
+                "/tmp",
+                "--verify-cargo-test",
+            ],
+            "only valid with --target terminal",
+        ),
+        (
+            "verify_cargo_test_value_form",
+            &["--target", "protocol", "--verify-cargo-test=yes"],
+            "unknown option",
+        ),
+        (
+            "missing_target_with_verify_cargo_test",
+            &["--verify-cargo-test"],
+            "--target",
+        ),
+        (
+            "unknown_target_with_verify_cargo_test",
+            &["--target", "bogus", "--verify-cargo-test"],
+            "unknown target",
+        ),
+        (
+            "missing_mode_mentions_verify_cargo_test",
+            &["--target", "protocol"],
+            "--verify-cargo-test",
+        ),
+    ];
+
+    #[cfg(not(unix))]
+    for (label, args, expected_err) in bad_cli_cases {
+        let res = run_cmd(script_str, args, Some(&workspace_root()));
+        assert!(
+            !res.status.success(),
+            "CLI negative case `{label}` must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "expected `{expected_err}` for `{label}`, got: {stderr}"
+        );
+    }
+
+    // #1651: prove negative CLI refusals, staged-cwd execution, ownership-marker staging, non-zero failure, and clean --out via a PATH cargo shim (never invoking real cargo).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("create verify-cargo-test wiring tempdir");
+        let tmp_root = canonical_dir(tmp.path());
+        let repo_root_phys = canonical_dir(&workspace_root());
+        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+
+        // #1651: plant a separate caller tree carrying a poisoned .cargo/config.toml to prove cargo never runs under the caller's cwd.
+        let caller_root = tmp_root.join("caller-tree");
+        let caller_cwd = caller_root.join("nested/work");
+        std::fs::create_dir_all(caller_root.join(".cargo")).expect("mkdir caller .cargo");
+        std::fs::create_dir_all(&caller_cwd).expect("mkdir caller_cwd");
+        std::fs::write(
+            caller_root.join(".cargo/config.toml"),
+            "# caller-poison-config\n[build]\nrustflags = [\"--caller-leak\"]\n",
+        )
+        .expect("write poisoned caller .cargo/config.toml");
+
+        // #1651: PATH cargo shim logs every invocation, records physical pwd/argv/markers, and mutates staged Cargo.lock to prove --out stays untouched.
+        let shim_dir = tmp_root.join("cargo-shim-bin");
+        std::fs::create_dir_all(&shim_dir).expect("mkdir cargo shim bin");
+        let cargo_shim = shim_dir.join("cargo");
+        std::fs::write(
+            &cargo_shim,
+            "#!/bin/sh\n\
+             set -eu\n\
+             if [ -n \"${SHIM_ANY_CALL_LOG:-}\" ]; then\n\
+                 printf '%s\\n' \"$*\" >> \"$SHIM_ANY_CALL_LOG\"\n\
+             fi\n\
+             if [ \"$1\" = \"metadata\" ]; then\n\
+                 printf '{\"packages\":[]}\\n'\n\
+                 exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"test\" ] || [ \"$1\" = \"check\" ]; then\n\
+                 manifest=\"\"\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                     if [ \"$prev\" = \"--manifest-path\" ]; then\n\
+                         manifest=\"$a\"\n\
+                         break\n\
+                     fi\n\
+                     prev=\"$a\"\n\
+                 done\n\
+                 ws_dir=$(dirname \"$manifest\")\n\
+                 cwd_phys=$(pwd -P)\n\
+                 ws_phys=$(cd \"$ws_dir\" && pwd -P)\n\
+                 tgt_phys=$(cd \"${CARGO_TARGET_DIR:-}\" && pwd -P)\n\
+                 ws_owner=$(cat \"$ws_dir/.git/.rehearse-export-split-owner\" 2>/dev/null || printf 'MISSING')\n\
+                 tgt_owner=$(cat \"${CARGO_TARGET_DIR:-}/.rehearse-export-split-owner\" 2>/dev/null || printf 'MISSING')\n\
+                 if [ -f .cargo/config.toml ]; then\n\
+                     cwd_has_cfg=\"yes\"\n\
+                 else\n\
+                     cwd_has_cfg=\"no\"\n\
+                 fi\n\
+                 if grep -q 'caller-poison-config' .cargo/config.toml 2>/dev/null; then\n\
+                     cwd_has_poison=\"yes\"\n\
+                 else\n\
+                     cwd_has_poison=\"no\"\n\
+                 fi\n\
+                 {\n\
+                     printf 'ARGS=%s\\n' \"$*\"\n\
+                     printf 'CWD_PHYS=%s\\n' \"$cwd_phys\"\n\
+                     printf 'WS_DIR=%s\\n' \"$ws_dir\"\n\
+                     printf 'WS_PHYS=%s\\n' \"$ws_phys\"\n\
+                     printf 'TARGET_DIR=%s\\n' \"${CARGO_TARGET_DIR:-}\"\n\
+                     printf 'TARGET_PHYS=%s\\n' \"$tgt_phys\"\n\
+                     printf 'WS_OWNER=%s\\n' \"$ws_owner\"\n\
+                     printf 'TGT_OWNER=%s\\n' \"$tgt_owner\"\n\
+                     printf 'CWD_HAS_CFG=%s\\n' \"$cwd_has_cfg\"\n\
+                     printf 'CWD_HAS_POISON=%s\\n' \"$cwd_has_poison\"\n\
+                 } > \"$SHIM_LOG_FILE\"\n\
+                 printf '# shim-staged-dirt\\n' >> \"$ws_dir/Cargo.lock\"\n\
+                 mkdir -p \"$ws_dir/target\" \"${CARGO_TARGET_DIR:-}/debug\"\n\
+                 printf 'dirt\\n' > \"${CARGO_TARGET_DIR:-}/debug/marker\"\n\
+                 exit \"${SHIM_CARGO_EXIT:-0}\"\n\
+             fi\n\
+             printf 'unexpected cargo subcommand: %s\\n' \"$*\" >&2\n\
+             exit 99\n",
+        )
+        .expect("write cargo shim");
+        std::fs::set_permissions(&cargo_shim, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cargo shim");
+
+        // #1651: run every negative --verify-cargo-test CLI case behind the fake-cargo PATH shim and assert cargo is never invoked.
+        for (label, args, expected_err) in bad_cli_cases {
+            let neg_any_log = tmp_root.join(format!("neg-any-{label}.log"));
+            let res = Command::new(script_str)
+                .args(args)
+                .current_dir(&caller_cwd)
+                .env("PATH", format!("{}:{orig_path}", shim_dir.display()))
+                .env("SHIM_ANY_CALL_LOG", &neg_any_log)
+                .env("SHIM_CARGO_EXIT", "0")
+                .env("LC_ALL", "en_US.UTF-8")
+                .env("LANG", "en_US.UTF-8")
+                .env("LC_CTYPE", "en_US.UTF-8")
+                .output()
+                .expect("run negative CLI case behind cargo shim");
+            assert!(
+                !res.status.success(),
+                "CLI negative case `{label}` must fail closed"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains(expected_err),
+                "expected `{expected_err}` for `{label}`, got: {stderr}"
+            );
+            assert!(
+                !neg_any_log.exists(),
+                "negative CLI case `{label}` must never invoke cargo"
+            );
+        }
+
+        // #1651: build minimal synthetic protocol repo including build_identity.rs and isolate.rs required by terminal verification.
+        let proto_src = tmp_root.join("proto-src");
+        let proto_root_cargo = format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [\n    \"crates/{CRATE_COMMON}\",\n    \"crates/{CRATE_RECEIPT}\",\n]\n\n\
+             [workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [workspace.dependencies]\n"
+        );
+        let proto_root_lock = format!(
+            "version = 4\n\n[[package]]\nname = \"{CRATE_COMMON}\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"{CRATE_RECEIPT}\"\nversion = \"0.1.0\"\n"
+        );
+        let proto_common_cargo = format!(
+            "[package]\nname = \"{CRATE_COMMON}\"\nversion.workspace = true\nedition.workspace = true\n\n\
+             [dependencies]\n{CRATE_RECEIPT} = {{ path = \"../{CRATE_RECEIPT}\" }}\n"
+        );
+        let proto_receipt_cargo = format!(
+            "[package]\nname = \"{CRATE_RECEIPT}\"\nversion.workspace = true\nedition.workspace = true\n"
+        );
+        let proto_common_cargo_rel = format!("crates/{CRATE_COMMON}/Cargo.toml");
+        let proto_common_lib_rel = format!("crates/{CRATE_COMMON}/src/lib.rs");
+        let proto_build_id_rel = format!("crates/{CRATE_COMMON}/build_support/build_identity.rs");
+        let proto_isolate_rel = format!("crates/{CRATE_COMMON}/tests/support/isolate.rs");
+        let proto_receipt_cargo_rel = format!("crates/{CRATE_RECEIPT}/Cargo.toml");
+        let proto_receipt_lib_rel = format!("crates/{CRATE_RECEIPT}/src/lib.rs");
+        let proto_files: [(&str, &str); 13] = [
+            (".cargo/config.toml", "[build]\n"),
+            ("Cargo.toml", &proto_root_cargo),
+            ("Cargo.lock", &proto_root_lock),
+            ("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n"),
+            ("LICENSE", "AGPL-3.0-only\n"),
+            ("NOTICE", "Notice text\n"),
+            ("THIRD_PARTY_NOTICES.md", "Third-party notices\n"),
+            (&proto_common_cargo_rel, &proto_common_cargo),
+            (&proto_common_lib_rel, "pub fn ok() -> u32 { 1 }\n"),
+            (&proto_build_id_rel, "pub fn emit_build_sha() {}\n"),
+            (&proto_isolate_rel, "pub fn isolate() {}\n"),
+            (&proto_receipt_cargo_rel, &proto_receipt_cargo),
+            (&proto_receipt_lib_rel, "pub fn receipt() -> u32 { 2 }\n"),
+        ];
+        for (rel, body) in proto_files {
+            let full = proto_src.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create proto_src parent");
+            }
+            std::fs::write(&full, body).expect("write proto_src file");
+        }
+        git_stdout(
+            &proto_src,
+            &["init", "--quiet", "--initial-branch=main", "--template="],
+        );
+        git_stdout(&proto_src, &["add", "--all"]);
+        let proto_commit = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "commit",
+                "--quiet",
+                "--no-verify",
+                "-m",
+                "Synthetic protocol repo for verify-cargo-test wiring",
+            ])
+            .current_dir(&proto_src)
+            .env("LC_ALL", "en_US.UTF-8")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
+            .env("GIT_AUTHOR_NAME", "Seed Test")
+            .env("GIT_AUTHOR_EMAIL", "seed-test@localhost")
+            .env("GIT_COMMITTER_NAME", "Seed Test")
+            .env("GIT_COMMITTER_EMAIL", "seed-test@localhost")
+            .output()
+            .expect("commit synthetic protocol repo");
+        assert!(
+            proto_commit.status.success(),
+            "proto commit failed: {}",
+            String::from_utf8_lossy(&proto_commit.stderr)
+        );
+
+        let term_src = tmp_root.join("term-src");
+        let term_root_cargo = format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [\n    \"crates/{CRATE_TUI_BASE}\",\n    \"crates/{CRATE_TUI}\",\n]\n\n\
+             [workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [workspace.dependencies]\n"
+        );
+        let term_base_cargo = format!(
+            "[package]\nname = \"{CRATE_TUI_BASE}\"\nversion.workspace = true\nedition.workspace = true\n\n\
+             [dependencies]\n{CRATE_COMMON} = {{ path = \"../{CRATE_COMMON}\" }}\n\n\
+             [dev-dependencies]\n{CRATE_COMMON} = {{ path = \"../{CRATE_COMMON}\" }}\n"
+        );
+        let term_tui_cargo = format!(
+            "[package]\nname = \"{CRATE_TUI}\"\nversion.workspace = true\nedition.workspace = true\n\n\
+             [dependencies]\n{CRATE_COMMON} = {{ path = \"../{CRATE_COMMON}\" }}\n\
+             {CRATE_TUI_BASE} = {{ path = \"../{CRATE_TUI_BASE}\" }}\n\n\
+             [dev-dependencies]\n{CRATE_COMMON} = {{ path = \"../{CRATE_COMMON}\" }}\n"
+        );
+        init_synthetic_terminal_repo(
+            &term_src,
+            &term_root_cargo,
+            &term_base_cargo,
+            &term_tui_cargo,
+        );
+
+        let run_with_cargo_shim = |args: &[&str], log_file: &Path, exit_code: &str| {
+            Command::new(script_str)
+                .args(args)
+                .current_dir(&caller_cwd)
+                .env("PATH", format!("{}:{orig_path}", shim_dir.display()))
+                .env("SHIM_LOG_FILE", log_file)
+                .env("SHIM_CARGO_EXIT", exit_code)
+                .env("LC_ALL", "en_US.UTF-8")
+                .env("LANG", "en_US.UTF-8")
+                .env("LC_CTYPE", "en_US.UTF-8")
+                .output()
+                .expect("run rehearse-export-split.sh with cargo shim")
+        };
+
+        let assert_shim_log = |log_file: &Path,
+                               expected_subcmd: &str,
+                               forbidden_out: Option<&Path>| {
+            let log = std::fs::read_to_string(log_file)
+                .unwrap_or_else(|err| panic!("read cargo shim log {}: {err}", log_file.display()));
+            let mut args_line = String::new();
+            let mut cwd_phys = String::new();
+            let mut ws_dir = String::new();
+            let mut ws_phys = String::new();
+            let mut target_dir = String::new();
+            let mut target_phys = String::new();
+            let mut ws_owner = String::new();
+            let mut tgt_owner = String::new();
+            let mut cwd_has_cfg = String::new();
+            let mut cwd_has_poison = String::new();
+            for line in log.lines() {
+                if let Some(v) = line.strip_prefix("ARGS=") {
+                    args_line = v.to_string();
+                } else if let Some(v) = line.strip_prefix("CWD_PHYS=") {
+                    cwd_phys = v.to_string();
+                } else if let Some(v) = line.strip_prefix("WS_DIR=") {
+                    ws_dir = v.to_string();
+                } else if let Some(v) = line.strip_prefix("WS_PHYS=") {
+                    ws_phys = v.to_string();
+                } else if let Some(v) = line.strip_prefix("TARGET_DIR=") {
+                    target_dir = v.to_string();
+                } else if let Some(v) = line.strip_prefix("TARGET_PHYS=") {
+                    target_phys = v.to_string();
+                } else if let Some(v) = line.strip_prefix("WS_OWNER=") {
+                    ws_owner = v.to_string();
+                } else if let Some(v) = line.strip_prefix("TGT_OWNER=") {
+                    tgt_owner = v.to_string();
+                } else if let Some(v) = line.strip_prefix("CWD_HAS_CFG=") {
+                    cwd_has_cfg = v.to_string();
+                } else if let Some(v) = line.strip_prefix("CWD_HAS_POISON=") {
+                    cwd_has_poison = v.to_string();
+                }
+            }
+            let (expected_tail, expected_ws_leaf, expected_tgt_leaf) = match expected_subcmd {
+                "test" => (
+                    "--workspace --lib --offline",
+                    "cargo-test-ws",
+                    "cargo-test-target",
+                ),
+                "check" => (
+                    "--workspace --all-targets --offline",
+                    "cargo-check-ws",
+                    "cargo-check-target",
+                ),
+                other => panic!("unexpected subcmd {other}"),
+            };
+            assert_eq!(
+                args_line,
+                format!("{expected_subcmd} --manifest-path {ws_dir}/Cargo.toml {expected_tail}"),
+                "unexpected cargo {expected_subcmd} invocation args:\n{log}"
+            );
+            assert_eq!(
+                cwd_phys, ws_phys,
+                "cargo {expected_subcmd} must run with cwd equal to the staged workspace physical path:\n{log}"
+            );
+            assert!(
+                ws_phys.ends_with(&format!("/{expected_ws_leaf}")),
+                "cargo {expected_subcmd} must run in disposable {expected_ws_leaf}: {ws_phys}"
+            );
+            assert!(
+                target_phys.ends_with(&format!("/{expected_tgt_leaf}")),
+                "CARGO_TARGET_DIR must point to disposable {expected_tgt_leaf}: {target_phys}"
+            );
+            assert_eq!(
+                Path::new(&cwd_phys).parent(),
+                Path::new(&target_phys).parent(),
+                "staged workspace and target dir must share the run's tmp root:\n{log}"
+            );
+            assert!(
+                Path::new(&cwd_phys)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("rehearse-export-split.")),
+                "staged workspace must live under the run's rehearse-export-split tmp root: {cwd_phys}"
+            );
+            let cwd_path = Path::new(&cwd_phys);
+            assert!(
+                !cwd_path.starts_with(&caller_root),
+                "cargo cwd must not live under caller tree with poisoned .cargo/config.toml ({}):\n{log}",
+                caller_root.display()
+            );
+            assert!(
+                !cwd_path.starts_with(&repo_root_phys),
+                "cargo cwd must not live under the source repository root ({}):\n{log}",
+                repo_root_phys.display()
+            );
+            assert_eq!(
+                cwd_has_cfg, "yes",
+                "staged cargo cwd must contain the exported .cargo/config.toml:\n{log}"
+            );
+            assert_eq!(
+                cwd_has_poison, "no",
+                "staged cargo cwd must not see the caller's poisoned .cargo/config.toml:\n{log}"
+            );
+            assert!(
+                ws_owner.starts_with("rehearse-export-split:") && ws_owner == tgt_owner,
+                "staged workspace and target dir must share this run's ownership marker:\n{log}"
+            );
+            if let Some(out_dir) = forbidden_out {
+                let out_str = out_dir.to_str().expect("utf8 out_dir");
+                assert!(
+                    !cwd_path.starts_with(out_dir)
+                        && !Path::new(&target_phys).starts_with(out_dir)
+                        && !ws_dir.starts_with(out_str)
+                        && !target_dir.starts_with(out_str),
+                    "staged cargo dirs must live outside --out ({out_str}):\n{log}"
+                );
+            }
+        };
+
+        // #1651: protocol --out with --verify-cargo-test succeeds from caller_cwd and leaves --out free of target/ and Cargo.lock dirt.
+        let proto_out = tmp_root.join("proto-out");
+        let proto_log = tmp_root.join("proto-shim.log");
+        let proto_res = run_with_cargo_shim(
+            &[
+                "--target",
+                "protocol",
+                "--repo",
+                proto_src.to_str().expect("utf8 proto_src"),
+                "--out",
+                proto_out.to_str().expect("utf8 proto_out"),
+                "--verify-cargo-test",
+            ],
+            &proto_log,
+            "0",
+        );
+        assert!(
+            proto_res.status.success(),
+            "protocol --out --verify-cargo-test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&proto_res.stdout),
+            String::from_utf8_lossy(&proto_res.stderr)
+        );
+        let proto_clean =
+            assert_clean_line(&String::from_utf8_lossy(&proto_res.stdout), "protocol");
+        assert_shim_log(&proto_log, "test", Some(&proto_out));
+        assert_single_orphan_commit(&proto_out);
+        assert!(
+            !proto_out.join("target").exists(),
+            "--out must not contain target/ after --verify-cargo-test"
+        );
+        assert!(
+            !std::fs::read_to_string(proto_out.join("Cargo.lock"))
+                .expect("read exported proto Cargo.lock")
+                .contains("shim-staged-dirt"),
+            "--out Cargo.lock must not be mutated by --verify-cargo-test"
+        );
+        assert!(
+            !proto_out.join(".git/.rehearse-export-split-owner").exists(),
+            "--out must not retain temporary ownership marker"
+        );
+
+        // #1651: standalone --verify-cargo-test without --out or --check-only is accepted and runs inside staged cargo-test-ws.
+        let standalone_log = tmp_root.join("standalone-shim.log");
+        let standalone_res = run_with_cargo_shim(
+            &[
+                "--target",
+                "protocol",
+                "--repo",
+                proto_src.to_str().expect("utf8 proto_src"),
+                "--verify-cargo-test",
+            ],
+            &standalone_log,
+            "0",
+        );
+        assert!(
+            standalone_res.status.success(),
+            "standalone --verify-cargo-test failed:\n{}",
+            String::from_utf8_lossy(&standalone_res.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&standalone_res.stdout).trim(),
+            proto_clean
+        );
+        assert_shim_log(&standalone_log, "test", None);
+
+        // #1651: --verify-cargo-check also runs inside staged cargo-check-ws rather than caller_cwd.
+        let check_log = tmp_root.join("check-shim.log");
+        let check_res = run_with_cargo_shim(
+            &[
+                "--target",
+                "protocol",
+                "--repo",
+                proto_src.to_str().expect("utf8 proto_src"),
+                "--check-only",
+                "--out",
+                proto_out.to_str().expect("utf8 proto_out"),
+                "--verify-cargo-check",
+            ],
+            &check_log,
+            "0",
+        );
+        assert!(
+            check_res.status.success(),
+            "in-place --check-only --out --verify-cargo-check failed:\n{}",
+            String::from_utf8_lossy(&check_res.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&check_res.stdout).trim(),
+            proto_clean
+        );
+        assert_shim_log(&check_log, "check", Some(&proto_out));
+
+        // #1651: in-place --check-only --out --verify-cargo-test runs on staged copy and keeps --out clean.
+        let inplace_log = tmp_root.join("inplace-shim.log");
+        let inplace_res = run_with_cargo_shim(
+            &[
+                "--target",
+                "protocol",
+                "--repo",
+                proto_src.to_str().expect("utf8 proto_src"),
+                "--check-only",
+                "--out",
+                proto_out.to_str().expect("utf8 proto_out"),
+                "--verify-cargo-test",
+            ],
+            &inplace_log,
+            "0",
+        );
+        assert!(
+            inplace_res.status.success(),
+            "in-place --check-only --out --verify-cargo-test failed:\n{}",
+            String::from_utf8_lossy(&inplace_res.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&inplace_res.stdout).trim(),
+            proto_clean
+        );
+        assert_shim_log(&inplace_log, "test", Some(&proto_out));
+        assert!(!proto_out.join("target").exists());
+        assert!(git_stdout(&proto_out, &["status", "--porcelain"]).is_empty());
+
+        // #1651: terminal --protocol-dir --out --verify-cargo-test succeeds and leaves --out clean.
+        let term_out = tmp_root.join("term-out");
+        let term_log = tmp_root.join("term-shim.log");
+        let term_res = run_with_cargo_shim(
+            &[
+                "--target",
+                "terminal",
+                "--repo",
+                term_src.to_str().expect("utf8 term_src"),
+                "--protocol-dir",
+                proto_out.to_str().expect("utf8 proto_out"),
+                "--out",
+                term_out.to_str().expect("utf8 term_out"),
+                "--verify-cargo-test",
+            ],
+            &term_log,
+            "0",
+        );
+        assert!(
+            term_res.status.success(),
+            "terminal --protocol-dir --out --verify-cargo-test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&term_res.stdout),
+            String::from_utf8_lossy(&term_res.stderr)
+        );
+        assert_clean_line(&String::from_utf8_lossy(&term_res.stdout), "terminal");
+        assert_shim_log(&term_log, "test", Some(&term_out));
+        assert_single_orphan_commit(&term_out);
+        assert!(!term_out.join("target").exists());
+        assert!(
+            !std::fs::read_to_string(term_out.join("Cargo.lock"))
+                .expect("read exported term Cargo.lock")
+                .contains("shim-staged-dirt"),
+            "terminal --out Cargo.lock must remain clean"
+        );
+
+        // #1651: failing cargo test exits non-zero, prints no clean line, and never publishes --out.
+        let fail_out = tmp_root.join("fail-out");
+        let fail_log = tmp_root.join("fail-shim.log");
+        let fail_res = run_with_cargo_shim(
+            &[
+                "--target",
+                "terminal",
+                "--repo",
+                term_src.to_str().expect("utf8 term_src"),
+                "--protocol-dir",
+                proto_out.to_str().expect("utf8 proto_out"),
+                "--out",
+                fail_out.to_str().expect("utf8 fail_out"),
+                "--verify-cargo-test",
+            ],
+            &fail_log,
+            "101",
+        );
+        assert!(
+            !fail_res.status.success(),
+            "failing cargo test must fail rehearse-export-split.sh non-zero"
+        );
+        assert!(
+            String::from_utf8_lossy(&fail_res.stdout).trim().is_empty(),
+            "failing --verify-cargo-test must not print a clean line: {}",
+            String::from_utf8_lossy(&fail_res.stdout)
+        );
+        let fail_stderr = String::from_utf8_lossy(&fail_res.stderr);
+        assert!(
+            fail_stderr.contains("cargo test --workspace --lib --offline failed"),
+            "expected cargo test failure diagnostic, got: {fail_stderr}"
+        );
+        assert!(
+            !fail_out.exists(),
+            "failing --verify-cargo-test must not publish --out"
+        );
+        assert_shim_log(&fail_log, "test", Some(&fail_out));
+
+        // #1651: mismatched ownership marker in cargo-test-ws refuses before invoking cargo test.
+        let which_tar = run_cmd("which", &["tar"], None);
+        assert!(which_tar.status.success(), "which tar failed");
+        let real_tar = String::from_utf8_lossy(&which_tar.stdout)
+            .trim()
+            .to_string();
+        let forged_tar_dir = tmp_root.join("shim-tar-cargo-test");
+        std::fs::create_dir_all(&forged_tar_dir).expect("mkdir forged_tar_dir");
+        let tar_shim = forged_tar_dir.join("tar");
+        std::fs::write(
+            &tar_shim,
+            format!(
+                "#!/bin/sh\n\
+                 \"{real_tar}\" \"$@\" || exit $?\n\
+                 if [ \"$1\" = \"-xf\" ]; then\n\
+                     case \"$PWD\" in\n\
+                         */cargo-test-ws)\n\
+                             printf 'rehearse-export-split:forged-cargo-test\\n' > \"$PWD/.git/.rehearse-export-split-owner\"\n\
+                             ;;\n\
+                     esac\n\
+                 fi\n"
+            ),
+        )
+        .expect("write cargo-test tar shim");
+        std::fs::set_permissions(&tar_shim, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cargo-test tar shim");
+        let forged_log = tmp_root.join("forged-cargo-test.log");
+        let forged_res = Command::new(script_str)
+            .args([
+                "--target",
+                "protocol",
+                "--repo",
+                proto_src.to_str().expect("utf8 proto_src"),
+                "--verify-cargo-test",
+            ])
+            .current_dir(&caller_cwd)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:{orig_path}",
+                    forged_tar_dir.display(),
+                    shim_dir.display()
+                ),
+            )
+            .env("SHIM_LOG_FILE", &forged_log)
+            .env("SHIM_CARGO_EXIT", "0")
+            .env("LC_ALL", "en_US.UTF-8")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
+            .output()
+            .expect("run cargo-test ownership mismatch test");
+        assert!(
+            !forged_res.status.success(),
+            "mismatched ownership marker in cargo-test-ws must refuse before running cargo test"
+        );
+        let forged_stderr = String::from_utf8_lossy(&forged_res.stderr);
+        assert!(
+            forged_stderr
+                .contains("refusing to run cargo test: workspace ownership marker mismatch"),
+            "expected cargo-test ownership mismatch diagnostic, got: {forged_stderr}"
+        );
+        assert!(
+            !forged_log.exists(),
+            "cargo test must never run after workspace ownership marker mismatch"
+        );
+    }
+}

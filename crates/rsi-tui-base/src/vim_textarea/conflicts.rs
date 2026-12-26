@@ -72,8 +72,11 @@ pub struct VimConflict {
     pub surfaces: &'static [VimSurface],
     /// The RSI binding that wins.
     pub rsi_binding: &'static str,
-    /// The engine capability switched off there, when the engine implements
-    /// the key; `None` while the key is not implemented on any surface.
+    /// The engine capability switched off there. `None` in two cases: the
+    /// engine does not implement the key on any surface yet; or it does, and
+    /// the surface's owner takes the key before the engine in one state only
+    /// (an empty draft, the Issue editor's `?` at rest in normal mode), so no
+    /// capability is switched off (#1380).
     pub cap: Option<VimCap>,
 }
 

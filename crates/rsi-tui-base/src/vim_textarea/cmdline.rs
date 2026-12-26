@@ -761,4 +761,66 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_zero_width_space_is_one_cluster_for_left_right_backspace_ctrl_h_and_delete() {
+        let left = key(KeyCode::Left);
+        let text = "ab\u{200B}cd";
+        let mut line = line_with(text, &[], None);
+        assert_eq!(
+            line.said(),
+            (text.to_string(), 5),
+            "U+200B is typed as one character of the line"
+        );
+        for at in [4, 3, 2, 1, 0, 0] {
+            assert_eq!(line.press(&[left]), (text.to_string(), at), "Left");
+        }
+        for at in [1, 2, 3, 4, 5, 5] {
+            assert_eq!(
+                line.press(&[key(KeyCode::Right)]),
+                (text.to_string(), at),
+                "Right"
+            );
+        }
+        for erase in [key(KeyCode::Backspace), ctrl('h')] {
+            let mut line = line_with(text, &[left, left], None);
+            assert_eq!(
+                line.said(),
+                (text.to_string(), 3),
+                "two Left put the cursor after the U+200B"
+            );
+            assert_eq!(
+                line.press(&[erase]),
+                ("abcd".to_string(), 2),
+                "{erase:?} after the U+200B removes it alone"
+            );
+        }
+        let mut line = line_with(text, &[left, left, left], None);
+        assert_eq!(
+            line.said(),
+            (text.to_string(), 2),
+            "three Left put the cursor on the U+200B"
+        );
+        assert_eq!(
+            line.press(&[key(KeyCode::Delete)]),
+            ("abcd".to_string(), 2),
+            "Delete on the U+200B removes it alone"
+        );
+    }
+
+    #[test]
+    fn ctrl_w_stops_at_a_zero_width_space_between_word_characters() {
+        let mut line = line_with("ab\u{200B}", &[], None);
+        assert_eq!(
+            line.press(&[ctrl('w')]),
+            ("ab".to_string(), 2),
+            "U+200B is no word character: CTRL-W after it removes it and leaves the word before it"
+        );
+        let mut line = line_with("ab\u{200B}cd", &[], None);
+        assert_eq!(
+            line.press(&[ctrl('w')]),
+            ("ab\u{200B}".to_string(), 3),
+            "CTRL-W at the end removes the word after the U+200B and stops at it"
+        );
+    }
 }
