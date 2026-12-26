@@ -268,6 +268,11 @@ pub(super) async fn dispatch(app: &mut App, action: LcAction) {
                 .find(|p| p.name.to_lowercase().contains(&name_lower))
                 .map(|p| (p.id, p.name.clone()));
             match matched {
+                Some((id, _)) if app.project_switch_would_drop_unsaved_form(Some(id)) => {
+                    app.notify(
+                        "Unsaved Issue draft in the Issues pane: save or discard it before switching project",
+                    );
+                }
                 Some((id, pname)) => {
                     // Update all tabs to show this project
                     app.set_all_tabs_project(Some(id));

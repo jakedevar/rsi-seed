@@ -36,9 +36,23 @@ impl App {
     }
 
     /// Jump backward in session history (Ctrl+O).
+    ///
+    /// A jump the focused pane's unsaved work refuses
+    /// ([`App::open_session_in_current_pane`]) leaves the jumplist and its
+    /// cursor exactly as they were; a jump that has nowhere to go stays
+    /// silent (#1380).
     pub fn jump_back(&mut self) {
-        if self.session_jumplist.is_empty() {
+        let held = (self.session_jumplist.clone(), self.jumplist_cursor);
+        if self.walk_jumplist_back() {
             return;
+        }
+        (self.session_jumplist, self.jumplist_cursor) = held;
+    }
+
+    /// One Ctrl+O. `false` only when the pane refused the session.
+    fn walk_jumplist_back(&mut self) -> bool {
+        if self.session_jumplist.is_empty() {
+            return true;
         }
 
         // When focused on a session list (no session detail open), the jumplist
@@ -51,63 +65,71 @@ impl App {
         );
         if in_list {
             let Some(&session_id) = self.session_jumplist.get(self.jumplist_cursor) else {
-                return;
+                return true;
             };
             if self.sessions.contains_key(&session_id) {
                 self.navigating_jumplist = true;
-                self.open_session_in_current_pane(session_id);
+                let opened = self.open_session_in_current_pane(session_id);
                 self.navigating_jumplist = false;
-            } else {
-                self.session_jumplist.remove(self.jumplist_cursor);
-                if self.jumplist_cursor > 0 {
-                    self.jumplist_cursor -= 1;
-                }
-                self.jump_back();
+                return opened;
             }
-            return;
+            self.session_jumplist.remove(self.jumplist_cursor);
+            if self.jumplist_cursor > 0 {
+                self.jumplist_cursor -= 1;
+            }
+            return self.walk_jumplist_back();
         }
 
         if self.jumplist_cursor == 0 {
-            return;
+            return true;
         }
         self.navigating_jumplist = true;
         self.jumplist_cursor -= 1;
         let session_id = self.session_jumplist[self.jumplist_cursor];
         // Only navigate if session still exists
         if self.sessions.contains_key(&session_id) {
-            self.open_session_in_current_pane(session_id);
-        } else {
-            // Session was deleted — remove and retry
-            self.session_jumplist.remove(self.jumplist_cursor);
+            let opened = self.open_session_in_current_pane(session_id);
             self.navigating_jumplist = false;
-            self.jump_back();
-            return;
+            return opened;
         }
+        self.session_jumplist.remove(self.jumplist_cursor);
         self.navigating_jumplist = false;
+        self.walk_jumplist_back()
     }
 
     /// Jump forward in session history (Ctrl+I).
+    ///
+    /// A refused jump leaves the jumplist and its cursor exactly as they
+    /// were, as for [`App::jump_back`] (#1380).
     pub fn jump_forward(&mut self) {
+        let held = (self.session_jumplist.clone(), self.jumplist_cursor);
+        if self.walk_jumplist_forward() {
+            return;
+        }
+        (self.session_jumplist, self.jumplist_cursor) = held;
+    }
+
+    /// One Ctrl+I. `false` only when the pane refused the session.
+    fn walk_jumplist_forward(&mut self) -> bool {
         if self.session_jumplist.is_empty()
             || self.jumplist_cursor >= self.session_jumplist.len() - 1
         {
-            return;
+            return true;
         }
         self.navigating_jumplist = true;
         self.jumplist_cursor += 1;
         let session_id = self.session_jumplist[self.jumplist_cursor];
         if self.sessions.contains_key(&session_id) {
-            self.open_session_in_current_pane(session_id);
-        } else {
-            self.session_jumplist.remove(self.jumplist_cursor);
-            if self.jumplist_cursor >= self.session_jumplist.len() {
-                self.jumplist_cursor = self.session_jumplist.len().saturating_sub(1);
-            }
+            let opened = self.open_session_in_current_pane(session_id);
             self.navigating_jumplist = false;
-            self.jump_forward();
-            return;
+            return opened;
+        }
+        self.session_jumplist.remove(self.jumplist_cursor);
+        if self.jumplist_cursor >= self.session_jumplist.len() {
+            self.jumplist_cursor = self.session_jumplist.len().saturating_sub(1);
         }
         self.navigating_jumplist = false;
+        self.walk_jumplist_forward()
     }
 
     /// Remove a session from the jumplist (called on delete/archive).

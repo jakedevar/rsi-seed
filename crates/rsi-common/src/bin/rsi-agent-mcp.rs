@@ -1410,7 +1410,7 @@ mod tests {
             .filter_map(|v| v.tool_name)
             .collect();
         assert_eq!(names, expected);
-        // #9649: S2b expands Seed MCP tools to 15 (adding dependency, issue events, archive, and restore).
+        // #9652: S6b expands Seed MCP tools to 17 (adding child messaging and terminal child archiving).
         assert_eq!(
             names,
             vec![
@@ -1429,6 +1429,8 @@ mod tests {
                 "rsi_control_list_issue_events",
                 "rsi_control_archive_issue",
                 "rsi_control_restore_issue",
+                "rsi_control_send_message",
+                "rsi_control_archive_child",
             ]
         );
         assert!(tools.iter().all(|entry| entry.get("_meta").is_none()));
@@ -1441,7 +1443,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             printed,
-            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events","rsi_control_spawn_child","rsi_control_continue_child","rsi_control_halt","rsi_control_set_issue_dependency","rsi_control_list_issue_events","rsi_control_archive_issue","rsi_control_restore_issue"]"#
+            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events","rsi_control_spawn_child","rsi_control_continue_child","rsi_control_halt","rsi_control_set_issue_dependency","rsi_control_list_issue_events","rsi_control_archive_issue","rsi_control_restore_issue","rsi_control_send_message","rsi_control_archive_child"]"#
         );
 
         let ok = handle_request_for(
@@ -1513,6 +1515,13 @@ mod tests {
             json!({"name": "rsi_control_archive_issue", "arguments": [null, 1, 2, "k1"]}),
             json!({"name": "rsi_control_restore_issue", "arguments": {"display_number": 1, "expected_row_version": 3, "idempotency_key": "k1", "project_id": "12345678-1234-4123-8123-123456789abc"}}),
             json!({"name": "rsi_control_restore_issue", "arguments": [null, 1, 3, "k1"]}),
+            // #9652: Reject dropped fields, positional arrays, and degenerate prefixes on S6b tools locally.
+            json!({"name": "rsi_control_send_message", "arguments": ["01234567", "hi", "k1"]}),
+            json!({"name": "rsi_control_send_message", "arguments": {"session_id": "--------", "message": "hi", "idempotency_key": "k1"}}),
+            json!({"name": "rsi_control_send_message", "arguments": {"session_id": "01234567", "message": "hi", "idempotency_key": "k1", "expires_at": "2027-01-01T00:00:00Z"}}),
+            json!({"name": "rsi_control_archive_child", "arguments": ["01234567", "k1"]}),
+            json!({"name": "rsi_control_archive_child", "arguments": {"session_id": "--------", "idempotency_key": "k1"}}),
+            json!({"name": "rsi_control_archive_child", "arguments": {"session_id": "01234567", "idempotency_key": "k1", "force": true}}),
         ] {
             let rejected = handle_request_for(
                 json!({

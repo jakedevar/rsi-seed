@@ -255,7 +255,7 @@ fn dispatch_normal(
         // Visual mode entry
         // `v` / `V`; a count selects that many characters or lines, or
         // [count] times the last visual operation's size (`1v`).
-        KeyCode::Char(ch @ ('v' | 'V')) => {
+        KeyCode::Char(ch @ ('v' | 'V')) if plain => {
             let mode = if ch == 'v' {
                 VisualMode::Char
             } else {
@@ -265,7 +265,7 @@ fn dispatch_normal(
             VimAction::Consumed
         }
 
-        KeyCode::Char('g') => {
+        KeyCode::Char('g') if plain => {
             state.pending_g = true;
             // Keep the count for 5gg / 2ge, and the wanted column for `gg`.
             state.pending_count = raw_count;
@@ -294,15 +294,21 @@ fn dispatch_normal(
 
         // Direct editing: each is an operator over a kernel motion.
         KeyCode::Char('x') => direct(textarea, state, key, 'd', Motion::Right, raw_count),
-        KeyCode::Char('X') if caps.has(VimCap::DeleteCharBefore) => {
+        KeyCode::Char('X') if plain && caps.has(VimCap::DeleteCharBefore) => {
             direct(textarea, state, key, 'd', Motion::Left, raw_count)
         }
-        KeyCode::Char('s') => direct(textarea, state, key, 'c', Motion::Right, raw_count),
-        KeyCode::Char('D') => direct(textarea, state, key, 'd', Motion::LineEnd, raw_count),
-        KeyCode::Char('C') => direct(textarea, state, key, 'c', Motion::LineEnd, raw_count),
+        KeyCode::Char('s') if plain => direct(textarea, state, key, 'c', Motion::Right, raw_count),
+        KeyCode::Char('D') if plain => {
+            direct(textarea, state, key, 'd', Motion::LineEnd, raw_count)
+        }
+        KeyCode::Char('C') if plain => {
+            direct(textarea, state, key, 'c', Motion::LineEnd, raw_count)
+        }
         // Neovim's default `Y` is `y$`.
-        KeyCode::Char('Y') => direct(textarea, state, key, 'y', Motion::LineEnd, raw_count),
-        KeyCode::Char('S') => {
+        KeyCode::Char('Y') if plain => {
+            direct(textarea, state, key, 'y', Motion::LineEnd, raw_count)
+        }
+        KeyCode::Char('S') if plain => {
             state.start_recording(key, raw_count);
             run_line_operator(textarea, state, 'c', raw_count)
         }
@@ -329,8 +335,8 @@ fn dispatch_normal(
             VimAction::Consumed
         }
         // `[count]J` joins [count] lines, at least two (`:h J`).
-        KeyCode::Char('J') => normal_join(textarea, state, key, raw_count, true),
-        KeyCode::Char('~') => {
+        KeyCode::Char('J') if plain => normal_join(textarea, state, key, raw_count, true),
+        KeyCode::Char('~') if plain => {
             state.start_recording(key, raw_count);
             let from = textarea.cursor_pos();
             if normal_tilde(textarea, count) {
@@ -364,7 +370,7 @@ fn dispatch_normal(
 
         // Mode transitions. The count repeats the typed text when insert
         // mode ends (`3ihi<Esc>`), and the insert is a change for `.`.
-        KeyCode::Char(ch @ ('i' | 'a' | 'A' | 'I' | 'o' | 'O')) => {
+        KeyCode::Char(ch @ ('i' | 'a' | 'A' | 'I' | 'o' | 'O')) if plain => {
             state.start_recording(key, raw_count);
             open_insert(textarea, ch, editor_ctx);
             VimAction::EnteredInsert
@@ -378,7 +384,7 @@ fn dispatch_normal(
         }
 
         // f/t/F/T char search: wait for the target, keeping the count.
-        KeyCode::Char(ch @ ('f' | 't' | 'F' | 'T')) => {
+        KeyCode::Char(ch @ ('f' | 't' | 'F' | 'T')) if plain => {
             state.pending_char_search_dir = Some(match ch {
                 'f' => CharSearchDir::ForwardTo,
                 't' => CharSearchDir::ForwardTill,
@@ -400,7 +406,7 @@ fn dispatch_normal(
         }
 
         // Dot repeat; a count replaces the change's own (`3.`).
-        KeyCode::Char('.') => dot_repeat(textarea, state, raw_count, editor_ctx),
+        KeyCode::Char('.') if plain => dot_repeat(textarea, state, raw_count, editor_ctx),
 
         // Marks and macros (#6585 S11).
         // Waiting for the mark keeps the wanted column (`jmaj`).

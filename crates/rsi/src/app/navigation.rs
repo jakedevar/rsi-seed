@@ -22,6 +22,33 @@ pub(crate) enum SidebarFold {
     Open,
 }
 
+/// Unsaved work the focused pane holds. Writing another pane over it would
+/// drop it, so a session is not opened there until the operator has saved
+/// or discarded it (#1380).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsavedWork {
+    /// A dirty Issue form with no mutation pending.
+    IssueDraft,
+    /// The prompt editor, open with unsaved changes.
+    Prompt,
+}
+
+impl UnsavedWork {
+    /// The notice shown when a session is not opened over this work. It
+    /// names the pane's own ways out, which work in Vim and in Standard
+    /// editing alike.
+    pub(crate) fn session_refusal(self) -> &'static str {
+        match self {
+            Self::IssueDraft => {
+                "Unsaved Issue draft: save it (Ctrl-Enter) or discard it (Esc) before opening a session here"
+            }
+            Self::Prompt => {
+                "Unsaved prompt: save it (Ctrl-S) or close it without saving (Ctrl-Q) before opening a session here"
+            }
+        }
+    }
+}
+
 impl App {
     /// The tab's real focused pane is a session detail. Unlike
     /// [`App::focused_pane`], this ignores the `detail_list_focused` proxy:
@@ -702,9 +729,97 @@ impl App {
         }
     }
 
+    /// Whether the one prompt editor is open with unsaved changes: the
+    /// `dirty` its `:q` refuses on (#1380).
+    #[must_use]
+    pub(crate) fn prompt_editor_holds_unsaved_work(&self) -> bool {
+        self.prompt_creator_state.editing
+            && self
+                .prompt_creator_viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.dirty)
+    }
+
+    /// Whether some live leaf of some tab can bring the prompt creator back
+    /// ([`App::leaf_brings_the_prompt_creator_back`]). Only live leaves are
+    /// asked: a pane kept under a leaf that is closed, or that now shows
+    /// something else, counts for nothing (#1380).
+    fn prompt_creator_pane_is_kept(&self) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.layout.leaf_ids().into_iter().any(|pane_id| {
+                self.leaf_brings_the_prompt_creator_back(pane_id, tab.layout.find_pane(pane_id))
+            })
+        })
+    }
+
+    /// Whether the leaf `pane_id`, showing `pane`, is the prompt creator or
+    /// gives it back when closed: an Issues workspace opened over the creator
+    /// (`pre_issues_panes` under the leaf's own id), or Settings opened over
+    /// the creator or over such an Issues workspace (`pre_settings_pane`, one
+    /// slot for every pane) (#1380).
+    fn leaf_brings_the_prompt_creator_back(&self, pane_id: PaneId, pane: Option<&Pane>) -> bool {
+        let is_creator = |pane: &Pane| matches!(pane, Pane::PromptCreator);
+        let under_issues = || self.pre_issues_panes.get(&pane_id).is_some_and(is_creator);
+        match pane {
+            Some(Pane::PromptCreator) => true,
+            Some(Pane::Issues(_)) => under_issues(),
+            Some(Pane::Settings) => self.pre_settings_pane.as_ref().is_some_and(|previous| {
+                is_creator(previous) || (matches!(previous, Pane::Issues(_)) && under_issues())
+            }),
+            Some(Pane::SessionList { .. } | Pane::SessionDetail { .. }) | None => false,
+        }
+    }
+
+    /// Whether opening the prompt creator in the focused pane would reset an
+    /// unsaved prompt that a live pane still holds or gives back
+    /// ([`App::prompt_creator_pane_is_kept`]). There is one prompt editor on
+    /// `App`, and opening the creator from a pane that is not the creator
+    /// resets it. An unsaved prompt that no live pane brings back is not
+    /// kept: the operator could not reach it to save it (#1380).
+    #[must_use]
+    pub(crate) fn second_prompt_creator_would_drop_unsaved_prompt(&self) -> bool {
+        let tab = self.active_tab();
+        if matches!(
+            tab.layout.find_pane(tab.focused_pane),
+            Some(Pane::PromptCreator)
+        ) {
+            return false;
+        }
+        self.prompt_editor_holds_unsaved_work() && self.prompt_creator_pane_is_kept()
+    }
+
+    /// The one rule "the focused pane holds unsaved work": a dirty Issue
+    /// form with no mutation pending
+    /// ([`crate::types::IssueEditorState::holds_unsaved_work`]), or the
+    /// prompt creator with its editor open and dirty. No other pane kind
+    /// holds unsaved work. The pane asked is the tab's real focused pane,
+    /// the one [`App::open_session_in_current_pane`] writes over (#1380).
+    #[must_use]
+    pub(crate) fn focused_pane_unsaved_work(&self) -> Option<UnsavedWork> {
+        let tab = self.active_tab();
+        match tab.layout.find_pane(tab.focused_pane)? {
+            Pane::Issues(state) => state
+                .form_holds_unsaved_work()
+                .then_some(UnsavedWork::IssueDraft),
+            Pane::PromptCreator => self
+                .prompt_editor_holds_unsaved_work()
+                .then_some(UnsavedWork::Prompt),
+            Pane::SessionList { .. } | Pane::SessionDetail { .. } | Pane::Settings => None,
+        }
+    }
+
     /// Open a specific session in the current pane (without requiring selection).
     /// Used by 'i' keybinding to jump to last viewed session from session list.
-    pub fn open_session_in_current_pane(&mut self, session_id: Uuid) {
+    ///
+    /// Returns whether the session was opened. While the focused pane holds
+    /// unsaved work ([`App::focused_pane_unsaved_work`]) nothing changes: one
+    /// notice names the pane's own ways out and the answer is `false`
+    /// (#1380).
+    pub fn open_session_in_current_pane(&mut self, session_id: Uuid) -> bool {
+        if let Some(work) = self.focused_pane_unsaved_work() {
+            self.notify(work.session_refusal());
+            return false;
+        }
         self.last_viewed_session = Some(session_id);
         self.push_jumplist(session_id);
         // Auto-scroll to bottom when entering session detail
@@ -720,6 +835,7 @@ impl App {
         }
         self.pane_switch_clear = true;
         self.run_navigation_effect_if_changed();
+        true
     }
 
     /// Go back to session list in the focused pane.

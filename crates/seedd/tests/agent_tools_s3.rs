@@ -1694,12 +1694,12 @@ fn r2_isolation_uniform_session_not_found_prefix_cohort_and_schema_rejections() 
     assert!(instance.stop().success());
 }
 
-// #9649: Verify `seed-agent-mcp --seed` `tools/list` advertises all 15 S2b MCP tools
-// #9649: matching `SEED_VERBS` and locally refuses dropped params and `"--------"`
-// #9649: (skipping stale recycled target-pool binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
+// #9652: Verify `seed-agent-mcp --seed` `tools/list` advertises all 17 S6b MCP tools
+// #9652: matching `SEED_VERBS` and locally refuses dropped params and `"--------"`
+// #9652: (skipping stale recycled target-pool binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
 #[test]
 fn seed_agent_mcp_advertises_all_eight_s3_tools() {
-    assert_eq!(SEED_VERBS.len(), 17);
+    assert_eq!(SEED_VERBS.len(), 19);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -1719,6 +1719,8 @@ fn seed_agent_mcp_advertises_all_eight_s3_tools() {
             "rsi_control_list_issue_events",
             "rsi_control_archive_issue",
             "rsi_control_restore_issue",
+            "rsi_control_send_message",
+            "rsi_control_archive_child",
         ]
     );
 

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::sbpl::Protected;
-use crate::seatbelt::{SeatbeltFence, already_confined};
+use crate::seatbelt::{SeatbeltFence, already_confined, emit_seatbelt_skip};
 use nix::libc;
 use rsi_common::worker_fs_isolation::{FsAccess, FsGrant};
 use std::path::Path;
@@ -82,6 +82,11 @@ fn a_fence_is_built_only_outside_a_seatbelt_profile_1613() {
                 );
                 assert!(why.starts_with(rsi_common::worker_fs_isolation::REASON_UNSUPPORTED));
             }
+            // #1654: print a visible skip marker when already confined instead of silently passing.
+            emit_seatbelt_skip(
+                "a_fence_is_built_only_outside_a_seatbelt_profile_1613",
+                "already confined",
+            );
         }
         (Ok(fence), Ok(_)) => {
             assert!(!already_confined());
@@ -106,6 +111,10 @@ fn the_routed_fence_confines_its_spawn_or_fails_it_closed_1613() {
             result.err().and_then(|e| e.raw_os_error()),
             Some(libc::EPERM)
         );
+        emit_seatbelt_skip(
+            "the_routed_fence_confines_its_spawn_or_fails_it_closed_1613",
+            "already confined",
+        );
         return;
     }
     let output = result.unwrap();
@@ -127,6 +136,10 @@ async fn routed_tokio_command_keeps_late_arguments_and_environment_1616() {
         .await;
     if already_confined() {
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        emit_seatbelt_skip(
+            "routed_tokio_command_keeps_late_arguments_and_environment_1616",
+            "already confined",
+        );
         return;
     }
     let output = result.unwrap();
@@ -170,10 +183,15 @@ fn a_command_handed_to_the_exec_helper_cannot_start_1613() {
         .enable_all()
         .build()
         .unwrap();
-    let mut helper = tokio::process::Command::new("/usr/bin/true");
-    helper.env_clear().stdin(Stdio::null());
-    fence.hand_to_exec_helper(&mut helper);
-    let error = runtime.block_on(helper.output()).unwrap_err();
+    // #1654: construct and spawn the tokio Command inside block_on so a Tokio reactor is always active.
+    let error = runtime
+        .block_on(async {
+            let mut helper = tokio::process::Command::new("/usr/bin/true");
+            helper.env_clear().stdin(Stdio::null());
+            fence.hand_to_exec_helper(&mut helper);
+            helper.output().await
+        })
+        .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOTSUP), "{error}");
 }
 
@@ -256,6 +274,10 @@ fn an_explicit_ruleset_maps_read_write_and_execute_onto_one_profile_1613() {
         for result in [shell, tool] {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
         }
+        emit_seatbelt_skip(
+            "an_explicit_ruleset_maps_read_write_and_execute_onto_one_profile_1613",
+            "already confined",
+        );
         return;
     }
     let denied = shell.unwrap();
@@ -339,6 +361,10 @@ fn a_check_before_sandbox_exec_fails_the_spawn_closed_1616() {
     command.env_clear().stdin(Stdio::null());
     let error = command.output().err().expect("no profile here denies fork");
     let expected = if already_confined() {
+        emit_seatbelt_skip(
+            "a_check_before_sandbox_exec_fails_the_spawn_closed_1616",
+            "already confined",
+        );
         libc::EPERM
     } else {
         libc::ENOTRECOVERABLE
@@ -707,6 +733,10 @@ fn post_application_proof_verifies_fork_tcp_and_pthreads_1618() {
                 .stdin(Stdio::null());
             assert_eq!(cmd.output().unwrap_err().raw_os_error(), Some(libc::EPERM));
         }
+        emit_seatbelt_skip(
+            "post_application_proof_verifies_fork_tcp_and_pthreads_1618",
+            "already confined",
+        );
         return;
     }
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -787,6 +817,10 @@ fn from_rules_confines_developer_git_and_denies_fork_1618() {
     let exec_path = run(Path::new("/"), &["--exec-path"]);
     if already_confined() {
         assert_eq!(exec_path.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        emit_seatbelt_skip(
+            "from_rules_confines_developer_git_and_denies_fork_1618",
+            "already confined",
+        );
         return;
     }
     let exec_path = exec_path.unwrap();
@@ -925,6 +959,10 @@ fn from_rules_with_cwd_literals_allows_rev_parse_and_denies_worktree_files_1625(
     );
 
     if already_confined() {
+        emit_seatbelt_skip(
+            "from_rules_with_cwd_literals_allows_rev_parse_and_denies_worktree_files_1625",
+            "already confined",
+        );
         return;
     }
     for dir in [&repo, &sub] {

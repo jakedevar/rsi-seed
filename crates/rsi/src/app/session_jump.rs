@@ -59,7 +59,11 @@ impl App {
     }
 
     /// # Errors
-    /// A message for the operator when the session cannot be shown.
+    /// A message for the operator when the session cannot be shown: it is
+    /// unavailable, or the pane it would open in holds unsaved work
+    /// ([`App::focused_pane_unsaved_work`]). That pane is asked once the
+    /// session's project tab has the focus, and before the list is unfolded
+    /// (#1380).
     pub(crate) async fn open_session_anywhere(&mut self, id: Uuid) -> Result<(), String> {
         self.load_session_row(id).await?;
         let mut ancestors: Vec<Uuid> = Vec::new();
@@ -87,6 +91,10 @@ impl App {
             .and_then(|state| state.session.project_id);
         self.overlay = OverlayState::None;
         crate::overlay::global_manager_workspace::focus_project_tab(self, project);
+        if let Some(work) = self.focused_pane_unsaved_work() {
+            self.mark_dirty();
+            return Err(work.session_refusal().to_string());
+        }
         self.unfold_down_to(id, &ancestors);
         self.open_session_in_current_pane(id);
         self.select_list_row(id);

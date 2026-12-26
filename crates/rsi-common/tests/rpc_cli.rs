@@ -223,7 +223,7 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         .filter_map(|verb| verb.tool_name)
         .collect();
     assert_eq!(tool_names, expected);
-    // #9649: S2b expands Seed MCP tools to 15 (adding dependency, issue events, archive, and restore).
+    // #9652: S6b expands Seed MCP tools to 17 (adding child messaging and terminal child archiving).
     assert_eq!(
         tool_names,
         vec![
@@ -242,6 +242,8 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
             "rsi_control_list_issue_events",
             "rsi_control_archive_issue",
             "rsi_control_restore_issue",
+            "rsi_control_send_message",
+            "rsi_control_archive_child",
         ]
     );
 
@@ -289,6 +291,61 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         bad_cli_json["error"]["reason"],
         rsi_common::seed_verbs::AGENT_ISSUE_INVALID_REQUEST
     );
+
+    // #9652: Verify S6b `rsi_control_send_message` and `rsi_control_archive_child` reject arrays locally.
+    for (id, name, args, want_code) in [
+        (
+            32,
+            "rsi_control_send_message",
+            serde_json::json!(["01234567", "hello", "k1"]),
+            rsi_common::seed_verbs::AGENT_SEND_INVALID_REQUEST,
+        ),
+        (
+            33,
+            "rsi_control_archive_child",
+            serde_json::json!(["01234567", "k1"]),
+            rsi_common::seed_verbs::AGENT_ARCHIVE_INVALID_REQUEST,
+        ),
+    ] {
+        let bad_s6b = exchange(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }));
+        assert_eq!(bad_s6b["result"]["isError"], true, "{name}");
+        let body: serde_json::Value = serde_json::from_str(
+            bad_s6b["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool error text"),
+        )
+        .expect("parse tool error");
+        assert_eq!(body["detail"]["code"], want_code, "{name}");
+    }
+
+    // #9652: Verify `seed-rpc --seed Agent{SendMessage,ArchiveChild} --validate` reject arrays offline.
+    for (method, raw_json, want_reason) in [
+        (
+            "AgentSendMessage",
+            r#"["01234567","hello","k1"]"#,
+            rsi_common::seed_verbs::AGENT_SEND_INVALID_REQUEST,
+        ),
+        (
+            "AgentArchiveChild",
+            r#"["01234567","k1"]"#,
+            rsi_common::seed_verbs::AGENT_ARCHIVE_INVALID_REQUEST,
+        ),
+    ] {
+        let out = Command::new(BIN)
+            .args(["--seed", method, "--params", raw_json, "--validate"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
+            .output()
+            .expect("run seed-rpc s6b --validate");
+        assert_eq!(out.status.code(), Some(1), "{method}");
+        let err_json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse s6b validate error");
+        assert_eq!(err_json["error"]["reason"], want_reason, "{method}");
+    }
 
     let called = exchange(serde_json::json!({
         "jsonrpc": "2.0",

@@ -103,23 +103,25 @@ fn configured(mut command: Command, layout: &Layout) -> Command {
 }
 
 // #1611: a daemon test job already runs under the lifecycle profile, where the kernel refuses a second one; there the spawn must fail closed.
-fn confined(mut command: Command) -> Option<Output> {
+// #1654: print a visible seatbelt-skip marker to stderr when already confined so job logs never hide skipped assertions.
+fn confined(test_name: &str, mut command: Command) -> Option<Output> {
     let result = command.output();
     if already_confined() {
         let error = result.err().expect("a nested profile must fail the spawn");
         assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+        emit_seatbelt_skip(test_name, "already confined");
         return None;
     }
     Some(result.unwrap())
 }
 
-fn script(fence: &SeatbeltFence, layout: &Layout, body: &str) -> Option<String> {
+fn script(test_name: &str, fence: &SeatbeltFence, layout: &Layout, body: &str) -> Option<String> {
     const HELPERS: &str = r#"pass() { if ( eval "$2" ) >/dev/null 2>&1; then echo "case $1 1"; else echo "case $1 0"; fi; }
 deny() { if ( eval "$2" ) >/dev/null 2>&1; then echo "case $1 0"; else echo "case $1 1"; fi; }
 "#;
     let mut sh = configured(fence.command("/bin/sh"), layout);
     sh.arg("-c").arg(format!("{HELPERS}{body}"));
-    let output = confined(sh)?;
+    let output = confined(test_name, sh)?;
     assert!(output.status.success(), "{output:?}");
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -174,7 +176,12 @@ deny rename_out 'mv "$O/victim" "$S/moved"'
         layout.ro.display(),
         layout.outside.display()
     );
-    let Some(stdout) = script(&fence, &layout, &body) else {
+    let Some(stdout) = script(
+        "reads_and_writes_outside_the_grants_are_denied_and_inside_allowed_1611",
+        &fence,
+        &layout,
+        &body,
+    ) else {
         return;
     };
     assert_cases(
@@ -233,7 +240,12 @@ deny prefix_create 'echo x > "$S/.yarnrc"'
 "#,
         layout.rw.display()
     );
-    let Some(stdout) = script(&fence, &layout, &body) else {
+    let Some(stdout) = script(
+        "a_protected_path_beneath_a_granted_parent_is_denied_1611",
+        &fence,
+        &layout,
+        &body,
+    ) else {
         return;
     };
     assert_cases(
@@ -278,7 +290,12 @@ pass socket_connect_own_tree '/usr/bin/nc -U -w 2 "{}" </dev/null'
         outside.display(),
         own.display()
     );
-    let Some(stdout) = script(&fence, &layout, &body) else {
+    let Some(stdout) = script(
+        "a_granted_socket_connects_and_an_ungranted_one_is_refused_1611",
+        &fence,
+        &layout,
+        &body,
+    ) else {
         return;
     };
     assert_cases(
@@ -305,7 +322,12 @@ fn launchctl_open_and_osascript_exec_is_refused_1611() {
     let body = r#"/usr/bin/true; echo "status true $?"
 for p in /bin/launchctl /usr/bin/open /usr/bin/osascript; do "$p" >/dev/null 2>&1; echo "status $p $?"; done
 "#;
-    let Some(stdout) = script(&fence, &layout, body) else {
+    let Some(stdout) = script(
+        "launchctl_open_and_osascript_exec_is_refused_1611",
+        &fence,
+        &layout,
+        body,
+    ) else {
         return;
     };
     assert!(stdout.contains("status true 0\n"), "{stdout}");
@@ -336,6 +358,31 @@ fn git_log(dir: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+// #1654: resolve a real non-trampoline git binary before confining so /usr/bin/git xcrun never needs xcrun_db writes.
+fn resolve_real_git() -> Option<PathBuf> {
+    if let Some(dir) = crate::canary::macos_trusted_developer_git_dir() {
+        return Some(dir.join("git"));
+    }
+    if !already_confined()
+        && let Ok(output) = Command::new("/usr/bin/xcrun")
+            .args(["--find", "git"])
+            .output()
+        && output.status.success()
+    {
+        let candidate = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if let Ok(real) = std::fs::canonicalize(&candidate)
+            && real != Path::new("/usr/bin/git")
+            && real.is_file()
+            && sbpl::SYSTEM_RO
+                .iter()
+                .any(|root| real.starts_with(Path::new(root)))
+        {
+            return Some(real);
+        }
+    }
+    None
+}
+
 #[test]
 fn git_init_and_commit_work_inside_a_granted_dir_1611() {
     let layout = layout();
@@ -343,7 +390,14 @@ fn git_init_and_commit_work_inside_a_granted_dir_1611() {
         SeatbeltFence::from_policy(&policy(&layout, Vec::new()), &protected(&layout)).unwrap();
     let body = r"git init -q r && cd r && echo a > a && git add a && git -c user.name=t -c user.email=t@rsi.invalid -c core.hooksPath=/dev/null commit -qm fenced
 ";
-    if script(&fence, &layout, body).is_none() {
+    if script(
+        "git_init_and_commit_work_inside_a_granted_dir_1611",
+        &fence,
+        &layout,
+        body,
+    )
+    .is_none()
+    {
         return;
     }
     assert_eq!(git_log(&layout.rw.join("r")), "fenced");
@@ -352,15 +406,15 @@ fn git_init_and_commit_work_inside_a_granted_dir_1611() {
 #[test]
 fn a_composed_exec_allowlist_bounds_git_inside_the_one_profile_1611() {
     let layout = layout();
-    let allowed: Vec<PathBuf> = [
-        "/usr/bin/git",
-        "/usr/bin/xcrun",
-        "/Applications/Xcode.app",
-        "/Library/Developer/CommandLineTools",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .collect();
+    // #1654: resolve the real developer git binary unconfined so no /usr/bin/git xcrun trampoline runs inside the profile.
+    let Some(git_bin) = resolve_real_git() else {
+        emit_seatbelt_skip(
+            "a_composed_exec_allowlist_bounds_git_inside_the_one_profile_1611",
+            "real git binary unavailable",
+        );
+        return;
+    };
+    let allowed = vec![git_bin.clone()];
     let fence = SeatbeltFence::compose(
         &policy(&layout, Vec::new()),
         &protected(&layout),
@@ -370,16 +424,26 @@ fn a_composed_exec_allowlist_bounds_git_inside_the_one_profile_1611() {
     .unwrap();
     let profile = fence.profile().to_str().unwrap();
     assert!(
-        profile.contains("(deny process-exec*)\n(allow process-exec* (literal \"/usr/bin/git\")")
+        profile.contains(&format!(
+            "(deny process-exec*)\n(allow process-exec* (literal \"{}\"))\n",
+            git_bin.display()
+        )),
+        "{profile}"
     );
+    assert!(!profile.contains("xcrun_db"), "{profile}");
+    assert!(!profile.contains("/var/folders"), "{profile}");
     assert_eq!(profile.matches("(version 1)").count(), 1);
     let repo = layout.rw.join("r");
     let git = |args: &[&str]| {
-        let mut git = configured(fence.command("/usr/bin/git"), &layout);
+        let mut git = configured(fence.command(&git_bin), &layout);
         git.args(["-c", "user.name=t", "-c", "user.email=t@rsi.invalid"])
             .args(["-c", "core.hooksPath=/dev/null"])
+            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
             .args(args);
-        confined(git)
+        confined(
+            "a_composed_exec_allowlist_bounds_git_inside_the_one_profile_1611",
+            git,
+        )
     };
     let Some(init) = git(&["init", "-q", &repo.to_string_lossy()]) else {
         return;
@@ -409,7 +473,10 @@ fn applying_a_second_profile_inside_a_confined_child_is_refused_1611() {
         SeatbeltFence::from_policy(&policy(&layout, Vec::new()), &protected(&layout)).unwrap();
     let mut nested = configured(fence.command("/usr/bin/sandbox-exec"), &layout);
     nested.args(["-p", "(version 1)(allow default)", "/usr/bin/true"]);
-    let Some(output) = confined(nested) else {
+    let Some(output) = confined(
+        "applying_a_second_profile_inside_a_confined_child_is_refused_1611",
+        nested,
+    ) else {
         return;
     };
     assert!(!output.status.success(), "{output:?}");
@@ -455,7 +522,10 @@ fn confined_child_gets_only_the_configured_environment_1616() {
         .env("PATH", PATH)
         .env("SEATBELT_CHILD_ENV_CHECK", "expected_1614")
         .current_dir(&layout.rw);
-    if let Some(output) = confined(child) {
+    if let Some(output) = confined(
+        "confined_child_gets_only_the_configured_environment_1616",
+        child,
+    ) {
         assert!(output.status.success());
         let env = std::str::from_utf8(&output.stdout).unwrap();
         assert!(!env.lines().any(|line| line.starts_with("HOME=")));
@@ -477,6 +547,11 @@ fn later_pre_exec_hooks_are_preserved_1616() {
         child.pre_exec(|| Err(io::Error::from_raw_os_error(libc::ECANCELED)));
     }
     let expected = if already_confined() {
+        // #1654: nested confinement short-circuits with EPERM before the later pre_exec hook can run.
+        emit_seatbelt_skip(
+            "later_pre_exec_hooks_are_preserved_1616",
+            "already confined",
+        );
         libc::EPERM
     } else {
         libc::ECANCELED
@@ -493,16 +568,23 @@ fn the_tokio_confine_fails_closed_or_confines_1611() {
         .enable_all()
         .build()
         .unwrap();
-    let mut cat = fence.tokio_command("/bin/cat");
-    cat.arg(layout.outside.join("secret"))
-        .env_clear()
-        .env("PATH", PATH)
-        .stdin(Stdio::null());
-    let result = runtime.block_on(cat.output());
+    // #1654: construct and spawn the tokio Command inside block_on so a Tokio reactor is active when unconfined.
+    let result = runtime.block_on(async {
+        let mut cat = fence.tokio_command("/bin/cat");
+        cat.arg(layout.outside.join("secret"))
+            .env_clear()
+            .env("PATH", PATH)
+            .stdin(Stdio::null());
+        cat.output().await
+    });
     if already_confined() {
         assert_eq!(
             result.err().and_then(|e| e.raw_os_error()),
             Some(libc::EPERM)
+        );
+        emit_seatbelt_skip(
+            "the_tokio_confine_fails_closed_or_confines_1611",
+            "already confined",
         );
         return;
     }
@@ -592,7 +674,10 @@ fn the_d8_canary_layout_is_green_under_the_seatbelt_renderer_1611() {
         .env("TMPDIR", &layout.tmpdir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::null());
-    let Some(output) = confined(payload) else {
+    let Some(output) = confined(
+        "the_d8_canary_layout_is_green_under_the_seatbelt_renderer_1611",
+        payload,
+    ) else {
         return;
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -690,6 +775,7 @@ fn check_compilation(layout: &Layout, profile: &str) {
 #[test]
 fn missing_and_empty_exec_grants_never_run_the_payload_1614() {
     let layout = layout();
+    let mut skipped = false;
     for paths in [vec![], vec![layout.root.join("missing")]] {
         let fence = SeatbeltFence::compose(
             &policy(&layout, vec![]),
@@ -707,7 +793,19 @@ fn missing_and_empty_exec_grants_never_run_the_payload_1614() {
         );
         let mut sh = configured(fence.command("/bin/sh"), &layout);
         sh.args(["-c", "echo ran > ran"]);
-        if let Some(output) = confined(sh) {
+        let result = sh.output();
+        if already_confined() {
+            let error = result.err().expect("a nested profile must fail the spawn");
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+            if !skipped {
+                emit_seatbelt_skip(
+                    "missing_and_empty_exec_grants_never_run_the_payload_1614",
+                    "already confined",
+                );
+                skipped = true;
+            }
+        } else {
+            let output = result.unwrap();
             assert!(!output.status.success());
             assert!(
                 String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
@@ -923,7 +1021,12 @@ deny except_write 'echo bad > jobs/.published/new'
 deny read_only 'echo bad > jobs/.published/tool'
 deny hidden 'cat jobs/.published/key'
 "#;
-    if let Some(stdout) = script(&fence, &layout, body) {
+    if let Some(stdout) = script(
+        "daemon_socket_turn_case_and_protected_exceptions_1614",
+        &fence,
+        &layout,
+        body,
+    ) {
         assert_cases(
             &stdout,
             &[
@@ -974,7 +1077,10 @@ fn from_policy_renders_byte_identical_worker_profile_and_allows_fork_1618() {
     }
     let mut fork = configured(from_policy.command("/bin/sh"), &layout);
     fork.args(["-c", "/usr/bin/true; :"]);
-    let Some(output) = confined(fork) else {
+    let Some(output) = confined(
+        "from_policy_renders_byte_identical_worker_profile_and_allows_fork_1618",
+        fork,
+    ) else {
         return;
     };
     assert!(output.status.success(), "{output:?}");
@@ -1005,7 +1111,10 @@ fn hardened_git_compose_blocks_fork_and_tcp_while_keeping_unix_sockets_1618() {
     check_compilation(&layout, text);
     let mut fork = configured(hardened.command("/bin/sh"), &layout);
     fork.args(["-c", "/usr/bin/true; :"]);
-    let Some(fork_denied) = confined(fork) else {
+    let Some(fork_denied) = confined(
+        "hardened_git_compose_blocks_fork_and_tcp_while_keeping_unix_sockets_1618",
+        fork,
+    ) else {
         return;
     };
     assert!(!fork_denied.status.success(), "{fork_denied:?}");

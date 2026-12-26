@@ -59,8 +59,21 @@ pub const AGENT_CONTINUE_SELF_FORBIDDEN: &str = "agent_continue_self_forbidden";
 pub const AGENT_HALT_INVALID_REQUEST: &str = "agent_halt_invalid_request";
 pub const AGENT_HALT_TARGET_REQUIRED: &str = "agent_halt_target_required";
 
+// #9652: Structured refusal codes for S6b child messaging and terminal child archiving verbs.
+pub const AGENT_SEND_INVALID_REQUEST: &str = "agent_send_invalid_request";
+pub const AGENT_SEND_SELF_DENIED: &str = "agent_send_self_denied";
+pub const AGENT_SEND_IDEMPOTENCY_CONFLICT: &str = "agent_send_idempotency_conflict";
+pub const AGENT_ARCHIVE_INVALID_REQUEST: &str = "agent_archive_invalid_request";
+pub const AGENT_ARCHIVE_SELF_DENIED: &str = "agent_archive_self_denied";
+pub const AGENT_ARCHIVE_IDEMPOTENCY_CONFLICT: &str = "agent_archive_idempotency_conflict";
+
 // #9646: Maximum UTF-8 byte length of agent child `query` prompts (`256 KiB`).
 pub const SEED_AGENT_QUERY_MAX_BYTES: usize = 262_144;
+
+// #9652: Maximum UTF-8 byte length of `AgentSendMessage.message` (`32 KiB`), leaving headroom
+// #9652: for `wrap_agent_message` framing and `&lt;` boundary neutralization under `seed.db`
+// #9652: `operator_messages` `CHECK(length(content) BETWEEN 1 AND 65536)`.
+pub const SEED_AGENT_MESSAGE_MAX_BYTES: usize = 32_768;
 
 // #9646: Maximum active non-deleted, non-archived direct children per root session.
 pub const SEED_SPAWN_MAX_DIRECT_CHILDREN: usize = 8;
@@ -177,6 +190,9 @@ impl SeedVerb {
             "AgentListIssueEvents" => parse_list_issue_events_request(params).map(|_| ()),
             "AgentArchiveIssue" => parse_archive_issue_request(params).map(|_| ()),
             "AgentRestoreIssue" => parse_restore_issue_request(params).map(|_| ()),
+            // #9652: Validate S6b child messaging and terminal child archiving verbs identically across CLI, MCP, and `seedd`.
+            "AgentSendMessage" => parse_send_message_request(params).map(|_| ()),
+            "AgentArchiveChild" => parse_archive_child_request(params).map(|_| ()),
             "GetHealthStatus" | "GetDaemonCapabilities" => {
                 if params.is_null() {
                     return Ok(());
@@ -202,9 +218,10 @@ impl SeedVerb {
 
 // #9639: Closed Seed verb table (`catalog = dispatch` invariant), expanded for S2 with the
 // #9649: 5 Issue verbs, for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`, for
-// #9649: S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`, and for S2b
+// #9652: S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`, for S2b
 // #9649: with `AgentSetIssueDependency`, `AgentListIssueEvents`, `AgentArchiveIssue`, and
-// #9649: `AgentRestoreIssue` (17 entries total, 15 MCP tools).
+// #9652: `AgentRestoreIssue`, and for S6b with `AgentSendMessage` and `AgentArchiveChild`
+// #9652: (19 entries total, 17 MCP tools).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -349,6 +366,28 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         description: "Idempotently restore an archived Issue with CreatorReach using expected_row_version CAS and durable raw-SHA-256 idempotency.",
         parameters_json: r#"{"type":"object","additionalProperties":false,"required":["expected_row_version","idempotency_key"],"properties":{"issue_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Target Issue canonical UUID; supply exactly one of issue_id and display_number."},"display_number":{"type":["integer","null"],"minimum":1,"default":null,"description":"Target Issue positive display_number; supply exactly one of issue_id and display_number."},"expected_row_version":{"type":"integer","minimum":1,"description":"Expected current row_version for compare-and-swap."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, NUL-free)."}}}"#,
         example_json: r#"{"display_number":1,"expected_row_version":3,"idempotency_key":"restore-1"}"#,
+    },
+    // #9652: S6b controlled child messaging via `operator_messages` (`resume_idle: false`),
+    // #9652: preserving `OperatorPause` and enforcing R2 `seed_controls` (`target != caller`).
+    SeedVerb {
+        method: "AgentSendMessage",
+        tool_name: Some("rsi_control_send_message"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Queue a durable turn-boundary or next-turn message for a controlled child session.",
+        description: "Queue a durable follow-up message for a controlled non-deleted descendant session by canonical UUID or unique >=8-hex prefix. Never sends to self, never lifts or mutates an active operator pause, and refuses targets parked on WaitingApproval.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["session_id","message","idempotency_key"],"properties":{"session_id":{"type":"string","pattern":"^[0-9a-fA-F-]{8,36}$","description":"Target controlled descendant session canonical UUID or unique prefix containing at least 8 ASCII hex digits."},"message":{"type":"string","minLength":1,"maxLength":32768,"description":"Follow-up message text for the controlled child session (1..=32768 UTF-8 bytes, non-empty after trim, NUL-free)."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, non-empty after trim, NUL-free)."}}}"#,
+        example_json: r#"{"session_id":"12345678-1234-4123-8123-123456789abc","message":"Please summarize the test results when your turn finishes.","idempotency_key":"msg-1"}"#,
+    },
+    // #9652: S6b idempotent archiving of settled terminal controlled descendants under R2
+    // #9652: `seed_controls` without resetting the root session's <=8 started-child spawn cap.
+    SeedVerb {
+        method: "AgentArchiveChild",
+        tool_name: Some("rsi_control_archive_child"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Archive a settled terminal controlled child session without resetting the spawn cap.",
+        description: "Idempotently archive a settled terminal controlled descendant session (Completed, Failed, or Interrupted) by canonical UUID or unique >=8-hex prefix once it has no operator pause, no pending queued or uncertain mail, and no active unarchived descendants.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["session_id","idempotency_key"],"properties":{"session_id":{"type":"string","pattern":"^[0-9a-fA-F-]{8,36}$","description":"Target controlled descendant session canonical UUID or unique prefix containing at least 8 ASCII hex digits."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, non-empty after trim, NUL-free)."}}}"#,
+        example_json: r#"{"session_id":"12345678-1234-4123-8123-123456789abc","idempotency_key":"archive-child-1"}"#,
     },
     SeedVerb {
         method: "GetHealthStatus",
@@ -1749,6 +1788,130 @@ pub fn parse_restore_issue_request(
     parse_issue_archive_cas_request("AgentRestoreIssue", params)
 }
 
+// #9652: Validate a caller-scoped idempotency key (non-empty after trim, 1..=128 UTF-8 bytes, NUL-free)
+// #9652: returning the verb-specific invalid request error code.
+fn validate_seed_idempotency_key(
+    key: &str,
+    error_code: &'static str,
+) -> Result<(), (&'static str, String)> {
+    if key.trim().is_empty()
+        || key.is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || key.contains('\0')
+    {
+        return Err((
+            error_code,
+            format!(
+                "`idempotency_key` must be non-empty after trim, NUL-free, and 1..={MAX_IDEMPOTENCY_KEY_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// #9652: Raw wire request for S6b `AgentSendMessage` (rejects `target_session_id`, `expires_at`, unknown fields).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentSendMessageRequest {
+    session_id: String,
+    message: String,
+    idempotency_key: String,
+}
+
+// #9652: Validated S6b `AgentSendMessage` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentSendMessageRequest {
+    pub session_id: SeedSessionSelector,
+    pub message: String,
+    pub idempotency_key: String,
+}
+
+// #9652: Parse and validate S6b `AgentSendMessage` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_send_message_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentSendMessageRequest, (&'static str, String)> {
+    // #9652: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_SEND_INVALID_REQUEST,
+            "AgentSendMessage params must be a JSON object".to_string(),
+        ));
+    }
+    // #9652: Fixed constant diagnostic so arbitrary caller-supplied unknown JSON keys/values
+    // #9652: (which could carry a live bearer) are never reflected in error strings.
+    let raw: RawSeedAgentSendMessageRequest =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+            AGENT_SEND_INVALID_REQUEST,
+            "invalid AgentSendMessage params: unexpected or malformed fields; check verb schema"
+                .to_string(),
+        )
+        })?;
+    let session_id = parse_seed_session_selector(&raw.session_id, AGENT_SEND_INVALID_REQUEST)?;
+    if raw.message.trim().is_empty()
+        || raw.message.is_empty()
+        || raw.message.len() > SEED_AGENT_MESSAGE_MAX_BYTES
+        || raw.message.contains('\0')
+    {
+        return Err((
+            AGENT_SEND_INVALID_REQUEST,
+            format!(
+                "`message` must be non-empty after trim, NUL-free, and 1..={SEED_AGENT_MESSAGE_MAX_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    validate_seed_idempotency_key(&raw.idempotency_key, AGENT_SEND_INVALID_REQUEST)?;
+    Ok(ParsedSeedAgentSendMessageRequest {
+        session_id,
+        message: raw.message,
+        idempotency_key: raw.idempotency_key,
+    })
+}
+
+// #9652: Raw wire request for S6b `AgentArchiveChild` (rejects `target_session_id`, `expected_*`, unknown fields).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentArchiveChildRequest {
+    session_id: String,
+    idempotency_key: String,
+}
+
+// #9652: Validated S6b `AgentArchiveChild` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentArchiveChildRequest {
+    pub session_id: SeedSessionSelector,
+    pub idempotency_key: String,
+}
+
+// #9652: Parse and validate S6b `AgentArchiveChild` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_archive_child_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentArchiveChildRequest, (&'static str, String)> {
+    // #9652: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_ARCHIVE_INVALID_REQUEST,
+            "AgentArchiveChild params must be a JSON object".to_string(),
+        ));
+    }
+    // #9652: Fixed constant diagnostic so arbitrary caller-supplied unknown JSON keys/values
+    // #9652: (which could carry a live bearer) are never reflected in error strings.
+    let raw: RawSeedAgentArchiveChildRequest =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+                AGENT_ARCHIVE_INVALID_REQUEST,
+                "invalid AgentArchiveChild params: unexpected or malformed fields; check verb schema"
+                    .to_string(),
+            )
+        })?;
+    let session_id = parse_seed_session_selector(&raw.session_id, AGENT_ARCHIVE_INVALID_REQUEST)?;
+    validate_seed_idempotency_key(&raw.idempotency_key, AGENT_ARCHIVE_INVALID_REQUEST)?;
+    Ok(ParsedSeedAgentArchiveChildRequest {
+        session_id,
+        idempotency_key: raw.idempotency_key,
+    })
+}
+
 // #9635: Build the compact `AgentGetAuthorityCatalog` response derived strictly from `SEED_VERBS`.
 pub fn seed_authority_catalog_response(
     session_id: Uuid,
@@ -1824,9 +1987,9 @@ pub fn seed_authority_catalog_response(
 mod tests {
     use super::*;
 
-    // #9649: Verify `SEED_VERBS` holds all 17 S2b entries and 15 MCP tools.
+    // #9652: Verify `SEED_VERBS` holds all 19 S6b entries and 17 MCP tools.
     #[test]
-    fn seed_verbs_s2b_table_contains_seventeen_entries_and_fifteen_mcp_tools() {
+    fn seed_verbs_s6b_table_contains_nineteen_entries_and_seventeen_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
@@ -1846,6 +2009,8 @@ mod tests {
                 "AgentListIssueEvents",
                 "AgentArchiveIssue",
                 "AgentRestoreIssue",
+                "AgentSendMessage",
+                "AgentArchiveChild",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
             ]
@@ -1869,6 +2034,8 @@ mod tests {
                 "rsi_control_list_issue_events",
                 "rsi_control_archive_issue",
                 "rsi_control_restore_issue",
+                "rsi_control_send_message",
+                "rsi_control_archive_child",
             ]
         );
         for verb in SEED_VERBS {
@@ -1933,10 +2100,15 @@ mod tests {
         assert_eq!(controls[13]["native_tool"], "rsi_control_archive_issue");
         assert_eq!(controls[14]["method"], "AgentRestoreIssue");
         assert_eq!(controls[14]["native_tool"], "rsi_control_restore_issue");
-        assert_eq!(controls[15]["method"], "GetHealthStatus");
-        assert!(controls[15].get("native_tool").is_none());
-        assert_eq!(controls[16]["method"], "GetDaemonCapabilities");
-        assert!(controls[16].get("native_tool").is_none());
+        // #9652: Verify S6b child messaging & archive entries occupy slots 15..=16 before RPC-only reads.
+        assert_eq!(controls[15]["method"], "AgentSendMessage");
+        assert_eq!(controls[15]["native_tool"], "rsi_control_send_message");
+        assert_eq!(controls[16]["method"], "AgentArchiveChild");
+        assert_eq!(controls[16]["native_tool"], "rsi_control_archive_child");
+        assert_eq!(controls[17]["method"], "GetHealthStatus");
+        assert!(controls[17].get("native_tool").is_none());
+        assert_eq!(controls[18]["method"], "GetDaemonCapabilities");
+        assert!(controls[18].get("native_tool").is_none());
 
         let full = seed_authority_catalog_response(sid, &json!({"fields": "full"})).unwrap();
         assert_eq!(full["view"], "full");
@@ -2062,6 +2234,27 @@ mod tests {
                 "mcp__seed-agent__rsi_control_restore_issue",
                 "AgentRestoreIssue",
                 "rsi_control_restore_issue",
+            ),
+            // #9652: Verify single-verb catalog lookups for S6b child messaging & archive verbs.
+            (
+                "AgentSendMessage",
+                "AgentSendMessage",
+                "rsi_control_send_message",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_send_message",
+                "AgentSendMessage",
+                "rsi_control_send_message",
+            ),
+            (
+                "AgentArchiveChild",
+                "AgentArchiveChild",
+                "rsi_control_archive_child",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_archive_child",
+                "AgentArchiveChild",
+                "rsi_control_archive_child",
             ),
         ] {
             let detail = seed_authority_catalog_response(sid, &json!({"verb": spelling})).unwrap();
@@ -2588,5 +2781,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    // #9652: Verify strict narrowed schemas, non-object array rejection, prefix validation,
+    // #9652: and dropped legacy fields on S6b `AgentSendMessage` and `AgentArchiveChild`.
+    #[test]
+    fn s6b_send_message_and_archive_child_validators_enforce_narrowed_schemas() {
+        let sid = Uuid::new_v4();
+        let max_msg = "m".repeat(SEED_AGENT_MESSAGE_MAX_BYTES);
+        let over_msg = "m".repeat(SEED_AGENT_MESSAGE_MAX_BYTES + 1);
+        let max_key = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES);
+        let over_key = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1);
+
+        let send = by_method("AgentSendMessage").unwrap();
+        for ok in [
+            json!({"session_id": sid, "message": "hello child", "idempotency_key": "m1"}),
+            json!({"session_id": "01234567", "message": "hello prefix", "idempotency_key": "m2"}),
+            json!({"session_id": "01234567-89AB", "message": max_msg, "idempotency_key": max_key}),
+        ] {
+            assert_eq!(send.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!(["01234567", "hello", "m1"]),
+            json!("not-an-object"),
+            json!({}),
+            json!({"session_id": sid, "message": "hello"}),
+            json!({"session_id": sid, "idempotency_key": "m1"}),
+            json!({"message": "hello", "idempotency_key": "m1"}),
+            json!({"session_id": "--------", "message": "hello", "idempotency_key": "m1"}),
+            json!({"session_id": "1234567", "message": "hello", "idempotency_key": "m1"}),
+            json!({"session_id": "1234-5678", "message": "hello", "idempotency_key": "m1"}),
+            json!({"session_id": sid, "message": "   ", "idempotency_key": "m1"}),
+            json!({"session_id": sid, "message": "", "idempotency_key": "m1"}),
+            json!({"session_id": sid, "message": "hi\0there", "idempotency_key": "m1"}),
+            json!({"session_id": sid, "message": over_msg, "idempotency_key": "m1"}),
+            json!({"session_id": sid, "message": "hello", "idempotency_key": "   "}),
+            json!({"session_id": sid, "message": "hello", "idempotency_key": ""}),
+            json!({"session_id": sid, "message": "hello", "idempotency_key": "a\0b"}),
+            json!({"session_id": sid, "message": "hello", "idempotency_key": over_key}),
+            json!({"target_session_id": sid, "message": "hello", "idempotency_key": "m1"}),
+            json!({"session_id": sid, "message": "hello", "idempotency_key": "m1", "expires_at": "2027-01-01T00:00:00Z"}),
+            json!({"session_id": sid, "message": "hello", "idempotency_key": "m1", "caller_session_id": sid}),
+        ] {
+            assert_eq!(
+                send.validate_params(&bad).unwrap_err().0,
+                AGENT_SEND_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let archive = by_method("AgentArchiveChild").unwrap();
+        for ok in [
+            json!({"session_id": sid, "idempotency_key": "a1"}),
+            json!({"session_id": "01234567", "idempotency_key": "a2"}),
+            json!({"session_id": "01234567-89ab", "idempotency_key": "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES)}),
+        ] {
+            assert_eq!(archive.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!(["01234567", "a1"]),
+            json!("not-an-object"),
+            json!({}),
+            json!({"session_id": sid}),
+            json!({"idempotency_key": "a1"}),
+            json!({"session_id": "--------", "idempotency_key": "a1"}),
+            json!({"session_id": "1234567", "idempotency_key": "a1"}),
+            json!({"session_id": "1234-5678", "idempotency_key": "a1"}),
+            json!({"session_id": sid, "idempotency_key": "   "}),
+            json!({"session_id": sid, "idempotency_key": ""}),
+            json!({"session_id": sid, "idempotency_key": "a\0b"}),
+            json!({"session_id": sid, "idempotency_key": "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1)}),
+            json!({"target_session_id": sid, "idempotency_key": "a1"}),
+            json!({"session_id": sid, "idempotency_key": "a1", "expected_status": "Completed"}),
+            json!({"session_id": sid, "idempotency_key": "a1", "force": true}),
+        ] {
+            assert_eq!(
+                archive.validate_params(&bad).unwrap_err().0,
+                AGENT_ARCHIVE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        // #9652: Verify Round-2 32 KiB `maxLength` and bearer-safe non-echoing parse diagnostics.
+        assert_eq!(
+            send.parameters()["properties"]["message"]["maxLength"],
+            SEED_AGENT_MESSAGE_MAX_BYTES
+        );
+        assert_eq!(SEED_AGENT_MESSAGE_MAX_BYTES, 32_768);
+        let sentinel = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let (send_code, send_err) = send
+            .validate_params(&json!({
+                "session_id": sid,
+                "message": "hello",
+                "idempotency_key": "m1",
+                sentinel: true,
+            }))
+            .unwrap_err();
+        assert_eq!(send_code, AGENT_SEND_INVALID_REQUEST);
+        assert!(
+            !send_err.contains(sentinel),
+            "AgentSendMessage parse error must not echo unknown field name: {send_err}"
+        );
+        let (arch_code, arch_err) = archive
+            .validate_params(&json!({
+                "session_id": sid,
+                "idempotency_key": "a1",
+                sentinel: true,
+            }))
+            .unwrap_err();
+        assert_eq!(arch_code, AGENT_ARCHIVE_INVALID_REQUEST);
+        assert!(
+            !arch_err.contains(sentinel),
+            "AgentArchiveChild parse error must not echo unknown field name: {arch_err}"
+        );
     }
 }

@@ -1203,7 +1203,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 // #9646: `agent.rs` routes child lifecycle exclusively via `agent_lifecycle` rather than operator `launch::`).
 #[test]
 fn catalog_equals_dispatch_and_seedd_source_invariants() {
-    // #9649: SEED_VERBS table invariant, expanded to 17 entries and 15 MCP tools in S2b.
+    // #9652: SEED_VERBS table invariant, expanded to 19 entries and 17 MCP tools in S6b.
     let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
     assert_eq!(
         methods,
@@ -1223,6 +1223,8 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "AgentListIssueEvents",
             "AgentArchiveIssue",
             "AgentRestoreIssue",
+            "AgentSendMessage",
+            "AgentArchiveChild",
             "GetHealthStatus",
             "GetDaemonCapabilities",
         ]
@@ -1246,6 +1248,8 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "rsi_control_list_issue_events",
             "rsi_control_archive_issue",
             "rsi_control_restore_issue",
+            "rsi_control_send_message",
+            "rsi_control_archive_child",
         ]
     );
 

@@ -1106,7 +1106,7 @@ mod tests {
         for verb in rsi_common::seed_verbs::SEED_VERBS {
             assert!(stdout.contains(verb.method), "{stdout}");
         }
-        // #9649: S2b added `Agent{SetIssueDependency,ListIssueEvents,ArchiveIssue,RestoreIssue}`; `AgentScheduleWake` stays excluded.
+        // #9652: S6b added `AgentSendMessage` and `AgentArchiveChild`; `AgentScheduleWake` stays excluded.
         assert!(stdout.contains("AgentGetStatus"), "{stdout}");
         assert!(stdout.contains("AgentReadSessionEvents"), "{stdout}");
         assert!(stdout.contains("AgentSpawnChild"), "{stdout}");
@@ -1116,6 +1116,8 @@ mod tests {
         assert!(stdout.contains("AgentListIssueEvents"), "{stdout}");
         assert!(stdout.contains("AgentArchiveIssue"), "{stdout}");
         assert!(stdout.contains("AgentRestoreIssue"), "{stdout}");
+        assert!(stdout.contains("AgentSendMessage"), "{stdout}");
+        assert!(stdout.contains("AgentArchiveChild"), "{stdout}");
         assert!(!stdout.contains("AgentScheduleWake"), "{stdout}");
 
         for verb in rsi_common::seed_verbs::SEED_VERBS {
@@ -1302,6 +1304,48 @@ mod tests {
                 rsi_common::seed_verbs::AGENT_ISSUE_INVALID_REQUEST,
                 "{method} bad reason"
             );
+        }
+
+        // #9652: Validate S6b `AgentSendMessage` and `AgentArchiveChild` offline via `seed-rpc --seed <Verb> --validate`.
+        for (method, ok_params, bad_params, want_reason) in [
+            (
+                "AgentSendMessage",
+                r#"{"session_id":"01234567","message":"follow up","idempotency_key":"m-1"}"#,
+                r#"["01234567","follow up","m-1"]"#,
+                rsi_common::seed_verbs::AGENT_SEND_INVALID_REQUEST,
+            ),
+            (
+                "AgentSendMessage",
+                r#"{"session_id":"12345678-1234-4123-8123-123456789abc","message":"hi","idempotency_key":"m-2"}"#,
+                r#"{"session_id":"01234567","message":"hi","idempotency_key":"m-2","expires_at":"2027-01-01T00:00:00Z"}"#,
+                rsi_common::seed_verbs::AGENT_SEND_INVALID_REQUEST,
+            ),
+            (
+                "AgentArchiveChild",
+                r#"{"session_id":"01234567","idempotency_key":"a-1"}"#,
+                r#"["01234567","a-1"]"#,
+                rsi_common::seed_verbs::AGENT_ARCHIVE_INVALID_REQUEST,
+            ),
+            (
+                "AgentArchiveChild",
+                r#"{"session_id":"12345678-1234-4123-8123-123456789abc","idempotency_key":"a-2"}"#,
+                r#"{"session_id":"01234567","idempotency_key":"a-2","force":true}"#,
+                rsi_common::seed_verbs::AGENT_ARCHIVE_INVALID_REQUEST,
+            ),
+        ] {
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", ok_params, "--validate"]);
+            assert_eq!(code, 0, "{method} ok");
+            assert!(stdout.is_empty(), "{method} ok stdout");
+            assert!(!dispatched, "{method} ok dispatched");
+
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", bad_params, "--validate"]);
+            assert_eq!(code, 1, "{method} bad");
+            assert!(!dispatched, "{method} bad dispatched");
+            let err: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(err["error"]["code"], "invalid_input", "{method} bad code");
+            assert_eq!(err["error"]["reason"], want_reason, "{method} bad reason");
         }
 
         // #9635: Unknown or excluded `Agent*` methods are rejected locally in `--seed` mode.

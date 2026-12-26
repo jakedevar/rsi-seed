@@ -536,6 +536,25 @@ impl App {
         true
     }
 
+    /// Whether rebinding every Issues workspace to `project_id` would reset a
+    /// form that holds unsaved work
+    /// ([`IssueWorkspaceState::form_holds_unsaved_work`]): some Issues pane
+    /// in some tab, focused or not, is bound to another project and holds
+    /// such a form. A workspace already bound to `project_id` is not reset
+    /// by the switch and is not asked (#1380).
+    #[must_use]
+    pub fn project_switch_would_drop_unsaved_form(&self, project_id: Option<Uuid>) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.layout.leaf_ids().into_iter().any(|pane_id| {
+                matches!(
+                    tab.layout.find_pane(pane_id),
+                    Some(Pane::Issues(state))
+                        if state.project_id != project_id && state.form_holds_unsaved_work()
+                )
+            })
+        })
+    }
+
     pub fn rebind_issue_workspaces(&mut self, project_id: Option<Uuid>) {
         for tab in &mut self.tabs {
             for pane_id in tab.layout.leaf_ids() {
@@ -2233,8 +2252,11 @@ impl App {
 
     /// Edit the focused text field of the Issue editor through its vim (or
     /// Standard) text surface (#3421). Returns whether the key was taken; Tab,
-    /// Up/Down in the choice forms, Enter in a one-line field, a frozen retry,
-    /// Esc at rest in normal mode and non-text fields keep the form's handling.
+    /// Up/Down with no modifier in the choice forms, Enter in a one-line
+    /// field, a frozen retry, Esc at rest in normal mode and non-text fields
+    /// keep the form's handling. An Up or Down that carries a modifier stays
+    /// with the text field of a choice form and never reaches the form's own
+    /// Up/Down, which would mark the form dirty and reload the field (#1380).
     fn issue_editor_text_key(&mut self, pane_id: PaneId, key: crossterm::event::KeyEvent) -> bool {
         use crate::form_text::TextKey;
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -2262,10 +2284,17 @@ impl App {
             );
             // The engine's open `/` `:` line takes every key (#6673).
             let line_open = editor.text.cmdline_open();
+            let modified_arrow = !free_form
+                && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                && key.modifiers != KeyModifiers::NONE;
             match key.code {
                 _ if line_open => {}
                 KeyCode::Tab | KeyCode::BackTab => break 'edit false,
-                KeyCode::Up | KeyCode::Down if !free_form => break 'edit false,
+                KeyCode::Up | KeyCode::Down
+                    if !free_form && key.modifiers == KeyModifiers::NONE =>
+                {
+                    break 'edit false;
+                }
                 // Enter keeps its meaning (apply a filter, pick a candidate)
                 // in a one-line field; the body takes it as a new line.
                 KeyCode::Enter if key.modifiers == KeyModifiers::NONE && !spec.multiline => {
@@ -2285,7 +2314,7 @@ impl App {
             let outcome = editor.text.handle_key(key, spec, standard);
             message = editor.text.take_engine_message();
             match outcome {
-                TextKey::Ignored => break 'edit false,
+                TextKey::Ignored => break 'edit modified_arrow,
                 TextKey::Moved => {}
                 TextKey::Refused => {
                     editor.error = Some(crate::form_text::title_limit_hint());
@@ -2395,8 +2424,8 @@ impl App {
     /// mode): the focused field is a text field and no mutation is pending.
     /// The key then passes the global table, where it is the transcript
     /// event selection. A Create or Edit field extends its selection by a
-    /// line; a Filter or Dependency text field gives the key to the form's
-    /// own Up/Down, as it gives the plain arrow (#1380).
+    /// line; a Filter or Dependency text field takes the key too, and its
+    /// form's own Up/Down are the arrows with no modifier only (#1380).
     #[must_use]
     pub fn issue_editor_text_takes_shift_up_down(&self, key: crossterm::event::KeyEvent) -> bool {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -9250,7 +9279,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn at_rest_in_normal_mode_the_global_chords_run_from_the_issue_editor_as_before() {
+    async fn at_rest_in_normal_mode_the_pane_focus_chords_run_from_the_issue_editor_and_a_jumplist_chord_is_refused_over_the_dirty_title()
+     {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let focus_chords = [
@@ -9274,18 +9304,568 @@ mod tests {
             assert_eq!(editor.text.mode_label(), "NORMAL", "{name}");
         }
 
-        let jumplist_chords = [("Ctrl-O", 'o', 0), ("Ctrl-I", 'i', 2)];
-        for (name, character, cursor) in jumplist_chords {
+        for (name, character, _) in JUMPLIST_CHORDS {
             let (mut app, pane_id) = create_form_beside_a_second_pane();
             press(&mut app, "abc<Esc>").await;
             assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "NORMAL");
             assert_eq!(app.jumplist_cursor, 1);
+            let before = jump_state(&app);
             ctrl(&mut app, character).await;
+            assert_the_jump_was_refused_over_the_draft(&app, pane_id, &before, name);
+            let editor = issue_editor_of(&app, pane_id);
+            assert_eq!(editor.title, "abc", "{name}: the draft is as it was");
+            assert_eq!(editor.text.mode_label(), "NORMAL", "{name}");
+        }
+    }
+
+    const UNSAVED_ISSUE_DRAFT: &str = "Unsaved Issue draft: save it (Ctrl-Enter) or discard it (Esc) before opening a session here";
+
+    const JUMPLIST_CHORDS: [(&str, char, usize); 2] = [("Ctrl-O", 'o', 0), ("Ctrl-I", 'i', 2)];
+
+    type JumpState = (Vec<Uuid>, usize, bool, Option<Uuid>, usize);
+
+    fn jump_state(app: &App) -> JumpState {
+        (
+            app.session_jumplist.clone(),
+            app.jumplist_cursor,
+            app.navigating_jumplist,
+            app.last_viewed_session,
+            app.notifications.len(),
+        )
+    }
+
+    fn assert_the_jump_was_refused_over_the_draft(
+        app: &App,
+        pane_id: PaneId,
+        before: &JumpState,
+        name: &str,
+    ) {
+        let (jumplist, cursor, navigating, last_viewed, notices) = before;
+        assert_eq!(
+            (
+                &app.session_jumplist,
+                app.jumplist_cursor,
+                app.navigating_jumplist
+            ),
+            (jumplist, *cursor, *navigating),
+            "{name}: the session jumplist and its cursor are as they were"
+        );
+        assert_eq!(
+            app.last_viewed_session, *last_viewed,
+            "{name}: no session was recorded as viewed"
+        );
+        assert_eq!(
+            app.active_tab().focused_pane,
+            pane_id,
+            "{name}: the pane focus has not moved"
+        );
+        assert!(
+            matches!(
+                app.active_tab().layout.find_pane(pane_id),
+                Some(Pane::Issues(state)) if state.transient.editor.is_some()
+            ),
+            "{name}: the pane is still the Issues pane with its form"
+        );
+        assert_eq!(
+            app.notifications.len(),
+            notices + 1,
+            "{name}: exactly one notice was added"
+        );
+        assert_eq!(
+            app.notifications
+                .back()
+                .map(|notice| notice.message.as_str()),
+            Some(UNSAVED_ISSUE_DRAFT),
+            "{name}: the notice names the form's own ways out"
+        );
+    }
+
+    fn assert_the_jump_opened_its_session(
+        app: &App,
+        pane_id: PaneId,
+        before: &JumpState,
+        cursor: usize,
+        name: &str,
+    ) {
+        let (jumplist, _, _, _, notices) = before;
+        let session_id = jumplist[cursor];
+        assert_eq!(
+            (&app.session_jumplist, app.jumplist_cursor),
+            (jumplist, cursor),
+            "{name}: the jumplist cursor moved and the list is as it was"
+        );
+        assert!(
+            matches!(
+                app.active_tab().layout.find_pane(pane_id),
+                Some(Pane::SessionDetail { session_id: shown }) if *shown == session_id
+            ),
+            "{name}: the pane shows the session the jumplist names"
+        );
+        assert_eq!(app.last_viewed_session, Some(session_id), "{name}");
+        assert_eq!(
+            app.notifications.len(),
+            *notices,
+            "{name}: a jump that opens its session shows no notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_a_jumplist_chord_typed_in_the_middle_of_a_body_is_refused_and_the_next_character_lands_in_the_body()
+     {
+        for (name, character, _) in JUMPLIST_CHORDS {
+            let (mut app, pane_id) = create_form_beside_a_second_pane();
+            turn_standard_editing_on(&mut app);
+            press(&mut app, "t<Tab>alpha").await;
+            let editor = issue_editor_of(&app, pane_id);
+            assert_eq!((editor.active_field, editor.body.as_str()), (1, "alpha"));
+            assert_eq!(editor.text.mode_label(), "EDIT");
+            let before = jump_state(&app);
+            ctrl(&mut app, character).await;
+            assert_the_jump_was_refused_over_the_draft(&app, pane_id, &before, name);
+            press(&mut app, "x").await;
+            let editor = issue_editor_of(&app, pane_id);
             assert_eq!(
-                app.jumplist_cursor, cursor,
-                "{name} at rest in normal mode moves the session jumplist"
+                (editor.title.as_str(), editor.body.as_str()),
+                ("t", "alphax"),
+                "{name}: the character typed after the refused chord lands in the body"
+            );
+            assert_eq!(editor.active_field, 1, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_jumplist_chord_is_refused_over_a_form_made_dirty_on_a_field_that_is_not_text() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        for (name, character, _) in JUMPLIST_CHORDS {
+            let (mut app, pane_id, _) = issues_pane_beside_a_second_pane_with_a_session_jumplist();
+            app.open_issue_filter_editor(pane_id, 0);
+            let editor = issue_editor_of(&app, pane_id);
+            assert!(
+                editor.text_field_spec().is_none() && !editor.dirty,
+                "the Filter form opens clean on its saved view, a choice"
+            );
+            let saved_view = editor.filter_saved_view;
+            arrow(&mut app, KeyCode::Down, KeyModifiers::NONE).await;
+            let editor = issue_editor_of(&app, pane_id);
+            assert_ne!(
+                editor.filter_saved_view, saved_view,
+                "Down moved the choice"
+            );
+            assert!(editor.dirty, "a changed choice is unsaved work");
+            let changed = editor.filter_saved_view;
+            let before = jump_state(&app);
+            ctrl(&mut app, character).await;
+            assert_the_jump_was_refused_over_the_draft(&app, pane_id, &before, name);
+            assert_eq!(
+                issue_editor_of(&app, pane_id).filter_saved_view,
+                changed,
+                "{name}: the changed choice is still in the form"
             );
         }
+
+        for (name, character, _) in JUMPLIST_CHORDS {
+            let (mut app, pane_id, project_id) =
+                issues_pane_beside_a_second_pane_with_a_session_jumplist();
+            install_issue_page(
+                &mut app,
+                pane_id,
+                fixture_issue(project_id, Uuid::new_v4(), 942, "Status of a draft"),
+            );
+            app.open_issue_status_editor(pane_id);
+            let editor = issue_editor_of(&app, pane_id);
+            assert!(
+                editor.text_field_spec().is_none() && !editor.dirty,
+                "the Status form opens clean and has no text field"
+            );
+            let status = editor.status;
+            arrow(&mut app, KeyCode::Down, KeyModifiers::NONE).await;
+            let editor = issue_editor_of(&app, pane_id);
+            assert_ne!(editor.status, status, "Down moved the status");
+            assert!(editor.dirty, "a changed status is unsaved work");
+            let changed = editor.status;
+            let before = jump_state(&app);
+            ctrl(&mut app, character).await;
+            assert_the_jump_was_refused_over_the_draft(&app, pane_id, &before, name);
+            assert_eq!(
+                issue_editor_of(&app, pane_id).status,
+                changed,
+                "{name}: the changed status is still in the form"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_jumplist_chord_opens_its_session_over_a_clean_form_and_over_a_dirty_form_whose_mutation_is_pending()
+     {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (name, character, cursor) in JUMPLIST_CHORDS {
+            let (mut app, pane_id) = create_form_beside_a_second_pane();
+            press(&mut app, "<Esc>").await;
+            let editor = issue_editor_of(&app, pane_id);
+            assert_eq!(editor.text.mode_label(), "NORMAL");
+            assert!(
+                !editor.dirty,
+                "Esc left insert mode and typed nothing: the form is clean"
+            );
+            let before = jump_state(&app);
+            ctrl(&mut app, character).await;
+            assert_the_jump_opened_its_session(&app, pane_id, &before, cursor, name);
+        }
+
+        for (name, character, cursor) in JUMPLIST_CHORDS {
+            let (mut app, pane_id) = create_form_beside_a_second_pane();
+            press(&mut app, "abc").await;
+            crate::event::step_once(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+            )
+            .await;
+            let state = issues_state(&app, pane_id);
+            assert!(
+                state.transient.pending_mutation.is_some(),
+                "the Create request is pending"
+            );
+            assert!(
+                issue_editor_of(&app, pane_id).dirty && !state.form_holds_unsaved_work(),
+                "the frozen form is dirty and holds no unsaved work by the rule"
+            );
+            let before = jump_state(&app);
+            ctrl(&mut app, character).await;
+            assert_the_jump_opened_its_session(&app, pane_id, &before, cursor, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_jump_with_nowhere_to_go_stays_silent_over_a_dirty_form() {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "abc<Esc>").await;
+        app.jumplist_cursor = 0;
+        let before = jump_state(&app);
+        ctrl(&mut app, 'o').await;
+        assert_eq!(
+            jump_state(&app),
+            before,
+            "Ctrl-O at the start of the jumplist goes nowhere and says nothing"
+        );
+        app.jumplist_cursor = 2;
+        let before = jump_state(&app);
+        ctrl(&mut app, 'i').await;
+        assert_eq!(
+            jump_state(&app),
+            before,
+            "Ctrl-I at the end of the jumplist goes nowhere and says nothing"
+        );
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+    }
+
+    #[tokio::test]
+    async fn opening_a_session_over_a_dirty_form_answers_not_opened_and_changes_nothing() {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "abc<Esc>").await;
+        let session_id = app.session_jumplist[2];
+        let (follow_tail, seen) = {
+            let state = app
+                .sessions
+                .get_mut(&session_id)
+                .expect("the session is loaded");
+            state.follow_tail = false;
+            state.events_generation = 7;
+            state.last_seen_events_generation = 3;
+            (state.follow_tail, state.last_seen_events_generation)
+        };
+        app.pane_switch_clear = false;
+        let effect = app.navigation_effect_node.clone();
+        let before = jump_state(&app);
+        assert!(
+            !app.open_session_in_current_pane(session_id),
+            "the sink tells its caller the session was not opened"
+        );
+        assert_the_jump_was_refused_over_the_draft(&app, pane_id, &before, "the sink");
+        assert_eq!(issue_editor_of(&app, pane_id).title, "abc");
+        let state = app.sessions.get(&session_id).expect("still loaded");
+        assert_eq!(
+            (state.follow_tail, state.last_seen_events_generation),
+            (follow_tail, seen),
+            "the session's tail and seen stamp are untouched"
+        );
+        assert!(!app.pane_switch_clear, "no pane switch was flagged");
+        assert_eq!(
+            app.navigation_effect_node, effect,
+            "no navigation effect ran"
+        );
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "<Esc>").await;
+        let session_id = app.session_jumplist[2];
+        assert!(
+            app.open_session_in_current_pane(session_id),
+            "over a clean form the sink opens the session and says so"
+        );
+        assert!(matches!(
+            app.active_tab().layout.find_pane(pane_id),
+            Some(Pane::SessionDetail { session_id: shown }) if *shown == session_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_late_associated_session_reply_does_not_replace_a_form_made_dirty_since_it_was_asked_for()
+     {
+        let mut app = with_session_list(1);
+        let session_id = app.selected_session_id().unwrap();
+        let mut recovered = app.sessions.get(&session_id).unwrap().session.clone();
+        let project_id = Uuid::new_v4();
+        let issue_id = Uuid::new_v4();
+        recovered.issue_tracker_id = Some(issue_id.to_string());
+        app.sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .session
+            .issue_tracker_id = Some(issue_id.to_string());
+        app.tabs[app.active_tab].project_id = Some(project_id);
+        let pane_id = app.open_or_focus_issues();
+        install_issue_page(
+            &mut app,
+            pane_id,
+            fixture_issue(project_id, issue_id, 543, "Asked before the form"),
+        );
+        app.handle_issue_workspace_action(crate::action_registry::ActionId::IssueOpenSession)
+            .await;
+        app.sessions.remove(&session_id);
+        app.handle_issue_workspace_action(crate::action_registry::ActionId::IssueOpenSession)
+            .await;
+        let generation =
+            issues_state(&app, pane_id).generation(IssueWorkspaceDataKind::AssociatedSession);
+        app.open_issue_edit_editor(pane_id, 0);
+        press(&mut app, "x").await;
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(editor.title, "Asked before the formx");
+        assert!(
+            editor.dirty,
+            "the Edit form opened since holds a typed character"
+        );
+        let before = jump_state(&app);
+        app.apply_issue_workspace_event(IssueWorkspaceAsyncEvent {
+            pane_id,
+            project_id: Some(project_id),
+            data_kind: IssueWorkspaceDataKind::AssociatedSession,
+            generation,
+            request_identity: IssueWorkspaceRequestIdentity::AssociatedSession(session_id),
+            outcome: Ok(IssueWorkspaceAsyncPayload::AssociatedSession {
+                requested_session_id: session_id,
+                session: recovered,
+            }),
+        });
+        assert_the_jump_was_refused_over_the_draft(&app, pane_id, &before, "the late reply");
+        assert_eq!(
+            issue_editor_of(&app, pane_id).title,
+            "Asked before the formx",
+            "the draft the reply would have replaced is as it was"
+        );
+        assert!(
+            app.sessions.contains_key(&session_id),
+            "the session the reply carried is kept, so Enter opens it once the form is closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_opened_over_a_dirty_form_and_closed_again_gives_the_form_and_its_text_back() {
+        use crate::modalkit_types::LcAction;
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "abc<Tab>body text<Esc>").await;
+        let draft = issue_editor_of(&app, pane_id).clone();
+        assert_eq!(
+            (draft.title.as_str(), draft.body.as_str(), draft.dirty),
+            ("abc", "body text", true)
+        );
+        crate::action_handler::dispatch_lc_action(&mut app, LcAction::OpenSettings).await;
+        assert!(
+            matches!(
+                app.active_tab().layout.find_pane(pane_id),
+                Some(Pane::Settings)
+            ),
+            "Settings is written over the focused Issues pane"
+        );
+        crate::settings_keys::close_settings(&mut app);
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            (
+                editor.title.as_str(),
+                editor.body.as_str(),
+                editor.active_field,
+                editor.dirty
+            ),
+            ("abc", "body text", 1, true),
+            "the pane Settings replaced comes back with its form, its text and its focused field"
+        );
+        assert_eq!(editor.mode, draft.mode);
+        press(&mut app, "A!").await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).body,
+            "body text!",
+            "and the form that came back still takes keys"
+        );
+    }
+
+    const UNSAVED_DRAFT_BLOCKS_THE_PROJECT_SWITCH: &str =
+        "Unsaved Issue draft in the Issues pane: save or discard it before switching project";
+
+    fn project_named(id: Uuid, name: &str) -> rsi_common::types::Project {
+        rsi_common::types::Project {
+            id,
+            name: name.to_string(),
+            path: None,
+            description: None,
+            color: rsi_common::types::Project::DEFAULT_COLOR.to_string(),
+            context_files: None,
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        }
+    }
+
+    async fn switch_project(app: &mut App, name: &str) {
+        crate::action_handler::dispatch_lc_action(
+            app,
+            crate::modalkit_types::LcAction::SwitchProject(name.to_string()),
+        )
+        .await;
+    }
+
+    fn tab_projects(app: &App) -> (Vec<Option<Uuid>>, Option<Uuid>) {
+        (
+            app.tabs.iter().map(|tab| tab.project_id).collect(),
+            app.current_project_id,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_project_switch_is_refused_while_an_issues_pane_that_is_not_focused_holds_a_dirty_form_of_another_project()
+     {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        let other = Uuid::new_v4();
+        app.projects.push(project_named(other, "Other harbour"));
+        press(&mut app, "abc<Esc>").await;
+        ctrl(&mut app, 'l').await;
+        assert_ne!(
+            app.active_tab().focused_pane,
+            pane_id,
+            "Ctrl-L moved the focus off the Issues pane: its form is not in the focused pane"
+        );
+        let bound = issues_state(&app, pane_id).project_id;
+        assert_ne!(bound, Some(other));
+        let projects = tab_projects(&app);
+        let notices = app.notifications.len();
+        switch_project(&mut app, "other harbour").await;
+        assert_eq!(
+            tab_projects(&app),
+            projects,
+            "no tab's project and no project filter changed"
+        );
+        let state = issues_state(&app, pane_id);
+        assert_eq!(state.project_id, bound, "the workspace was not rebound");
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            (editor.title.as_str(), editor.dirty),
+            ("abc", true),
+            "the form and its text are as they were"
+        );
+        assert_eq!(app.notifications.len(), notices + 1, "one notice");
+        assert_eq!(
+            app.notifications
+                .back()
+                .map(|notice| notice.message.as_str()),
+            Some(UNSAVED_DRAFT_BLOCKS_THE_PROJECT_SWITCH),
+            "the notice says where the draft is"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_project_switch_goes_through_over_a_clean_form() {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        let other = Uuid::new_v4();
+        app.projects.push(project_named(other, "Other harbour"));
+        press(&mut app, "<Esc>").await;
+        assert!(!issue_editor_of(&app, pane_id).dirty, "the form is clean");
+        switch_project(&mut app, "other harbour").await;
+        assert!(
+            tab_projects(&app).0.iter().all(|id| *id == Some(other))
+                && app.current_project_id == Some(other),
+            "over a clean form every tab switches project, as before"
+        );
+        let state = issues_state(&app, pane_id);
+        assert_eq!(state.project_id, Some(other));
+        assert!(
+            state.transient.editor.is_none(),
+            "the rebound workspace starts over, as before"
+        );
+        assert_eq!(
+            app.notifications
+                .back()
+                .map(|notice| notice.message.as_str()),
+            Some("Workspace: Other harbour")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_project_switch_goes_through_over_a_dirty_form_whose_mutation_is_pending() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        let other = Uuid::new_v4();
+        app.projects.push(project_named(other, "Other harbour"));
+        press(&mut app, "abc").await;
+        crate::event::step_once(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        )
+        .await;
+        assert!(
+            issues_state(&app, pane_id)
+                .transient
+                .pending_mutation
+                .is_some(),
+            "the Create request is pending"
+        );
+        switch_project(&mut app, "other harbour").await;
+        let state = issues_state(&app, pane_id);
+        assert_eq!(
+            state.project_id,
+            Some(other),
+            "with a mutation pending the form holds no unsaved work and the switch goes through, as before"
+        );
+        assert!(state.transient.editor.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_project_switch_to_the_project_a_workspace_is_bound_to_goes_through_and_keeps_its_dirty_form()
+     {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        let bound = issues_state(&app, pane_id)
+            .project_id
+            .expect("the workspace is bound to the tab's project");
+        app.projects.push(project_named(bound, "Home harbour"));
+        press(&mut app, "abc<Esc>").await;
+        assert!(issue_editor_of(&app, pane_id).dirty);
+        assert!(
+            !app.project_switch_would_drop_unsaved_form(Some(bound)),
+            "a switch to the project the workspace is bound to resets nothing"
+        );
+        switch_project(&mut app, "home harbour").await;
+        assert_eq!(
+            app.notifications
+                .back()
+                .map(|notice| notice.message.as_str()),
+            Some("Workspace: Home harbour"),
+            "the switch to the workspace's own project goes through"
+        );
+        let editor = issue_editor_of(&app, pane_id);
+        assert_eq!(
+            (editor.title.as_str(), editor.dirty),
+            ("abc", true),
+            "and the form it does not reset keeps its text"
+        );
     }
 
     #[tokio::test]
@@ -9343,7 +9923,7 @@ mod tests {
         assert_eq!(
             (&editor.filter_draft, editor.filter_saved_view),
             (&draft, saved_view),
-            "Shift-Down in the search text reaches the form's own Down, which changes no choice from a text field"
+            "Shift-Down in the search text stays with the field and changes no choice"
         );
         assert_eq!(editor.dependency_text, "a");
         assert_eq!(editor.text.mode_label(), "INSERT");
@@ -9557,62 +10137,299 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_standard_editing_shift_down_in_a_filter_or_dependency_text_field_is_the_forms_own_down_and_changes_no_choice()
+    async fn shift_up_and_shift_down_in_a_filter_text_field_stay_with_the_field_and_change_no_choice_no_text_and_no_dirty_flag()
      {
         use crossterm::event::{KeyCode, KeyModifiers};
 
-        let (mut app, pane_id, _) = issues_pane_beside_a_second_pane_with_a_session_jumplist();
-        turn_standard_editing_on(&mut app);
-        app.open_issue_filter_editor(pane_id, 1);
-        press(&mut app, "ab").await;
-        let editor = issue_editor_of(&app, pane_id);
-        assert_eq!(editor.dependency_text, "ab");
-        let draft = editor.filter_draft.clone();
-        let saved_view = editor.filter_saved_view;
-        let before = focus_jumplist_and_editor(&app);
-        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
-        let editor = issue_editor_of(&app, pane_id);
-        assert_eq!(
-            (&editor.filter_draft, editor.filter_saved_view),
-            (&draft, saved_view),
-            "Shift-Down in the Filter form's search text changes no choice"
-        );
-        assert_eq!(editor.dependency_text, "ab");
-        assert!(
-            !app.issue_editor_has_selection(),
-            "and it selects no text: the form took the key, not the field"
-        );
-        assert_eq!(focus_jumplist_and_editor(&app), before);
+        let fields = [
+            ("Statuses", 2, "op"),
+            ("Priorities", 3, "9"),
+            ("Provenance", 7, "ag"),
+            ("Query", 1, "abc  "),
+        ];
+        let arrows = [("Shift-Up", KeyCode::Up), ("Shift-Down", KeyCode::Down)];
+        for standard in [false, true] {
+            for (field_name, field, typed) in fields {
+                for (arrow_name, code) in arrows {
+                    let name = format!("{arrow_name} in {field_name}, Standard editing {standard}");
 
-        let (mut app, pane_id, project_id) =
-            issues_pane_beside_a_second_pane_with_a_session_jumplist();
-        turn_standard_editing_on(&mut app);
-        install_issue_page(
-            &mut app,
-            pane_id,
-            fixture_issue(project_id, Uuid::new_v4(), 905, "Dependency source"),
-        );
-        app.open_issue_dependency_editor(pane_id);
-        press(&mut app, "<Tab>ab").await;
+                    let (mut app, pane_id, _) =
+                        issues_pane_beside_a_second_pane_with_a_session_jumplist();
+                    if standard {
+                        turn_standard_editing_on(&mut app);
+                    }
+                    app.open_issue_filter_editor(pane_id, field);
+                    let editor = issue_editor_of(&app, pane_id);
+                    assert!(
+                        editor.text_field_spec().is_some() && !editor.dirty,
+                        "{name}"
+                    );
+                    let opened = editor.dependency_text.clone();
+                    let draft = editor.filter_draft.clone();
+                    let saved_view = editor.filter_saved_view;
+                    let before = focus_jumplist_and_editor(&app);
+                    arrow(&mut app, code, KeyModifiers::SHIFT).await;
+                    let editor = issue_editor_of(&app, pane_id);
+                    assert!(
+                        !editor.dirty,
+                        "{name}: the key does not mark a clean form dirty"
+                    );
+                    assert_eq!(
+                        editor.dependency_text, opened,
+                        "{name}: a clean form's text"
+                    );
+                    assert_eq!(
+                        (&editor.filter_draft, editor.filter_saved_view),
+                        (&draft, saved_view),
+                        "{name}: a clean form's choices"
+                    );
+                    assert_eq!(focus_jumplist_and_editor(&app), before, "{name}");
+
+                    let (mut app, pane_id, _) =
+                        issues_pane_beside_a_second_pane_with_a_session_jumplist();
+                    if standard {
+                        turn_standard_editing_on(&mut app);
+                    }
+                    app.open_issue_filter_editor(pane_id, field);
+                    press(&mut app, typed).await;
+                    let editor = issue_editor_of(&app, pane_id);
+                    let half_typed = format!("{opened}{typed}");
+                    assert_eq!(
+                        editor.dependency_text, half_typed,
+                        "{name}: the characters are typed at the end of the field"
+                    );
+                    let draft = editor.filter_draft.clone();
+                    let saved_view = editor.filter_saved_view;
+                    let mode = editor.text.mode_label();
+                    let before = focus_jumplist_and_editor(&app);
+                    arrow(&mut app, code, KeyModifiers::SHIFT).await;
+                    let editor = issue_editor_of(&app, pane_id);
+                    assert_eq!(
+                        editor.dependency_text, half_typed,
+                        "{name}: the half-typed text is not reloaded from the draft"
+                    );
+                    assert_eq!(
+                        editor.text.content().as_deref(),
+                        Some(half_typed.as_str()),
+                        "{name}: the text surface still shows what was typed"
+                    );
+                    assert_eq!(
+                        (&editor.filter_draft, editor.filter_saved_view),
+                        (&draft, saved_view),
+                        "{name}: no choice and no filter changes"
+                    );
+                    assert_eq!(editor.text.mode_label(), mode, "{name}");
+                    assert_eq!(focus_jumplist_and_editor(&app), before, "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shift_up_and_shift_down_in_the_dependency_text_stay_with_the_field_and_change_neither_the_direction_nor_the_candidate()
+     {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        for standard in [false, true] {
+            for (arrow_name, code) in [("Shift-Up", KeyCode::Up), ("Shift-Down", KeyCode::Down)] {
+                let name = format!("{arrow_name}, Standard editing {standard}");
+                let (mut app, pane_id, project_id) =
+                    issues_pane_beside_a_second_pane_with_a_session_jumplist();
+                if standard {
+                    turn_standard_editing_on(&mut app);
+                }
+                install_issue_page(
+                    &mut app,
+                    pane_id,
+                    fixture_issue(project_id, Uuid::new_v4(), 905, "Dependency source"),
+                );
+                app.open_issue_dependency_editor(pane_id);
+                press(&mut app, "<Tab>ab").await;
+                let editor = issue_editor_of(&app, pane_id);
+                assert_eq!(editor.active_field, 1, "Tab moved to the Dependency text");
+                assert_eq!(editor.dependency_text, "ab");
+                let direction = editor.dependency_direction;
+                let before = focus_jumplist_and_editor(&app);
+                arrow(&mut app, code, KeyModifiers::SHIFT).await;
+                let editor = issue_editor_of(&app, pane_id);
+                assert_eq!(
+                    (
+                        editor.dependency_direction,
+                        editor.dependency_selected_row,
+                        editor.dependency_issue_id
+                    ),
+                    (direction, 0, None),
+                    "{name}: neither the direction nor the candidate changes"
+                );
+                assert_eq!(editor.dependency_text, "ab", "{name}");
+                assert_eq!(focus_jumplist_and_editor(&app), before, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_o_then_esc_in_a_create_title_returns_to_insert_mode_and_neither_closes_the_form_nor_arms_a_discard()
+     {
+        for (name, typed, dirty) in [("a clean form", "", false), ("a dirty form", "abc", true)] {
+            let (mut app, pane_id) = create_form_beside_a_second_pane();
+            press(&mut app, typed).await;
+            let before = focus_jumplist_and_editor(&app);
+            assert_eq!(before, (pane_id, 1, true));
+            press(&mut app, "<C-o>").await;
+            assert_eq!(
+                issue_editor_of(&app, pane_id).text.mode_label(),
+                "(INSERT)",
+                "{name}: CTRL-O waits for its one command"
+            );
+            press(&mut app, "<Esc>").await;
+            assert_eq!(
+                focus_jumplist_and_editor(&app),
+                before,
+                "{name}: the form is still open and nothing else moved"
+            );
+            let editor = issue_editor_of(&app, pane_id);
+            assert_eq!(
+                editor.text.mode_label(),
+                "INSERT",
+                "{name}: Esc ended the wait and the title is back in insert mode"
+            );
+            assert_eq!(
+                (
+                    editor.title.as_str(),
+                    editor.dirty,
+                    editor.discard_armed,
+                    editor.error.as_deref()
+                ),
+                (typed, dirty, false, None),
+                "{name}: the text is as it was and no discard is armed"
+            );
+            press(&mut app, "d").await;
+            assert_eq!(
+                issue_editor_of(&app, pane_id).title,
+                format!("{typed}d"),
+                "{name}: the next character is typed in the title"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_ctrl_o_after_ctrl_o_in_a_body_of_two_lines_opens_no_line_and_returns_to_insert_mode()
+     {
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        press(&mut app, "t<Tab>ab<CR>cd").await;
         let editor = issue_editor_of(&app, pane_id);
-        assert_eq!(editor.active_field, 1, "Tab moved to the Dependency text");
-        assert_eq!(editor.dependency_text, "ab");
-        let direction = editor.dependency_direction;
+        assert_eq!((editor.active_field, editor.body.as_str()), (1, "ab\ncd"));
         let before = focus_jumplist_and_editor(&app);
-        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        press(&mut app, "<C-o>").await;
+        assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "(INSERT)");
+        press(&mut app, "<C-o>").await;
         let editor = issue_editor_of(&app, pane_id);
         assert_eq!(
-            (
-                editor.dependency_direction,
-                editor.dependency_selected_row,
-                editor.dependency_issue_id
-            ),
-            (direction, 0, None),
-            "Shift-Down in the Dependency text changes neither the direction nor the candidate"
+            editor.body, "ab\ncd",
+            "the second Ctrl-O is not the o command: no line is opened"
         );
-        assert_eq!(editor.dependency_text, "ab");
-        assert!(!app.issue_editor_has_selection());
-        assert_eq!(focus_jumplist_and_editor(&app), before);
+        assert_eq!(
+            editor.text.mode_label(),
+            "INSERT",
+            "and the body is back in insert mode"
+        );
+        assert_eq!(
+            focus_jumplist_and_editor(&app),
+            before,
+            "the session jumplist did not move either: the field owned the chord"
+        );
+        press(&mut app, "x").await;
+        assert_eq!(
+            issue_editor_of(&app, pane_id).body,
+            "ab\ncdx",
+            "the next character is typed where insert mode was left"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_and_ctrl_a_at_rest_in_an_issue_title_delete_nothing_and_change_no_mode() {
+        for (name, character) in [("Ctrl-S", 's'), ("Ctrl-A", 'a')] {
+            let (mut app, pane_id) = create_form_beside_a_second_pane();
+            press(&mut app, "abc<Esc>").await;
+            assert_eq!(issue_editor_of(&app, pane_id).text.mode_label(), "NORMAL");
+            let cursor = field_cursor(&app, pane_id);
+            let before = focus_jumplist_and_editor(&app);
+            ctrl(&mut app, character).await;
+            let editor = issue_editor_of(&app, pane_id);
+            assert_eq!(editor.title, "abc", "{name}: nothing is deleted");
+            assert_eq!(
+                editor.text.mode_label(),
+                "NORMAL",
+                "{name}: no mode changes"
+            );
+            assert_eq!(
+                field_cursor(&app, pane_id),
+                cursor,
+                "{name}: the cursor stays"
+            );
+            assert_eq!(focus_jumplist_and_editor(&app), before, "{name}");
+            press(&mut app, "x").await;
+            assert_eq!(
+                issue_editor_of(&app, pane_id).title,
+                "ab",
+                "{name}: the next x is the delete under the cursor"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_under_a_movable_overlay_the_issue_editors_chords_are_the_global_tables()
+     {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, pane_id) = create_form_beside_a_second_pane();
+        turn_standard_editing_on(&mut app);
+        press(&mut app, "<Tab>alpha<CR>bravo<CR>cargo").await;
+        arrow(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert!(
+            app.issue_editor_has_selection(),
+            "with no overlay Shift-Up is the body's: it selects a line up"
+        );
+        let cursor = field_cursor(&app, pane_id);
+        ctrl_alt_g(&mut app).await;
+        assert!(help_is_open(&app), "the help overlay lies over the form");
+        assert!(
+            !app.modal_geometries.contains_key("KeybindingsHelp"),
+            "the help overlay has not been moved yet"
+        );
+
+        arrow(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert!(
+            app.modal_geometries
+                .get("KeybindingsHelp")
+                .is_some_and(|geometry| geometry.dx < 0 && geometry.dy == 0),
+            "under the overlay Ctrl-Left is the global row that moves the overlay left"
+        );
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            cursor,
+            "and it is not the body's word move"
+        );
+
+        let notices = app.notifications.len();
+        ctrl(&mut app, 'c').await;
+        assert_eq!(app.notifications.len(), notices + 1);
+        assert_eq!(
+            app.notifications
+                .back()
+                .map(|notice| notice.message.as_str()),
+            Some(crate::event::ctrl_c_hint(&app)),
+            "under the overlay Ctrl-C on the body's selection is the global row, the exit hint"
+        );
+
+        arrow(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            field_cursor(&app, pane_id),
+            cursor,
+            "under the overlay Shift-Down does not reach the body"
+        );
+        assert!(help_is_open(&app), "the overlay is still open");
+        assert_eq!(issue_editor_of(&app, pane_id).body, "alpha\nbravo\ncargo");
     }
 
     #[tokio::test]

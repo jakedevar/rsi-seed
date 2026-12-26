@@ -203,6 +203,79 @@ verify_no_symlink_path_components() {
     done
 }
 
+# #1654: non-fatal strict symlink check (zero symlink components anywhere) for physical owned directories.
+is_strict_symlink_free_path() {
+    local raw="$1"
+    local cur="" rest="$raw" part
+    [ -n "$raw" ] || return 1
+    case "$rest" in
+        /*)
+            rest="${rest#/}"
+            ;;
+    esac
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*)
+                part="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                part="$rest"
+                rest=""
+                ;;
+        esac
+        [ -n "$part" ] || continue
+        if [ -n "$cur" ]; then
+            cur="${cur}/${part}"
+        elif [ "${raw#/}" != "$raw" ]; then
+            cur="/${part}"
+        else
+            cur="$part"
+        fi
+        if [ -L "$cur" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# #1654: refuse staged verification cargo if any strict ancestor up to / carries .cargo/config.toml, .cargo/config, or symlinked/unreadable .cargo.
+verify_no_ancestor_cargo_config() {
+    local target_dir="$1"
+    local phys_dir cur cargo_dir
+    [ -n "$target_dir" ] || die "internal error: empty directory passed to verify_no_ancestor_cargo_config"
+    target_dir=$(strip_trailing_slashes "$target_dir")
+    [ -d "$target_dir" ] || die "refusing staged cargo: workspace directory does not exist: $target_dir"
+    [ ! -L "$target_dir" ] || die "refusing staged cargo: workspace directory must not be a symlink: $target_dir"
+    phys_dir=$(cd "$target_dir" && pwd -P)
+    [ -n "$phys_dir" ] || die "refusing staged cargo: cannot resolve workspace directory: $target_dir"
+    if [ "$phys_dir" = "/" ]; then
+        return 0
+    fi
+    cur=$(dirname "$phys_dir")
+    while :; do
+        if [ "$cur" = "/" ]; then
+            cargo_dir="/.cargo"
+        else
+            cargo_dir="${cur}/.cargo"
+        fi
+        if [ -L "$cargo_dir" ]; then
+            die "refusing staged cargo: ancestor .cargo symlink found at ${cargo_dir}"
+        fi
+        if [ -e "${cargo_dir}/config.toml" ] || [ -L "${cargo_dir}/config.toml" ]; then
+            die "refusing staged cargo: ancestor Cargo config found at ${cargo_dir}/config.toml"
+        fi
+        if [ -e "${cargo_dir}/config" ] || [ -L "${cargo_dir}/config" ]; then
+            die "refusing staged cargo: ancestor Cargo config found at ${cargo_dir}/config"
+        fi
+        if [ -d "$cargo_dir" ] && { [ ! -r "$cargo_dir" ] || [ ! -x "$cargo_dir" ]; }; then
+            die "refusing staged cargo: unreadable ancestor .cargo directory at ${cargo_dir}"
+        fi
+        [ "$cur" != "/" ] || break
+        cur=$(dirname "$cur")
+    done
+}
+
 # #1649: normalize path arguments before any -L or directory checks so trailing slashes cannot bypass symlink refusal.
 if [ -n "$out_dir" ]; then
     out_dir=$(strip_trailing_slashes "$out_dir")
@@ -329,7 +402,22 @@ clear_owned_marker() {
 }
 
 # #1649: private scratch directory, optional sibling staging dir, and publish-owned dir; always cleaned on exit.
-tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/rehearse-export-split.XXXXXX")
+# #1654: create scratch and cargo verification staging under physical /tmp (never caller TMPDIR) with strict symlink checks.
+[ -d /tmp ] || die "system temp directory /tmp does not exist"
+sys_tmp_root=$(cd /tmp && pwd -P)
+[ -n "$sys_tmp_root" ] && [ ! -L "$sys_tmp_root" ] && [ -d "$sys_tmp_root" ] \
+    || die "system temp root is not a valid non-symlink directory: $sys_tmp_root"
+is_strict_symlink_free_path "$sys_tmp_root" \
+    || die "system temp root traverses a symlink: $sys_tmp_root"
+
+raw_tmp_root=$(mktemp -d "${sys_tmp_root}/rehearse-export-split.XXXXXX")
+[ -n "$raw_tmp_root" ] && [ ! -L "$raw_tmp_root" ] && [ -d "$raw_tmp_root" ] \
+    || die "failed to create non-symlink temporary directory: $raw_tmp_root"
+is_strict_symlink_free_path "$raw_tmp_root" \
+    || die "temporary directory traverses a symlink: $raw_tmp_root"
+tmp_root=$(cd "$raw_tmp_root" && pwd -P)
+[ "$tmp_root" = "$raw_tmp_root" ] \
+    || die "temporary directory resolved unexpectedly: $raw_tmp_root -> $tmp_root"
 # #1650: stamp tmp_root immediately so cleanup verifies ownership before rm -rf.
 mark_owned_dir "$tmp_root" "$owner_marker_name"
 sibling_stage=""
@@ -1383,8 +1471,18 @@ verify_terminal_protocol_paths() {
 # #1649: verify offline cargo metadata resolves cleanly on the standalone 2-crate workspace.
 verify_split_cargo_metadata() {
     local target_dir="$1"
+    [ -d "$target_dir" ] || die "exported directory does not exist: $target_dir"
+    [ ! -L "$target_dir" ] || die "exported directory must not be a symlink: $target_dir"
+    target_dir=$(cd "$target_dir" && pwd -P)
+    # #1654: refuse staged cargo metadata if any ancestor up to / carries .cargo/config.toml or .cargo/config.
+    case "$target_dir" in
+        "${tmp_root}/"*)
+            verify_no_ancestor_cargo_config "$target_dir"
+            ;;
+    esac
     command -v cargo >/dev/null 2>&1 || die "cargo is required to verify standalone workspace metadata"
-    cargo metadata --manifest-path "$target_dir/Cargo.toml" --no-deps --offline --format-version 1 >/dev/null \
+    # #1654: run cargo metadata inside target_dir so caller config never leaks in.
+    (cd "$target_dir" && env -u GIT_PAGER -u PAGER cargo metadata --manifest-path "$target_dir/Cargo.toml" --no-deps --offline --format-version 1) >/dev/null \
         || die "cargo metadata --no-deps --offline failed on exported $target workspace"
 }
 
@@ -1404,8 +1502,10 @@ run_verify_cargo_check() {
     # #1650: verify original ownership marker survived extraction without re-stamping.
     verify_owned_dir "$check_ws" "$owner_git_marker_rel" \
         || die "refusing to run cargo check: workspace ownership marker mismatch: $check_ws"
+    # #1654: refuse staged cargo check if any ancestor up to / carries .cargo/config.toml or .cargo/config.
+    verify_no_ancestor_cargo_config "$check_ws"
     # #1651: run cargo inside the staged workspace so Cargo discovers only the exported .cargo/config.toml and never the caller's.
-    (cd "$check_ws" && CARGO_TARGET_DIR="$check_target" cargo check \
+    (cd "$check_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$check_target" cargo check \
         --manifest-path "$check_ws/Cargo.toml" \
         --workspace --all-targets --offline) \
         || die "cargo check --workspace --all-targets --offline failed on exported $target workspace"
@@ -1427,8 +1527,10 @@ run_verify_cargo_test() {
     # #1651: verify original ownership marker survived extraction without re-stamping.
     verify_owned_dir "$test_ws" "$owner_git_marker_rel" \
         || die "refusing to run cargo test: workspace ownership marker mismatch: $test_ws"
+    # #1654: refuse staged cargo test if any ancestor up to / carries .cargo/config.toml or .cargo/config.
+    verify_no_ancestor_cargo_config "$test_ws"
     # #1651: run cargo inside the staged workspace so Cargo discovers only the exported .cargo/config.toml and never the caller's.
-    (cd "$test_ws" && CARGO_TARGET_DIR="$test_target" cargo test \
+    (cd "$test_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$test_target" cargo test \
         --manifest-path "$test_ws/Cargo.toml" \
         --workspace --lib --offline) \
         || die "cargo test --workspace --lib --offline failed on exported $target workspace"

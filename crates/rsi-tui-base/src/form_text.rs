@@ -233,9 +233,11 @@ impl FormText {
     }
 
     /// Whether Esc belongs to the field instead of the form. In vim that is
-    /// insert mode (Esc leaves it) and a half-typed command or visual
-    /// selection (Esc abandons it); at rest in normal mode Esc cancels the form,
-    /// as in the input modal. In Standard it only clears a selection.
+    /// insert mode (Esc leaves it), a half-typed command or visual
+    /// selection (Esc abandons it) and the one command an insert-mode
+    /// `CTRL-O` waits for (Esc ends the wait and insert mode resumes, as in
+    /// neovim, #1380); at rest in normal mode Esc cancels the form, as in
+    /// the input modal. In Standard it only clears a selection.
     #[must_use]
     pub fn consumes_esc(&self, standard: bool) -> bool {
         let Some(slot) = self.slot.as_ref() else {
@@ -244,7 +246,9 @@ impl FormText {
         if standard {
             return input_surface::has_selection(&slot.surface);
         }
-        slot.surface.mode == PopupMode::Insert || !slot.surface.vim_state.is_idle()
+        slot.surface.mode == PopupMode::Insert
+            || !slot.surface.vim_state.is_idle()
+            || slot.surface.vim_state.ctrl_o.is_some()
     }
 
     /// Whether a Standard selection is active (Ctrl-C copies it instead of quitting).
@@ -648,6 +652,153 @@ mod tests {
                 Some("abc?"),
                 "Standard editing types it ({modifiers:?})"
             );
+        }
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn after_ctrl_o_esc_is_the_fields_and_insert_mode_resumes_with_the_text_as_it_was() {
+        for (name, spec) in [
+            ("a one-line field", FieldSpec::SINGLE_LINE),
+            ("a body", FieldSpec::MULTILINE),
+        ] {
+            let mut text = loaded("ab", spec);
+            text.handle_key(ctrl('o'), spec, false);
+            assert_eq!(text.mode_label(), "(INSERT)", "{name}");
+            assert!(
+                text.consumes_esc(false),
+                "{name}: Esc while CTRL-O waits for its command belongs to the field, not the form"
+            );
+            assert_eq!(
+                text.handle_key(key(KeyCode::Esc), spec, false),
+                TextKey::Moved,
+                "{name}: the field takes the Esc and changes no text"
+            );
+            assert_eq!(
+                text.mode_label(),
+                "INSERT",
+                "{name}: Esc ends the wait and insert mode resumes, as in neovim"
+            );
+            type_text(&mut text, spec, "c");
+            assert_eq!(
+                text.content().as_deref(),
+                Some("abc"),
+                "{name}: the next character is typed at the end, where insert mode was left"
+            );
+        }
+
+        let spec = FieldSpec::SINGLE_LINE;
+        let mut text = loaded("ab", spec);
+        text.handle_key(key(KeyCode::Esc), spec, false);
+        assert_eq!(text.mode_label(), "NORMAL");
+        assert!(
+            !text.consumes_esc(false),
+            "at rest in normal mode, with no CTRL-O waiting, Esc is still the form's"
+        );
+    }
+
+    #[test]
+    fn after_ctrl_o_a_second_ctrl_o_or_ctrl_i_types_nothing_opens_no_line_and_insert_mode_resumes()
+    {
+        for (name, value, spec) in [
+            ("a body of two lines", "ab\ncd", FieldSpec::MULTILINE),
+            ("a one-line field", "ab", FieldSpec::SINGLE_LINE),
+        ] {
+            for second in ['o', 'i'] {
+                let mut text = loaded(value, spec);
+                text.handle_key(ctrl('o'), spec, false);
+                assert_eq!(text.mode_label(), "(INSERT)", "{name}");
+                assert_eq!(
+                    text.handle_key(ctrl(second), spec, false),
+                    TextKey::Moved,
+                    "{name}: CTRL-{second} as the one command changes no text"
+                );
+                assert_eq!(
+                    text.content().as_deref(),
+                    Some(value),
+                    "{name}: CTRL-{second} opens no line and types nothing"
+                );
+                assert_eq!(
+                    text.mode_label(),
+                    "INSERT",
+                    "{name}: after CTRL-{second} the field is back in insert mode"
+                );
+                type_text(&mut text, spec, "x");
+                assert_eq!(
+                    text.content(),
+                    Some(format!("{value}x")),
+                    "{name}: the next character is typed where insert mode was left"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_or_alt_chord_of_a_command_letter_is_no_command_at_rest_in_normal_mode() {
+        let control = KeyModifiers::CONTROL;
+        let control_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let alt = KeyModifiers::ALT;
+        let chords = [
+            ("Ctrl-S", 's', control),
+            ("Ctrl-A", 'a', control),
+            ("Ctrl-F", 'f', control),
+            ("Ctrl-T", 't', control),
+            ("Ctrl-G", 'g', control),
+            ("Ctrl-V", 'v', control),
+            ("Ctrl-I", 'i', control),
+            ("Ctrl-O", 'o', control),
+            ("Ctrl-.", '.', control),
+            ("Ctrl-~", '~', control),
+            ("Ctrl-Shift-D", 'D', control_shift),
+            ("Ctrl-Shift-C", 'C', control_shift),
+            ("Ctrl-Shift-Y", 'Y', control_shift),
+            ("Ctrl-Shift-S", 'S', control_shift),
+            ("Ctrl-Shift-J", 'J', control_shift),
+            ("Ctrl-Shift-X", 'X', control_shift),
+            ("Ctrl-Shift-V", 'V', control_shift),
+            ("Ctrl-Shift-F", 'F', control_shift),
+            ("Ctrl-Shift-T", 'T', control_shift),
+            ("Ctrl-Shift-A", 'A', control_shift),
+            ("Ctrl-Shift-I", 'I', control_shift),
+            ("Ctrl-Shift-O", 'O', control_shift),
+            ("Alt-S", 's', alt),
+            ("Alt-I", 'i', alt),
+            ("Alt-F", 'f', alt),
+            ("Alt-G", 'g', alt),
+        ];
+        for spec in [FieldSpec::SINGLE_LINE, FieldSpec::MULTILINE] {
+            for (name, character, modifiers) in chords {
+                let mut text = loaded("abc def", spec);
+                text.handle_key(key(KeyCode::Esc), spec, false);
+                type_text(&mut text, spec, "0l");
+                assert_eq!(text.mode_label(), "NORMAL");
+                let outcome = text.handle_key(
+                    KeyEvent::new(KeyCode::Char(character), modifiers),
+                    spec,
+                    false,
+                );
+                assert_eq!(outcome, TextKey::Moved, "{name}: the chord changes no text");
+                assert_eq!(
+                    text.content().as_deref(),
+                    Some("abc def"),
+                    "{name}: nothing is deleted, joined or typed"
+                );
+                assert_eq!(text.mode_label(), "NORMAL", "{name}: no mode changes");
+                assert!(
+                    text.surface()
+                        .is_some_and(|surface| surface.vim_state.is_idle()),
+                    "{name}: the engine waits for no further key"
+                );
+                type_text(&mut text, spec, "x");
+                assert_eq!(
+                    text.content().as_deref(),
+                    Some("ac def"),
+                    "{name}: the next x is the delete under the cursor, not a target or a second key"
+                );
+            }
         }
     }
 }

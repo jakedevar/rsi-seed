@@ -13,7 +13,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rsi_common::seed_verbs::{AGENT_ISSUE_INVALID_REQUEST, SeedVerb, SeedVerbKind};
+use rsi_common::seed_verbs::{
+    AGENT_ARCHIVE_INVALID_REQUEST, AGENT_ISSUE_INVALID_REQUEST, AGENT_SEND_INVALID_REQUEST,
+    SEED_AGENT_MESSAGE_MAX_BYTES, SeedVerb, SeedVerbKind,
+};
 
 // #9649: Environment toggle requiring fresh sibling binaries instead of skipping stale target-pool copies.
 pub const ENV_REQUIRE_SIBLING_BINS: &str = "SEED_REQUIRE_SIBLING_BINS";
@@ -24,6 +27,14 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 // #9649: Offline probe payload distinguishing Round-2+ string-only `action` validation from stale
 // #9649: Round-1 binaries that already advertise all 17 verbs but still accept `{"add":null}`.
 const S2B_STRING_ONLY_ACTION_PROBE_JSON: &str = r#"{"display_number":2,"blocked_by_display_number":1,"action":{"add":null},"idempotency_key":"probe"}"#;
+
+// #9652: Offline behavioral probe payloads verifying S6b non-object JSON array rejection on
+// #9652: `AgentSendMessage` (`rsi_control_send_message`) and `AgentArchiveChild` (`rsi_control_archive_child`).
+const S6B_SEND_ARRAY_PROBE_JSON: &str = r#"["01234567","probe","k-probe"]"#;
+const S6B_ARCHIVE_ARRAY_PROBE_JSON: &str = r#"["01234567","k-probe"]"#;
+// #9652: Offline Round-2 behavioral probe verifying non-echoing unknown-key rejection on `AgentSendMessage`.
+const S6B_UNKNOWN_KEY_SENTINEL: &str = "probe_unknown_secret_key_9652";
+const S6B_SEND_UNKNOWN_KEY_PROBE_JSON: &str = r#"{"session_id":"01234567","message":"probe","idempotency_key":"k-probe","probe_unknown_secret_key_9652":true}"#;
 
 // #9649: Nonexistent socket path ensuring offline behavioral probes never contact any live daemon.
 const NONEXISTENT_PROBE_SOCKET: &str = "/nonexistent-seed-9645-freshness-probe.sock";
@@ -150,6 +161,9 @@ pub fn probe_sibling_mcp_with_timeout(
     }
     let deadline = Instant::now() + timeout;
     let check_s2b_action = expected_tools.contains(&"rsi_control_set_issue_dependency");
+    // #9652: Run S6b behavioral array-rejection probe when the expected tool list includes S6b tools.
+    let check_s6b = expected_tools.contains(&"rsi_control_send_message")
+        && expected_tools.contains(&"rsi_control_archive_child");
     let mut child = match Command::new(mcp_bin)
         .arg("--seed")
         .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
@@ -222,9 +236,12 @@ pub fn probe_sibling_mcp_with_timeout(
         let _ = stdout_tx.send((read_res, lines));
     });
 
-    let list_req = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-    let mut write_res = writeln!(stdin, "{list_req}");
-    if write_res.is_ok() && check_s2b_action {
+    // #9652: Buffer all probe frames in one write so fast-exiting fake scripts never hit BrokenPipe.
+    let mut probe_payload = format!(
+        "{}\n",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    );
+    if check_s2b_action {
         // #9649: Behavioral probe: a fresh Round-2+ binary must reject `{"add":null}` offline
         // #9649: with `agent_issue_invalid_request` before touching `NONEXISTENT_PROBE_SOCKET`.
         let action_probe_args: serde_json::Value =
@@ -238,11 +255,51 @@ pub fn probe_sibling_mcp_with_timeout(
                 "arguments": action_probe_args,
             }
         });
-        write_res = writeln!(stdin, "{call_req}");
+        probe_payload.push_str(&format!("{call_req}\n"));
     }
-    if write_res.is_ok() {
-        write_res = stdin.flush();
+    if check_s6b {
+        // #9652: Behavioral probe: fresh L28+ binary must reject positional arrays offline on
+        // #9652: `rsi_control_send_message` and `rsi_control_archive_child` before touching socket.
+        let send_args: serde_json::Value =
+            serde_json::from_str(S6B_SEND_ARRAY_PROBE_JSON).expect("valid s6b send probe JSON");
+        let arch_args: serde_json::Value = serde_json::from_str(S6B_ARCHIVE_ARRAY_PROBE_JSON)
+            .expect("valid s6b archive probe JSON");
+        let send_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_send_message",
+                "arguments": send_args,
+            }
+        });
+        let arch_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_archive_child",
+                "arguments": arch_args,
+            }
+        });
+        // #9652: Behavioral probe: unknown key on `rsi_control_send_message` must be rejected
+        // #9652: client-side without echoing the unknown key name (matching RPC freshness probe).
+        let unk_args: serde_json::Value = serde_json::from_str(S6B_SEND_UNKNOWN_KEY_PROBE_JSON)
+            .expect("valid s6b unknown-key probe JSON");
+        let unk_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_send_message",
+                "arguments": unk_args,
+            }
+        });
+        probe_payload.push_str(&format!("{send_req}\n{arch_req}\n{unk_req}\n"));
     }
+    let write_res = stdin
+        .write_all(probe_payload.as_bytes())
+        .and_then(|()| stdin.flush());
     // #9649: Close stdin immediately after writing probe requests so the child exits on EOF.
     drop(stdin);
 
@@ -360,6 +417,106 @@ pub fn probe_sibling_mcp_with_timeout(
                 path: mcp_bin.to_path_buf(),
                 reason: format!(
                     "behavioral probe: binary did not reject object `action` client-side with `{AGENT_ISSUE_INVALID_REQUEST}` (got {call_reply})"
+                ),
+            };
+        }
+    }
+
+    if check_s6b {
+        // #9652: Verify Round-2 `AgentSendMessage.message` `maxLength == 32768` in `tools/list`
+        // #9652: so recycled Round-1 65536/262144-cap target-pool MCP binaries classify as `Stale`.
+        let send_max_len = tools
+            .iter()
+            .find(|entry| entry["name"] == "rsi_control_send_message")
+            .and_then(|entry| entry["inputSchema"]["properties"]["message"]["maxLength"].as_u64());
+        if send_max_len != Some(SEED_AGENT_MESSAGE_MAX_BYTES as u64) {
+            return SiblingMcpProbe::Stale {
+                path: mcp_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `rsi_control_send_message` message maxLength {send_max_len:?} != expected {SEED_AGENT_MESSAGE_MAX_BYTES}"
+                ),
+            };
+        }
+        // #9652: Verify S6b client-side array rejection replies for send_message and archive_child.
+        let base_idx = usize::from(check_s2b_action) + 1;
+        for (offset, expected_id, tool_name, expected_code) in [
+            (
+                0_usize,
+                3_i64,
+                "rsi_control_send_message",
+                AGENT_SEND_INVALID_REQUEST,
+            ),
+            (
+                1_usize,
+                4_i64,
+                "rsi_control_archive_child",
+                AGENT_ARCHIVE_INVALID_REQUEST,
+            ),
+        ] {
+            let Some(reply_line) = lines.get(base_idx + offset) else {
+                return SiblingMcpProbe::Stale {
+                    path: mcp_bin.to_path_buf(),
+                    reason: format!("behavioral probe: missing tools/call reply for `{tool_name}`"),
+                };
+            };
+            let call_reply: serde_json::Value = match serde_json::from_str(reply_line) {
+                Ok(value) => value,
+                Err(err) => {
+                    return SiblingMcpProbe::Stale {
+                        path: mcp_bin.to_path_buf(),
+                        reason: format!("behavioral probe: invalid `{tool_name}` JSON: {err}"),
+                    };
+                }
+            };
+            let ok = call_reply["id"] == expected_id
+                && call_reply["result"]["isError"] == true
+                && call_reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .is_some_and(|body| body["detail"]["code"] == expected_code);
+            if !ok {
+                return SiblingMcpProbe::Stale {
+                    path: mcp_bin.to_path_buf(),
+                    reason: format!(
+                        "behavioral probe: `{tool_name}` did not reject array client-side with `{expected_code}` (got {call_reply})"
+                    ),
+                };
+            }
+        }
+        // #9652: Verify Round-2 non-echoing unknown-key parse diagnostic on `rsi_control_send_message`.
+        let Some(unk_line) = lines.get(base_idx + 2) else {
+            return SiblingMcpProbe::Stale {
+                path: mcp_bin.to_path_buf(),
+                reason: "behavioral probe: missing tools/call reply for unknown-key check"
+                    .to_string(),
+            };
+        };
+        let unk_reply: serde_json::Value = match serde_json::from_str(unk_line) {
+            Ok(value) => value,
+            Err(err) => {
+                return SiblingMcpProbe::Stale {
+                    path: mcp_bin.to_path_buf(),
+                    reason: format!("behavioral probe: invalid unknown-key reply JSON: {err}"),
+                };
+            }
+        };
+        let unk_ok = unk_reply["id"] == 5
+            && unk_reply["result"]["isError"] == true
+            && unk_reply["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| {
+                    !text.contains(S6B_UNKNOWN_KEY_SENTINEL)
+                        && serde_json::from_str::<serde_json::Value>(text)
+                            .ok()
+                            .is_some_and(|body| {
+                                body["detail"]["code"] == AGENT_SEND_INVALID_REQUEST
+                            })
+                });
+        if !unk_ok {
+            return SiblingMcpProbe::Stale {
+                path: mcp_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `rsi_control_send_message` echoed unknown key or skipped client validation (got {unk_reply})"
                 ),
             };
         }
@@ -551,6 +708,134 @@ pub fn probe_sibling_rpc_with_timeout(
                 path: rpc_bin.to_path_buf(),
                 reason: format!(
                     "behavioral probe: binary did not reject object `action` client-side with `{AGENT_ISSUE_INVALID_REQUEST}` (status={probe_status})"
+                ),
+            };
+        }
+    }
+
+    // #9652: Verify Round-2 `AgentSendMessage` `--schema` advertises `maxLength == 32768` so
+    // #9652: recycled Round-1 65536/262144-cap target-pool RPC binaries classify as `Stale`.
+    if let Some(send_verb) = verbs.iter().find(|v| v.method == "AgentSendMessage") {
+        let mut send_schema_cmd = Command::new(rpc_bin);
+        send_schema_cmd
+            .args(["--seed", "AgentSendMessage", "--schema"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+        let (schema_status, schema_stdout, _) =
+            match run_output_with_timeout(&mut send_schema_cmd, timeout) {
+                Ok(out) => out,
+                Err(reason) => {
+                    return SiblingRpcProbe::Stale {
+                        path: rpc_bin.to_path_buf(),
+                        reason: format!("behavioral probe `AgentSendMessage --schema`: {reason}"),
+                    };
+                }
+            };
+        let schema_ok = schema_status.success()
+            && serde_json::from_slice::<serde_json::Value>(&schema_stdout)
+                .ok()
+                .is_some_and(|env| {
+                    env["method"] == "AgentSendMessage"
+                        && env["parameters"] == send_verb.parameters()
+                        && env["parameters"]["properties"]["message"]["maxLength"]
+                            == SEED_AGENT_MESSAGE_MAX_BYTES
+                });
+        if !schema_ok {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `AgentSendMessage --schema` does not match Round-2 {SEED_AGENT_MESSAGE_MAX_BYTES}-byte schema"
+                ),
+            };
+        }
+        // #9652: Verify Round-2 non-echoing unknown-key parse diagnostic on `AgentSendMessage`.
+        let mut unk_cmd = Command::new(rpc_bin);
+        unk_cmd
+            .args([
+                "--seed",
+                "--socket",
+                NONEXISTENT_PROBE_SOCKET,
+                "AgentSendMessage",
+                "--params",
+                S6B_SEND_UNKNOWN_KEY_PROBE_JSON,
+            ])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+        let (unk_status, unk_stdout, _) = match run_output_with_timeout(&mut unk_cmd, timeout) {
+            Ok(out) => out,
+            Err(reason) => {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!("behavioral probe `AgentSendMessage` unknown-key: {reason}"),
+                };
+            }
+        };
+        let unk_ok = unk_status.code() == Some(1)
+            && serde_json::from_slice::<serde_json::Value>(&unk_stdout)
+                .ok()
+                .is_some_and(|body| {
+                    body["error"]["code"] == "invalid_input"
+                        && body["error"]["reason"] == AGENT_SEND_INVALID_REQUEST
+                        && !body["error"]["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains(S6B_UNKNOWN_KEY_SENTINEL)
+                });
+        if !unk_ok {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: "behavioral probe: `AgentSendMessage` echoed unknown key or skipped client validation".to_string(),
+            };
+        }
+    }
+
+    // #9652: Offline behavioral probe verifying S6b `AgentSendMessage` and `AgentArchiveChild`
+    // #9652: reject positional JSON arrays client-side before touching `NONEXISTENT_PROBE_SOCKET`.
+    for (method, payload, expected_reason) in [
+        (
+            "AgentSendMessage",
+            S6B_SEND_ARRAY_PROBE_JSON,
+            AGENT_SEND_INVALID_REQUEST,
+        ),
+        (
+            "AgentArchiveChild",
+            S6B_ARCHIVE_ARRAY_PROBE_JSON,
+            AGENT_ARCHIVE_INVALID_REQUEST,
+        ),
+    ] {
+        if !verbs.iter().any(|v| v.method == method) {
+            continue;
+        }
+        let mut s6b_cmd = Command::new(rpc_bin);
+        s6b_cmd
+            .args([
+                "--seed",
+                "--socket",
+                NONEXISTENT_PROBE_SOCKET,
+                method,
+                "--params",
+                payload,
+            ])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+        let (probe_status, probe_stdout, _) = match run_output_with_timeout(&mut s6b_cmd, timeout) {
+            Ok(out) => out,
+            Err(reason) => {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!("behavioral probe `{method}`: {reason}"),
+                };
+            }
+        };
+        let client_rejected = probe_status.code() == Some(1)
+            && serde_json::from_slice::<serde_json::Value>(&probe_stdout)
+                .ok()
+                .is_some_and(|body| {
+                    body["error"]["code"] == "invalid_input"
+                        && body["error"]["reason"] == expected_reason
+                });
+        if !client_rejected {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `{method}` did not reject array client-side with `{expected_reason}` (status={probe_status})"
                 ),
             };
         }

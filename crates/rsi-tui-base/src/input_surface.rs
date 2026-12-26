@@ -1934,4 +1934,36 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn at_rest_with_a_draft_the_input_bar_passes_a_control_chord_of_a_command_letter_to_its_owner()
+    {
+        for (name, character) in [
+            ("Ctrl-S", 's'),
+            ("Ctrl-F", 'f'),
+            ("Ctrl-T", 't'),
+            ("Ctrl-I", 'i'),
+            ("Ctrl-O", 'o'),
+            ("Ctrl-G", 'g'),
+        ] {
+            let mut surface = InputSurface::new_insert_with_content(vec!["abc def".to_string()]);
+            surface.mode = PopupMode::Normal;
+            let config = passthrough_config();
+            let result = handle_key(&mut surface, ctrl_key(KeyCode::Char(character)), &config);
+            assert!(
+                matches!(result, InputAction::Passthrough(_)),
+                "{name}: the engine has no command for the chord, so the bar's owner gets the key"
+            );
+            assert_eq!(
+                surface.content(),
+                "abc def",
+                "{name}: the draft is as it was"
+            );
+            assert_eq!(surface.mode, PopupMode::Normal, "{name}: no mode changes");
+            assert!(
+                surface.vim_state.is_idle(),
+                "{name}: the engine waits for no further key"
+            );
+        }
+    }
 }

@@ -3626,3 +3626,346 @@ fn regression_poisoned_tmpdir_ignored_for_cargo_staging_1653() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn regression_ancestor_cargo_config_refused_in_staged_verification_1654() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // #1654: skip script-invoking test only in standalone 2-crate workspaces lacking crates/seedd.
+    let Some(script) = require_rehearsal_script() else {
+        return;
+    };
+    let script_str = script.to_str().expect("utf8 script");
+    let sys_tmp = std::fs::canonicalize("/tmp").expect("canonicalize /tmp");
+    let tmp = tempfile::Builder::new()
+        .prefix("rehearse-anc-1654-")
+        .tempdir_in(&sys_tmp)
+        .expect("create ancestor-.cargo test root under physical /tmp");
+    let root = std::fs::canonicalize(tmp.path()).expect("canonicalize root");
+    let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+
+    let which_mktemp = run_cmd("which", &["mktemp"], None);
+    assert!(which_mktemp.status.success(), "which mktemp failed");
+    let real_mktemp = String::from_utf8_lossy(&which_mktemp.stdout)
+        .trim()
+        .to_string();
+
+    let src = init_synthetic_seed_repo(&[], "", &[(".cargo/config.toml", "[build]\n")]);
+    let src_phys = std::fs::canonicalize(src.path()).expect("canonicalize src");
+    let allow_file = root.join("allowlist.txt");
+    std::fs::write(
+        &allow_file,
+        format!(".cargo/config.toml\n{SYNTHETIC_ALLOWLIST}"),
+    )
+    .expect("write allowlist");
+
+    let cargo_shim_dir = root.join("cargo-shim-bin");
+    write_fake_cargo_shim_1653(&cargo_shim_dir);
+
+    // #1654: redirect only rehearse-export's top-level mktemp -d into SHIM_TMP_BASE under physical /tmp without adding production env hooks.
+    let mktemp_shim_dir = root.join("mktemp-shim-bin");
+    std::fs::create_dir_all(&mktemp_shim_dir).expect("mkdir mktemp shim dir");
+    let mktemp_shim = mktemp_shim_dir.join("mktemp");
+    std::fs::write(
+        &mktemp_shim,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             if [ \"${{1:-}}\" = \"-d\" ]; then\n\
+                 case \"${{2:-}}\" in\n\
+                     */rehearse-export.XXXXXX)\n\
+                         exec \"{real_mktemp}\" -d \"${{SHIM_TMP_BASE}}/rehearse-export.XXXXXX\"\n\
+                         ;;\n\
+                 esac\n\
+             fi\n\
+             exec \"{real_mktemp}\" \"$@\"\n"
+        ),
+    )
+    .expect("write mktemp shim");
+    std::fs::set_permissions(&mktemp_shim, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mktemp shim");
+
+    // #1654: first export a clean tree outside any poisoned ancestor to exercise in-place --check-only --out cargo check/test paths.
+    let clean_out = root.join("clean-out");
+    let export_res = Command::new(script_str)
+        .args([
+            "--repo",
+            src_phys.to_str().expect("utf8 src"),
+            "--allowlist",
+            allow_file.to_str().expect("utf8 allow"),
+            "--out",
+            clean_out.to_str().expect("utf8 clean_out"),
+        ])
+        .current_dir(&root)
+        .env("PATH", format!("{}:{orig_path}", cargo_shim_dir.display()))
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
+        .output()
+        .expect("export clean tree");
+    assert!(
+        export_res.status.success(),
+        "baseline export failed:\n{}",
+        String::from_utf8_lossy(&export_res.stderr)
+    );
+
+    let shimmed_path = format!(
+        "{}:{}:{orig_path}",
+        mktemp_shim_dir.display(),
+        cargo_shim_dir.display()
+    );
+
+    // #1654: plant ancestor .cargo/config.toml and legacy .cargo/config trees and verify refusal before any cargo shim invocation.
+    for (label, cfg_name) in [("config_toml", "config.toml"), ("legacy_config", "config")] {
+        let poison_root = root.join(format!("poison-{label}"));
+        let tmp_base = poison_root.join("nested/tmp");
+        std::fs::create_dir_all(poison_root.join(".cargo")).expect("mkdir poison .cargo");
+        std::fs::create_dir_all(&tmp_base).expect("mkdir tmp_base");
+        std::fs::write(
+            poison_root.join(".cargo").join(cfg_name),
+            "[build]\nrustflags = [\"--ancestor-poison\"]\n",
+        )
+        .expect("write poisoned ancestor cargo config");
+
+        let expected_path = poison_root.join(".cargo").join(cfg_name);
+        let expected_diag = format!("ancestor Cargo config found at {}", expected_path.display());
+
+        let any_log = root.join(format!("any-{label}.log"));
+        let normal_res = Command::new(script_str)
+            .args([
+                "--repo",
+                src_phys.to_str().expect("utf8 src"),
+                "--allowlist",
+                allow_file.to_str().expect("utf8 allow"),
+                "--check-only",
+                "--verify-cargo-check",
+                "--verify-cargo-test",
+            ])
+            .current_dir(&root)
+            .env("PATH", &shimmed_path)
+            .env("SHIM_TMP_BASE", &tmp_base)
+            .env("SHIM_ANY_CALL_LOG", &any_log)
+            .env("LC_ALL", "en_US.UTF-8")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
+            .output()
+            .expect("run normal staged ancestor-.cargo check");
+        assert!(
+            !normal_res.status.success(),
+            "ancestor {cfg_name} must fail staged verification"
+        );
+        let normal_stderr = String::from_utf8_lossy(&normal_res.stderr);
+        assert!(
+            normal_stderr.contains(&expected_diag),
+            "expected `{expected_diag}`, got: {normal_stderr}"
+        );
+        assert!(
+            !any_log.exists(),
+            "cargo shim must never be invoked on ancestor {cfg_name} refusal"
+        );
+
+        let never_out = root.join(format!("never-out-{label}"));
+        let out_any_log = root.join(format!("out-any-{label}.log"));
+        let out_res = Command::new(script_str)
+            .args([
+                "--repo",
+                src_phys.to_str().expect("utf8 src"),
+                "--allowlist",
+                allow_file.to_str().expect("utf8 allow"),
+                "--out",
+                never_out.to_str().expect("utf8 never_out"),
+                "--verify-cargo-test",
+            ])
+            .current_dir(&root)
+            .env("PATH", &shimmed_path)
+            .env("SHIM_TMP_BASE", &tmp_base)
+            .env("SHIM_ANY_CALL_LOG", &out_any_log)
+            .env("LC_ALL", "en_US.UTF-8")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
+            .output()
+            .expect("run --out staged ancestor-.cargo check");
+        assert!(!out_res.status.success());
+        assert!(!never_out.exists(), "refused --out must not be created");
+        assert!(
+            !out_any_log.exists(),
+            "cargo shim must never be invoked on --out ancestor {cfg_name} refusal"
+        );
+
+        // #1654: in-place --check-only --out runs metadata on clean_out, then must refuse check_ws and test_ws before cargo check/test.
+        for (flag, env_key, log_name) in [
+            (
+                "--verify-cargo-check",
+                "SHIM_CHECK_LOG",
+                format!("inplace-check-{label}.log"),
+            ),
+            (
+                "--verify-cargo-test",
+                "SHIM_TEST_LOG",
+                format!("inplace-test-{label}.log"),
+            ),
+        ] {
+            let log_path = root.join(&log_name);
+            let inplace_res = Command::new(script_str)
+                .args([
+                    "--repo",
+                    src_phys.to_str().expect("utf8 src"),
+                    "--allowlist",
+                    allow_file.to_str().expect("utf8 allow"),
+                    "--check-only",
+                    "--out",
+                    clean_out.to_str().expect("utf8 clean_out"),
+                    flag,
+                ])
+                .current_dir(&root)
+                .env("PATH", &shimmed_path)
+                .env("SHIM_TMP_BASE", &tmp_base)
+                .env(env_key, &log_path)
+                .env("LC_ALL", "en_US.UTF-8")
+                .env("LANG", "en_US.UTF-8")
+                .env("LC_CTYPE", "en_US.UTF-8")
+                .output()
+                .expect("run in-place staged ancestor-.cargo check");
+            assert!(
+                !inplace_res.status.success(),
+                "in-place {flag} must fail when staged tmp ancestor carries {cfg_name}"
+            );
+            let inplace_stderr = String::from_utf8_lossy(&inplace_res.stderr);
+            assert!(
+                inplace_stderr.contains(&expected_diag),
+                "expected `{expected_diag}` for in-place {flag}, got: {inplace_stderr}"
+            );
+            assert!(
+                !log_path.exists(),
+                "cargo shim must not run for in-place {flag} on ancestor {cfg_name} refusal"
+            );
+        }
+    }
+
+    // #1654: symlinked ancestor .cargo directory and dangling .cargo/config.toml symlink must both refuse before cargo.
+    let sym_dir_root = root.join("poison-sym-dir");
+    let sym_dir_base = sym_dir_root.join("nested/tmp");
+    let sym_target = root.join("sym-target");
+    std::fs::create_dir_all(&sym_dir_base).expect("mkdir sym_dir_base");
+    std::fs::create_dir_all(&sym_target).expect("mkdir sym_target");
+    std::os::unix::fs::symlink(&sym_target, sym_dir_root.join(".cargo"))
+        .expect("symlink ancestor .cargo");
+    let sym_dir_log = root.join("sym-dir-any.log");
+    let sym_dir_res = Command::new(script_str)
+        .args([
+            "--repo",
+            src_phys.to_str().expect("utf8 src"),
+            "--allowlist",
+            allow_file.to_str().expect("utf8 allow"),
+            "--check-only",
+            "--verify-cargo-check",
+        ])
+        .current_dir(&root)
+        .env("PATH", &shimmed_path)
+        .env("SHIM_TMP_BASE", &sym_dir_base)
+        .env("SHIM_ANY_CALL_LOG", &sym_dir_log)
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
+        .output()
+        .expect("run symlinked ancestor .cargo test");
+    assert!(!sym_dir_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&sym_dir_res.stderr).contains("ancestor .cargo symlink found at"),
+        "expected symlinked .cargo diagnostic, got: {}",
+        String::from_utf8_lossy(&sym_dir_res.stderr)
+    );
+    assert!(!sym_dir_log.exists());
+
+    let sym_file_root = root.join("poison-sym-file");
+    let sym_file_base = sym_file_root.join("nested/tmp");
+    std::fs::create_dir_all(sym_file_root.join(".cargo")).expect("mkdir sym_file .cargo");
+    std::fs::create_dir_all(&sym_file_base).expect("mkdir sym_file_base");
+    std::os::unix::fs::symlink(
+        root.join("nonexistent-target.toml"),
+        sym_file_root.join(".cargo/config.toml"),
+    )
+    .expect("symlink dangling config.toml");
+    let sym_file_log = root.join("sym-file-any.log");
+    let sym_file_res = Command::new(script_str)
+        .args([
+            "--repo",
+            src_phys.to_str().expect("utf8 src"),
+            "--allowlist",
+            allow_file.to_str().expect("utf8 allow"),
+            "--check-only",
+            "--verify-cargo-test",
+        ])
+        .current_dir(&root)
+        .env("PATH", &shimmed_path)
+        .env("SHIM_TMP_BASE", &sym_file_base)
+        .env("SHIM_ANY_CALL_LOG", &sym_file_log)
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
+        .output()
+        .expect("run dangling ancestor .cargo/config.toml test");
+    assert!(!sym_file_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&sym_file_res.stderr).contains("ancestor Cargo config found at"),
+        "expected dangling config.toml diagnostic, got: {}",
+        String::from_utf8_lossy(&sym_file_res.stderr)
+    );
+    assert!(!sym_file_log.exists());
+
+    // #1654: positive control proves clean ancestors, exported .cargo/config.toml, empty ancestor .cargo, and sibling CARGO_HOME all pass.
+    let clean_root = root.join("clean-ancestors");
+    let clean_base = clean_root.join("nested/tmp");
+    std::fs::create_dir_all(clean_root.join(".cargo")).expect("mkdir empty ancestor .cargo");
+    std::fs::create_dir_all(&clean_base).expect("mkdir clean_base");
+    let fake_cargo_home = root.join("fake-cargo-home");
+    std::fs::create_dir_all(fake_cargo_home.join(".cargo")).expect("mkdir fake_cargo_home .cargo");
+    std::fs::write(
+        fake_cargo_home.join("config.toml"),
+        "[net]\noffline = true\n",
+    )
+    .expect("write fake CARGO_HOME config.toml");
+    std::fs::write(
+        fake_cargo_home.join(".cargo/config.toml"),
+        "[net]\noffline = true\n",
+    )
+    .expect("write fake CARGO_HOME nested config.toml");
+
+    let ok_check_log = root.join("ok-check.log");
+    let ok_test_log = root.join("ok-test.log");
+    let ok_res = Command::new(script_str)
+        .args([
+            "--repo",
+            src_phys.to_str().expect("utf8 src"),
+            "--allowlist",
+            allow_file.to_str().expect("utf8 allow"),
+            "--check-only",
+            "--verify-cargo-check",
+            "--verify-cargo-test",
+        ])
+        .current_dir(&root)
+        .env("PATH", &shimmed_path)
+        .env("SHIM_TMP_BASE", &clean_base)
+        .env("CARGO_HOME", &fake_cargo_home)
+        .env("SHIM_CHECK_LOG", &ok_check_log)
+        .env("SHIM_TEST_LOG", &ok_test_log)
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
+        .output()
+        .expect("run positive ancestor-.cargo control");
+    assert!(
+        ok_res.status.success(),
+        "clean ancestors with sibling CARGO_HOME must pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_res.stdout),
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    for log_path in [&ok_check_log, &ok_test_log] {
+        let log = std::fs::read_to_string(log_path).expect("read positive control cargo shim log");
+        assert!(
+            log.contains("CWD_HAS_CFG=yes\n"),
+            "exported workspace .cargo/config.toml must remain present:\n{log}"
+        );
+    }
+}

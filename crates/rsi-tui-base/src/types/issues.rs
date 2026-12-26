@@ -347,6 +347,17 @@ impl IssueEditorState {
             })
     }
 
+    /// Whether this form holds unsaved work, so that nothing may replace or
+    /// reset it without asking: `true` exactly when the form is dirty and no
+    /// mutation is pending. Every form mode counts, as Esc asks before it
+    /// discards in every mode. With a mutation pending the form is frozen and
+    /// its content is already on its way, so leaving it loses nothing the
+    /// operator can still change (#1380).
+    #[must_use]
+    pub fn holds_unsaved_work(&self, mutation_pending: bool) -> bool {
+        self.dirty && !mutation_pending
+    }
+
     /// Point the text surface at the focused field, or drop it when the focused
     /// field is not a text field. A surface that already shows the field's text
     /// keeps its cursor, mode and undo history.
@@ -540,6 +551,17 @@ impl IssueWorkspaceState {
                 },
             );
         }
+    }
+
+    /// Whether this workspace's open form holds unsaved work by
+    /// [`IssueEditorState::holds_unsaved_work`] (#1380).
+    #[must_use]
+    pub fn form_holds_unsaved_work(&self) -> bool {
+        let mutation_pending = self.transient.pending_mutation.is_some();
+        self.transient
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.holds_unsaved_work(mutation_pending))
     }
 
     pub fn rebind_project(&mut self, project_id: Option<Uuid>) {
@@ -1027,6 +1049,90 @@ mod tests {
         assert!(
             !loaded.text_field_owns_editing_chords(false, false),
             "a surface in insert mode that is loaded for another field does not count for this one"
+        );
+    }
+
+    #[test]
+    fn a_form_holds_unsaved_work_exactly_when_it_is_dirty_and_no_mutation_is_pending_in_every_form_mode()
+     {
+        let issue_id = Uuid::from_u128(7);
+        let modes = [
+            ("Create", IssueEditorMode::Create),
+            (
+                "Edit",
+                IssueEditorMode::Edit {
+                    issue_id,
+                    row_version: 3,
+                },
+            ),
+            (
+                "Status",
+                IssueEditorMode::Status {
+                    issue_id,
+                    row_version: 3,
+                },
+            ),
+            ("Dependency", IssueEditorMode::Dependency { issue_id }),
+            ("Filter", IssueEditorMode::Filter),
+        ];
+        for (name, mode) in modes {
+            let mut editor = issue_editor(mode, 0);
+            assert!(
+                !editor.holds_unsaved_work(false),
+                "{name}: a clean form holds no unsaved work"
+            );
+            assert!(
+                !editor.holds_unsaved_work(true),
+                "{name}: a clean form with a mutation pending holds none either"
+            );
+            editor.dirty = true;
+            assert!(
+                editor.holds_unsaved_work(false),
+                "{name}: a dirty form holds unsaved work"
+            );
+            assert!(
+                !editor.holds_unsaved_work(true),
+                "{name}: a dirty form whose mutation is pending is frozen and holds none"
+            );
+            editor.discard_armed = true;
+            editor.stale_conflict = true;
+            assert!(
+                editor.holds_unsaved_work(false),
+                "{name}: an armed discard or a stale draft is still unsaved work until it is discarded"
+            );
+        }
+    }
+
+    #[test]
+    fn a_workspace_reports_its_forms_unsaved_work_and_none_without_a_form_or_with_a_mutation_pending()
+     {
+        let mut state = IssueWorkspaceState::new(Some(Uuid::from_u128(1)));
+        assert!(
+            !state.form_holds_unsaved_work(),
+            "no form is open: nothing is unsaved"
+        );
+        state.transient.editor = Some(issue_editor(IssueEditorMode::Create, 0));
+        assert!(
+            !state.form_holds_unsaved_work(),
+            "a clean form holds no unsaved work"
+        );
+        if let Some(editor) = state.transient.editor.as_mut() {
+            editor.dirty = true;
+        }
+        assert!(
+            state.form_holds_unsaved_work(),
+            "a dirty form holds unsaved work"
+        );
+        state.transient.pending_mutation =
+            Some(IssuePendingMutation::Archive(ArchiveIssueRequestV1 {
+                project_id: Uuid::from_u128(1),
+                issue_id: Uuid::from_u128(7),
+                expected_row_version: 3,
+                idempotency_key: "retry".to_string(),
+            }));
+        assert!(
+            !state.form_holds_unsaved_work(),
+            "the workspace's own pending mutation is the one the form's rule is asked with"
         );
     }
 }

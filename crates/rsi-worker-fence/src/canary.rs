@@ -2013,6 +2013,11 @@ mod macos_tests {
                     && error.contains("Seatbelt"),
                 "{report:#?}"
             );
+            // #1654: print a visible skip marker when already confined instead of silently passing.
+            crate::seatbelt::emit_seatbelt_skip(
+                "macos_canary_runs_or_fails_closed_when_already_seatbelt_confined_1624",
+                "already confined",
+            );
             return;
         }
         assert!(report.ok, "{report:#?}");
@@ -2033,6 +2038,10 @@ mod macos_tests {
     #[test]
     fn macos_canary_leaking_policy_is_red_when_unconfined_1624() {
         if crate::seatbelt::already_confined() {
+            crate::seatbelt::emit_seatbelt_skip(
+                "macos_canary_leaking_policy_is_red_when_unconfined_1624",
+                "already confined",
+            );
             return;
         }
         let scratch = short_scratch();

@@ -307,6 +307,10 @@ impl App {
     /// Whether the focused composer is a Standard-mode text box, ready to
     /// take the editing chords that would otherwise be global (#1628). Used
     /// to let those chords through to the composer before the global table.
+    /// The Issue editor claims its chords only while no overlay lies over it
+    /// and the input mode is Normal: under an overlay the keys are the
+    /// overlay's and the global table's (the terminal's interrupt, an
+    /// overlay's move) (#1380).
     #[must_use]
     pub fn standard_composer_claims(&self, key: crossterm::event::KeyEvent) -> bool {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -326,9 +330,11 @@ impl App {
         {
             return true;
         }
+        let issue_editor_takes_keys =
+            !self.any_overlay_active() && self.input_mode == crate::types::InputMode::Normal;
         // The issue editor's text field takes the same chords: a selection
         // is copied (not quit) and Ctrl-Left/Right move by word.
-        if self.issue_editor_open() {
+        if issue_editor_takes_keys && self.issue_editor_open() {
             let ctrl_only = key.modifiers == KeyModifiers::CONTROL;
             match key.code {
                 KeyCode::Char('c' | 'C') if ctrl_only && self.issue_editor_has_selection() => {
@@ -340,7 +346,7 @@ impl App {
                 _ => {}
             }
         }
-        if self.issue_editor_text_takes_shift_up_down(key) {
+        if issue_editor_takes_keys && self.issue_editor_text_takes_shift_up_down(key) {
             return true;
         }
         let Some(surface) = self.standard_claim_surface() else {

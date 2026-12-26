@@ -241,6 +241,43 @@ is_strict_symlink_free_path() {
     return 0
 }
 
+# #1654: refuse staged verification cargo if any strict ancestor up to / carries .cargo/config.toml, .cargo/config, or symlinked/unreadable .cargo.
+verify_no_ancestor_cargo_config() {
+    local target_dir="$1"
+    local phys_dir cur cargo_dir
+    [ -n "$target_dir" ] || die "internal error: empty directory passed to verify_no_ancestor_cargo_config"
+    target_dir=$(strip_trailing_slashes "$target_dir")
+    [ -d "$target_dir" ] || die "refusing staged cargo: workspace directory does not exist: $target_dir"
+    [ ! -L "$target_dir" ] || die "refusing staged cargo: workspace directory must not be a symlink: $target_dir"
+    phys_dir=$(cd "$target_dir" && pwd -P)
+    [ -n "$phys_dir" ] || die "refusing staged cargo: cannot resolve workspace directory: $target_dir"
+    if [ "$phys_dir" = "/" ]; then
+        return 0
+    fi
+    cur=$(dirname "$phys_dir")
+    while :; do
+        if [ "$cur" = "/" ]; then
+            cargo_dir="/.cargo"
+        else
+            cargo_dir="${cur}/.cargo"
+        fi
+        if [ -L "$cargo_dir" ]; then
+            die "refusing staged cargo: ancestor .cargo symlink found at ${cargo_dir}"
+        fi
+        if [ -e "${cargo_dir}/config.toml" ] || [ -L "${cargo_dir}/config.toml" ]; then
+            die "refusing staged cargo: ancestor Cargo config found at ${cargo_dir}/config.toml"
+        fi
+        if [ -e "${cargo_dir}/config" ] || [ -L "${cargo_dir}/config" ]; then
+            die "refusing staged cargo: ancestor Cargo config found at ${cargo_dir}/config"
+        fi
+        if [ -d "$cargo_dir" ] && { [ ! -r "$cargo_dir" ] || [ ! -x "$cargo_dir" ]; }; then
+            die "refusing staged cargo: unreadable ancestor .cargo directory at ${cargo_dir}"
+        fi
+        [ "$cur" != "/" ] || break
+        cur=$(dirname "$cur")
+    done
+}
+
 # #1653: normalize path arguments and refuse symlinked leaves or ancestors before any git, mktemp, or cargo call.
 if [ -n "$out_dir" ]; then
     out_dir=$(strip_trailing_slashes "$out_dir")
@@ -841,6 +878,12 @@ verify_seed_binary_targets() {
     [ ! -L "$target_dir" ] || die "exported directory must not be a symlink: $target_dir"
     # #1653: canonicalize target_dir and pass ./Cargo.toml so relative paths never resolve twice.
     target_dir=$(cd "$target_dir" && pwd -P)
+    # #1654: refuse staged cargo metadata if any ancestor up to / carries .cargo/config.toml or .cargo/config.
+    case "$target_dir" in
+        "${tmp_root}/"*)
+            verify_no_ancestor_cargo_config "$target_dir"
+            ;;
+    esac
 
     command -v cargo >/dev/null 2>&1 || die "cargo is required to verify workspace metadata and Seed binary targets"
     # #1653: run cargo metadata inside target_dir so caller's .cargo/config.toml never leaks in.
@@ -1640,6 +1683,8 @@ run_verify_cargo_check() {
     (cd "$target_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$check_ws" && tar -xf -)
     verify_owned_dir "$check_ws" "$owner_git_marker_rel" \
         || die "refusing to run cargo check: workspace ownership marker mismatch: $check_ws"
+    # #1654: refuse staged cargo check if any ancestor up to / carries .cargo/config.toml or .cargo/config.
+    verify_no_ancestor_cargo_config "$check_ws"
     # #1653: run cargo inside the staged workspace under physical /tmp with ./Cargo.toml so no caller config leaks in.
     (cd "$check_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$check_target" cargo check \
         --workspace --all-targets --offline --locked \
@@ -1663,6 +1708,8 @@ run_verify_cargo_test() {
     (cd "$target_dir" && tar --exclude="$owner_marker_name" --exclude="*/$owner_marker_name" -cf - .) | (cd "$test_ws" && tar -xf -)
     verify_owned_dir "$test_ws" "$owner_git_marker_rel" \
         || die "refusing to run cargo test: workspace ownership marker mismatch: $test_ws"
+    # #1654: refuse staged cargo test if any ancestor up to / carries .cargo/config.toml or .cargo/config.
+    verify_no_ancestor_cargo_config "$test_ws"
     # #1653: run cargo inside the staged workspace under physical /tmp with ./Cargo.toml so no caller config leaks in.
     (cd "$test_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$test_target" cargo test \
         --workspace --lib --offline --locked \

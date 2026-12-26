@@ -547,6 +547,13 @@ fn canonical_protected(protected: &Protected) -> Result<Protected, FenceError> {
     Ok(result)
 }
 
+// #1654: write confined-skip markers straight to stderr so libtest output capture never hides them in job logs.
+#[cfg(test)]
+pub(crate) fn emit_seatbelt_skip(test_name: &str, reason: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "seatbelt-skip: {test_name} {reason}");
+}
+
 #[cfg(test)]
 #[path = "seatbelt_tests.rs"]
 mod tests;

@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use rsi_common::rpc::{INVALID_PARAMS, INVALID_REQUEST, RpcRequest};
 use rsi_common::seed_verbs::{AGENT_VERB_NOT_IN_SEED, seed_authority_catalog_response};
+use rsi_common::session_token_redaction::{
+    redact_session_tokens_exhaustive, redact_session_tokens_in_json_exhaustive,
+};
 use rsid_core::error::{DaemonError, Result};
 use rsid_leaf::rpc_peer_scope::REASON_WORKER_SCOPE_DENIED;
 use serde_json::{Value, json};
@@ -18,8 +21,39 @@ use crate::daemon::Daemon;
 // #9635: Used by S2-S6 R2 agent handlers and tested directly in `agent_tools_s1`.
 pub use crate::agent_controls::{MAX_CONTROL_DEPTH, seed_controls};
 
+// #9652: Exhaustively scrub live session tokens from agent RPC error messages and structured data.
+fn scrub_agent_error(error: DaemonError) -> DaemonError {
+    match error {
+        DaemonError::StructuredRpc {
+            rpc_code,
+            message,
+            data,
+        } => DaemonError::StructuredRpc {
+            rpc_code,
+            message: redact_session_tokens_exhaustive(&message).into_owned(),
+            data: redact_session_tokens_in_json_exhaustive(&data).unwrap_or(data),
+        },
+        DaemonError::InvalidParam(message) => {
+            DaemonError::InvalidParam(redact_session_tokens_exhaustive(&message).into_owned())
+        }
+        other => other,
+    }
+}
+
 // #9635: Dispatch an admitted `Access::Agent` request strictly across `SEED_VERBS`.
 pub async fn handle(
+    daemon: &Arc<Daemon>,
+    request: &RpcRequest,
+    session_id: Uuid,
+    invocation_id: Uuid,
+) -> Result<Value> {
+    handle_inner(daemon, request, session_id, invocation_id)
+        .await
+        .map_err(scrub_agent_error)
+}
+
+// #9652: Inner `SEED_VERBS` dispatcher wrapped by `handle` for outbound error scrubbing.
+async fn handle_inner(
     daemon: &Arc<Daemon>,
     request: &RpcRequest,
     session_id: Uuid,
@@ -100,6 +134,20 @@ pub async fn handle(
             crate::agent_lifecycle::continue_child(daemon, session_id, &request.params).await
         }
         "AgentHalt" => crate::agent_lifecycle::halt(daemon, session_id, &request.params).await,
+        // #9652: S6b Seed agent child messaging and terminal child archiving under R2 `seed_controls`.
+        "AgentSendMessage" => {
+            crate::agent_lifecycle::send_message(daemon, session_id, invocation_id, &request.params)
+                .await
+        }
+        "AgentArchiveChild" => {
+            crate::agent_lifecycle::archive_child(
+                daemon,
+                session_id,
+                invocation_id,
+                &request.params,
+            )
+            .await
+        }
         // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
         "GetHealthStatus" => crate::startup_calls::health(daemon).await,
         "GetDaemonCapabilities" => crate::startup_calls::capabilities(),
