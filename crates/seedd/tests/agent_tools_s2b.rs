@@ -360,11 +360,11 @@ fn wait_for_issue_board_changed(reader: &mut BufReader<UnixStream>, project_id: 
     panic!("timed out waiting for issue_board_changed({project_id})");
 }
 
-// #9652: Verify 19-verb / 17-tool `SEED_VERBS` parity, local MCP & CLI validation across
-// #9652: all S2b verbs, and Kaizen #9645 stale/missing sibling binary detection.
+// #9655: Verify 21-verb / 17-tool `SEED_VERBS` parity, local MCP & CLI validation across
+// #9655: all S2b verbs, and Kaizen #9645 stale/missing sibling binary detection.
 #[test]
 fn seed_agent_mcp_and_rpc_s2b_parity_and_9645_stale_sibling_probe() {
-    assert_eq!(SEED_VERBS.len(), 19);
+    assert_eq!(SEED_VERBS.len(), 21);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -492,9 +492,10 @@ fn seed_agent_mcp_and_rpc_s2b_parity_and_9645_stale_sibling_probe() {
     ));
 
     // #9649: Verify Round-2 behavioral probe classifies a stale Round-1-style RPC binary
-    // #9649: (lists all 17 verbs & serves newest `--schema` but accepts `{"add": null}`) as Stale.
+    // #9655: (lists all catalog verbs & serves newest `--schema` but accepts `{"add": null}`) as Stale.
     let all_methods = SEED_VERBS
         .iter()
+        .filter(|v| v.kind != SeedVerbKind::Hook)
         .map(|v| v.method)
         .collect::<Vec<_>>()
         .join("\\n");

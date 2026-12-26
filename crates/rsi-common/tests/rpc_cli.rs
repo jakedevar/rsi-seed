@@ -255,6 +255,17 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
     }));
     assert_eq!(refused["result"]["isError"], true);
 
+    // #9655: Hook-only boundary mail verbs are never exposed as MCP tools.
+    for (id, hook_name) in [(301, "ClaimBoundaryMail"), (302, "ConfirmBoundaryMail")] {
+        let hook_refused = exchange(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": hook_name, "arguments": {}}
+        }));
+        assert_eq!(hook_refused["result"]["isError"], true, "{hook_name}");
+    }
+
     // #9649: Verify `rsi_control_set_issue_dependency` rejects serde enum map `{"add": null}` locally.
     let bad_action = exchange(serde_json::json!({
         "jsonrpc": "2.0",
@@ -358,5 +369,140 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
     drop(stdin);
     let status = child.wait().expect("wait seed-agent-mcp");
     assert!(status.success());
+    server.join().expect("mock daemon thread");
+}
+
+// #9655: Verify `seed-rpc --seed` validates `ClaimBoundaryMail`/`ConfirmBoundaryMail` offline
+// #9655: and `seed-rpc --seed boundary-mail-hook` executes Claim -> stdout -> Confirm end-to-end.
+#[test]
+fn seed_rpc_seed_mode_validates_and_runs_boundary_mail_hook() {
+    use std::process::Stdio;
+
+    let msg_id = uuid::Uuid::new_v4();
+    for (method, ok_json, bad_json) in [
+        ("ClaimBoundaryMail", "{}", r#"{"session_id":"x"}"#),
+        (
+            "ConfirmBoundaryMail",
+            &format!(r#"{{"message_ids":["{msg_id}"]}}"#),
+            &format!(r#"["{msg_id}"]"#),
+        ),
+    ] {
+        let ok = Command::new(BIN)
+            .args(["--seed", method, "--params", ok_json, "--validate"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
+            .output()
+            .expect("run seed-rpc s6c ok validate");
+        assert_eq!(ok.status.code(), Some(0), "{method} ok");
+
+        let bad = Command::new(BIN)
+            .args(["--seed", method, "--params", bad_json, "--validate"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
+            .output()
+            .expect("run seed-rpc s6c bad validate");
+        assert_eq!(bad.status.code(), Some(1), "{method} bad");
+        let err_json: serde_json::Value =
+            serde_json::from_slice(&bad.stdout).expect("parse s6c validate error");
+        assert_eq!(
+            err_json["error"]["reason"],
+            rsi_common::seed_verbs::BOUNDARY_MAIL_INVALID_REQUEST,
+            "{method}"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let socket = dir.path().join("daemon.sock");
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping seed-rpc boundary-mail-hook socket test: Unix socket bind denied");
+            return;
+        }
+        Err(err) => panic!("bind mock daemon socket: {err}"),
+    };
+    let server = thread::spawn(move || {
+        // #9655: Connection 1 handles ClaimBoundaryMail; connection 2 handles ConfirmBoundaryMail.
+        let (mut claim_stream, _) = listener.accept().expect("accept claim");
+        let mut claim_line = String::new();
+        {
+            let mut reader = std::io::BufReader::new(&mut claim_stream);
+            reader.read_line(&mut claim_line).expect("read claim");
+        }
+        let claim_req: RpcRequest = serde_json::from_str(claim_line.trim()).expect("claim rpc");
+        assert_eq!(claim_req.method, "ClaimBoundaryMail");
+        assert_eq!(claim_req.params, serde_json::Value::Null);
+        let claim_resp = RpcResponse::success(
+            claim_req.id,
+            serde_json::json!({
+                "messages": [{
+                    "message_id": msg_id,
+                    "sender_role": "operator",
+                    "queued_relay": false,
+                    "text": "hello from hook test"
+                }]
+            }),
+        );
+        writeln!(
+            claim_stream,
+            "{}",
+            serde_json::to_string(&claim_resp).unwrap()
+        )
+        .expect("write claim resp");
+
+        let (mut confirm_stream, _) = listener.accept().expect("accept confirm");
+        let mut confirm_line = String::new();
+        {
+            let mut reader = std::io::BufReader::new(&mut confirm_stream);
+            reader.read_line(&mut confirm_line).expect("read confirm");
+        }
+        let confirm_req: RpcRequest =
+            serde_json::from_str(confirm_line.trim()).expect("confirm rpc");
+        assert_eq!(confirm_req.method, "ConfirmBoundaryMail");
+        assert_eq!(
+            confirm_req.params["message_ids"],
+            serde_json::json!([msg_id])
+        );
+        let confirm_resp =
+            RpcResponse::success(confirm_req.id, serde_json::json!({"confirmed": 1}));
+        writeln!(
+            confirm_stream,
+            "{}",
+            serde_json::to_string(&confirm_resp).unwrap()
+        )
+        .expect("write confirm resp");
+    });
+
+    let mut hook = Command::new(BIN)
+        .args(["--seed", "boundary-mail-hook", "--mail-only"])
+        .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
+        .env("SEED_DAEMON_SOCKET_PATH", &socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn seed-rpc --seed boundary-mail-hook");
+    {
+        let mut stdin = hook.stdin.take().expect("hook stdin");
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "session_id": "prov-1",
+                "transcript_path": "/tmp/prov-1.jsonl"
+            })
+        )
+        .expect("write hook stdin");
+    }
+    let output = hook.wait_with_output().expect("wait hook");
+    assert_eq!(output.status.code(), Some(0));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse hook stdout");
+    assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(ctx.contains("[message from operator, delivered at a tool boundary]"));
+    assert!(ctx.contains("hello from hook test"));
     server.join().expect("mock daemon thread");
 }

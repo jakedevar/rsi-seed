@@ -41,13 +41,15 @@ fn scrub_agent_error(error: DaemonError) -> DaemonError {
 }
 
 // #9635: Dispatch an admitted `Access::Agent` request strictly across `SEED_VERBS`.
+// #9655: Passes shared `ClaimReplyHandoff` so `server.rs` settles claimed IDs `uncertain` on timeout/cancellation/write failure.
 pub async fn handle(
     daemon: &Arc<Daemon>,
     request: &RpcRequest,
     session_id: Uuid,
     invocation_id: Uuid,
+    claim_handoff: Arc<std::sync::Mutex<crate::agent_boundary_mail::ClaimReplyHandoff>>,
 ) -> Result<Value> {
-    handle_inner(daemon, request, session_id, invocation_id)
+    handle_inner(daemon, request, session_id, invocation_id, claim_handoff)
         .await
         .map_err(scrub_agent_error)
 }
@@ -58,6 +60,7 @@ async fn handle_inner(
     request: &RpcRequest,
     session_id: Uuid,
     invocation_id: Uuid,
+    claim_handoff: Arc<std::sync::Mutex<crate::agent_boundary_mail::ClaimReplyHandoff>>,
 ) -> Result<Value> {
     match request.method.as_str() {
         "AgentGetAuthorityCatalog" => seed_authority_catalog_response(session_id, &request.params)
@@ -151,6 +154,26 @@ async fn handle_inner(
         // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
         "GetHealthStatus" => crate::startup_calls::health(daemon).await,
         "GetDaemonCapabilities" => crate::startup_calls::capabilities(),
+        // #9655: S6c hook-only mid-turn boundary mail verbs (strictly self-scoped, uncataloged).
+        "ClaimBoundaryMail" => {
+            crate::agent_boundary_mail::claim_boundary_mail(
+                daemon,
+                session_id,
+                invocation_id,
+                &request.params,
+                claim_handoff,
+            )
+            .await
+        }
+        "ConfirmBoundaryMail" => {
+            crate::agent_boundary_mail::confirm_boundary_mail(
+                daemon,
+                session_id,
+                invocation_id,
+                &request.params,
+            )
+            .await
+        }
         other if other.starts_with("Agent") => Err(DaemonError::StructuredRpc {
             rpc_code: INVALID_REQUEST,
             message: format!("{AGENT_VERB_NOT_IN_SEED}: method `{other}` is not in SEED_VERBS"),

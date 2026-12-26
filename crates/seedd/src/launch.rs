@@ -154,6 +154,8 @@ pub(crate) struct TurnSlot {
     // Serialize FU5 with final commit. G (when held) always comes first.
     pub commit: tokio::sync::Mutex<()>,
     pub retry: tokio::sync::Notify,
+    // #9655: Mid-turn boundary-mail claims and confirmed-delivery inbox coordinated with `run_turn`.
+    pub boundary_mail: crate::agent_boundary_mail::BoundaryMailState,
 }
 
 struct LiveTurn {
@@ -1411,6 +1413,17 @@ async fn run_turn(
     let mut live_output_tokens = session.total_output_tokens.unwrap_or(0);
 
     loop {
+        // #9655: Drain any confirmed mid-turn boundary mail before awaiting the next stream event
+        // #9655: so notifications arriving while persisting a prior event are never lost.
+        crate::agent_boundary_mail::drain_confirmed_boundary_mail(
+            daemon,
+            slot,
+            session_id,
+            permit.invocation_id(),
+            &mut sequence,
+        )
+        .await;
+
         // #9522 W4 & review 2: bounds are read live from `RuntimeConfig` (after
         // persisted settings are applied and changeable via `UpdateDaemonConfig`
         // without restart). While any tool call is in flight (`EventType::ToolUse`
@@ -1470,6 +1483,18 @@ async fn run_turn(
             () = idle_sleep => {
                 stop_cause = Some(idle_cause);
                 break;
+            }
+            // #9655: Wake immediately on `ConfirmBoundaryMail` so transcript writes share `sequence`.
+            () = slot.boundary_mail.confirm_notify.notified() => {
+                crate::agent_boundary_mail::drain_confirmed_boundary_mail(
+                    daemon,
+                    slot,
+                    session_id,
+                    permit.invocation_id(),
+                    &mut sequence,
+                )
+                .await;
+                continue;
             }
             next = provider_session.next_event() => next,
         };
@@ -1711,6 +1736,11 @@ async fn run_turn(
     // #9635: Revoke the turn's session token immediately once the stream loop exits
     // #9635: (before store-error teardown, EXIT_GRACE, or INTERRUPT_GRACE).
     token_guard.revoke();
+
+    // #9655: Close live boundary mail after token revocation: NEVER write post-revoke
+    // #9655: `Role::User` events (which would invalidate pending questions), and settle all
+    // #9655: remaining claimed `effect_possible` rows to `uncertain` before turn settlement.
+    crate::agent_boundary_mail::close_and_settle_turn_boundary_mail(daemon, slot, session_id).await;
 
     // #9522 outcome 4: an error while storing an event stops the provider
     // explicitly BEFORE the session is marked Failed.

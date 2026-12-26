@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rsi_common::seed_verbs::{
     AGENT_ARCHIVE_INVALID_REQUEST, AGENT_ISSUE_INVALID_REQUEST, AGENT_SEND_INVALID_REQUEST,
-    SEED_AGENT_MESSAGE_MAX_BYTES, SeedVerb, SeedVerbKind,
+    BOUNDARY_MAIL_INVALID_REQUEST, SEED_AGENT_MESSAGE_MAX_BYTES, SeedVerb, SeedVerbKind,
 };
 
 // #9649: Environment toggle requiring fresh sibling binaries instead of skipping stale target-pool copies.
@@ -35,6 +35,17 @@ const S6B_ARCHIVE_ARRAY_PROBE_JSON: &str = r#"["01234567","k-probe"]"#;
 // #9652: Offline Round-2 behavioral probe verifying non-echoing unknown-key rejection on `AgentSendMessage`.
 const S6B_UNKNOWN_KEY_SENTINEL: &str = "probe_unknown_secret_key_9652";
 const S6B_SEND_UNKNOWN_KEY_PROBE_JSON: &str = r#"{"session_id":"01234567","message":"probe","idempotency_key":"k-probe","probe_unknown_secret_key_9652":true}"#;
+
+// #9655: Offline S6c behavioral probes distinguishing fresh 21-verb S6c `seed-rpc` binaries
+// #9655: (supporting `ClaimBoundaryMail`, `ConfirmBoundaryMail`, and `--seed boundary-mail-hook`)
+// #9655: from stale pre-S6c 19-verb target-pool copies.
+const S6C_CLAIM_EXTRA_PROBE_JSON: &str = r#"{"extra":true}"#;
+const S6C_CONFIRM_ARRAY_PROBE_JSON: &str = r#"["12345678-1234-4123-8123-123456789abc"]"#;
+const S6C_UNKNOWN_KEY_SENTINEL: &str = "probe_unknown_secret_key_9655";
+const S6C_CONFIRM_UNKNOWN_KEY_PROBE_JSON: &str =
+    r#"{"message_ids":[],"probe_unknown_secret_key_9655":true}"#;
+const S6C_HOOK_OFFLINE_PROBE_STDIN: &str =
+    r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion"}"#;
 
 // #9649: Nonexistent socket path ensuring offline behavioral probes never contact any live daemon.
 const NONEXISTENT_PROBE_SOCKET: &str = "/nonexistent-seed-9645-freshness-probe.sock";
@@ -616,7 +627,18 @@ pub fn probe_sibling_rpc_with_timeout(
     }
     let list_stdout = String::from_utf8_lossy(&list_stdout_bytes);
     for verb in verbs {
-        if !list_stdout.contains(verb.method) {
+        if verb.kind == SeedVerbKind::Hook {
+            // #9655: Hook-only verbs must NEVER appear in `seed-rpc --seed agent` discovery.
+            if list_stdout.contains(verb.method) {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!(
+                        "`--seed agent` output must omit hook-only verb `{}`",
+                        verb.method
+                    ),
+                };
+            }
+        } else if !list_stdout.contains(verb.method) {
             return SiblingRpcProbe::Stale {
                 path: rpc_bin.to_path_buf(),
                 reason: format!("`--seed agent` output missing `{}`", verb.method),
@@ -836,6 +858,226 @@ pub fn probe_sibling_rpc_with_timeout(
                 path: rpc_bin.to_path_buf(),
                 reason: format!(
                     "behavioral probe: `{method}` did not reject array client-side with `{expected_reason}` (status={probe_status})"
+                ),
+            };
+        }
+    }
+
+    // #9655: Offline S6c probes: verify `ClaimBoundaryMail` and `ConfirmBoundaryMail` `--schema`
+    // #9655: parity, client-side validation (non-empty claim, array confirm, non-echoing unknown key),
+    // #9655: and `--seed boundary-mail-hook` subcommand dispatch so pre-S6c binaries classify as `Stale`.
+    for hook_method in ["ClaimBoundaryMail", "ConfirmBoundaryMail"] {
+        let Some(hook_verb) = verbs.iter().find(|v| v.method == hook_method) else {
+            continue;
+        };
+        let mut hook_schema_cmd = Command::new(rpc_bin);
+        hook_schema_cmd
+            .args(["--seed", hook_method, "--schema"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+        let (schema_status, schema_stdout, _) =
+            match run_output_with_timeout(&mut hook_schema_cmd, timeout) {
+                Ok(out) => out,
+                Err(reason) => {
+                    return SiblingRpcProbe::Stale {
+                        path: rpc_bin.to_path_buf(),
+                        reason: format!("behavioral probe `{hook_method} --schema`: {reason}"),
+                    };
+                }
+            };
+        let schema_ok = schema_status.success()
+            && serde_json::from_slice::<serde_json::Value>(&schema_stdout)
+                .ok()
+                .is_some_and(|env| {
+                    env["method"] == hook_method && env["parameters"] == hook_verb.parameters()
+                });
+        if !schema_ok {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `{hook_method} --schema` missing or mismatched (pre-S6c binary)"
+                ),
+            };
+        }
+    }
+
+    if verbs.iter().any(|v| v.method == "ClaimBoundaryMail") {
+        let mut claim_bad_cmd = Command::new(rpc_bin);
+        claim_bad_cmd
+            .args([
+                "--seed",
+                "--socket",
+                NONEXISTENT_PROBE_SOCKET,
+                "ClaimBoundaryMail",
+                "--params",
+                S6C_CLAIM_EXTRA_PROBE_JSON,
+            ])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+        let (probe_status, probe_stdout, _) =
+            match run_output_with_timeout(&mut claim_bad_cmd, timeout) {
+                Ok(out) => out,
+                Err(reason) => {
+                    return SiblingRpcProbe::Stale {
+                        path: rpc_bin.to_path_buf(),
+                        reason: format!("behavioral probe `ClaimBoundaryMail`: {reason}"),
+                    };
+                }
+            };
+        let rejected = probe_status.code() == Some(1)
+            && serde_json::from_slice::<serde_json::Value>(&probe_stdout)
+                .ok()
+                .is_some_and(|body| {
+                    body["error"]["code"] == "invalid_input"
+                        && body["error"]["reason"] == BOUNDARY_MAIL_INVALID_REQUEST
+                });
+        if !rejected {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `ClaimBoundaryMail` did not reject extra fields with `{BOUNDARY_MAIL_INVALID_REQUEST}` (status={probe_status})"
+                ),
+            };
+        }
+    }
+
+    if verbs.iter().any(|v| v.method == "ConfirmBoundaryMail") {
+        for (label, payload, check_no_echo) in [
+            ("array", S6C_CONFIRM_ARRAY_PROBE_JSON, false),
+            ("unknown-key", S6C_CONFIRM_UNKNOWN_KEY_PROBE_JSON, true),
+        ] {
+            let mut confirm_bad_cmd = Command::new(rpc_bin);
+            confirm_bad_cmd
+                .args([
+                    "--seed",
+                    "--socket",
+                    NONEXISTENT_PROBE_SOCKET,
+                    "ConfirmBoundaryMail",
+                    "--params",
+                    payload,
+                ])
+                .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+            let (probe_status, probe_stdout, _) =
+                match run_output_with_timeout(&mut confirm_bad_cmd, timeout) {
+                    Ok(out) => out,
+                    Err(reason) => {
+                        return SiblingRpcProbe::Stale {
+                            path: rpc_bin.to_path_buf(),
+                            reason: format!(
+                                "behavioral probe `ConfirmBoundaryMail` ({label}): {reason}"
+                            ),
+                        };
+                    }
+                };
+            let rejected = probe_status.code() == Some(1)
+                && serde_json::from_slice::<serde_json::Value>(&probe_stdout)
+                    .ok()
+                    .is_some_and(|body| {
+                        body["error"]["code"] == "invalid_input"
+                            && body["error"]["reason"] == BOUNDARY_MAIL_INVALID_REQUEST
+                            && (!check_no_echo
+                                || !body["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .contains(S6C_UNKNOWN_KEY_SENTINEL))
+                    });
+            if !rejected {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!(
+                        "behavioral probe: `ConfirmBoundaryMail` ({label}) failed client validation or echoed unknown key (status={probe_status})"
+                    ),
+                };
+            }
+        }
+
+        // #9655: Verify `seed-rpc --seed boundary-mail-hook --mail-only` routes into the hook
+        // #9655: subcommand offline using a `PreToolUse` `AskUserQuestion` event (zero socket I/O).
+        let deadline = Instant::now() + timeout;
+        let mut child = match Command::new(rpc_bin)
+            .args(["--seed", "boundary-mail-hook", "--mail-only"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
+            .env(
+                rsi_common::identity::ENV_DAEMON_SOCKET_PATH,
+                NONEXISTENT_PROBE_SOCKET,
+            )
+            .env(rsi_common::identity::ENV_SOCKET, NONEXISTENT_PROBE_SOCKET)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!(
+                        "behavioral probe `--seed boundary-mail-hook`: spawn failed: {err}"
+                    ),
+                };
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(S6C_HOOK_OFFLINE_PROBE_STDIN.as_bytes());
+            let _ = stdin.flush();
+        }
+        let stdout_rx = child.stdout.take().map(|mut pipe| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            rx
+        });
+        let stderr_rx = child.stderr.take().map(|mut pipe| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            rx
+        });
+        let status = match wait_until_deadline(&mut child, deadline, timeout) {
+            Ok(status) => status,
+            Err(reason) => {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!("behavioral probe `--seed boundary-mail-hook`: {reason}"),
+                };
+            }
+        };
+        let stdout_bytes = match stdout_rx {
+            Some(rx) => match recv_pipe_until_deadline(rx, deadline, timeout, "stdout") {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    return SiblingRpcProbe::Stale {
+                        path: rpc_bin.to_path_buf(),
+                        reason: format!("behavioral probe `--seed boundary-mail-hook`: {reason}"),
+                    };
+                }
+            },
+            None => Vec::new(),
+        };
+        if let Some(rx) = stderr_rx
+            && let Err(reason) = recv_pipe_until_deadline(rx, deadline, timeout, "stderr")
+        {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!("behavioral probe `--seed boundary-mail-hook`: {reason}"),
+            };
+        }
+        let hook_ok = status.success()
+            && serde_json::from_slice::<serde_json::Value>(&stdout_bytes)
+                .ok()
+                .is_some_and(|v| {
+                    v["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+                        && v["hookSpecificOutput"]["permissionDecision"] == "deny"
+                });
+        if !hook_ok {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `--seed boundary-mail-hook` did not execute hook subcommand (status={status})"
                 ),
             };
         }

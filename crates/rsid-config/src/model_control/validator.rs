@@ -687,7 +687,7 @@ fn validate_exclusion(
         path: &file_path,
     };
     let matches = find_items(file, contract.item);
-    if matches.len() != 1 {
+    let Some((item, facts)) = resolve_exclusion_item(file, &matches, scope) else {
         violations.push(format!(
             "{}:{}: expected exactly one exclusion AST item, found {}",
             contract.path,
@@ -695,21 +695,7 @@ fn validate_exclusion(
             matches.len()
         ));
         return;
-    }
-    let item = matches[0];
-    let mut facts = ItemFacts::new("", None, HashSet::new(), canonical_path_aliases(file));
-    facts.socket_aliases = Some(scope.socket_aliases);
-    facts
-        .post_builders
-        .extend(signature_request_builders(item.signature));
-    facts
-        .http_clients
-        .extend(signature_http_clients(item.signature));
-    facts
-        .local_bindings
-        .extend(signature_binding_idents(item.signature));
-    facts.bind_socket_params(item.signature);
-    facts.visit_block(item.block);
+    };
     let allowed_loopback_send_macro = contract.allowed_operation
         == AllowedExclusionOperation::LoopbackModelPost
         && facts.loopback_bound_posts == contract.occurrences
@@ -3188,11 +3174,845 @@ fn parse_registered_file<'a>(
     parsed_files.get(&path)
 }
 
+// #1655: distinguish free functions from impl methods when checking exclusion twin parity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AstItemKind {
+    Fn,
+    ImplFn,
+}
+
 #[derive(Clone, Copy)]
 struct AstItem<'a> {
+    // #1655: keep item kind so a free fn can never pair with an impl method.
+    kind: AstItemKind,
+    // #1655: keep item visibility so complementary platform cfg twins must match visibility.
+    vis: &'a syn::Visibility,
     signature: &'a Signature,
     block: &'a Block,
     module_items: &'a [Item],
+    // #1655: keep item attributes so complementary platform cfg stubs can be distinguished from duplicate production items.
+    attrs: &'a [Attribute],
+}
+
+// #1655: pure OS/platform cfg predicates allowed in a mutually exclusive cfg/not(cfg) exclusion pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlatformCfgPredicate {
+    Unix,
+    Windows,
+    TargetOs(String),
+}
+
+// #1655: collect ItemFacts for one exclusion candidate under the validation scope.
+fn collect_exclusion_facts<'a>(
+    file: &syn::File,
+    item: AstItem<'_>,
+    scope: &ValidationScope<'a>,
+) -> ItemFacts<'a> {
+    let mut facts = ItemFacts::new("", None, HashSet::new(), canonical_path_aliases(file));
+    facts.socket_aliases = Some(scope.socket_aliases);
+    facts
+        .post_builders
+        .extend(signature_request_builders(item.signature));
+    facts
+        .http_clients
+        .extend(signature_http_clients(item.signature));
+    facts
+        .local_bindings
+        .extend(signature_binding_idents(item.signature));
+    facts.bind_socket_params(item.signature);
+    facts.visit_block(item.block);
+    facts
+}
+
+// #1655: accept a single exclusion item or an exact platform cfg/not(cfg) pair whose twin has matching visibility/signature and is a pure sink-free stub.
+fn resolve_exclusion_item<'a, 's>(
+    file: &syn::File,
+    matches: &[AstItem<'a>],
+    scope: &ValidationScope<'s>,
+) -> Option<(AstItem<'a>, ItemFacts<'s>)> {
+    match matches {
+        [only] => Some((*only, collect_exclusion_facts(file, *only, scope))),
+        [first, second]
+            if complementary_platform_cfg_pair(*first, *second)
+                && twins_have_signature_and_vis_parity(*first, *second) =>
+        {
+            let first_facts = collect_exclusion_facts(file, *first, scope);
+            let second_facts = collect_exclusion_facts(file, *second, scope);
+            let first_stub = !first_facts.macro_sink
+                && facts_build_a_value_only(&first_facts)
+                && is_pure_stub_twin(file, *first, scope);
+            let second_stub = !second_facts.macro_sink
+                && facts_build_a_value_only(&second_facts)
+                && is_pure_stub_twin(file, *second, scope);
+            match (first_stub, second_stub) {
+                (false, true) => Some((*first, first_facts)),
+                (true, false) => Some((*second, second_facts)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// #1655: require complementary platform cfg twins to share item kind, visibility, and fn signature types.
+fn twins_have_signature_and_vis_parity(first: AstItem<'_>, second: AstItem<'_>) -> bool {
+    first.kind == second.kind
+        && visibilities_match(first.vis, second.vis)
+        && signatures_have_parity(first.signature, second.signature)
+}
+
+// #1655: structural visibility equality without requiring extra syn traits.
+fn visibilities_match(left: &syn::Visibility, right: &syn::Visibility) -> bool {
+    match (left, right) {
+        (syn::Visibility::Public(_), syn::Visibility::Public(_))
+        | (syn::Visibility::Inherited, syn::Visibility::Inherited) => true,
+        (syn::Visibility::Restricted(left), syn::Visibility::Restricted(right)) => {
+            paths_match(&left.path, &right.path)
+        }
+        _ => false,
+    }
+}
+
+// #1655: structural signature parity comparing modifiers, generics, parameter types (ignoring binding names), and return type.
+fn signatures_have_parity(left: &Signature, right: &Signature) -> bool {
+    left.constness.is_some() == right.constness.is_some()
+        && left.asyncness.is_some() == right.asyncness.is_some()
+        && matches!(
+            (&left.safety, &right.safety),
+            (syn::Safety::Safe(_), syn::Safety::Safe(_))
+                | (syn::Safety::Unsafe(_), syn::Safety::Unsafe(_))
+                | (syn::Safety::Default, syn::Safety::Default)
+        )
+        && abis_match(left.abi.as_ref(), right.abi.as_ref())
+        && left.ident == right.ident
+        && generics_match(&left.generics, &right.generics)
+        && left.variadic.is_some() == right.variadic.is_some()
+        && left.inputs.len() == right.inputs.len()
+        && left
+            .inputs
+            .iter()
+            .zip(right.inputs.iter())
+            .all(|(left_arg, right_arg)| fn_args_match(left_arg, right_arg))
+        && return_types_match(&left.output, &right.output)
+}
+
+// #1655: compare optional extern ABI specifications structurally.
+fn abis_match(left: Option<&syn::Abi>, right: Option<&syn::Abi>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.name.as_ref().map(LitStr::value) == right.name.as_ref().map(LitStr::value)
+        }
+        _ => false,
+    }
+}
+
+// #1655: compare generic parameter lists and optional where clauses, failing closed on unhandled forms.
+fn generics_match(left: &syn::Generics, right: &syn::Generics) -> bool {
+    if left.params.len() != right.params.len() {
+        return false;
+    }
+    let params_equal = left
+        .params
+        .iter()
+        .zip(right.params.iter())
+        .all(|(left, right)| match (left, right) {
+            (syn::GenericParam::Lifetime(left), syn::GenericParam::Lifetime(right)) => {
+                left.lifetime.ident == right.lifetime.ident
+                    && left.bounds.len() == right.bounds.len()
+                    && left
+                        .bounds
+                        .iter()
+                        .zip(right.bounds.iter())
+                        .all(|(l, r)| l.ident == r.ident)
+            }
+            (syn::GenericParam::Type(left), syn::GenericParam::Type(right)) => {
+                left.ident == right.ident
+                    && type_param_bounds_match(&left.bounds, &right.bounds)
+                    && match (&left.default, &right.default) {
+                        (None, None) => true,
+                        (Some((_, l)), Some((_, r))) => types_match(l, r),
+                        _ => false,
+                    }
+            }
+            (syn::GenericParam::Const(left), syn::GenericParam::Const(right)) => {
+                left.ident == right.ident
+                    && types_match(&left.ty, &right.ty)
+                    && left.default.is_none()
+                    && right.default.is_none()
+            }
+            _ => false,
+        });
+    let where_equal = match (&left.where_clause, &right.where_clause) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.predicates.len() == right.predicates.len()
+                && left
+                    .predicates
+                    .iter()
+                    .zip(right.predicates.iter())
+                    .all(|(left, right)| match (left, right) {
+                        (
+                            syn::WherePredicate::Lifetime(left),
+                            syn::WherePredicate::Lifetime(right),
+                        ) => {
+                            left.lifetime.ident == right.lifetime.ident
+                                && left.bounds.len() == right.bounds.len()
+                                && left
+                                    .bounds
+                                    .iter()
+                                    .zip(right.bounds.iter())
+                                    .all(|(l, r)| l.ident == r.ident)
+                        }
+                        (syn::WherePredicate::Type(left), syn::WherePredicate::Type(right)) => {
+                            left.lifetimes.is_none()
+                                && right.lifetimes.is_none()
+                                && types_match(&left.bounded_ty, &right.bounded_ty)
+                                && type_param_bounds_match(&left.bounds, &right.bounds)
+                        }
+                        _ => false,
+                    })
+        }
+        _ => false,
+    };
+    params_equal && where_equal
+}
+
+// #1655: compare function arguments by receiver shape or parameter type while allowing underscore-prefixed stub bindings.
+fn fn_args_match(left: &FnArg, right: &FnArg) -> bool {
+    match (left, right) {
+        (FnArg::Receiver(left), FnArg::Receiver(right)) => {
+            left.mutability.is_some() == right.mutability.is_some()
+                && match (&left.kind, &right.kind) {
+                    (syn::ReceiverKind::Value, syn::ReceiverKind::Value) => true,
+                    (
+                        syn::ReceiverKind::Reference(_, left_lt, left_mut),
+                        syn::ReceiverKind::Reference(_, right_lt, right_mut),
+                    ) => {
+                        left_lt.as_ref().map(|lt| lt.ident.to_string())
+                            == right_lt.as_ref().map(|lt| lt.ident.to_string())
+                            && left_mut.is_some() == right_mut.is_some()
+                    }
+                    (
+                        syn::ReceiverKind::Typed(_, left_ty),
+                        syn::ReceiverKind::Typed(_, right_ty),
+                    ) => types_match(left_ty, right_ty),
+                    _ => false,
+                }
+        }
+        (FnArg::Typed(left), FnArg::Typed(right)) => types_match(&left.ty, &right.ty),
+        _ => false,
+    }
+}
+
+// #1655: compare function return types structurally.
+fn return_types_match(left: &syn::ReturnType, right: &syn::ReturnType) -> bool {
+    match (left, right) {
+        (syn::ReturnType::Default, syn::ReturnType::Default) => true,
+        (syn::ReturnType::Type(_, left), syn::ReturnType::Type(_, right)) => {
+            types_match(left, right)
+        }
+        _ => false,
+    }
+}
+
+// #1655: structural type comparison for twin signature parity, failing closed on exotic forms.
+fn types_match(left: &Type, right: &Type) -> bool {
+    match (unwrap_type_parens(left), unwrap_type_parens(right)) {
+        (Type::Path(left), Type::Path(right)) => {
+            let qself_equal = match (&left.qself, &right.qself) {
+                (None, None) => true,
+                (Some(left), Some(right)) => {
+                    left.position == right.position && types_match(&left.ty, &right.ty)
+                }
+                _ => false,
+            };
+            qself_equal && paths_match(&left.path, &right.path)
+        }
+        (Type::Reference(left), Type::Reference(right)) => {
+            left.lifetime.as_ref().map(|lt| lt.ident.to_string())
+                == right.lifetime.as_ref().map(|lt| lt.ident.to_string())
+                && left.mutability.is_some() == right.mutability.is_some()
+                && types_match(&left.elem, &right.elem)
+        }
+        (Type::Tuple(left), Type::Tuple(right)) => {
+            left.elems.len() == right.elems.len()
+                && left
+                    .elems
+                    .iter()
+                    .zip(right.elems.iter())
+                    .all(|(l, r)| types_match(l, r))
+        }
+        (Type::Slice(left), Type::Slice(right)) => types_match(&left.elem, &right.elem),
+        (Type::Ptr(left), Type::Ptr(right)) => {
+            matches!(left.mutability, syn::PointerMutability::Mut(_))
+                == matches!(right.mutability, syn::PointerMutability::Mut(_))
+                && types_match(&left.elem, &right.elem)
+        }
+        (Type::Never(_), Type::Never(_)) => true,
+        (Type::ImplTrait(left), Type::ImplTrait(right)) => {
+            type_param_bounds_match(&left.bounds, &right.bounds)
+        }
+        (Type::TraitObject(left), Type::TraitObject(right)) => {
+            left.dyn_token.is_some() == right.dyn_token.is_some()
+                && type_param_bounds_match(&left.bounds, &right.bounds)
+        }
+        _ => false,
+    }
+}
+
+// #1655: strip grouping parentheses around types before structural comparison.
+fn unwrap_type_parens(mut ty: &Type) -> &Type {
+    loop {
+        match ty {
+            Type::Paren(inner) => ty = &inner.elem,
+            Type::Group(inner) => ty = &inner.elem,
+            _ => return ty,
+        }
+    }
+}
+
+// #1655: structural syn::Path comparison including leading colons and path arguments.
+fn paths_match(left: &syn::Path, right: &syn::Path) -> bool {
+    left.leading_colon.is_some() == right.leading_colon.is_some()
+        && left.segments.len() == right.segments.len()
+        && left
+            .segments
+            .iter()
+            .zip(right.segments.iter())
+            .all(|(left, right)| {
+                left.ident == right.ident && path_arguments_match(&left.arguments, &right.arguments)
+            })
+}
+
+// #1655: compare angle-bracketed and parenthesized path arguments structurally.
+fn path_arguments_match(left: &syn::PathArguments, right: &syn::PathArguments) -> bool {
+    match (left, right) {
+        (syn::PathArguments::None, syn::PathArguments::None) => true,
+        (syn::PathArguments::AngleBracketed(left), syn::PathArguments::AngleBracketed(right)) => {
+            left.args.len() == right.args.len()
+                && left
+                    .args
+                    .iter()
+                    .zip(right.args.iter())
+                    .all(|(left, right)| match (left, right) {
+                        (syn::GenericArgument::Lifetime(l), syn::GenericArgument::Lifetime(r)) => {
+                            l.ident == r.ident
+                        }
+                        (syn::GenericArgument::Type(l), syn::GenericArgument::Type(r)) => {
+                            types_match(l, r)
+                        }
+                        (
+                            syn::GenericArgument::AssocType(l),
+                            syn::GenericArgument::AssocType(r),
+                        ) => {
+                            l.ident == r.ident
+                                && l.generics.is_none()
+                                && r.generics.is_none()
+                                && types_match(&l.ty, &r.ty)
+                        }
+                        _ => false,
+                    })
+        }
+        (syn::PathArguments::Parenthesized(left), syn::PathArguments::Parenthesized(right)) => {
+            left.inputs.len() == right.inputs.len()
+                && left
+                    .inputs
+                    .iter()
+                    .zip(right.inputs.iter())
+                    .all(|(l, r)| types_match(&l.ty, &r.ty))
+                && return_types_match(&left.output, &right.output)
+        }
+        _ => false,
+    }
+}
+
+// #1655: compare trait/lifetime bound lists structurally, failing closed on unhandled bound forms.
+fn type_param_bounds_match(
+    left: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    right: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| match (left, right) {
+                (syn::TypeParamBound::Lifetime(l), syn::TypeParamBound::Lifetime(r)) => {
+                    l.ident == r.ident
+                }
+                (syn::TypeParamBound::Trait(l), syn::TypeParamBound::Trait(r)) => {
+                    l.lifetimes.is_none()
+                        && r.lifetimes.is_none()
+                        && l.maybe.is_some() == r.maybe.is_some()
+                        && paths_match(&l.path, &r.path)
+                }
+                _ => false,
+            })
+}
+
+// #1655: positively verify a fallback twin body is only an immediate Err(..), Ok(None), or None return with zero side effects.
+fn is_pure_stub_twin(file: &syn::File, stub: AstItem<'_>, scope: &ValidationScope<'_>) -> bool {
+    let [stmt] = stub.block.stmts.as_slice() else {
+        return false;
+    };
+    let expr = match stmt {
+        syn::Stmt::Expr(expr, None) => unwrap_return_expr(expr),
+        syn::Stmt::Expr(expr @ Expr::Return(_), Some(_)) => unwrap_return_expr(expr),
+        _ => return false,
+    };
+    let Some(expr) = expr else {
+        return false;
+    };
+    let shadowed = shadowed_callee_names(file, stub);
+    is_pure_stub_return_expr(file, stub.module_items, expr, &shadowed, scope)
+}
+
+// #1655: unwrap optional parentheses, groups, or a single explicit `return <expr>`.
+fn unwrap_return_expr(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Paren(inner) => unwrap_return_expr(&inner.expr),
+        Expr::Group(inner) => unwrap_return_expr(&inner.expr),
+        Expr::Return(ret) => ret.expr.as_deref().map(unwrap_parens),
+        other => Some(other),
+    }
+}
+
+// #1655: strip expression grouping parentheses/groups without unwrapping blocks or calls.
+fn unwrap_parens(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(inner) => expr = &inner.expr,
+            Expr::Group(inner) => expr = &inner.expr,
+            _ => return expr,
+        }
+    }
+}
+
+// #1655: accept only Err(<pure error>), Ok(None), or None in a pure platform stub body.
+fn is_pure_stub_return_expr(
+    file: &syn::File,
+    module_items: &[Item],
+    expr: &Expr,
+    shadowed: &HashSet<String>,
+    scope: &ValidationScope<'_>,
+) -> bool {
+    match unwrap_parens(expr) {
+        Expr::Path(path) => is_prelude_variant_path(path, shadowed, "Option", "None"),
+        Expr::Call(call) => {
+            let Expr::Path(func) = unwrap_parens(call.func.as_ref()) else {
+                return false;
+            };
+            if call.args.len() != 1 {
+                return false;
+            }
+            let arg = unwrap_parens(&call.args[0]);
+            if is_prelude_variant_path(func, shadowed, "Result", "Err") {
+                return is_pure_stub_error_payload(file, module_items, arg, shadowed, scope);
+            }
+            if is_prelude_variant_path(func, shadowed, "Result", "Ok") {
+                return matches!(
+                    arg,
+                    Expr::Path(path) if is_prelude_variant_path(path, shadowed, "Option", "None")
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// #1655: match unshadowed prelude Result::{Ok,Err} or Option::None paths (bare or canonical std/core paths).
+fn is_prelude_variant_path(
+    path: &ExprPath,
+    shadowed: &HashSet<String>,
+    enum_name: &str,
+    variant_name: &str,
+) -> bool {
+    if path.qself.is_some() {
+        return false;
+    }
+    let segments: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| ident_name(&segment.ident))
+        .collect();
+    match segments.as_slice() {
+        [variant] if variant == variant_name => {
+            !shadowed.contains(SHADOW_GLOB) && !shadowed.contains(variant_name)
+        }
+        [ty, variant] if ty == enum_name && variant == variant_name => {
+            !shadowed.contains(SHADOW_GLOB) && !shadowed.contains(enum_name)
+        }
+        [root, module, ty, variant]
+            if matches!(root.as_str(), "std" | "core")
+                && ((enum_name == "Result" && module == "result")
+                    || (enum_name == "Option" && module == "option"))
+                && ty == enum_name
+                && variant == variant_name =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+// #1655: allow literals, same-module struct/enum error values, or one call to a same-file pure error-constructor helper inside Err(..).
+fn is_pure_stub_error_payload(
+    file: &syn::File,
+    module_items: &[Item],
+    expr: &Expr,
+    shadowed: &HashSet<String>,
+    scope: &ValidationScope<'_>,
+) -> bool {
+    if is_pure_stub_datum(module_items, expr) {
+        return true;
+    }
+    let Expr::Call(call) = unwrap_parens(expr) else {
+        return false;
+    };
+    let Expr::Path(func) = unwrap_parens(call.func.as_ref()) else {
+        return false;
+    };
+    if func.qself.is_some() || func.path.leading_colon.is_some() || func.path.segments.len() != 1 {
+        return false;
+    }
+    let helper_name = ident_name(&func.path.segments[0].ident);
+    if shadowed.contains(SHADOW_GLOB) || shadowed.contains(&helper_name) {
+        return false;
+    }
+    let args: Vec<&Expr> = call.args.iter().map(unwrap_parens).collect();
+    if !args.iter().all(|arg| is_pure_stub_datum(module_items, arg)) {
+        return false;
+    }
+    is_pure_error_constructor_helper(file, module_items, &helper_name, &args, scope)
+}
+
+// #1655: check a call-free pure datum (literal, tuple, or same-module struct/enum construction) with zero method calls, closures, loops, async/await, or macros.
+fn is_pure_stub_datum(module_items: &[Item], expr: &Expr) -> bool {
+    match unwrap_parens(expr) {
+        Expr::Lit(_) => true,
+        Expr::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .all(|elem| is_pure_stub_datum(module_items, elem)),
+        Expr::Path(path) => {
+            path.qself.is_none() && is_same_module_unit_value(module_items, &path.path)
+        }
+        Expr::Struct(literal) => {
+            literal.qself.is_none()
+                && literal.rest.is_none()
+                && is_same_module_struct_or_struct_variant(module_items, &literal.path)
+                && literal
+                    .fields
+                    .iter()
+                    .all(|field| is_pure_stub_datum(module_items, &field.expr))
+        }
+        Expr::Call(call) => {
+            let Expr::Path(func) = unwrap_parens(call.func.as_ref()) else {
+                return false;
+            };
+            func.qself.is_none()
+                && is_same_module_tuple_variant_or_struct(module_items, &func.path, call.args.len())
+                && call
+                    .args
+                    .iter()
+                    .all(|arg| is_pure_stub_datum(module_items, arg))
+        }
+        _ => false,
+    }
+}
+
+// #1655: verify a same-file unconditional fn only constructs a same-module error struct/enum value from literals or literal-bound string parameters.
+fn is_pure_error_constructor_helper(
+    file: &syn::File,
+    module_items: &[Item],
+    helper_name: &str,
+    call_args: &[&Expr],
+    scope: &ValidationScope<'_>,
+) -> bool {
+    let matches = find_items(file, helper_name);
+    let [helper] = matches.as_slice() else {
+        return false;
+    };
+    if helper.kind != AstItemKind::Fn
+        || !std::ptr::eq(helper.module_items, module_items)
+        || !sole_unconditional_fn(module_items, helper_name)
+        || helper.signature.asyncness.is_some()
+        || matches!(helper.signature.safety, syn::Safety::Unsafe(_))
+        || helper.signature.inputs.len() != call_args.len()
+    {
+        return false;
+    }
+    let helper_facts = collect_exclusion_facts(file, *helper, scope);
+    if helper_facts.macro_sink || !facts_build_a_value_only(&helper_facts) {
+        return false;
+    }
+    let mut param_is_str_lit = HashMap::new();
+    for (input, arg) in helper.signature.inputs.iter().zip(call_args.iter()) {
+        let FnArg::Typed(typed) = input else {
+            return false;
+        };
+        let Pat::Ident(binding) = typed.pat.as_ref() else {
+            return false;
+        };
+        let is_str_lit = matches!(
+            unwrap_parens(arg),
+            Expr::Lit(literal) if matches!(literal.lit, syn::Lit::Str(_))
+        );
+        param_is_str_lit.insert(ident_name(&binding.ident), is_str_lit);
+    }
+    let [stmt] = helper.block.stmts.as_slice() else {
+        return false;
+    };
+    let expr = match stmt {
+        syn::Stmt::Expr(expr, None) => unwrap_return_expr(expr),
+        syn::Stmt::Expr(expr @ Expr::Return(_), Some(_)) => unwrap_return_expr(expr),
+        _ => return false,
+    };
+    let Some(expr) = expr else {
+        return false;
+    };
+    is_pure_error_constructor_body(module_items, expr, &param_is_str_lit)
+}
+
+// #1655: require the error-constructor helper body to build only a same-module struct or enum value with no function calls.
+fn is_pure_error_constructor_body(
+    module_items: &[Item],
+    expr: &Expr,
+    param_is_str_lit: &HashMap<String, bool>,
+) -> bool {
+    match unwrap_parens(expr) {
+        Expr::Path(path) => {
+            path.qself.is_none() && is_same_module_unit_value(module_items, &path.path)
+        }
+        Expr::Struct(literal) => {
+            literal.qself.is_none()
+                && literal.rest.is_none()
+                && is_same_module_struct_or_struct_variant(module_items, &literal.path)
+                && literal.fields.iter().all(|field| {
+                    is_pure_helper_field_expr(module_items, &field.expr, param_is_str_lit)
+                })
+        }
+        Expr::Call(call) => {
+            let Expr::Path(func) = unwrap_parens(call.func.as_ref()) else {
+                return false;
+            };
+            func.qself.is_none()
+                && is_same_module_tuple_variant_or_struct(module_items, &func.path, call.args.len())
+                && call
+                    .args
+                    .iter()
+                    .all(|arg| is_pure_helper_field_expr(module_items, arg, param_is_str_lit))
+        }
+        _ => false,
+    }
+}
+
+// #1655: allow only literals, forwarded helper params, pure nested constructors, or .into()/.to_string()/.to_owned() on a string-literal param.
+fn is_pure_helper_field_expr(
+    module_items: &[Item],
+    expr: &Expr,
+    param_is_str_lit: &HashMap<String, bool>,
+) -> bool {
+    match unwrap_parens(expr) {
+        Expr::Lit(_) => true,
+        Expr::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .all(|elem| is_pure_helper_field_expr(module_items, elem, param_is_str_lit)),
+        Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
+            if let Some(ident) = path.path.get_ident()
+                && param_is_str_lit.contains_key(&ident_name(ident))
+            {
+                return true;
+            }
+            is_same_module_unit_value(module_items, &path.path)
+        }
+        Expr::MethodCall(call)
+            if call.args.is_empty()
+                && matches!(
+                    ident_name(&call.method).as_str(),
+                    "into" | "to_string" | "to_owned"
+                ) =>
+        {
+            matches!(
+                unwrap_parens(&call.receiver),
+                Expr::Path(path)
+                    if path.qself.is_none()
+                        && path.path.leading_colon.is_none()
+                        && path.path.get_ident().is_some_and(|ident| {
+                            param_is_str_lit.get(&ident_name(ident)) == Some(&true)
+                        })
+            )
+        }
+        other => is_pure_error_constructor_body(module_items, other, param_is_str_lit),
+    }
+}
+
+// #1655: match a unique same-module unit struct or unit enum variant (never a fn or external path).
+fn is_same_module_unit_value(module_items: &[Item], path: &syn::Path) -> bool {
+    if path.leading_colon.is_some() {
+        return false;
+    }
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| ident_name(&segment.ident))
+        .collect();
+    match segments.as_slice() {
+        [struct_name] => find_unique_module_struct(module_items, struct_name)
+            .is_some_and(|item| matches!(item.fields, syn::Fields::Unit)),
+        [enum_name, variant_name] => {
+            find_unique_module_enum_variant(module_items, enum_name, variant_name)
+                .is_some_and(|variant| matches!(variant.fields, syn::Fields::Unit))
+        }
+        _ => false,
+    }
+}
+
+// #1655: match a unique same-module named-field struct or struct enum variant.
+fn is_same_module_struct_or_struct_variant(module_items: &[Item], path: &syn::Path) -> bool {
+    if path.leading_colon.is_some() {
+        return false;
+    }
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| ident_name(&segment.ident))
+        .collect();
+    match segments.as_slice() {
+        [struct_name] => find_unique_module_struct(module_items, struct_name)
+            .is_some_and(|item| matches!(item.fields, syn::Fields::Named(_))),
+        [enum_name, variant_name] => {
+            find_unique_module_enum_variant(module_items, enum_name, variant_name)
+                .is_some_and(|variant| matches!(variant.fields, syn::Fields::Named(_)))
+        }
+        _ => false,
+    }
+}
+
+// #1655: match a unique same-module tuple struct or tuple enum variant with exact field arity (never a fn or inherent method).
+fn is_same_module_tuple_variant_or_struct(
+    module_items: &[Item],
+    path: &syn::Path,
+    arity: usize,
+) -> bool {
+    if path.leading_colon.is_some() {
+        return false;
+    }
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| ident_name(&segment.ident))
+        .collect();
+    match segments.as_slice() {
+        [struct_name] => find_unique_module_struct(module_items, struct_name).is_some_and(
+            |item| matches!(&item.fields, syn::Fields::Unnamed(fields) if fields.unnamed.len() == arity),
+        ),
+        [enum_name, variant_name] => {
+            find_unique_module_enum_variant(module_items, enum_name, variant_name).is_some_and(
+                |variant| matches!(&variant.fields, syn::Fields::Unnamed(fields) if fields.unnamed.len() == arity),
+            )
+        }
+        _ => false,
+    }
+}
+
+// #1655: find the single unconditional non-test struct of `name` in `module_items`.
+fn find_unique_module_struct<'a>(
+    module_items: &'a [Item],
+    name: &str,
+) -> Option<&'a syn::ItemStruct> {
+    let found: Vec<&syn::ItemStruct> = module_items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(def) if ident_name(&def.ident) == name => Some(def),
+            _ => None,
+        })
+        .collect();
+    let [only] = found.as_slice() else {
+        return None;
+    };
+    (!has_cfg_test(&only.attrs) && !attrs_are_cfg_gated(&only.attrs)).then_some(only)
+}
+
+// #1655: find the single unconditional non-test enum variant `enum_name::variant_name` in `module_items`.
+fn find_unique_module_enum_variant<'a>(
+    module_items: &'a [Item],
+    enum_name: &str,
+    variant_name: &str,
+) -> Option<&'a syn::Variant> {
+    let found: Vec<&syn::ItemEnum> = module_items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Enum(def) if ident_name(&def.ident) == enum_name => Some(def),
+            _ => None,
+        })
+        .collect();
+    let [only] = found.as_slice() else {
+        return None;
+    };
+    if has_cfg_test(&only.attrs) || attrs_are_cfg_gated(&only.attrs) {
+        return None;
+    }
+    only.variants
+        .iter()
+        .find(|variant| ident_name(&variant.ident) == variant_name)
+}
+
+// #1655: verify two same-module items carry exact complementary platform cfg attributes (P and not(P)).
+fn complementary_platform_cfg_pair(first: AstItem<'_>, second: AstItem<'_>) -> bool {
+    if !std::ptr::eq(first.module_items, second.module_items) {
+        return false;
+    }
+    let (Some((neg_first, pred_first)), Some((neg_second, pred_second))) = (
+        platform_cfg_predicate(first.attrs),
+        platform_cfg_predicate(second.attrs),
+    ) else {
+        return false;
+    };
+    pred_first == pred_second && neg_first != neg_second
+}
+
+// #1655: parse a single unconditional platform cfg predicate (or its single not(..) negation), failing closed on cfg_attr or multiple cfgs.
+fn platform_cfg_predicate(attrs: &[Attribute]) -> Option<(bool, PlatformCfgPredicate)> {
+    if attrs.iter().any(|attr| attr.path().is_ident("cfg_attr")) {
+        return None;
+    }
+    let cfgs: Vec<&Attribute> = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .collect();
+    let [cfg] = cfgs.as_slice() else {
+        return None;
+    };
+    let meta = cfg.parse_args::<syn::Meta>().ok()?;
+    match meta {
+        syn::Meta::List(list) if list.path.is_ident("not") => {
+            let inner = list.parse_args::<syn::Meta>().ok()?;
+            plain_platform_predicate(&inner).map(|pred| (true, pred))
+        }
+        other => plain_platform_predicate(&other).map(|pred| (false, pred)),
+    }
+}
+
+// #1655: restrict platform cfg pairing to unix, windows, or non-empty target_os literals only.
+fn plain_platform_predicate(meta: &syn::Meta) -> Option<PlatformCfgPredicate> {
+    match meta {
+        syn::Meta::Path(path) if path.is_ident("unix") => Some(PlatformCfgPredicate::Unix),
+        syn::Meta::Path(path) if path.is_ident("windows") => Some(PlatformCfgPredicate::Windows),
+        syn::Meta::NameValue(pair) if pair.path.is_ident("target_os") => match &pair.value {
+            Expr::Lit(literal) => match &literal.lit {
+                syn::Lit::Str(value) if !value.value().is_empty() => {
+                    Some(PlatformCfgPredicate::TargetOs(value.value()))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn find_items<'a>(file: &'a syn::File, selector: &str) -> Vec<AstItem<'a>> {
@@ -3212,9 +4032,12 @@ fn find_items_in<'a>(
         match item {
             Item::Fn(function) if !item_test && function.sig.ident == selector => {
                 found.push(AstItem {
+                    kind: AstItemKind::Fn,
+                    vis: &function.vis,
                     signature: &function.sig,
                     block: &function.block,
                     module_items: items,
+                    attrs: &function.attrs,
                 });
             }
             Item::Impl(item_impl) if !item_test => {
@@ -3256,9 +4079,12 @@ fn find_impl_items<'a>(
             && method.sig.ident == method_name
         {
             found.push(AstItem {
+                kind: AstItemKind::ImplFn,
+                vis: &method.vis,
                 signature: &method.sig,
                 block: &method.block,
                 module_items,
+                attrs: &method.attrs,
             });
         }
     }
@@ -4443,7 +5269,10 @@ impl<'a> ItemFacts<'a> {
                     .any(|payload| compact.contains(payload)));
         let associated_send =
             compact.contains("RequestBuilder::send(") || compact.contains("Sender::send(");
-        let associated_spawn = compact.contains("Command::spawn(");
+        // #1655: treat macro-wrapped Command::{spawn,output,status} UFCS calls as macro sinks too.
+        let associated_spawn = compact.contains("Command::spawn(")
+            || compact.contains("Command::output(")
+            || compact.contains("Command::status(");
         if post
             || (provider && !typed_provider)
             || execute
@@ -5119,6 +5948,28 @@ enum AssociatedSinkCall {
     SenderSend,
 }
 
+// #1655: process-launching methods on std/tokio Command detected in UFCS calls.
+const COMMAND_EXEC_METHODS: [&str; 3] = ["spawn", "output", "status"];
+
+// #1655: detect UFCS Command::{spawn,output,status} for std/core/tokio process paths, process::Command, and bare/imported Command.
+fn is_command_exec_path(resolved: &[String]) -> bool {
+    match resolved {
+        [root, module, ty, method] => {
+            matches!(root.as_str(), "std" | "core" | "tokio")
+                && module == "process"
+                && ty == "Command"
+                && COMMAND_EXEC_METHODS.contains(&method.as_str())
+        }
+        [module, ty, method] => {
+            module == "process"
+                && ty == "Command"
+                && COMMAND_EXEC_METHODS.contains(&method.as_str())
+        }
+        [ty, method] => ty == "Command" && COMMAND_EXEC_METHODS.contains(&method.as_str()),
+        _ => false,
+    }
+}
+
 fn associated_sink_call(
     call: &syn::ExprCall,
     aliases: &HashMap<String, Vec<String>>,
@@ -5127,17 +5978,15 @@ fn associated_sink_call(
         return None;
     };
     let resolved = resolved_expr_path_segments(path, aliases)?;
+    if is_command_exec_path(&resolved) {
+        return Some(AssociatedSinkCall::CommandSpawn);
+    }
     match resolved.as_slice() {
         [root, ty, method] if root == "reqwest" && ty == "Client" && method == "post" => {
             Some(AssociatedSinkCall::ClientPost)
         }
         [root, ty, method] if root == "reqwest" && ty == "RequestBuilder" && method == "send" => {
             Some(AssociatedSinkCall::RequestBuilderSend)
-        }
-        [root, module, ty, method]
-            if root == "tokio" && module == "process" && ty == "Command" && method == "spawn" =>
-        {
-            Some(AssociatedSinkCall::CommandSpawn)
         }
         [root, sync, channel, ty, method]
             if root == "tokio"
@@ -7279,6 +8128,411 @@ fn changed_paths() { git_at(); let mut command = Command::new(\"x\"); command.sp
             error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
             "{error}"
         );
+    }
+
+    // #1655: complementary unix/not(unix) and target_os/not(target_os) pairs validate when the fallback twin matches signature/visibility and is a pure stub.
+    #[test]
+    fn a_complementary_platform_cfg_stub_twin_validates_1655() {
+        let unix_pair = "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths(repo: &Path) -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths(_repo: &Path) -> Result<(), &'static str> { Err(\"requires unix\") }
+";
+        utility_spawn_verdict("platform-cfg-unix-stub", unix_pair)
+            .expect("a sink-free not(unix) stub twin keeps the unix exclusion valid");
+
+        let reversed_target_os = "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(not(target_os = \"macos\"))]
+fn changed_paths() -> Result<(), &'static str> { return Err(\"requires macos\"); }
+#[cfg(target_os = \"macos\")]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+";
+        utility_spawn_verdict("platform-cfg-target-os-stub", reversed_target_os)
+            .expect("stub-first target_os/not(target_os) pair validates");
+
+        let pure_error_helper = "\
+enum StubError { Unsupported(String) }
+fn stub_err(detail: impl Into<String>) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths(arg: &Path) -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths(_arg: &Path) -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+";
+        utility_spawn_verdict("platform-cfg-error-helper-stub", pure_error_helper)
+            .expect("a same-file pure error-constructor helper stub validates");
+
+        let ok_none_pair = "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<Option<()>, &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(Some(())) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<Option<()>, &'static str> { Ok(None) }
+";
+        utility_spawn_verdict("platform-cfg-ok-none-stub", ok_none_pair)
+            .expect("an immediate Ok(None) stub twin validates");
+    }
+
+    // #1655: platform cfg pairing must fail closed on impure stubs, non-platform cfgs, non-complementary pairs, and cfg_attr.
+    #[test]
+    fn impure_or_non_complementary_cfg_twins_are_refused_1655() {
+        let cases = [
+            (
+                "impure-stub-spawn",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { let mut command = Command::new(\"claude\"); let _ = command.spawn(); Err(\"x\") }
+",
+            ),
+            (
+                "impure-stub-model-literal",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"claude\") }
+",
+            ),
+            (
+                "impure-stub-macro-sink",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { wrap!(cmd.spawn()); Err(\"x\") }
+",
+            ),
+            (
+                "non-platform-feature-pair",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(feature = \"alt\")]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(feature = \"alt\"))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"alt\") }
+",
+            ),
+            (
+                "non-complementary-unix-windows",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(windows)]
+fn changed_paths() -> Result<(), &'static str> { Err(\"windows\") }
+",
+            ),
+            (
+                "different-modules",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+mod inner {
+    #[cfg(not(unix))]
+    fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+}
+",
+            ),
+            (
+                "cfg-attr-disqualifies-pair",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "both-stubs",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { Err(\"a\") }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"b\") }
+",
+            ),
+        ];
+        for (name, source) in cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("impure or non-complementary cfg twin must be refused");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    // #1655: UFCS std/tokio/bare Command::{spawn,output,status} must be discovered repository-wide and rejected in cfg twins.
+    #[test]
+    fn ufcs_command_sinks_are_discovered_and_refused_in_twins_1655() {
+        let discovery_cases = [
+            (
+                "std-ufcs-spawn",
+                "fn sneaky(cmd: &mut std::process::Command) { let _ = std::process::Command::spawn(cmd); }\n",
+            ),
+            (
+                "std-ufcs-output",
+                "fn sneaky(cmd: &mut std::process::Command) { let _ = std::process::Command::output(cmd); }\n",
+            ),
+            (
+                "std-ufcs-status",
+                "fn sneaky(cmd: &mut std::process::Command) { let _ = std::process::Command::status(cmd); }\n",
+            ),
+            (
+                "tokio-ufcs-output",
+                "async fn sneaky(cmd: &mut tokio::process::Command) { let _ = tokio::process::Command::output(cmd).await; }\n",
+            ),
+            (
+                "tokio-ufcs-status",
+                "async fn sneaky(cmd: &mut tokio::process::Command) { let _ = tokio::process::Command::status(cmd).await; }\n",
+            ),
+            (
+                "imported-std-command-output",
+                "use std::process::Command;\nfn sneaky(cmd: &mut Command) { let _ = Command::output(cmd); }\n",
+            ),
+            (
+                "imported-tokio-command-status",
+                "use tokio::process::Command;\nasync fn sneaky(cmd: &mut Command) { let _ = Command::status(cmd).await; }\n",
+            ),
+            (
+                "process-command-output",
+                "fn sneaky(cmd: &mut process::Command) { let _ = process::Command::output(cmd); }\n",
+            ),
+            (
+                "bare-command-output",
+                "fn sneaky(cmd: &mut Command) { let _ = Command::output(cmd); }\n",
+            ),
+            (
+                "bare-command-status",
+                "fn sneaky(cmd: &mut Command) { let _ = Command::status(cmd); }\n",
+            ),
+        ];
+        for (name, source) in discovery_cases {
+            let root = fixture(name, source);
+            let result = validate_repository(input(&root));
+            fs::remove_dir_all(&root).expect("fixture cleanup");
+            let error = result.expect_err("UFCS Command sink must be discovered");
+            assert!(
+                error.contains("sneaky: CliSpawn sink joins 0 contracts"),
+                "{name}: {error}"
+            );
+        }
+
+        let twin_cases = [
+            (
+                "twin-std-ufcs-spawn",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { let mut cmd = std::process::Command::new(\"sh\"); let _ = std::process::Command::spawn(&mut cmd); Err(\"x\") }
+",
+            ),
+            (
+                "twin-bare-command-output",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { let mut cmd = Command::new(\"sh\"); let _ = Command::output(&mut cmd); Err(\"x\") }
+",
+            ),
+            (
+                "twin-imported-command-output",
+                "\
+use std::process::Command;
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { let mut cmd = Command::new(\"sh\"); let _ = Command::output(&mut cmd); Err(\"x\") }
+",
+            ),
+        ];
+        for (name, source) in twin_cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("UFCS Command launch in cfg twin must be rejected");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    // #1655: fallback twins calling arbitrary helpers, methods, closures, loops, async/await, macros, or non-Option Ok must be rejected.
+    #[test]
+    fn non_stub_body_and_opaque_helper_twins_are_refused_1655() {
+        let cases = [
+            (
+                "twin-opaque-helper-direct",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { opaque_helper() }
+",
+            ),
+            (
+                "twin-opaque-helper-in-err",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(opaque_helper()) }
+",
+            ),
+            (
+                "twin-impure-same-file-helper",
+                "\
+enum StubError { Bad(&'static str) }
+fn bad_helper() -> StubError { other_call() }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(bad_helper()) }
+",
+            ),
+            (
+                "twin-method-call-in-stub",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), String> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), String> { Err(\"requires unix\".to_string()) }
+",
+            ),
+            (
+                "twin-closure-in-stub",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err((|| \"x\")()) }
+",
+            ),
+            (
+                "twin-macro-in-stub",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), String> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), String> { Err(format!(\"x\")) }
+",
+            ),
+            (
+                "twin-loop-in-stub",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { loop { return Err(\"x\"); } }
+",
+            ),
+            (
+                "twin-ok-some-not-none",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<Option<()>, &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(Some(())) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<Option<()>, &'static str> { Ok(Some(())) }
+",
+            ),
+        ];
+        for (name, source) in cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("non-stub fallback twin must be rejected");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    // #1655: complementary platform twins with mismatched visibility or fn signature must be rejected.
+    #[test]
+    fn mismatched_visibility_or_signature_twins_are_refused_1655() {
+        let cases = [
+            (
+                "twin-mismatched-pub-vs-private",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+pub fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "twin-mismatched-pub-crate-vs-pub",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+pub(crate) fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+pub fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "twin-mismatched-inputs",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths(repo: &Path) -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "twin-mismatched-output",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<u32, &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "twin-mismatched-async",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+async fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+        ];
+        for (name, source) in cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("visibility or signature mismatch between twins must be rejected");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
     }
 
     const TRANSPORT_SPAWN_ROW: NonInvocationContract = NonInvocationContract {

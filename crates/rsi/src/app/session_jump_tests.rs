@@ -261,3 +261,136 @@ fn the_goto_command_carries_its_argument() {
         CommandResult::LcAction(LcAction::GotoSession("32acf9de".into()))
     );
 }
+
+async fn dirty_issue_form_focused_in_the_tab_of_a_session() -> (App, Uuid) {
+    let mut app = crate::app::app_test_helpers::with_session_list(1);
+    let linked = app.selected_session_id().expect("a session in the list");
+    let project = Uuid::new_v4();
+    app.tabs[app.active_tab].project_id = Some(project);
+    app.sessions
+        .get_mut(&linked)
+        .expect("the session's row")
+        .session
+        .project_id = Some(project);
+    app.open_or_focus_issues();
+    app.handle_issue_workspace_action(crate::action_registry::ActionId::IssueNew)
+        .await;
+    assert!(app.issue_editor_open(), "the Create form is open");
+    for character in "abc".chars() {
+        let key = KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        crate::event::step_once(&mut app, key).await;
+    }
+    assert_eq!(
+        (
+            issue_form_title(&app).as_deref(),
+            app.focused_pane_unsaved_work()
+        ),
+        (
+            Some("abc"),
+            Some(crate::app::navigation::UnsavedWork::IssueDraft)
+        ),
+        "the focused Issue form holds an unsaved title typed through the key path"
+    );
+    app.notifications.clear();
+    (app, linked)
+}
+
+fn issue_form_title(app: &App) -> Option<String> {
+    match app.focused_pane() {
+        Some(Pane::Issues(state)) => state
+            .transient
+            .editor
+            .as_ref()
+            .map(|editor| editor.title.clone()),
+        _ => None,
+    }
+}
+
+fn assert_the_only_notice_is_the_forms_refusal(app: &App, state: &str) {
+    assert_eq!(app.notifications.len(), 1, "{state}: exactly one notice");
+    let notice = app.notifications.back().expect("a notice");
+    assert_eq!(
+        notice.message,
+        crate::app::navigation::UnsavedWork::IssueDraft.session_refusal(),
+        "{state}: the notice is the rule's own, under no other text"
+    );
+    assert_eq!(
+        notice.kind,
+        crate::types::NotificationKind::Info,
+        "{state}: the notice is a plain one, not an error"
+    );
+    assert_eq!(
+        issue_form_title(app).as_deref(),
+        Some("abc"),
+        "{state}: the form and its text are there"
+    );
+}
+
+#[tokio::test]
+async fn a_todo_link_to_a_session_whose_tab_has_a_dirty_issue_form_focused_shows_the_forms_notice_and_not_an_error()
+ {
+    let (mut app, linked) = dirty_issue_form_focused_in_the_tab_of_a_session().await;
+    todo_linking(&mut app, linked);
+
+    app.todo_open_link().await;
+
+    assert_the_only_notice_is_the_forms_refusal(&app, "the to-do link");
+    assert!(
+        !said(&app, "unavailable"),
+        "a refusal is not reported as a session that is not there"
+    );
+}
+
+#[tokio::test]
+async fn goto_to_a_session_whose_tab_has_a_dirty_issue_form_focused_shows_the_forms_notice_and_not_an_error()
+ {
+    let (mut app, linked) = dirty_issue_form_focused_in_the_tab_of_a_session().await;
+
+    app.goto_session(&linked.to_string()).await;
+
+    assert_the_only_notice_is_the_forms_refusal(&app, ":goto");
+}
+
+#[tokio::test]
+async fn opening_a_session_anywhere_tells_a_refusal_over_unsaved_work_from_a_session_that_is_not_there_by_type()
+ {
+    let (mut app, linked) = dirty_issue_form_focused_in_the_tab_of_a_session().await;
+    assert_eq!(
+        app.open_session_anywhere(linked).await,
+        Err(SessionNotOpened::UnsavedWork(
+            crate::app::navigation::UnsavedWork::IssueDraft
+        )),
+        "a session whose pane holds unsaved work"
+    );
+
+    let _daemon = daemon_with(&mut app, Vec::new()).await;
+    let answer = app.open_session_anywhere(id(STORED)).await;
+    assert!(
+        matches!(
+            &answer,
+            Err(SessionNotOpened::Unavailable(why)) if why.contains(STORED) && why.contains("is unavailable")
+        ),
+        "a session the daemon does not have: {answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_todo_link_to_a_session_that_is_not_there_still_shows_the_error_it_showed_before() {
+    let (mut app, _tree) = with_detail_sidebar_tree();
+    let _daemon = daemon_with(&mut app, Vec::new()).await;
+    todo_linking(&mut app, id(STORED));
+
+    app.todo_open_link().await;
+
+    let wanted = format!("Linked session is unavailable: Session {STORED} is unavailable:");
+    let notice = app
+        .notifications
+        .iter()
+        .find(|notice| notice.message.starts_with(&wanted));
+    assert_eq!(
+        notice.map(|notice| notice.kind),
+        Some(crate::types::NotificationKind::OperationFailed),
+        "the error names the linked session and is an error: {:?}",
+        crate::app::app_test_helpers::notification_texts(&app)
+    );
+}

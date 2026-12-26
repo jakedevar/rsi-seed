@@ -1578,14 +1578,14 @@ fn isolation_unreached_equals_missing_and_parent_reaches_child_issues() {
     assert!(instance.stop().success());
 }
 
-// #9652: Verify `seed-agent-mcp --seed` `tools/list` advertises all 17 MCP tools
-// #9652: matching the 19-verb / 17-MCP-tool `SEED_VERBS` catalog (skipping stale recycled
-// #9652: target-pool sibling binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
+// #9655: Verify `seed-agent-mcp --seed` `tools/list` advertises all 17 MCP tools
+// #9655: matching the 21-verb / 17-MCP-tool `SEED_VERBS` catalog (skipping stale recycled
+// #9655: target-pool sibling binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
 #[test]
 fn seed_agent_mcp_advertises_all_six_s2_tools() {
     use std::io::{BufRead, BufReader, Write};
 
-    assert_eq!(SEED_VERBS.len(), 19);
+    assert_eq!(SEED_VERBS.len(), 21);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,

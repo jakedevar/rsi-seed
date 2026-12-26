@@ -1966,4 +1966,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn alt_x_deletes_nothing_and_alt_r_starts_no_replace_at_rest_and_the_input_bar_hands_both_to_its_owner()
+     {
+        let alt = |character: char| KeyEvent::new(KeyCode::Char(character), KeyModifiers::ALT);
+        for (name, character) in [("Alt-x", 'x'), ("Alt-r", 'r')] {
+            let mut bar = InputSurface::new_insert_with_content(vec!["abc def".to_string()]);
+            bar.mode = PopupMode::Normal;
+            let result = handle_key(&mut bar, alt(character), &passthrough_config());
+            assert!(
+                matches!(result, InputAction::Passthrough(_)),
+                "{name}: the engine has no command for the chord, so the bar's owner gets the key"
+            );
+            assert_eq!(bar.content(), "abc def", "{name}: the draft is as it was");
+            assert!(
+                bar.vim_state.is_idle() && !bar.vim_state.pending_replace,
+                "{name}: the engine waits for no further key"
+            );
+            handle_key(&mut bar, key(KeyCode::Char('l')), &passthrough_config());
+            assert_eq!(
+                bar.content(),
+                "abc def",
+                "{name}: the next key is a command of its own and replaces no character"
+            );
+
+            let mut editor = InputSurface::new_insert_with_content(vec!["abc def".to_string()]);
+            editor.mode = PopupMode::Normal;
+            let result = handle_key(&mut editor, alt(character), &overlay_config());
+            assert!(
+                matches!(result, InputAction::Consumed),
+                "{name}: a surface that passes nothing on takes the key"
+            );
+            assert_eq!(
+                (editor.content().as_str(), editor.mode),
+                ("abc def", PopupMode::Normal),
+                "{name}: and does nothing with it"
+            );
+            assert!(
+                editor.vim_state.is_idle() && !editor.vim_state.pending_replace,
+                "{name}: no replace waits for its character"
+            );
+        }
+
+        let mut bar = InputSurface::new_insert_with_content(vec!["abc def".to_string()]);
+        bar.mode = PopupMode::Normal;
+        handle_key(&mut bar, key(KeyCode::Char('x')), &passthrough_config());
+        handle_key(&mut bar, key(KeyCode::Char('r')), &passthrough_config());
+        handle_key(&mut bar, key(KeyCode::Char('z')), &passthrough_config());
+        assert_ne!(
+            bar.content(),
+            "abc def",
+            "plain x deletes a character and plain r replaces one, as before"
+        );
+        assert_eq!(bar.content().chars().count(), 6, "one character is gone");
+        assert!(bar.content().contains('z'), "and one was replaced by z");
+    }
 }

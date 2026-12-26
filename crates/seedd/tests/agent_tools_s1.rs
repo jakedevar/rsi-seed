@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED;
+use rsi_common::seed_verbs::{AGENT_VERB_NOT_IN_SEED, catalog_verbs};
 use rsi_common::seed_verbs::{SEED_VERBS, mcp_tools};
 use rsi_common::types::{SessionProvider, SessionStatus};
 use rsid_providers::claude::LaunchConfig;
@@ -485,8 +485,11 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
         .iter()
         .map(|c| c["method"].as_str().expect("method"))
         .collect();
-    let expected_methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
+    // #9655: Hook-only verbs (`ClaimBoundaryMail`, `ConfirmBoundaryMail`) stay excluded from catalog responses.
+    let expected_methods: Vec<&str> = catalog_verbs().map(|v| v.method).collect();
     assert_eq!(listed_methods, expected_methods);
+    assert!(!listed_methods.contains(&"ClaimBoundaryMail"));
+    assert!(!listed_methods.contains(&"ConfirmBoundaryMail"));
 
     let full = exchange_with_token(
         &instance.socket,
@@ -541,18 +544,21 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     assert_eq!(excl_err.code, INVALID_REQUEST);
     assert_eq!(refusal_code(&excl_err), Some(AGENT_VERB_NOT_IN_SEED));
 
-    let unk_err = exchange_with_token(
-        &instance.socket,
-        "AgentGetAuthorityCatalog",
-        json!({"verb": "GetSession"}),
-        Some(&tok1),
-    )
-    .error
-    .expect("GetSession unknown in catalog");
-    assert_eq!(
-        refusal_code(&unk_err),
-        Some("authority_catalog_unknown_verb")
-    );
+    for hidden in ["GetSession", "ClaimBoundaryMail", "ConfirmBoundaryMail"] {
+        let unk_err = exchange_with_token(
+            &instance.socket,
+            "AgentGetAuthorityCatalog",
+            json!({"verb": hidden}),
+            Some(&tok1),
+        )
+        .error
+        .unwrap_or_else(|| panic!("{hidden} must be hidden from catalog"));
+        assert_eq!(
+            refusal_code(&unk_err),
+            Some("authority_catalog_unknown_verb"),
+            "{hidden}"
+        );
+    }
 
     // #9635: GetHealthStatus (without preserved sessions) and GetDaemonCapabilities succeed with token.
     let health = exchange_with_token(
@@ -1203,7 +1209,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 // #9646: `agent.rs` routes child lifecycle exclusively via `agent_lifecycle` rather than operator `launch::`).
 #[test]
 fn catalog_equals_dispatch_and_seedd_source_invariants() {
-    // #9652: SEED_VERBS table invariant, expanded to 19 entries and 17 MCP tools in S6b.
+    // #9655: SEED_VERBS table invariant, expanded to 21 entries (17 MCP + 2 RpcRead + 2 Hook) in S6c.
     let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
     assert_eq!(
         methods,
@@ -1227,6 +1233,8 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "AgentArchiveChild",
             "GetHealthStatus",
             "GetDaemonCapabilities",
+            "ClaimBoundaryMail",
+            "ConfirmBoundaryMail",
         ]
     );
     let expected_mcp: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();

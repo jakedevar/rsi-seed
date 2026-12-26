@@ -353,11 +353,15 @@ impl App {
                 Ok(number) => self.open_issue_number(number),
                 Err(_) => self.notify_error(format!("Not an Issue number: {number}")),
             },
-            Some(TodoLink::Session(id)) => {
-                if let Err(why) = self.open_session_anywhere(id).await {
+            Some(TodoLink::Session(id)) => match self.open_session_anywhere(id).await {
+                Ok(()) => {}
+                Err(super::session_jump::SessionNotOpened::Unavailable(why)) => {
                     self.notify_error(format!("Linked session is unavailable: {why}"));
                 }
-            }
+                Err(super::session_jump::SessionNotOpened::UnsavedWork(work)) => {
+                    self.notify(work.session_refusal());
+                }
+            },
             Some(TodoLink::Url(url)) => {
                 if let Err(error) = crate::browser::open_url(&url) {
                     self.notify_error(format!("Could not open {url}: {error}"));

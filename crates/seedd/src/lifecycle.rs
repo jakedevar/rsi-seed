@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use rsi_common::rpc::INVALID_PARAMS;
+use rsi_common::session_token_redaction::{
+    redact_session_tokens_exhaustive, redact_session_tokens_in_json_exhaustive,
+};
 use rsi_common::types::{SessionProvider, SessionStatus};
 use rsid_core::error::{DaemonError, Result};
 use rsid_store::model_control::hash_request_fingerprint;
@@ -23,6 +26,7 @@ use rsid_store::store::manager_actions::OperatorPause;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::daemon::Daemon;
@@ -50,6 +54,75 @@ fn refusal(code: &'static str, detail: impl Into<String>) -> DaemonError {
         message: format!("{code}: {detail}"),
         data: json!({ "code": code, "detail": detail }),
     }
+}
+
+// #9655: One-way SHA-256 hex digest helper for operator message idempotency keys & content.
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+// #9655: `daemon_settings` receipt key storing the raw-content SHA-256 digest for
+// #9655: `QueueOperatorMessage` idempotency across live-bearer redaction and token revocation.
+fn operator_message_digest_key(session_id: Uuid, idempotency_key: &str) -> String {
+    format!(
+        "seed_opmsg_digest:{session_id}:{}",
+        sha256_hex(idempotency_key.as_bytes())
+    )
+}
+
+// #9655: Exact content validation matching `rsid_store::store::operator_messages::valid_content`.
+fn validate_operator_message_content(content: &str) -> Result<()> {
+    if content.trim().is_empty() || content.len() > 65536 || content.contains('\0') {
+        return Err(DaemonError::InvalidParam(
+            "operator message must contain 1 to 65536 bytes of text".into(),
+        ));
+    }
+    Ok(())
+}
+
+// #9655: Exact idempotency conflict error matching `operator_messages::key_reused_with_different_content`.
+fn operator_message_idempotency_conflict() -> DaemonError {
+    refusal(
+        "operator_message_idempotency_conflict",
+        "operator message idempotency key reused with different content",
+    )
+}
+
+// #9655: Look up stored `seed_opmsg_digest:<sid>:<key_hash>` for `session_id` (falling back
+// #9655: to `original_session_id` if a queued row was rebound across rotation lineage).
+fn load_operator_message_digest(
+    store: &rsid_store::store::Store,
+    session_id: Uuid,
+    original_session_id: Option<Uuid>,
+    idempotency_key: &str,
+) -> Result<Option<String>> {
+    let primary_key = operator_message_digest_key(session_id, idempotency_key);
+    let primary: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT value FROM daemon_settings WHERE key = ?1",
+            params![&primary_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if primary.is_some() {
+        return Ok(primary);
+    }
+    if let Some(orig_sid) = original_session_id
+        && orig_sid != session_id
+    {
+        let fallback_key = operator_message_digest_key(orig_sid, idempotency_key);
+        return store
+            .conn
+            .query_row(
+                "SELECT value FROM daemon_settings WHERE key = ?1",
+                params![&fallback_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into);
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,7 +181,20 @@ struct InterruptNowParams {
 pub async fn queue_operator_message(daemon: &Arc<Daemon>, params: &Value) -> Result<Value> {
     let params: QueueOperatorMessageParams =
         serde_json::from_value(params.clone()).map_err(invalid)?;
+    // #9655: Validate raw content and idempotency key before redaction or DB lookup.
+    validate_operator_message_content(&params.content)?;
+    if params.idempotency_key.is_empty()
+        || params.idempotency_key.len() > 128
+        || params.idempotency_key.contains('\0')
+        || params.idempotency_key.starts_with("satellite-relay:")
+    {
+        return Err(DaemonError::InvalidParam(
+            "invalid operator message idempotency key".into(),
+        ));
+    }
     let session_id = params.session_id;
+    let raw_digest = sha256_hex(params.content.as_bytes());
+    let digest_key = operator_message_digest_key(session_id, &params.idempotency_key);
     let spawns = daemon.sandboxes.hold_spawns().await;
     let is_live = daemon.turns.is_live(session_id)
         || crate::recovery::preserved(daemon, session_id).is_some();
@@ -116,13 +202,119 @@ pub async fn queue_operator_message(daemon: &Arc<Daemon>, params: &Value) -> Res
         let mut store = daemon.store.lock().await;
         // Finish the write in this poll. READ_DEADLINE must not detach it from G.
         tokio::task::block_in_place(|| {
-            if let Some(ex) = store.replay_operator_message(
-                session_id,
-                &params.content,
-                &params.idempotency_key,
-            )? {
-                return Ok((ex, false));
+            // #9655: Exhaustively redact live session bearers at ingress inside the store
+            // #9655: critical section so zero plaintext bearer persists in `operator_messages`.
+            let redacted_content = redact_session_tokens_exhaustive(&params.content).into_owned();
+
+            // #9655: Check direct `(session_id, idempotency_key)` replay via raw-content SHA-256
+            // #9655: digest first so exact retries succeed across live-at-ingress redaction,
+            // #9655: claim-time scrubbing, and post-turn bearer revocation, while changed
+            // #9655: content under the same key fails closed with idempotency conflict.
+            let existing_row: Option<(String, Option<String>)> = store
+                .conn
+                .query_row(
+                    "SELECT original_content, original_session_id FROM operator_messages \
+                     WHERE session_id = ?1 AND idempotency_key = ?2",
+                    params![session_id.to_string(), &params.idempotency_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_orig, orig_sid_raw)) = existing_row {
+                let orig_sid = orig_sid_raw
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let stored_digest = load_operator_message_digest(
+                    &store,
+                    session_id,
+                    orig_sid,
+                    &params.idempotency_key,
+                )?;
+                let matched = match stored_digest {
+                    Some(stored) => stored == raw_digest,
+                    // #9655: Legacy pre-digest rows fall back to original_content equality.
+                    None => existing_orig == params.content || existing_orig == redacted_content,
+                };
+                if !matched {
+                    return Err(operator_message_idempotency_conflict());
+                }
+                if let Some(ex) = store.replay_operator_message(
+                    session_id,
+                    &existing_orig,
+                    &params.idempotency_key,
+                )? {
+                    return Ok((ex, false));
+                }
+            } else {
+                // #9655: Check rotation-lineage replay (`#8724`), honoring stored raw digests.
+                match store.replay_operator_message(
+                    session_id,
+                    &redacted_content,
+                    &params.idempotency_key,
+                ) {
+                    Ok(Some(ex)) => {
+                        if let Some(stored) = load_operator_message_digest(
+                            &store,
+                            ex.session_id,
+                            ex.original_session_id,
+                            &params.idempotency_key,
+                        )? && stored != raw_digest
+                        {
+                            return Err(operator_message_idempotency_conflict());
+                        }
+                        return Ok((ex, false));
+                    }
+                    Ok(None) => {}
+                    Err(conflict_err) => {
+                        let is_conflict = matches!(
+                            &conflict_err,
+                            DaemonError::StructuredRpc { data, .. }
+                                if data.get("code").and_then(Value::as_str)
+                                    == Some("operator_message_idempotency_conflict")
+                        );
+                        if !is_conflict {
+                            return Err(conflict_err);
+                        }
+                        // #9655: A lineage member may hold redacted `original_content` after
+                        // #9655: bearer revocation; verify via its stored raw-content digest.
+                        let mut stmt = store.conn.prepare(
+                            "SELECT session_id, original_content, original_session_id \
+                             FROM operator_messages WHERE idempotency_key = ?1",
+                        )?;
+                        let candidates: Vec<(String, String, Option<String>)> = stmt
+                            .query_map(params![&params.idempotency_key], |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                            })?
+                            .collect::<rusqlite::Result<_>>()?;
+                        drop(stmt);
+                        for (row_sid_raw, row_orig, orig_sid_raw) in candidates {
+                            let Some(row_sid) = Uuid::parse_str(&row_sid_raw).ok() else {
+                                continue;
+                            };
+                            let orig_sid = orig_sid_raw
+                                .as_deref()
+                                .and_then(|s| Uuid::parse_str(s).ok());
+                            if load_operator_message_digest(
+                                &store,
+                                row_sid,
+                                orig_sid,
+                                &params.idempotency_key,
+                            )?
+                            .as_deref()
+                                == Some(raw_digest.as_str())
+                                && let Ok(Some(ex)) = store.replay_operator_message(
+                                    session_id,
+                                    &row_orig,
+                                    &params.idempotency_key,
+                                )
+                            {
+                                return Ok((ex, false));
+                            }
+                        }
+                        return Err(conflict_err);
+                    }
+                }
             }
+
             let session = store
                 .get_session(session_id)?
                 .ok_or(DaemonError::SessionNotFound(session_id))?;
@@ -157,19 +349,31 @@ pub async fn queue_operator_message(daemon: &Arc<Daemon>, params: &Value) -> Res
                     format!("session {session_id} recorded no provider session to resume"),
                 ));
             }
-            store.queue_operator_message_with_resume(
+            let (message, inserted) = store.queue_operator_message_with_resume(
                 session_id,
-                &params.content,
+                &redacted_content,
                 &params.idempotency_key,
                 !is_live && terminal,
-            )
+            )?;
+            if inserted {
+                // #9655: Persist one-way raw-content SHA-256 digest (zero plaintext bearer)
+                // #9655: so identical retries remain idempotent even after redaction/revocation.
+                let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
+                store.conn.execute(
+                    "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![&digest_key, &raw_digest, &now],
+                )?;
+            }
+            Ok((message, inserted))
         })?
     };
     drop(spawns);
     if inserted && !is_live {
         daemon.notify_operator_messages();
     }
-    Ok(serde_json::to_value(message)?)
+    let value = serde_json::to_value(message)?;
+    Ok(redact_session_tokens_in_json_exhaustive(&value).unwrap_or(value))
 }
 
 /// `ListOperatorMessages` -> `Vec<OperatorMessage>` (`Vec<OperatorMessageView>`, client.rs:2443).
@@ -179,17 +383,24 @@ pub async fn list_operator_messages(daemon: &Arc<Daemon>, params: &Value) -> Res
     let messages = daemon
         .read(move |store| store.list_operator_messages(params.session_id))
         .await?;
-    Ok(serde_json::to_value(messages)?)
+    let value = serde_json::to_value(messages)?;
+    Ok(redact_session_tokens_in_json_exhaustive(&value).unwrap_or(value))
 }
 
 /// `EditOperatorMessage` -> `OperatorMessage` (`OperatorMessageView`, client.rs:2456).
 pub async fn edit_operator_message(daemon: &Arc<Daemon>, params: &Value) -> Result<Value> {
     let params: EditOperatorMessageParams =
         serde_json::from_value(params.clone()).map_err(invalid)?;
+    // #9655: Validate raw content before redacting live bearers; leaves original digest untouched.
+    validate_operator_message_content(&params.content)?;
     let message = daemon
-        .write(move |store| store.edit_operator_message(params.message_id, &params.content))
+        .write(move |store| {
+            let redacted_content = redact_session_tokens_exhaustive(&params.content).into_owned();
+            store.edit_operator_message(params.message_id, &redacted_content)
+        })
         .await?;
-    Ok(serde_json::to_value(message)?)
+    let value = serde_json::to_value(message)?;
+    Ok(redact_session_tokens_in_json_exhaustive(&value).unwrap_or(value))
 }
 
 /// `WithdrawOperatorMessage` -> `OperatorMessage` (`OperatorMessageView`, client.rs:2476).
@@ -828,6 +1039,9 @@ pub async fn dispatch_operator_messages_once(
     if daemon.shutdown.is_cancelled() {
         return Ok(0);
     }
+    // #9655: Retry any boundary-claimed rows whose earlier `uncertain` settlement failed
+    // #9655: (surviving `TurnSlot` release without waiting for daemon restart).
+    crate::agent_boundary_mail::drain_deferred_uncertain_mail(daemon).await;
     let now = Instant::now();
     backoff.retain(|_, (until, _)| *until > now);
     let mut dispatched = 0_usize;

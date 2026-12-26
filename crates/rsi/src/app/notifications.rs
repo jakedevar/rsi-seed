@@ -128,7 +128,30 @@ impl App {
         message: String,
         session_id: Option<uuid::Uuid>,
     ) {
-        use std::time::{Duration, Instant};
+        self.push_notification_at(
+            std::time::Instant::now(),
+            kind,
+            priority,
+            message,
+            session_id,
+        );
+    }
+
+    /// [`App::push_notification`] at the instant `now`: every time the queue
+    /// reads or writes for this notice is `now`. A notice of the same kind
+    /// and session takes the place of the newest one when `now` is less than
+    /// 500 ms after that one was raised or last counted; an instant before
+    /// it counts as no time at all. Tests raise a notice at an instant they
+    /// choose (#1380).
+    pub(crate) fn push_notification_at(
+        &mut self,
+        now: std::time::Instant,
+        kind: crate::types::NotificationKind,
+        priority: crate::types::NotificationPriority,
+        message: String,
+        session_id: Option<uuid::Uuid>,
+    ) {
+        use std::time::Duration;
 
         let ttl = match priority {
             crate::types::NotificationPriority::Low => Duration::from_secs(5),
@@ -145,7 +168,7 @@ impl App {
             if last.kind == kind
                 && last.session_id == session_id
                 && !last.dismissed
-                && last.created_at.elapsed() < Duration::from_millis(500)
+                && now.saturating_duration_since(last.created_at) < Duration::from_millis(500)
                 && may_be_replaced(&last.message, room_in_the_bar)
             {
                 let count = if let Some(rest) = last.message.strip_prefix('(') {
@@ -157,7 +180,7 @@ impl App {
                     1
                 };
                 last.message = format!("({}) {}", count + 1, message);
-                last.created_at = Instant::now();
+                last.created_at = now;
                 return;
             }
         }
@@ -171,7 +194,7 @@ impl App {
             kind,
             message: message.clone(),
             priority,
-            created_at: Instant::now(),
+            created_at: now,
             ttl,
             session_id,
             dismissed: false,
@@ -984,5 +1007,50 @@ mod tests {
         assert_eq!(history, ["saved", TWO_LINES]);
         assert_eq!(selection(&app), (1, TWO_LINES.to_owned()));
         assert_eq!(app.notice_being_read, one_newer_above);
+    }
+
+    #[test]
+    fn a_short_notice_of_the_same_kind_and_session_replaces_the_newest_at_499_ms_and_not_at_500() {
+        use crate::app::app_test_helpers::notification_texts;
+        use std::time::{Duration, Instant};
+
+        let raise = |app: &mut super::App, at: Instant, text: &str| {
+            app.push_notification_at(
+                at,
+                NotificationKind::Info,
+                NotificationPriority::Medium,
+                text.to_owned(),
+                None,
+            );
+        };
+        let start = Instant::now();
+
+        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        raise(&mut app, start, "first");
+        raise(&mut app, start + Duration::from_millis(499), "second");
+        assert_eq!(
+            notification_texts(&app),
+            ["(2) second"],
+            "499 ms after the first, the second takes its place and is counted"
+        );
+        assert_eq!(
+            app.notifications[0].created_at,
+            start + Duration::from_millis(499),
+            "the notice carries the instant it was last counted at"
+        );
+
+        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        raise(&mut app, start, "first");
+        raise(&mut app, start + Duration::from_millis(500), "second");
+        assert_eq!(
+            notification_texts(&app),
+            ["first", "second"],
+            "500 ms after the first, both notices are in the queue"
+        );
+        assert_eq!(
+            app.notifications[1].created_at,
+            start + Duration::from_millis(500),
+            "and the second carries the instant it was raised at"
+        );
     }
 }

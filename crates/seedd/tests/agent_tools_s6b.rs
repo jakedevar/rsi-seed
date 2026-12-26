@@ -407,11 +407,11 @@ fn token_is_revoked_in_registry(instance: &Instance, worker: &LiveWorker) -> boo
     }
 }
 
-// #9652: Verify 19-verb / 17-tool `SEED_VERBS` / `seed-agent-mcp --seed` / `seed-rpc --seed`
+// #9655: Verify 21-verb / 17-tool `SEED_VERBS` / `seed-agent-mcp --seed` / `seed-rpc --seed`
 // #9652: parity AND Kaizen #9645 pre-L28 17-verb / Round-1 65536-cap stale binary detection (all OSes).
 #[test]
 fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
-    assert_eq!(SEED_VERBS.len(), 19);
+    assert_eq!(SEED_VERBS.len(), 21);
     assert_eq!(SEED_AGENT_MESSAGE_MAX_BYTES, 32_768);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
@@ -461,7 +461,10 @@ fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
 
     let pre_l28_methods = SEED_VERBS
         .iter()
-        .filter(|v| !matches!(v.method, "AgentSendMessage" | "AgentArchiveChild"))
+        .filter(|v| {
+            v.kind != SeedVerbKind::Hook
+                && !matches!(v.method, "AgentSendMessage" | "AgentArchiveChild")
+        })
         .map(|v| v.method)
         .collect::<Vec<_>>()
         .join("\\n");
@@ -480,9 +483,10 @@ fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
         sibling_bins::SiblingRpcProbe::Stale { reason, .. } if reason.contains("AgentSendMessage")
     ));
 
-    // #9652: Prove behavioral probe catches a fake 19-verb RPC binary that skips S6b array validation.
+    // #9655: Prove behavioral probe catches a fake catalog-verb RPC binary that skips S6b array validation.
     let all_methods = SEED_VERBS
         .iter()
+        .filter(|v| v.kind != SeedVerbKind::Hook)
         .map(|v| v.method)
         .collect::<Vec<_>>()
         .join("\\n");

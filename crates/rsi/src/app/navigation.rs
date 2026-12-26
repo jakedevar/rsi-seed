@@ -740,6 +740,49 @@ impl App {
                 .is_some_and(|viewer| viewer.dirty)
     }
 
+    /// Whether the prompt editor's text owns the editing chords now: `CTRL-H`,
+    /// `CTRL-L`, `CTRL-O`, `CTRL-I`, `Ctrl-Left`, `Ctrl-Right`, `Shift-Up` and
+    /// `Shift-Down` go to the text, not to the global key table (the pane
+    /// focus, the session jumplist, the transcript event selection). `true`
+    /// exactly when the prompt creator pane is focused, its editor is open,
+    /// Standard editing is off, and the editor's surface is in insert mode
+    /// (Replace mode included) or waits for the one command of an
+    /// insert-mode `CTRL-O`. The Issue editor's rule is the same
+    /// ([`crate::types::IssueEditorState::text_field_owns_editing_chords`]).
+    /// Nothing is synced here: the key path syncs the surface before it
+    /// reads the global table, then asks (#1380).
+    #[must_use]
+    pub(crate) fn prompt_editor_text_owns_editing_chords(&self) -> bool {
+        if self.standard_editing() || !self.prompt_creator_state.editing {
+            return false;
+        }
+        if !matches!(self.focused_pane(), Some(Pane::PromptCreator)) {
+            return false;
+        }
+        self.prompt_creator_viewer.as_ref().is_some_and(|viewer| {
+            viewer.surface.mode == crate::types::PopupMode::Insert
+                || viewer.surface.vim_state.ctrl_o.is_some()
+        })
+    }
+
+    /// The prompt editor's text surface while it takes the keys: the prompt
+    /// creator pane is focused and its editor is open. `None` with the prompt
+    /// list shown, or with another pane focused (#1380).
+    #[must_use]
+    pub(crate) fn focused_prompt_editor_surface(
+        &self,
+    ) -> Option<&crate::input_surface::InputSurface> {
+        if !self.prompt_creator_state.editing {
+            return None;
+        }
+        if !matches!(self.focused_pane(), Some(Pane::PromptCreator)) {
+            return None;
+        }
+        self.prompt_creator_viewer
+            .as_ref()
+            .map(|viewer| &viewer.surface)
+    }
+
     /// Whether some live leaf of some tab can bring the prompt creator back
     /// ([`App::leaf_brings_the_prompt_creator_back`]). Only live leaves are
     /// asked: a pane kept under a leaf that is closed, or that now shows
@@ -774,8 +817,10 @@ impl App {
     /// unsaved prompt that a live pane still holds or gives back
     /// ([`App::prompt_creator_pane_is_kept`]). There is one prompt editor on
     /// `App`, and opening the creator from a pane that is not the creator
-    /// resets it. An unsaved prompt that no live pane brings back is not
-    /// kept: the operator could not reach it to save it (#1380).
+    /// resets a clean one. An unsaved prompt that no live pane brings back
+    /// is not refused here: opening the creator shows it again
+    /// ([`App::opening_the_prompt_creator_shows_an_unsaved_prompt_again`])
+    /// (#1380).
     #[must_use]
     pub(crate) fn second_prompt_creator_would_drop_unsaved_prompt(&self) -> bool {
         let tab = self.active_tab();
@@ -786,6 +831,23 @@ impl App {
             return false;
         }
         self.prompt_editor_holds_unsaved_work() && self.prompt_creator_pane_is_kept()
+    }
+
+    /// Whether opening the prompt creator in the focused pane puts the one
+    /// prompt editor there as it is, not a reset one: the focused pane is
+    /// not the creator, the editor is open with unsaved changes, and no live
+    /// leaf brings the creator back ([`App::prompt_creator_pane_is_kept`]),
+    /// so this is the only way left to reach the prompt and save it (#1380).
+    #[must_use]
+    pub(crate) fn opening_the_prompt_creator_shows_an_unsaved_prompt_again(&self) -> bool {
+        let tab = self.active_tab();
+        if matches!(
+            tab.layout.find_pane(tab.focused_pane),
+            Some(Pane::PromptCreator)
+        ) {
+            return false;
+        }
+        self.prompt_editor_holds_unsaved_work() && !self.prompt_creator_pane_is_kept()
     }
 
     /// The one rule "the focused pane holds unsaved work": a dirty Issue

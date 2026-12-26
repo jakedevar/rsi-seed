@@ -11,6 +11,19 @@ const MAX_ANCESTORS: usize = 64;
 
 const NAMED_CANDIDATES: usize = 4;
 
+/// Why [`App::open_session_anywhere`] did not show a session. The two kinds
+/// are told apart by type, not by their text: a caller shows a session that
+/// is not there as an error and a refusal over unsaved work as the plain
+/// notice of the rule (#1380).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SessionNotOpened {
+    /// The session is not there: the daemon does not have it, or it was
+    /// deleted. The text says which.
+    Unavailable(String),
+    /// The pane the session would open in holds this unsaved work.
+    UnsavedWork(super::navigation::UnsavedWork),
+}
+
 impl App {
     pub(crate) async fn goto_session(&mut self, input: &str) {
         let text = input.trim();
@@ -53,19 +66,25 @@ impl App {
                 return;
             }
         };
-        if let Err(why) = self.open_session_anywhere(id).await {
-            self.notify_error(why);
+        match self.open_session_anywhere(id).await {
+            Ok(()) => {}
+            Err(SessionNotOpened::Unavailable(why)) => self.notify_error(why),
+            Err(SessionNotOpened::UnsavedWork(work)) => self.notify(work.session_refusal()),
         }
     }
 
     /// # Errors
-    /// A message for the operator when the session cannot be shown: it is
-    /// unavailable, or the pane it would open in holds unsaved work
-    /// ([`App::focused_pane_unsaved_work`]). That pane is asked once the
-    /// session's project tab has the focus, and before the list is unfolded
-    /// (#1380).
-    pub(crate) async fn open_session_anywhere(&mut self, id: Uuid) -> Result<(), String> {
-        self.load_session_row(id).await?;
+    /// Why the session is not shown, by kind: it is not there
+    /// ([`SessionNotOpened::Unavailable`], with the message for the operator),
+    /// or the pane it would open in holds unsaved work
+    /// ([`SessionNotOpened::UnsavedWork`], [`App::focused_pane_unsaved_work`]).
+    /// That pane is asked once the session's project tab has the focus, and
+    /// before the list is unfolded: a refusal leaves the overlay closed and
+    /// that tab the active one (#1380).
+    pub(crate) async fn open_session_anywhere(&mut self, id: Uuid) -> Result<(), SessionNotOpened> {
+        self.load_session_row(id)
+            .await
+            .map_err(SessionNotOpened::Unavailable)?;
         let mut ancestors: Vec<Uuid> = Vec::new();
         let mut current = id;
         while ancestors.len() < MAX_ANCESTORS {
@@ -93,7 +112,7 @@ impl App {
         crate::overlay::global_manager_workspace::focus_project_tab(self, project);
         if let Some(work) = self.focused_pane_unsaved_work() {
             self.mark_dirty();
-            return Err(work.session_refusal().to_string());
+            return Err(SessionNotOpened::UnsavedWork(work));
         }
         self.unfold_down_to(id, &ancestors);
         self.open_session_in_current_pane(id);

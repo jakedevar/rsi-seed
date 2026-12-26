@@ -1436,10 +1436,11 @@ pub const NON_INVOCATIONS: &[NonInvocationContract] = &[
         AllowedExclusionOperation::UtilityCliSpawn,
         "command",
     ),
+    // #1655: run_bounded_process delegates to run_with_pack_pipe where the single git spawn lives.
     exclusion(
         "sandbox_git_bounded_process",
         "crates/rsid-store/src/sandbox/git_worktree.rs",
-        "run_bounded_process",
+        "run_with_pack_pipe",
         AllowedExclusionOperation::UtilityCliSpawn,
         "command",
     ),
@@ -1518,6 +1519,14 @@ pub const NON_INVOCATIONS: &[NonInvocationContract] = &[
         "run_bounded",
         AllowedExclusionOperation::UtilityCliSpawn,
         "try_wait",
+    ),
+    // #1655: confined local turn-policy subprocess (SHA-256-verified image, wiped env, no model CLI).
+    exclusion(
+        "seed_policy_turn_runner",
+        concat!("crates/rs", "id-ops/src/seed_policy_runner.rs"),
+        "execute_prepared",
+        AllowedExclusionOperation::UtilityCliSpawn,
+        "prepared",
     ),
     exclusion(
         "topology_cargo_catalog",

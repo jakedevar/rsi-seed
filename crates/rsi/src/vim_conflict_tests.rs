@@ -1040,6 +1040,12 @@ fn creator_app(text: &str) -> Box<App> {
     app
 }
 
+fn creator_app_with_the_creator_pane_focused(text: &str) -> Box<App> {
+    let mut app = creator_app(text);
+    *app.focused_pane_mut().unwrap() = Pane::PromptCreator;
+    app
+}
+
 async fn creator_press(app: &mut App, keys: &str) {
     for key in parse(keys) {
         crate::prompt_creator_keys::handle_prompt_creator_key(app, key).await;
@@ -1091,6 +1097,51 @@ async fn prompt_creator_rsi_bindings_win() {
         .as_ref()
         .is_some_and(|v| v.surface.mode == PopupMode::Insert && v.surface.content() == "abc");
     ctrl_c_shows_the_hint(&mut r, &app, "CTRL-C (insert mode)", open);
+
+    let still_typing_abc = |app: &App| {
+        app.prompt_creator_viewer.as_ref().is_some_and(|v| {
+            v.surface.content() == "abc"
+                && v.surface.textarea.cursor_pos() == (0, 3)
+                && v.surface.mode == PopupMode::Insert
+        })
+    };
+    let mut app = creator_app_with_the_creator_pane_focused("abc");
+    let creator = app.active_tab().focused_pane;
+    app.split_focused(crate::types::SplitDirection::Vertical);
+    press(&mut app, "A<C-l>").await;
+    r.check(
+        "CTRL-L in insert mode (prompt editor)",
+        still_typing_abc(&app),
+        "Ctrl-L typed in insert mode puts no character into the prompt, which stays in insert mode",
+    );
+    r.check(
+        "CTRL-L in insert mode (prompt editor)",
+        app.active_tab().focused_pane == creator,
+        "Ctrl-L typed in insert mode does not move the pane focus",
+    );
+    press(&mut app, "<Esc><C-l>").await;
+    r.check(
+        "CTRL-L in insert mode (prompt editor)",
+        app.active_tab().focused_pane != creator,
+        "at rest in normal mode Ctrl-L moves the pane focus",
+    );
+
+    let mut app = creator_app_with_the_creator_pane_focused("abc");
+    for _ in 0..3 {
+        app.push_jumplist(Uuid::new_v4());
+    }
+    app.jumplist_cursor = 1;
+    press(&mut app, "A<C-i>").await;
+    r.check(
+        "CTRL-I in insert mode (prompt editor)",
+        still_typing_abc(&app),
+        "Ctrl-I as its own key types nothing into the prompt, which stays in insert mode",
+    );
+    r.check(
+        "CTRL-I in insert mode (prompt editor)",
+        (app.session_jumplist.len(), app.jumplist_cursor) == (3, 1),
+        "Ctrl-I typed in insert mode does not move the session jumplist",
+    );
 
     ctrl_v_is_the_paste(&mut r);
     r.done();

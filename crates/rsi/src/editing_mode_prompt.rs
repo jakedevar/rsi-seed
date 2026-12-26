@@ -529,7 +529,8 @@ impl App {
     }
 
     /// The text surface that currently owns typing, if any: the focused
-    /// overlay's editor, the visible file viewer, or the session composer.
+    /// overlay's editor, the focused prompt creator's open editor, the
+    /// visible file viewer, or the session composer.
     fn standard_claim_surface(&self) -> Option<&crate::input_surface::InputSurface> {
         use crate::types::OverlayState;
         if self.any_overlay_active() {
@@ -557,6 +558,9 @@ impl App {
         }
         if self.input_mode != crate::types::InputMode::Normal {
             return None;
+        }
+        if let Some(surface) = self.focused_prompt_editor_surface() {
+            return Some(surface);
         }
         if let Some(session_id) = crate::file_viewer::active_viewer_session(self) {
             return self

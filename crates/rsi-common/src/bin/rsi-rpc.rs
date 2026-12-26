@@ -54,7 +54,8 @@ enum Operation {
     SeedDispatch(Args),
 }
 
-// #9635: Print strictly the `SEED_VERBS` catalog for `seed-rpc --seed agent`.
+// #9655: Print strictly the cataloged `SEED_VERBS` surface for `seed-rpc --seed agent`.
+// #9655: Excludes `SeedVerbKind::Hook` entries so hook-only verbs stay out of CLI discovery.
 fn print_seed_verbs(writer: &mut impl std::io::Write) -> std::io::Result<()> {
     writeln!(
         writer,
@@ -62,7 +63,7 @@ fn print_seed_verbs(writer: &mut impl std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(writer)?;
     writeln!(writer, "seed-rpc Seed verbs (`SEED_VERBS`):")?;
-    for verb in rsi_common::seed_verbs::SEED_VERBS {
+    for verb in rsi_common::seed_verbs::catalog_verbs() {
         writeln!(writer, "  {:<26} {}", verb.method, verb.summary)?;
     }
     writeln!(writer)?;
@@ -144,6 +145,21 @@ fn is_agent_advertise_request(raw_args: &[String]) -> bool {
     )
 }
 
+// #9655: Match `seed-rpc boundary-mail-hook [args...]` and `seed-rpc --seed boundary-mail-hook [args...]`.
+fn boundary_mail_hook_args(raw_args: &[String]) -> Option<&[String]> {
+    match raw_args {
+        [first, rest @ ..] if first == rsi_common::boundary_mail_hook::HOOK_SUBCOMMAND => {
+            Some(rest)
+        }
+        [first, second, rest @ ..]
+            if first == "--seed" && second == rsi_common::boundary_mail_hook::HOOK_SUBCOMMAND =>
+        {
+            Some(rest)
+        }
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     // #9517: first, before anything is read or started: shed the old harness's environment.
     rsi_common::identity::enter_process();
@@ -158,10 +174,10 @@ fn main() -> ExitCode {
     // large-output spill). Handled before the verb parser: it is not a verb,
     // reads the hook event from stdin, and always exits 0 (a tool call is never
     // failed or delayed by it).
-    if raw_args.first().map(String::as_str) == Some(rsi_common::boundary_mail_hook::HOOK_SUBCOMMAND)
-    {
+    // #9655: Accept both `seed-rpc boundary-mail-hook` and `seed-rpc --seed boundary-mail-hook`.
+    if let Some(hook_args) = boundary_mail_hook_args(&raw_args) {
         let code = rsi_common::boundary_mail_hook::run_hook_stdin_with_args(
-            &raw_args[1..],
+            hook_args,
             &mut std::io::stdout().lock(),
             rsi_common::agent_rpc_client::dispatch_with_timeout,
         );
@@ -1103,9 +1119,12 @@ mod tests {
         assert_eq!(code, 0);
         assert!(stderr.is_empty());
         assert!(!dispatched);
-        for verb in rsi_common::seed_verbs::SEED_VERBS {
+        for verb in rsi_common::seed_verbs::catalog_verbs() {
             assert!(stdout.contains(verb.method), "{stdout}");
         }
+        // #9655: Hook-only verbs stay out of `seed-rpc --seed agent` discovery.
+        assert!(!stdout.contains("ClaimBoundaryMail"), "{stdout}");
+        assert!(!stdout.contains("ConfirmBoundaryMail"), "{stdout}");
         // #9652: S6b added `AgentSendMessage` and `AgentArchiveChild`; `AgentScheduleWake` stays excluded.
         assert!(stdout.contains("AgentGetStatus"), "{stdout}");
         assert!(stdout.contains("AgentReadSessionEvents"), "{stdout}");
@@ -1347,6 +1366,83 @@ mod tests {
             assert_eq!(err["error"]["code"], "invalid_input", "{method} bad code");
             assert_eq!(err["error"]["reason"], want_reason, "{method} bad reason");
         }
+
+        // #9655: Validate S6c hook-only `ClaimBoundaryMail` and `ConfirmBoundaryMail` offline
+        // #9655: via `seed-rpc --seed <Verb> --validate` and verify `--seed boundary-mail-hook` arg matching.
+        for (method, ok_params, bad_params) in [
+            ("ClaimBoundaryMail", r#"{}"#, r#"{"extra":true}"#),
+            (
+                "ConfirmBoundaryMail",
+                r#"{"message_ids":["12345678-1234-4123-8123-123456789abc"]}"#,
+                r#"["12345678-1234-4123-8123-123456789abc"]"#,
+            ),
+            (
+                "ConfirmBoundaryMail",
+                r#"{"message_ids":[],"provider_session_id":"p1","transcript_path":"/tmp/t.jsonl"}"#,
+                r#"{"message_ids":[],"sentinel_unknown_key_9655":true}"#,
+            ),
+        ] {
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", ok_params, "--validate"]);
+            assert_eq!(code, 0, "{method} ok");
+            assert!(stdout.is_empty(), "{method} ok stdout");
+            assert!(!dispatched, "{method} ok dispatched");
+
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", bad_params, "--validate"]);
+            assert_eq!(code, 1, "{method} bad");
+            assert!(!dispatched, "{method} bad dispatched");
+            let err: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(err["error"]["code"], "invalid_input", "{method} bad code");
+            assert_eq!(
+                err["error"]["reason"],
+                rsi_common::seed_verbs::BOUNDARY_MAIL_INVALID_REQUEST,
+                "{method} bad reason"
+            );
+            assert!(
+                !stdout.contains("sentinel_unknown_key_9655"),
+                "{method} must not echo unknown key"
+            );
+        }
+
+        // #9655: Direct `--seed ClaimBoundaryMail` without `--params` dispatches `Value::Null`.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let seen = std::cell::RefCell::new(None);
+        let code = run(
+            vec!["--seed".to_string(), "ClaimBoundaryMail".to_string()],
+            &mut stdout,
+            &mut stderr,
+            |_, method, params| {
+                *seen.borrow_mut() = Some((method.to_string(), params));
+                Ok(RpcResponse::success(
+                    Some(Value::Number(1.into())),
+                    serde_json::json!({"messages": []}),
+                ))
+            },
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            seen.into_inner(),
+            Some(("ClaimBoundaryMail".to_string(), Value::Null))
+        );
+
+        assert_eq!(
+            boundary_mail_hook_args(&["boundary-mail-hook".to_string(), "--mail-only".to_string()]),
+            Some(&["--mail-only".to_string()][..])
+        );
+        assert_eq!(
+            boundary_mail_hook_args(&[
+                "--seed".to_string(),
+                "boundary-mail-hook".to_string(),
+                "--mail-only".to_string()
+            ]),
+            Some(&["--mail-only".to_string()][..])
+        );
+        assert_eq!(
+            boundary_mail_hook_args(&["--seed".to_string(), "ClaimBoundaryMail".to_string()]),
+            None
+        );
 
         // #9635: Unknown or excluded `Agent*` methods are rejected locally in `--seed` mode.
         let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentSubmitJob"]);

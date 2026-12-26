@@ -1088,11 +1088,13 @@ mod tests {
                     "{width}x{height}: the top bar cut the first notice and names the key: {:?}",
                     bar[0]
                 );
-                let since_the_first = app.notifications[0].created_at.elapsed();
-                raise(&mut app, &second);
-                assert!(
-                    since_the_first < std::time::Duration::from_millis(500),
-                    "the second notice came within the window ({since_the_first:?})"
+                let at_the_first = app.notifications[0].created_at;
+                app.push_notification_at(
+                    at_the_first,
+                    kind,
+                    NotificationPriority::High,
+                    second.clone(),
+                    session,
                 );
                 assert_eq!(
                     crate::app::app_test_helpers::notification_texts(&app),
@@ -1126,15 +1128,17 @@ mod tests {
     const NEXT_OF_ITS_KIND: &str = "Copied the session id";
 
     /// Raise the next notice of the kind of `CUT_AT_60_COLUMNS`, which must
-    /// be the newest one and less than 500 ms old.
+    /// be the newest one, at that one's own instant: inside the window.
     fn raise_the_next_within_the_window(app: &mut App) {
         let first = app.notifications.back().expect("the first notice");
         assert_eq!(first.message, CUT_AT_60_COLUMNS);
-        let since_the_first = first.created_at.elapsed();
-        app.notify(NEXT_OF_ITS_KIND);
-        assert!(
-            since_the_first < std::time::Duration::from_millis(500),
-            "the second notice came within the window ({since_the_first:?})"
+        let at_the_first = first.created_at;
+        app.push_notification_at(
+            at_the_first,
+            NotificationKind::Info,
+            NotificationPriority::Medium,
+            NEXT_OF_ITS_KIND.to_owned(),
+            None,
         );
     }
 

@@ -10,7 +10,7 @@
 //! deletes, prunes or reclaims workspaces is started here (the table in the
 //! handoff of #9520 classes what the old daemon started and why it is absent).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +85,10 @@ pub struct Daemon {
     pub config_watch: tokio::sync::watch::Sender<u64>,
     /// #9522 W2: sessions preserved fail-closed during start-up recovery.
     pub startup_preserved: std::sync::Mutex<HashMap<Uuid, PreservedStartupSession>>,
+    // #9655: Boundary-claimed `effect_possible` message IDs whose immediate or turn-end
+    // #9655: `uncertain` settlement failed in SQLite, retained past `TurnSlot` release so
+    // #9655: `dispatch_operator_messages_once` and `claim_boundary_mail` retry them.
+    pub deferred_uncertain_mail: std::sync::Mutex<HashSet<Uuid>>,
     /// #9522 outcome 1: wakes the queued operator-message dispatcher.
     pub operator_messages_notify: Arc<tokio::sync::Notify>,
     pub started: Instant,
@@ -297,6 +301,7 @@ impl Daemon {
             turns: Turns::default(),
             config_watch,
             startup_preserved: std::sync::Mutex::new(HashMap::new()),
+            deferred_uncertain_mail: std::sync::Mutex::new(HashSet::new()),
             operator_messages_notify: Arc::new(tokio::sync::Notify::new()),
             started: Instant::now(),
             started_at: chrono::Utc::now(),

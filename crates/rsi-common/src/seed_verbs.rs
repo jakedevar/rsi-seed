@@ -67,6 +67,12 @@ pub const AGENT_ARCHIVE_INVALID_REQUEST: &str = "agent_archive_invalid_request";
 pub const AGENT_ARCHIVE_SELF_DENIED: &str = "agent_archive_self_denied";
 pub const AGENT_ARCHIVE_IDEMPOTENCY_CONFLICT: &str = "agent_archive_idempotency_conflict";
 
+// #9655: Structured refusal code and parameter bounds for S6c hook-only boundary mail verbs.
+pub const BOUNDARY_MAIL_INVALID_REQUEST: &str = "boundary_mail_invalid_request";
+pub const BOUNDARY_MAIL_MAX_CONFIRM_IDS: usize = 16;
+pub const BOUNDARY_MAIL_MAX_PROVIDER_SESSION_ID_BYTES: usize = 512;
+pub const BOUNDARY_MAIL_MAX_TRANSCRIPT_PATH_BYTES: usize = 4096;
+
 // #9646: Maximum UTF-8 byte length of agent child `query` prompts (`256 KiB`).
 pub const SEED_AGENT_QUERY_MAX_BYTES: usize = 262_144;
 
@@ -125,6 +131,8 @@ pub enum SeedVerbKind {
     AgentControl,
     // #9635: Unscoped RPC-only read verb (no MCP tool).
     RpcRead,
+    // #9655: Hook-only verb (no MCP tool, excluded from `AgentGetAuthorityCatalog`).
+    Hook,
 }
 
 // #9635: One entry in the closed Seed verb table.
@@ -193,6 +201,9 @@ impl SeedVerb {
             // #9652: Validate S6b child messaging and terminal child archiving verbs identically across CLI, MCP, and `seedd`.
             "AgentSendMessage" => parse_send_message_request(params).map(|_| ()),
             "AgentArchiveChild" => parse_archive_child_request(params).map(|_| ()),
+            // #9655: Validate S6c hook-only boundary mail verbs identically across CLI and `seedd`.
+            "ClaimBoundaryMail" => parse_claim_boundary_mail_request(params),
+            "ConfirmBoundaryMail" => parse_confirm_boundary_mail_request(params).map(|_| ()),
             "GetHealthStatus" | "GetDaemonCapabilities" => {
                 if params.is_null() {
                     return Ok(());
@@ -220,8 +231,9 @@ impl SeedVerb {
 // #9649: 5 Issue verbs, for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`, for
 // #9652: S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`, for S2b
 // #9649: with `AgentSetIssueDependency`, `AgentListIssueEvents`, `AgentArchiveIssue`, and
-// #9652: `AgentRestoreIssue`, and for S6b with `AgentSendMessage` and `AgentArchiveChild`
-// #9652: (19 entries total, 17 MCP tools).
+// #9655: `AgentRestoreIssue`, for S6b with `AgentSendMessage` and `AgentArchiveChild`, and
+// #9655: for S6c with hook-only `ClaimBoundaryMail` and `ConfirmBoundaryMail`
+// #9655: (21 entries total: 17 MCP tools + 2 RpcRead + 2 Hook).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -407,6 +419,26 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
         example_json: r#"{}"#,
     },
+    // #9655: S6c hook-only mid-turn boundary mail claim verb (excluded from MCP and catalog).
+    SeedVerb {
+        method: "ClaimBoundaryMail",
+        tool_name: None,
+        kind: SeedVerbKind::Hook,
+        summary: "Hook-only: claim pending mid-turn boundary mail for the caller's live turn.",
+        description: "Hook-only: claim at most one pending mid-turn boundary message for the caller's live turn invocation.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
+        example_json: r#"{}"#,
+    },
+    // #9655: S6c hook-only mid-turn boundary mail confirmation verb (excluded from MCP and catalog).
+    SeedVerb {
+        method: "ConfirmBoundaryMail",
+        tool_name: None,
+        kind: SeedVerbKind::Hook,
+        summary: "Hook-only: confirm boundary mail printed to the provider hook output.",
+        description: "Hook-only: confirm boundary mail ids printed to the provider PostToolUse hook output so the daemon settles them delivered with monotonic transcript events.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["message_ids"],"properties":{"message_ids":{"type":"array","maxItems":16,"items":{"type":"string","format":"uuid"},"description":"UUIDs of boundary-claimed messages printed by the PostToolUse hook (at most 16)."},"provider_session_id":{"type":["string","null"],"maxLength":512,"default":null,"description":"Optional provider session id reported by the hook input."},"transcript_path":{"type":["string","null"],"maxLength":4096,"default":null,"description":"Optional provider transcript path reported by the hook input."}}}"#,
+        example_json: r#"{"message_ids":["12345678-1234-4123-8123-123456789abc"]}"#,
+    },
 ];
 
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -425,9 +457,13 @@ const fn str_eq(a: &str, b: &str) -> bool {
 }
 
 // #9635: Compile-time invariants: unique methods, unique tool names, and MCP prefix matches identity.
+// #9655: Also enforce that hook-only verbs never expose an MCP `tool_name`.
 const _: () = {
     let mut i = 0;
     while i < SEED_VERBS.len() {
+        if matches!(SEED_VERBS[i].kind, SeedVerbKind::Hook) {
+            assert!(SEED_VERBS[i].tool_name.is_none());
+        }
         let mut j = i + 1;
         while j < SEED_VERBS.len() {
             assert!(!str_eq(SEED_VERBS[i].method, SEED_VERBS[j].method));
@@ -474,6 +510,14 @@ pub fn by_method_or_tool(name: &str) -> Option<&'static SeedVerb> {
 // #9635: Iterate `SEED_VERBS` entries that expose an MCP tool (`tool_name.is_some()`).
 pub fn mcp_tools() -> impl Iterator<Item = &'static SeedVerb> {
     SEED_VERBS.iter().filter(|entry| entry.tool_name.is_some())
+}
+
+// #9655: Iterate `SEED_VERBS` entries exposed in `AgentGetAuthorityCatalog` and `seed-rpc --seed agent`
+// #9655: (excludes `SeedVerbKind::Hook` entries so hook-only verbs stay uncataloged).
+pub fn catalog_verbs() -> impl Iterator<Item = &'static SeedVerb> {
+    SEED_VERBS
+        .iter()
+        .filter(|entry| entry.kind != SeedVerbKind::Hook)
 }
 
 // #9635: Requested catalog detail level for `AgentGetAuthorityCatalog`.
@@ -1912,7 +1956,83 @@ pub fn parse_archive_child_request(
     })
 }
 
+// #9655: Parse and validate S6c hook-only `ClaimBoundaryMail` params (`null` or `{}` only,
+// #9655: bearer-safe fixed diagnostic never echoing caller-supplied keys or values).
+pub fn parse_claim_boundary_mail_request(params: &Value) -> Result<(), (&'static str, String)> {
+    if params.is_null() {
+        return Ok(());
+    }
+    let Some(map) = params.as_object() else {
+        return Err((
+            BOUNDARY_MAIL_INVALID_REQUEST,
+            "ClaimBoundaryMail params must be null or an empty JSON object".to_string(),
+        ));
+    };
+    if !map.is_empty() {
+        return Err((
+            BOUNDARY_MAIL_INVALID_REQUEST,
+            "ClaimBoundaryMail accepts no fields".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+// #9655: Parse and validate S6c hook-only `ConfirmBoundaryMail` params (`ConfirmBoundaryMailParams`,
+// #9655: <= 16 UUIDs, optional NUL-free bounded `provider_session_id` / `transcript_path`, and
+// #9655: bearer-safe fixed diagnostics that never echo unknown keys or caller values).
+pub fn parse_confirm_boundary_mail_request(
+    params: &Value,
+) -> Result<crate::boundary_mail_hook::ConfirmBoundaryMailParams, (&'static str, String)> {
+    // #9655: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            BOUNDARY_MAIL_INVALID_REQUEST,
+            "ConfirmBoundaryMail params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: crate::boundary_mail_hook::ConfirmBoundaryMailParams = serde_json::from_value(
+        params.clone(),
+    )
+    .map_err(|_| {
+        (
+            BOUNDARY_MAIL_INVALID_REQUEST,
+            "invalid ConfirmBoundaryMail params: unexpected or malformed fields; check verb schema"
+                .to_string(),
+        )
+    })?;
+    if raw.message_ids.len() > BOUNDARY_MAIL_MAX_CONFIRM_IDS {
+        return Err((
+            BOUNDARY_MAIL_INVALID_REQUEST,
+            format!("`message_ids` must contain at most {BOUNDARY_MAIL_MAX_CONFIRM_IDS} entries"),
+        ));
+    }
+    if let Some(ref provider_session_id) = raw.provider_session_id
+        && (provider_session_id.contains('\0')
+            || provider_session_id.len() > BOUNDARY_MAIL_MAX_PROVIDER_SESSION_ID_BYTES)
+    {
+        return Err((
+            BOUNDARY_MAIL_INVALID_REQUEST,
+            format!(
+                "`provider_session_id` must be NUL-free and at most {BOUNDARY_MAIL_MAX_PROVIDER_SESSION_ID_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    if let Some(ref transcript_path) = raw.transcript_path
+        && (transcript_path.contains('\0')
+            || transcript_path.len() > BOUNDARY_MAIL_MAX_TRANSCRIPT_PATH_BYTES)
+    {
+        return Err((
+            BOUNDARY_MAIL_INVALID_REQUEST,
+            format!(
+                "`transcript_path` must be NUL-free and at most {BOUNDARY_MAIL_MAX_TRANSCRIPT_PATH_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    Ok(raw)
+}
+
 // #9635: Build the compact `AgentGetAuthorityCatalog` response derived strictly from `SEED_VERBS`.
+// #9655: Excludes `SeedVerbKind::Hook` verbs from both summary/full lists and `{"verb": ...}` lookups.
 pub fn seed_authority_catalog_response(
     session_id: Uuid,
     params: &Value,
@@ -1920,7 +2040,9 @@ pub fn seed_authority_catalog_response(
     let request = parse_catalog_request(params)?;
     if let Some(raw_verb) = request.verb.as_deref() {
         let stripped = strip_mcp_tool_prefix(raw_verb);
-        let Some(entry) = by_method_or_tool(stripped) else {
+        let Some(entry) =
+            by_method_or_tool(stripped).filter(|entry| entry.kind != SeedVerbKind::Hook)
+        else {
             if stripped.starts_with("Agent") || stripped.starts_with("rsi_control_") {
                 return Err((
                     AGENT_VERB_NOT_IN_SEED,
@@ -1952,8 +2074,7 @@ pub fn seed_authority_catalog_response(
     }
 
     let fields = request.fields.unwrap_or_default();
-    let controls: Vec<Value> = SEED_VERBS
-        .iter()
+    let controls: Vec<Value> = catalog_verbs()
         .map(|entry| {
             let description = match fields {
                 SeedCatalogFields::Summary => entry.summary,
@@ -1987,9 +2108,9 @@ pub fn seed_authority_catalog_response(
 mod tests {
     use super::*;
 
-    // #9652: Verify `SEED_VERBS` holds all 19 S6b entries and 17 MCP tools.
+    // #9655: Verify `SEED_VERBS` holds all 21 S6c entries (17 MCP tools + 2 RpcRead + 2 Hook).
     #[test]
-    fn seed_verbs_s6b_table_contains_nineteen_entries_and_seventeen_mcp_tools() {
+    fn seed_verbs_s6c_table_contains_twenty_one_entries_and_seventeen_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
@@ -2013,8 +2134,14 @@ mod tests {
                 "AgentArchiveChild",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
+                "ClaimBoundaryMail",
+                "ConfirmBoundaryMail",
             ]
         );
+        let catalog_methods: Vec<&str> = catalog_verbs().map(|v| v.method).collect();
+        assert_eq!(catalog_methods.len(), 19);
+        assert!(!catalog_methods.contains(&"ClaimBoundaryMail"));
+        assert!(!catalog_methods.contains(&"ConfirmBoundaryMail"));
         let tools: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
         assert_eq!(
             tools,
@@ -2068,7 +2195,15 @@ mod tests {
         assert_eq!(summary["pending"], false);
         assert_eq!(summary["view"], "summary");
         let controls = summary["controls"].as_array().unwrap();
-        assert_eq!(controls.len(), SEED_VERBS.len());
+        // #9655: Hook-only verbs (`ClaimBoundaryMail`, `ConfirmBoundaryMail`) stay out of catalog responses.
+        assert_eq!(controls.len(), catalog_verbs().count());
+        assert_eq!(controls.len(), 19);
+        assert!(controls.iter().all(|c| {
+            !matches!(
+                c["method"].as_str(),
+                Some("ClaimBoundaryMail" | "ConfirmBoundaryMail")
+            )
+        }));
         assert_eq!(controls[0]["method"], "AgentGetAuthorityCatalog");
         assert_eq!(controls[0]["native_tool"], "rsi_control_authority_catalog");
         assert_eq!(controls[1]["method"], "AgentGetIssue");
@@ -2293,7 +2428,15 @@ mod tests {
             assert_eq!(code, AGENT_VERB_NOT_IN_SEED, "{excluded}");
         }
 
-        for unknown in ["GetSession", "ListSessions", "NotARealVerb", ""] {
+        for unknown in [
+            "GetSession",
+            "ListSessions",
+            "NotARealVerb",
+            "",
+            // #9655: Hook-only boundary mail verbs are strictly excluded from catalog lookups.
+            "ClaimBoundaryMail",
+            "ConfirmBoundaryMail",
+        ] {
             let (code, _) =
                 seed_authority_catalog_response(sid, &json!({"verb": unknown})).unwrap_err();
             assert_eq!(code, AUTHORITY_CATALOG_UNKNOWN_VERB, "{unknown}");
@@ -2898,5 +3041,74 @@ mod tests {
             !arch_err.contains(sentinel),
             "AgentArchiveChild parse error must not echo unknown field name: {arch_err}"
         );
+    }
+
+    // #9655: Verify strict narrowed schemas, array rejection, <=16 UUID bound, NUL/length bounds,
+    // #9655: and bearer-safe non-echoing parse diagnostics for S6c `ClaimBoundaryMail` and `ConfirmBoundaryMail`.
+    #[test]
+    fn s6c_boundary_mail_hook_validators_enforce_narrowed_schemas() {
+        let msg_id = Uuid::new_v4();
+        let sentinel = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+        let claim = by_method("ClaimBoundaryMail").unwrap();
+        assert_eq!(claim.kind, SeedVerbKind::Hook);
+        assert_eq!(claim.tool_name, None);
+        for ok in [Value::Null, json!({})] {
+            assert_eq!(claim.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            json!([]),
+            json!("string"),
+            json!(123),
+            json!({"session_id": msg_id}),
+            json!({sentinel: true}),
+        ] {
+            let (code, msg) = claim.validate_params(&bad).unwrap_err();
+            assert_eq!(code, BOUNDARY_MAIL_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+
+        let confirm = by_method("ConfirmBoundaryMail").unwrap();
+        assert_eq!(confirm.kind, SeedVerbKind::Hook);
+        assert_eq!(confirm.tool_name, None);
+        let max_ids: Vec<Uuid> = (0..BOUNDARY_MAIL_MAX_CONFIRM_IDS)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        let over_ids: Vec<Uuid> = (0..=BOUNDARY_MAIL_MAX_CONFIRM_IDS)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        let max_psid = "p".repeat(BOUNDARY_MAIL_MAX_PROVIDER_SESSION_ID_BYTES);
+        let over_psid = "p".repeat(BOUNDARY_MAIL_MAX_PROVIDER_SESSION_ID_BYTES + 1);
+        let max_tpath = "t".repeat(BOUNDARY_MAIL_MAX_TRANSCRIPT_PATH_BYTES);
+        let over_tpath = "t".repeat(BOUNDARY_MAIL_MAX_TRANSCRIPT_PATH_BYTES + 1);
+
+        for ok in [
+            json!({"message_ids": []}),
+            json!({"message_ids": [msg_id]}),
+            json!({"message_ids": max_ids}),
+            json!({"message_ids": [msg_id], "provider_session_id": null, "transcript_path": null}),
+            json!({"message_ids": [msg_id], "provider_session_id": max_psid, "transcript_path": max_tpath}),
+        ] {
+            assert_eq!(confirm.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!([[msg_id], null, null]),
+            json!("not-an-object"),
+            json!({}),
+            json!({"message_ids": ["not-a-uuid"]}),
+            json!({"message_ids": over_ids}),
+            json!({"message_ids": [msg_id], "provider_session_id": "bad\0id"}),
+            json!({"message_ids": [msg_id], "provider_session_id": over_psid}),
+            json!({"message_ids": [msg_id], "transcript_path": "/tmp/a\0b.jsonl"}),
+            json!({"message_ids": [msg_id], "transcript_path": over_tpath}),
+            json!({"message_ids": [msg_id], "session_id": msg_id}),
+            json!({"message_ids": [msg_id], sentinel: true}),
+        ] {
+            let (code, msg) = confirm.validate_params(&bad).unwrap_err();
+            assert_eq!(code, BOUNDARY_MAIL_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
     }
 }

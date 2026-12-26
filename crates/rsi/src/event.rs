@@ -182,6 +182,7 @@ fn global_guard_holds(app: &crate::app::App, guard: crate::key_tables::GlobalGua
             && !is_input_bar_insert(app)
             && !pane_vim_cmdline_open(app)
             && !app.issue_editor_text_owns_editing_chords()
+            && !app.prompt_editor_text_owns_editing_chords()
     };
     match guard {
         GlobalGuard::Always => true,
@@ -381,6 +382,7 @@ async fn step_once_with_clock<C: EventClock>(
         } else {
             // A visible file viewer owns the paste; otherwise the input bar.
             crate::file_viewer::try_paste_clipboard_file_viewer(app)
+                || crate::prompt_creator_keys::try_paste_clipboard_prompt_editor(app)
                 || crate::input_bar::try_paste_input_bar(app)
         };
         app.last_paste_instant = clock.now();
@@ -810,6 +812,7 @@ pub async fn run_event_loop(
                             } else {
                                 crate::settings_keys::paste_provider_account_label(app, &text)
                                     || app.paste_into_issue_editor(&text)
+                                    || crate::prompt_creator_keys::try_paste_text_prompt_editor(app, &text)
                                     || crate::file_viewer::try_paste_text_file_viewer(app, &text)
                                     || crate::input_bar::try_paste_text_input_bar(app, &text)
                             };
@@ -4366,6 +4369,28 @@ mod tests {
                     app.search_query = "Fix".to_string();
                     app
                 }
+                "prompt_editor_insert" => {
+                    let mut app = with_session_list(3);
+                    config_ready(&mut app);
+                    let order = app.filtered_session_order.clone();
+                    for id in &order {
+                        app.push_jumplist(*id);
+                    }
+                    app.jumplist_cursor = 1;
+                    let pane_id = app.active_tab().focused_pane;
+                    *app.active_tab_mut()
+                        .layout
+                        .find_pane_mut(pane_id)
+                        .expect("focused pane") = Pane::PromptCreator;
+                    let mut viewer = crate::types::FileViewerState::new(
+                        std::path::PathBuf::from("/tmp/key-table-pin-prompt.md"),
+                        "abc".to_string(),
+                    );
+                    viewer.surface.mode = crate::types::PopupMode::Insert;
+                    app.prompt_creator_viewer = Some(viewer);
+                    app.prompt_creator_state.editing = true;
+                    app
+                }
                 other => panic!("unknown fixture {other}"),
             }
         }
@@ -4426,6 +4451,7 @@ mod tests {
             "quick_input_config_pending",
             "command",
             "search",
+            "prompt_editor_insert",
         ];
 
         /// `Ctrl-\` is exercised only where it closes an open terminal: from
@@ -4927,6 +4953,39 @@ mod tests {
             ("search", "Ctrl-Enter", "mode=Normal"),
             ("search", "Ctrl-T", "search=Fixt"),
             ("search", "Ctrl-S", "search=Fixs"),
+            ("prompt_editor_insert", "Ctrl-Alt-G", "overlay=KeybindingsHelp"),
+            ("prompt_editor_insert", "Ctrl-C", "notes=1"),
+            ("prompt_editor_insert", "Ctrl-O", "-"),
+            ("prompt_editor_insert", "Ctrl-I", "-"),
+            ("prompt_editor_insert", "Ctrl-H", "-"),
+            ("prompt_editor_insert", "Ctrl-L", "-"),
+            ("prompt_editor_insert", "Ctrl-Shift-Up", "-"),
+            ("prompt_editor_insert", "Ctrl-Shift-Down", "-"),
+            ("prompt_editor_insert", "Ctrl-Shift-Left", "sidebar=38"),
+            ("prompt_editor_insert", "Ctrl-Shift-Right", "sidebar=44"),
+            ("prompt_editor_insert", "Ctrl-Up", "-"),
+            ("prompt_editor_insert", "Ctrl-Down", "-"),
+            ("prompt_editor_insert", "Ctrl-Left", "-"),
+            ("prompt_editor_insert", "Ctrl-Right", "-"),
+            ("prompt_editor_insert", "Ctrl-0", "-"),
+            ("prompt_editor_insert", "Shift-Up", "-"),
+            ("prompt_editor_insert", "Shift-Down", "-"),
+            ("prompt_editor_insert", "Left", "-"),
+            ("prompt_editor_insert", "Right", "-"),
+            ("prompt_editor_insert", "Shift-Left", "-"),
+            ("prompt_editor_insert", "Shift-Right", "-"),
+            ("prompt_editor_insert", "Ctrl-Tab", "-"),
+            ("prompt_editor_insert", "Ctrl-Shift-Tab", "-"),
+            ("prompt_editor_insert", "Ctrl-Shift-BackTab", "-"),
+            ("prompt_editor_insert", "Up", "-"),
+            ("prompt_editor_insert", "Down", "-"),
+            ("prompt_editor_insert", "Esc", "-"),
+            ("prompt_editor_insert", "Enter", "-"),
+            ("prompt_editor_insert", "Backspace", "-"),
+            ("prompt_editor_insert", "x", "-"),
+            ("prompt_editor_insert", "Ctrl-Enter", "-"),
+            ("prompt_editor_insert", "Ctrl-T", "-"),
+            ("prompt_editor_insert", "Ctrl-S", "notes=1"),
         ];
     }
 

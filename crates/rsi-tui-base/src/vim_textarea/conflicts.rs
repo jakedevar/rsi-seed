@@ -390,6 +390,24 @@ pub const VIM_CONFLICTS: &[VimConflict] = &[
         cap: None,
     },
     VimConflict {
+        key: "CTRL-L in insert mode (prompt editor)",
+        vim_meaning: "insert the character CTRL-L itself",
+        surfaces: &[VimSurface::PromptCreator],
+        rsi_binding: "the prompt editor gives Ctrl-L to its text while that is in insert mode: \
+                      no character is typed and the pane focus does not move (at rest in \
+                      normal mode Ctrl-L focuses the pane to the right)",
+        cap: None,
+    },
+    VimConflict {
+        key: "CTRL-I in insert mode (prompt editor)",
+        vim_meaning: "insert a <Tab>",
+        surfaces: &[VimSurface::PromptCreator],
+        rsi_binding: "a Ctrl-I that arrives as its own key types nothing and does not move the \
+                      session jumplist (Tab indents to the next tab stop; at rest in normal \
+                      mode Ctrl-I jumps forward in the session jumplist)",
+        cap: None,
+    },
+    VimConflict {
         key: "CTRL-D (insert mode)",
         vim_meaning: "remove one 'shiftwidth' of indent",
         surfaces: &[VimSurface::Form],

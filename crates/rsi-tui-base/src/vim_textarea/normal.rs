@@ -293,7 +293,7 @@ fn dispatch_normal(
         KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => VimAction::Unhandled,
 
         // Direct editing: each is an operator over a kernel motion.
-        KeyCode::Char('x') => direct(textarea, state, key, 'd', Motion::Right, raw_count),
+        KeyCode::Char('x') if plain => direct(textarea, state, key, 'd', Motion::Right, raw_count),
         KeyCode::Char('X') if plain && caps.has(VimCap::DeleteCharBefore) => {
             direct(textarea, state, key, 'd', Motion::Left, raw_count)
         }
@@ -327,7 +327,7 @@ fn dispatch_normal(
             state.pending_op_count = raw_count;
             VimAction::Consumed
         }
-        KeyCode::Char('r') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('r') if plain => {
             state.start_recording(key, raw_count);
             state.pending_replace = true;
             // Keep the count for 3rx.

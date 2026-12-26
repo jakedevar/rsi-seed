@@ -107,6 +107,8 @@ pub(super) fn dispatch(app: &mut App, action: LcAction) {
                 );
                 return;
             }
+            let unsaved_prompt_is_shown_again =
+                app.opening_the_prompt_creator_shows_an_unsaved_prompt_again();
             let tab = &mut app.tabs[app.active_tab];
             let focused = tab.focused_pane;
             if let Some(pane) = tab.layout.find_pane_mut(focused) {
@@ -117,8 +119,11 @@ pub(super) fn dispatch(app: &mut App, action: LcAction) {
                     *pane = Pane::PromptCreator;
                     // The prompt list loads asynchronously right after this
                     // dispatch (`dispatch_lc_action`).
-                    app.prompt_creator_state.editing = false;
-                    app.prompt_creator_viewer = None;
+                    app.prompt_creator_state.editing = unsaved_prompt_is_shown_again;
+                    app.prompt_creator_viewer = app
+                        .prompt_creator_viewer
+                        .take()
+                        .filter(|_| unsaved_prompt_is_shown_again);
                     // Initialize model dropdown
                     let models = crate::app::models_for_provider(app.selected_provider.clone());
                     app.prompt_creator_state.model_dropdown =
@@ -128,6 +133,11 @@ pub(super) fn dispatch(app: &mut App, action: LcAction) {
                             app.selected_model.as_deref(),
                         ));
                 }
+            }
+            if unsaved_prompt_is_shown_again {
+                app.notify(
+                    "Unsaved prompt shown again: save it (Ctrl-S) or close it without saving (Ctrl-Q)",
+                );
             }
         }
 
@@ -428,8 +438,76 @@ mod tests {
         );
     }
 
+    fn insert_ctrl_o_waits(app: &App) -> bool {
+        app.prompt_creator_viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.surface.vim_state.ctrl_o.is_some())
+    }
+
+    fn prompt_cursor(app: &App) -> (usize, usize) {
+        use rsi_tui_base::textarea_cursor::CursorPos;
+
+        app.prompt_creator_viewer
+            .as_ref()
+            .map(|viewer| viewer.surface.textarea.cursor_pos())
+            .expect("the prompt editor holds a viewer")
+    }
+
+    fn prompt_selection(app: &App) -> Option<String> {
+        app.prompt_creator_viewer
+            .as_ref()
+            .and_then(|viewer| crate::input_surface::selected_text(&viewer.surface))
+    }
+
+    async fn chord(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        crate::event::step_once(app, KeyEvent::new(code, modifiers)).await;
+    }
+
+    fn standard_editing_on(app: &mut App) {
+        crate::settings::DaemonFeatureEntry::update_from_json(
+            &mut app.daemon_features,
+            &serde_json::json!({ "editing_mode": "standard" }),
+        );
+        assert!(app.standard_editing(), "Standard editing is on");
+    }
+
+    async fn connect_a_stub_daemon(app: &mut App) -> crate::stub_daemon::StubDaemon {
+        let stub = crate::stub_daemon::StubDaemon::start().await;
+        app.client = stub.client();
+        app.client
+            .connect()
+            .await
+            .expect("the app connects to the stub daemon");
+        stub
+    }
+
+    fn saves_sent(stub: &crate::stub_daemon::StubDaemon) -> usize {
+        stub.call_count(rsi_common::prompt_files::METHOD_PUT)
+    }
+
+    fn assert_the_chord_went_to_the_prompt_and_the_jumplist_stays(
+        app: &App,
+        before: &JumpState,
+        name: &str,
+    ) {
+        assert_eq!(
+            &jump_state(app),
+            before,
+            "{name}: the session jumplist, its cursor, the last viewed session and the notices are as they were"
+        );
+        assert!(
+            matches!(app.focused_pane(), Some(Pane::PromptCreator)),
+            "{name}: the pane is still the prompt creator"
+        );
+        assert!(
+            app.prompt_creator_state.editing && app.prompt_editor_holds_unsaved_work(),
+            "{name}: the prompt editor is still open and unsaved"
+        );
+    }
+
     #[tokio::test]
-    async fn a_jumplist_chord_is_refused_over_a_dirty_prompt_in_vim_insert_mode_and_at_rest() {
+    async fn a_jumplist_chord_goes_to_the_prompt_in_vim_insert_mode_and_is_refused_over_a_dirty_prompt_at_rest()
+     {
         use crate::types::PopupMode;
         use crate::vim_conflict_tests::press;
 
@@ -444,13 +522,18 @@ mod tests {
             let before = jump_state(&app);
             ctrl(&mut app, character).await;
             let state = format!("{name} in insert mode");
-            assert_the_jump_was_refused_over_the_prompt(&app, &before, "abcx", &state);
-            assert_eq!(prompt_mode(&app), PopupMode::Insert, "{state}");
-            press(&mut app, "y").await;
+            assert_the_chord_went_to_the_prompt_and_the_jumplist_stays(&app, &before, &state);
+            assert_eq!(prompt_text(&app), "abcx", "{state}: no character is typed");
+            let waits = character == 'o';
+            let mode = if waits {
+                PopupMode::Normal
+            } else {
+                PopupMode::Insert
+            };
             assert_eq!(
-                prompt_text(&app),
-                "abcxy",
-                "{state}: the next character lands in the prompt"
+                (prompt_mode(&app), insert_ctrl_o_waits(&app)),
+                (mode, waits),
+                "{state}: Ctrl-O waits for its one normal-mode command, Ctrl-I leaves insert mode on"
             );
 
             let mut app = prompt_editor_over_a_session_jumplist("abc");
@@ -534,6 +617,519 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn in_vim_insert_mode_ctrl_o_in_the_prompt_editor_runs_one_normal_command_and_insert_goes_on()
+     {
+        use crate::types::PopupMode;
+        use crate::vim_conflict_tests::press;
+
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        press(&mut app, "ix").await;
+        assert_eq!(
+            (prompt_text(&app).as_str(), prompt_mode(&app)),
+            ("xabc", PopupMode::Insert)
+        );
+        let before = jump_state(&app);
+        ctrl(&mut app, 'o').await;
+        assert_eq!(
+            (
+                prompt_text(&app).as_str(),
+                prompt_mode(&app),
+                insert_ctrl_o_waits(&app)
+            ),
+            ("xabc", PopupMode::Normal, true),
+            "Ctrl-O typed in insert mode is the engine's: it waits for one normal-mode command"
+        );
+        assert_the_chord_went_to_the_prompt_and_the_jumplist_stays(&app, &before, "Ctrl-O");
+        press(&mut app, "x").await;
+        assert_eq!(
+            (
+                prompt_text(&app).as_str(),
+                prompt_mode(&app),
+                insert_ctrl_o_waits(&app)
+            ),
+            ("xbc", PopupMode::Insert, false),
+            "x deleted the character under the cursor, as in neovim, and insert mode is back"
+        );
+        press(&mut app, "y").await;
+        assert_eq!(
+            prompt_text(&app),
+            "xybc",
+            "the next character is typed where the command left the cursor"
+        );
+        assert_the_chord_went_to_the_prompt_and_the_jumplist_stays(
+            &app,
+            &before,
+            "after the one command",
+        );
+    }
+
+    #[tokio::test]
+    async fn after_ctrl_o_in_the_prompt_editor_q_is_that_one_command_and_closes_nothing_and_at_rest_q_closes_as_before()
+     {
+        use crate::types::PopupMode;
+        use crate::vim_conflict_tests::press;
+
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        press(&mut app, "ix").await;
+        ctrl(&mut app, 'o').await;
+        assert!(insert_ctrl_o_waits(&app), "Ctrl-O waits for its command");
+        press(&mut app, "q").await;
+        assert!(
+            app.prompt_creator_state.editing && app.prompt_creator_viewer.is_some(),
+            "q typed after Ctrl-O does not close the prompt editor"
+        );
+        assert_eq!(prompt_text(&app), "xabc", "the text is whole");
+        assert!(
+            app.prompt_editor_holds_unsaved_work(),
+            "the prompt is still unsaved"
+        );
+        assert_eq!(
+            (prompt_mode(&app), insert_ctrl_o_waits(&app)),
+            (PopupMode::Insert, false),
+            "q was the one command, and insert mode is back"
+        );
+        press(&mut app, "y").await;
+        assert_eq!(prompt_text(&app), "xyabc", "the next character is typed");
+
+        press(&mut app, "<Esc>").await;
+        assert_eq!(prompt_mode(&app), PopupMode::Normal);
+        press(&mut app, "q").await;
+        assert!(
+            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
+            "at rest in normal mode q closes the prompt editor, as before"
+        );
+        assert!(
+            matches!(app.focused_pane(), Some(Pane::PromptCreator)),
+            "and the pane shows the prompt list"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_vim_insert_mode_ctrl_l_ctrl_i_and_ctrl_h_go_to_the_prompt_and_at_rest_ctrl_h_and_ctrl_l_move_the_pane_focus()
+     {
+        use crate::types::PopupMode;
+        use crate::vim_conflict_tests::press;
+
+        for at_rest in ['h', 'l'] {
+            let mut app = prompt_editor_over_a_session_jumplist("abc");
+            let creator = app.active_tab().focused_pane;
+            app.split_focused(crate::types::SplitDirection::Vertical);
+            press(&mut app, "Ax").await;
+            let before = jump_state(&app);
+            for (character, text) in [('l', "abcx"), ('i', "abcx"), ('h', "abc")] {
+                ctrl(&mut app, character).await;
+                assert_eq!(
+                    (
+                        app.active_tab().focused_pane,
+                        prompt_text(&app).as_str(),
+                        prompt_mode(&app)
+                    ),
+                    (creator, text, PopupMode::Insert),
+                    "Ctrl-{character} typed in insert mode: the pane focus stays, Ctrl-L and Ctrl-I type nothing, Ctrl-H deletes the character before the cursor"
+                );
+                assert_eq!(
+                    jump_state(&app),
+                    before,
+                    "Ctrl-{character} typed in insert mode: the session jumplist and the notices are as they were"
+                );
+            }
+            press(&mut app, "y<Esc>").await;
+            assert_eq!(
+                (prompt_text(&app).as_str(), prompt_mode(&app)),
+                ("abcy", PopupMode::Normal)
+            );
+            ctrl(&mut app, at_rest).await;
+            assert_ne!(
+                app.active_tab().focused_pane,
+                creator,
+                "at rest in normal mode Ctrl-{at_rest} moves the pane focus to the other pane, as before"
+            );
+            assert_eq!(
+                prompt_text(&app),
+                "abcy",
+                "and the prompt is kept as it was"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn in_vim_insert_mode_and_after_ctrl_o_ctrl_s_reaches_the_save_and_ctrl_q_closes_the_prompt_editor_from_insert_mode()
+     {
+        use crate::types::PopupMode;
+        use crate::vim_conflict_tests::press;
+
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        let stub = connect_a_stub_daemon(&mut app).await;
+        press(&mut app, "Ax").await;
+        ctrl(&mut app, 's').await;
+        assert_eq!(
+            saves_sent(&stub),
+            1,
+            "Ctrl-S typed in insert mode sends the save to the daemon"
+        );
+        assert_eq!(
+            (prompt_text(&app).as_str(), prompt_mode(&app)),
+            ("abcx", PopupMode::Insert),
+            "and types nothing"
+        );
+        ctrl(&mut app, 'o').await;
+        assert!(insert_ctrl_o_waits(&app));
+        ctrl(&mut app, 's').await;
+        assert_eq!(
+            saves_sent(&stub),
+            2,
+            "Ctrl-S typed after Ctrl-O sends the save too"
+        );
+        ctrl(&mut app, 'q').await;
+        assert!(
+            app.prompt_creator_state.editing && app.prompt_creator_viewer.is_some(),
+            "Ctrl-Q typed after Ctrl-O is that one command: the editor stays open"
+        );
+        assert_eq!(
+            (
+                prompt_text(&app).as_str(),
+                prompt_mode(&app),
+                insert_ctrl_o_waits(&app)
+            ),
+            ("abcx", PopupMode::Insert, false),
+            "the text is whole and insert mode is back"
+        );
+        ctrl(&mut app, 'q').await;
+        assert!(
+            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
+            "Ctrl-Q typed in insert mode closes the prompt editor, as before"
+        );
+    }
+
+    fn standard_prompt_editor_beside_a_second_pane(text: &str) -> (App, crate::types::PaneId) {
+        let mut app = prompt_editor_over_a_session_jumplist(text);
+        standard_editing_on(&mut app);
+        let creator = app.active_tab().focused_pane;
+        app.split_focused(crate::types::SplitDirection::Vertical);
+        (app, creator)
+    }
+
+    fn event_selections(app: &App) -> Vec<Option<usize>> {
+        let mut ids: Vec<uuid::Uuid> = app.sessions.keys().copied().collect();
+        ids.sort();
+        ids.iter()
+            .map(|id| app.sessions[id].current_event_index)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_ctrl_left_and_ctrl_right_move_by_word_in_the_prompt_and_the_pane_focus_stays()
+     {
+        let (mut app, creator) = standard_prompt_editor_beside_a_second_pane("alpha beta gamma");
+        chord(&mut app, KeyCode::End, KeyModifiers::NONE).await;
+        assert_eq!(prompt_cursor(&app), (0, 16), "End moves to the line end");
+        chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(
+            (app.active_tab().focused_pane, prompt_cursor(&app)),
+            (creator, (0, 11)),
+            "Ctrl-Left moves the cursor back one word and the pane focus stays"
+        );
+        chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(prompt_cursor(&app), (0, 6));
+        chord(&mut app, KeyCode::Right, KeyModifiers::CONTROL).await;
+        let (row, column) = prompt_cursor(&app);
+        assert!(
+            row == 0 && column > 6,
+            "Ctrl-Right moves the cursor forward a word: column {column}"
+        );
+        assert_eq!(
+            app.active_tab().focused_pane,
+            creator,
+            "and the pane focus stays"
+        );
+        assert_eq!(prompt_text(&app), "alpha beta gamma", "no text changed");
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_shift_arrows_select_in_the_prompt_ctrl_shift_arrows_select_by_word_and_ctrl_c_copies_the_selection()
+     {
+        let (mut app, creator) = standard_prompt_editor_beside_a_second_pane("one\nalpha beta");
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        chord(&mut app, KeyCode::End, KeyModifiers::CONTROL).await;
+        chord(&mut app, KeyCode::End, KeyModifiers::NONE).await;
+        assert_eq!(
+            prompt_cursor(&app),
+            (1, 10),
+            "the cursor is at the text's end"
+        );
+        let sidebar = app.active_tab().session_list_width_pct;
+        let events = event_selections(&app);
+        let notices = app.notifications.len();
+
+        chord(&mut app, KeyCode::Left, KeyModifiers::SHIFT).await;
+        chord(&mut app, KeyCode::Left, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            prompt_selection(&app).as_deref(),
+            Some("ta"),
+            "Shift-Left selects one character each time"
+        );
+        chord(&mut app, KeyCode::Left, ctrl_shift).await;
+        assert_eq!(
+            prompt_selection(&app).as_deref(),
+            Some("beta"),
+            "Ctrl-Shift-Left extends the selection by a word"
+        );
+        chord(&mut app, KeyCode::Right, ctrl_shift).await;
+        assert!(
+            prompt_cursor(&app) > (1, 6),
+            "Ctrl-Shift-Right moves the selection's end forward by a word: {:?}",
+            prompt_cursor(&app)
+        );
+        assert_eq!(
+            app.active_tab().session_list_width_pct,
+            sidebar,
+            "Ctrl-Shift-Left and Ctrl-Shift-Right did not change the sidebar width"
+        );
+
+        chord(&mut app, KeyCode::End, KeyModifiers::NONE).await;
+        assert_eq!(prompt_selection(&app), None, "End drops the selection");
+        chord(&mut app, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            (prompt_cursor(&app).0, prompt_selection(&app).is_some()),
+            (0, true),
+            "Shift-Up moves the cursor up a line and selects to it"
+        );
+        chord(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            prompt_cursor(&app).0,
+            1,
+            "Shift-Down moves the cursor down a line"
+        );
+        assert_eq!(
+            event_selections(&app),
+            events,
+            "Shift-Up and Shift-Down selected no transcript event"
+        );
+
+        chord(&mut app, KeyCode::Home, KeyModifiers::NONE).await;
+        chord(&mut app, KeyCode::Right, ctrl_shift).await;
+        let selected = prompt_selection(&app).expect("Ctrl-Shift-Right selected a word");
+        assert!(
+            selected.starts_with("alpha"),
+            "Ctrl-Shift-Right selects forward by a word: {selected:?}"
+        );
+        chord(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            app.prompt_creator_viewer
+                .as_ref()
+                .map(|viewer| viewer.surface.textarea.yank_text()),
+            Some(selected.clone()),
+            "Ctrl-C over a selection copies it"
+        );
+        assert_eq!(
+            prompt_selection(&app),
+            Some(selected),
+            "and the selection stays"
+        );
+        assert_eq!(
+            app.notifications.len(),
+            notices,
+            "no notice was shown: Ctrl-C over a selection is not the exit hint"
+        );
+        assert_eq!(prompt_text(&app), "one\nalpha beta", "no text changed");
+        assert_eq!(
+            app.active_tab().focused_pane,
+            creator,
+            "the pane focus stayed on the prompt creator through every chord"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_ctrl_c_with_no_selection_shows_the_exit_hint_and_ctrl_h_and_ctrl_l_move_the_pane_focus()
+     {
+        for character in ['h', 'l'] {
+            let (mut app, creator) = standard_prompt_editor_beside_a_second_pane("abc");
+            chord(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).await;
+            assert_eq!(prompt_text(&app), "xabc", "x is typed into the prompt");
+            let notices = app.notifications.len();
+            ctrl(&mut app, 'c').await;
+            assert_eq!(app.notifications.len(), notices + 1, "one notice");
+            assert_eq!(
+                app.notifications
+                    .back()
+                    .map(|notice| notice.message.as_str()),
+                Some(crate::event::ctrl_c_hint(&app)),
+                "Ctrl-C with no selection shows the exit hint, as before"
+            );
+            assert!(
+                app.prompt_creator_state.editing && prompt_text(&app) == "xabc",
+                "and the prompt editor is as it was"
+            );
+            ctrl(&mut app, character).await;
+            assert_ne!(
+                app.active_tab().focused_pane,
+                creator,
+                "in Standard editing Ctrl-{character} moves the pane focus, as before"
+            );
+            assert_eq!(prompt_text(&app), "xabc", "and types nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_with_the_prompt_list_shown_ctrl_left_still_moves_the_pane_focus() {
+        let mut app = prompt_list_over_a_session_jumplist();
+        standard_editing_on(&mut app);
+        let creator = app.active_tab().focused_pane;
+        app.split_focused(crate::types::SplitDirection::Vertical);
+        chord(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_ne!(
+            app.active_tab().focused_pane,
+            creator,
+            "with the prompt list shown nothing is claimed: Ctrl-Left is the pane focus"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_ctrl_s_reaches_the_save_and_ctrl_q_closes_the_prompt_editor() {
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        standard_editing_on(&mut app);
+        let stub = connect_a_stub_daemon(&mut app).await;
+        chord(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).await;
+        ctrl(&mut app, 's').await;
+        assert_eq!(
+            saves_sent(&stub),
+            1,
+            "Ctrl-S sends the save to the daemon in Standard editing"
+        );
+        assert_eq!(prompt_text(&app), "xabc", "and types nothing");
+        ctrl(&mut app, 'q').await;
+        assert!(
+            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
+            "Ctrl-Q closes the prompt editor in Standard editing, as before"
+        );
+    }
+
+    const ESC_KEEPS_THE_UNSAVED_PROMPT: &str = "Unsaved prompt: save it (Ctrl-S) or close it without saving (Ctrl-Q); Esc does not close it";
+
+    fn assert_esc_kept_the_unsaved_prompt(app: &App, text: &str, notices: usize, state: &str) {
+        assert!(
+            app.prompt_creator_state.editing && app.prompt_creator_viewer.is_some(),
+            "{state}: the prompt editor is still open"
+        );
+        assert_eq!(prompt_text(app), text, "{state}: the text is whole");
+        assert!(
+            app.prompt_editor_holds_unsaved_work(),
+            "{state}: the prompt is still unsaved"
+        );
+        assert_eq!(
+            app.notifications.len(),
+            notices + 1,
+            "{state}: exactly one notice was added"
+        );
+        let notice = app.notifications.back().expect("a notice");
+        assert_eq!(notice.message, ESC_KEEPS_THE_UNSAVED_PROMPT, "{state}");
+        assert_eq!(
+            notice.kind,
+            crate::types::NotificationKind::Info,
+            "{state}: the notice is a plain one, not an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_esc_over_an_unsaved_prompt_closes_nothing_and_names_ctrl_s_and_ctrl_q()
+     {
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        standard_editing_on(&mut app);
+        chord(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).await;
+        assert!(
+            app.prompt_editor_holds_unsaved_work() && prompt_text(&app) == "xabc",
+            "x typed in Standard editing makes the prompt unsaved"
+        );
+        let cursor = prompt_cursor(&app);
+        let notices = app.notifications.len();
+        chord(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert_esc_kept_the_unsaved_prompt(&app, "xabc", notices, "Esc over an unsaved prompt");
+        assert_eq!(prompt_cursor(&app), cursor, "the cursor did not move");
+        assert!(
+            matches!(app.focused_pane(), Some(Pane::PromptCreator)),
+            "the pane is still the prompt creator"
+        );
+        chord(&mut app, KeyCode::Char('y'), KeyModifiers::NONE).await;
+        assert_eq!(
+            prompt_text(&app),
+            "xyabc",
+            "the next character is typed into the prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_the_first_esc_dismisses_a_selection_with_no_notice_and_the_second_is_refused_over_the_unsaved_prompt()
+     {
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        standard_editing_on(&mut app);
+        chord(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).await;
+        chord(&mut app, KeyCode::Left, KeyModifiers::SHIFT).await;
+        assert_eq!(
+            prompt_selection(&app).as_deref(),
+            Some("x"),
+            "Shift-Left selected the typed character"
+        );
+        let notices = app.notifications.len();
+        chord(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert_eq!(
+            prompt_selection(&app),
+            None,
+            "the first Esc dismisses the selection"
+        );
+        assert_eq!(app.notifications.len(), notices, "with no notice");
+        assert!(
+            app.prompt_creator_state.editing && prompt_text(&app) == "xabc",
+            "and the prompt editor stays open with its text"
+        );
+        chord(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert_esc_kept_the_unsaved_prompt(&app, "xabc", notices, "the second Esc");
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_esc_over_a_clean_prompt_closes_the_prompt_editor_as_before() {
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        standard_editing_on(&mut app);
+        assert!(
+            !app.prompt_editor_holds_unsaved_work(),
+            "a prompt no key has reached is clean"
+        );
+        chord(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert!(
+            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
+            "Esc over a clean prompt closes the prompt editor"
+        );
+        assert!(
+            matches!(app.focused_pane(), Some(Pane::PromptCreator)),
+            "and the pane shows the prompt list"
+        );
+        assert!(
+            app.notifications
+                .iter()
+                .all(|notice| notice.message != ESC_KEEPS_THE_UNSAVED_PROMPT),
+            "the refusal is not shown for a clean prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_ctrl_q_over_an_unsaved_prompt_closes_it_with_no_question() {
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        standard_editing_on(&mut app);
+        chord(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).await;
+        assert!(app.prompt_editor_holds_unsaved_work());
+        ctrl(&mut app, 'q').await;
+        assert!(
+            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
+            "Ctrl-Q over an unsaved prompt closes the prompt editor, as before"
+        );
+        assert!(
+            app.notifications
+                .iter()
+                .all(|notice| notice.message != ESC_KEEPS_THE_UNSAVED_PROMPT),
+            "and Esc's refusal is not shown"
+        );
+    }
+
     const UNSAVED_PROMPT_BLOCKS_A_SECOND_CREATOR: &str = "Unsaved prompt in the prompt creator: save it (Ctrl-S) or close it without saving (Ctrl-Q) first";
 
     async fn split_and_focus_the_second_pane(app: &mut App) -> (crate::types::PaneId, Pane) {
@@ -591,7 +1187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_the_prompt_creator_in_a_second_pane_resets_a_clean_prompt_and_one_no_pane_holds_as_before()
+    async fn opening_the_prompt_creator_in_a_second_pane_resets_a_clean_prompt_and_shows_an_unsaved_prompt_no_pane_holds_again()
      {
         use crate::vim_conflict_tests::press;
 
@@ -616,6 +1212,12 @@ mod tests {
         app.split_focused(crate::types::SplitDirection::Vertical);
         app.close_focused_pane();
         let focused = app.active_tab().focused_pane;
+        let replaced = app
+            .active_tab()
+            .layout
+            .find_pane(focused)
+            .cloned()
+            .expect("the pane that is left");
         assert!(
             !app.active_tab().layout.leaf_ids().into_iter().any(|id| {
                 matches!(
@@ -629,18 +1231,43 @@ mod tests {
             app.prompt_editor_holds_unsaved_work(),
             "the unsaved prompt is still on the App, with no pane to save it from"
         );
+        let cursor = prompt_cursor(&app);
+        let mode = prompt_mode(&app);
         let notices = app.notifications.len();
         dispatch(&mut app, LcAction::OpenPromptCreator);
-        assert!(
-            matches!(
-                app.active_tab().layout.find_pane(focused),
-                Some(Pane::PromptCreator)
-            ),
-            "an unsaved prompt no pane holds does not shut the prompt creator out"
+        assert_the_prompt_creator_opened_with_the_orphaned_prompt_shown(
+            &mut app,
+            focused,
+            notices,
+            "the creator's own pane closed by close_focused_pane",
+        )
+        .await;
+        assert_eq!(
+            (prompt_cursor(&app), prompt_mode(&app)),
+            (cursor, mode),
+            "the cursor and the mode are as they were"
         );
-        assert!(!app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none());
-        assert_eq!(app.notifications.len(), notices, "no notice");
+        assert_eq!(
+            app.pre_prompt_creator_pane.as_ref(),
+            Some(&replaced),
+            "the creator keeps the pane it replaced"
+        );
+        press(&mut app, "q").await;
+        assert!(
+            !app.prompt_creator_state.editing
+                && matches!(app.focused_pane(), Some(Pane::PromptCreator)),
+            "q at rest closes the prompt editor and the pane shows the prompt list"
+        );
+        press(&mut app, "q").await;
+        assert_eq!(
+            app.active_tab().layout.find_pane(focused),
+            Some(&replaced),
+            "q in the prompt list closes the creator and gives the replaced pane back"
+        );
     }
+
+    const UNSAVED_PROMPT_SHOWN_AGAIN: &str =
+        "Unsaved prompt shown again: save it (Ctrl-S) or close it without saving (Ctrl-Q)";
 
     #[derive(Clone, Copy, Debug)]
     enum Over {
@@ -691,8 +1318,8 @@ mod tests {
         }
     }
 
-    fn assert_the_prompt_creator_opened_and_the_orphaned_prompt_was_reset(
-        app: &App,
+    async fn assert_the_prompt_creator_opened_with_the_orphaned_prompt_shown(
+        app: &mut App,
         pane_id: crate::types::PaneId,
         notices: usize,
         state: &str,
@@ -705,10 +1332,42 @@ mod tests {
             "{state}: the prompt creator opens in the focused pane"
         );
         assert!(
-            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
-            "{state}: the unsaved prompt no live pane could bring back is reset"
+            app.prompt_creator_state.editing && app.prompt_creator_viewer.is_some(),
+            "{state}: the prompt editor is open on the unsaved prompt no live pane could bring back"
         );
-        assert_eq!(app.notifications.len(), notices, "{state}: no notice");
+        assert_eq!(
+            prompt_text(app),
+            "abcx",
+            "{state}: the prompt's text is whole"
+        );
+        assert!(
+            app.prompt_editor_holds_unsaved_work(),
+            "{state}: the prompt is still unsaved"
+        );
+        assert_eq!(
+            app.notifications.len(),
+            notices + 1,
+            "{state}: exactly one notice was added"
+        );
+        let notice = app.notifications.back().expect("a notice");
+        assert_eq!(notice.message, UNSAVED_PROMPT_SHOWN_AGAIN, "{state}");
+        assert_eq!(
+            notice.kind,
+            crate::types::NotificationKind::Info,
+            "{state}: the notice is a plain one, not an error"
+        );
+        let stub = connect_a_stub_daemon(app).await;
+        ctrl(app, 's').await;
+        assert_eq!(
+            saves_sent(&stub),
+            1,
+            "{state}: Ctrl-S typed in the pane reaches the save"
+        );
+        assert_eq!(
+            prompt_text(app),
+            "abcx",
+            "{state}: and the text is as it was"
+        );
     }
 
     #[tokio::test]
@@ -736,12 +1395,13 @@ mod tests {
         );
         let notices = app.notifications.len();
         dispatch(&mut app, LcAction::OpenPromptCreator);
-        assert_the_prompt_creator_opened_and_the_orphaned_prompt_was_reset(
-            &app,
+        assert_the_prompt_creator_opened_with_the_orphaned_prompt_shown(
+            &mut app,
             left,
             notices,
             "the Issues leaf closed by close_focused_pane",
-        );
+        )
+        .await;
 
         let (mut app, creator) = dirty_prompt_in_the_creator_pane().await;
         open_over_the_focused_pane(&mut app, Over::Issues);
@@ -755,12 +1415,13 @@ mod tests {
         assert!(app.prompt_editor_holds_unsaved_work());
         let notices = app.notifications.len();
         dispatch(&mut app, LcAction::OpenPromptCreator);
-        assert_the_prompt_creator_opened_and_the_orphaned_prompt_was_reset(
-            &app,
+        assert_the_prompt_creator_opened_with_the_orphaned_prompt_shown(
+            &mut app,
             second,
             notices,
             "the Issues leaf closed by close_other_panes",
-        );
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -785,9 +1446,10 @@ mod tests {
             );
             let notices = app.notifications.len();
             dispatch(&mut app, LcAction::OpenPromptCreator);
-            assert_the_prompt_creator_opened_and_the_orphaned_prompt_was_reset(
-                &app, creator, notices, &state,
-            );
+            assert_the_prompt_creator_opened_with_the_orphaned_prompt_shown(
+                &mut app, creator, notices, &state,
+            )
+            .await;
         }
     }
 
@@ -913,11 +1575,12 @@ mod tests {
         assert!(app.prompt_editor_holds_unsaved_work());
         let notices = app.notifications.len();
         dispatch(&mut app, LcAction::OpenPromptCreator);
-        assert_the_prompt_creator_opened_and_the_orphaned_prompt_was_reset(
-            &app,
+        assert_the_prompt_creator_opened_with_the_orphaned_prompt_shown(
+            &mut app,
             second,
             notices,
             "a stale slot beside a live Issues leaf that keeps a session list",
-        );
+        )
+        .await;
     }
 }

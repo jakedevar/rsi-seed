@@ -157,6 +157,7 @@ async fn respond(
     request: &RpcRequest,
     access: Access,
     subscription: &mut Option<crate::live::Subscription>,
+    claim_handoff: Option<Arc<std::sync::Mutex<crate::agent_boundary_mail::ClaimReplyHandoff>>>,
 ) -> RpcResponse {
     let started = Instant::now();
     // #9635: Tokened `Access::Agent` calls route EXCLUSIVELY through `agent::handle` (SEED_VERBS only)
@@ -166,9 +167,14 @@ async fn respond(
         invocation_id,
     } = access
     {
+        let handoff = claim_handoff.unwrap_or_else(|| {
+            Arc::new(std::sync::Mutex::new(
+                crate::agent_boundary_mail::ClaimReplyHandoff::default(),
+            ))
+        });
         let outcome = tokio::time::timeout(
             READ_DEADLINE,
-            crate::agent::handle(daemon, request, session_id, invocation_id),
+            crate::agent::handle(daemon, request, session_id, invocation_id, handoff),
         )
         .await;
         daemon.note_command(started);
@@ -305,11 +311,37 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerIde
             continue;
         }
         let mut subscription = None;
+        let mut claim_guard = None;
         let response = match authority::admit(&daemon, &peer, line).await {
-            Ok((request, access)) => respond(&daemon, &request, access, &mut subscription).await,
+            Ok((request, access)) => {
+                if let Access::Agent {
+                    session_id,
+                    invocation_id,
+                } = access
+                {
+                    // #9655: Construct RAII `ClaimReplyGuard` BEFORE calling `agent::handle` so any
+                    // #9655: timeout, cancellation, error, or write failure settles claimed rows `uncertain`.
+                    claim_guard = Some(crate::agent_boundary_mail::ClaimReplyGuard::new(
+                        Arc::clone(&daemon),
+                        session_id,
+                        invocation_id,
+                    ));
+                }
+                let handoff = claim_guard.as_ref().map(|guard| guard.handoff());
+                respond(&daemon, &request, access, &mut subscription, handoff).await
+            }
             Err(refusal) => refusal,
         };
+        // #9655: If a handler errored or timed out, abandon handoff and settle claimed IDs `uncertain` immediately.
+        if response.error.is_some()
+            && let Some(guard) = claim_guard.take()
+        {
+            guard.abort_and_settle().await;
+        }
         let Ok(json) = serde_json::to_string(&response) else {
+            if let Some(guard) = claim_guard.take() {
+                guard.abort_and_settle().await;
+            }
             break;
         };
         let written = async {
@@ -321,7 +353,16 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerIde
             .await
             .is_none()
         {
+            // #9655: Socket write/flush failed on `ClaimBoundaryMail`; abandon handoff and settle `uncertain` now.
+            if let Some(guard) = claim_guard.take() {
+                guard.abort_and_settle().await;
+            }
             break;
+        }
+        // #9655: Promote claimed entries from `WritingReply` -> `Confirmable` and disarm
+        // #9655: `ClaimReplyGuard` ONLY after the full response is written and flushed cleanly.
+        if let Some(guard) = claim_guard.take() {
+            guard.mark_flushed();
         }
         // #9621: Clear and cap retained frame capacity after writing each response.
         reset_frame_buffer(&mut frame, peer.scope);
