@@ -1024,7 +1024,10 @@ pub fn handle_settings_key(app: &mut App, key: KeyEvent) -> bool {
             &app.settings.custom_providers,
             standard_editing,
         );
-        let consumed = !matches!(action, ModelDropdownAction::Ignored);
+        let space_closes_picker = app.settings_state.focus == SettingsFocus::Items
+            && app.settings_state.section == SettingsSection::ModelRoles;
+        let consumed = !matches!(action, ModelDropdownAction::Ignored)
+            || !crate::overlay::passes_open_model_picker(key, space_closes_picker);
         match action {
             ModelDropdownAction::Selected(model_id) => {
                 if handle_agent_actors_selection(app, model_id) {

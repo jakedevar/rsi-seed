@@ -308,3 +308,80 @@ fn colon_runs_over_the_selected_lines_like_neovim() {
         ("a x\nb x\nc x", (0, 0), "vj:<Esc>", "a x\nb x\nc x", (0, 0)),
     ]);
 }
+
+#[test]
+fn ctrl_v_in_characterwise_linewise_and_blockwise_visual_mode_changes_nothing_and_d_then_deletes_the_selection_that_stood()
+ {
+    use super::registers::clear_registers;
+    use super::search::reset_search_state;
+    use super::search_tests::parse_keys;
+    use super::tests::make_textarea;
+    use super::{VimCap, VimCaps, VisualMode, move_cursor_to};
+    use crate::input_surface::{InputSurface, InputSurfaceConfig, handle_key};
+    use crate::textarea_cursor::CursorPos;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    assert!(
+        VimCaps::ALL.has(VimCap::VisualBlock),
+        "these caps give CTRL-Q to the engine as blockwise visual mode"
+    );
+    let config = InputSurfaceConfig {
+        pass_through_unhandled: false,
+        available_commands: &[],
+        working_dir: None,
+        submit_on_enter: false,
+        standard_editing: false,
+        vim_caps: VimCaps::ALL,
+    };
+    for (select, mode, anchor, cursor, after_d) in [
+        ("vl", VisualMode::Char, (0, 1), (0, 2), "ad\nefgh\nijkl"),
+        ("Vj", VisualMode::Line, (0, 1), (1, 1), "ijkl"),
+        ("<C-q>jl", VisualMode::Block, (0, 1), (1, 2), "ad\neh\nijkl"),
+    ] {
+        reset_search_state();
+        clear_registers();
+        let mut surface = InputSurface::default();
+        *surface.textarea = make_textarea("abcd\nefgh\nijkl");
+        move_cursor_to(&mut surface.textarea, 0, 1);
+        for key in parse_keys(select) {
+            handle_key(&mut surface, key, &config);
+        }
+        let selection = |surface: &InputSurface| {
+            (
+                surface.textarea.lines().join("\n"),
+                surface.mode,
+                surface.vim_state.visual,
+                surface.vim_state.visual_anchor,
+                surface.textarea.cursor_pos(),
+            )
+        };
+        let before = selection(&surface);
+        assert_eq!(
+            (before.2, before.3, before.4),
+            (Some(mode), Some(anchor), cursor),
+            "{select:?} selects more than one character in {mode:?} mode"
+        );
+
+        handle_key(
+            &mut surface,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &config,
+        );
+        assert_eq!(
+            selection(&surface),
+            before,
+            "Ctrl-V after {select:?} leaves the text, the mode, the anchor and the cursor: it is not v"
+        );
+
+        handle_key(&mut surface, KeyEvent::from(KeyCode::Char('d')), &config);
+        assert_eq!(
+            surface.textarea.lines().join("\n"),
+            after_d,
+            "d after {select:?} and Ctrl-V deletes exactly the selection that stood"
+        );
+        assert_eq!(
+            surface.vim_state.visual, None,
+            "d after {select:?} and Ctrl-V ends visual mode"
+        );
+    }
+}

@@ -196,10 +196,6 @@ async fn handle_editor_key(app: &mut App, key: KeyEvent) -> bool {
         let action = crate::input_surface::handle_key(&mut viewer.surface, key, &config);
         match action {
             crate::input_surface::InputAction::Consumed => {
-                // Mark dirty on any edit in insert mode
-                if viewer.surface.mode == crate::types::PopupMode::Insert {
-                    viewer.dirty = true;
-                }
                 // Invalidate highlight cache
                 viewer.content_version += 1;
             }
@@ -209,7 +205,7 @@ async fn handle_editor_key(app: &mut App, key: KeyEvent) -> bool {
             }
             _ => {}
         }
-        // A normal-mode change (`dd`, `:s`) is unsaved work too.
+        // #1380: A key that changed the text leaves the prompt unsaved, in every mode; a key that did not change it does not.
         if viewer.surface.content() != content_before {
             viewer.dirty = true;
         }

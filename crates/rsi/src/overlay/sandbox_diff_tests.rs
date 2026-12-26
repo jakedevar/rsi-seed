@@ -683,6 +683,11 @@ async fn y_copies_the_selected_command(make: fn(Uuid) -> Fixture, sizes: &[(u16,
         let pages = every_page(&mut app, size).await;
         assert!(some_page_shows(&pages, "> bring in: git -C"), "{pages:#?}");
     }
+    let later_than_any_press = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    app.notifications
+        .back_mut()
+        .expect("the notice of the first copy")
+        .created_at = later_than_any_press;
     press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE).await;
     assert_eq!(
         copied.borrow().last().map(String::as_str),

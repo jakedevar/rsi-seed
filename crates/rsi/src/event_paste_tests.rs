@@ -316,6 +316,107 @@ async fn in_vim_insert_mode_the_paste_key_in_the_prompt_stays_the_engines_litera
 }
 
 #[tokio::test]
+async fn at_rest_in_vim_the_paste_key_in_the_prompt_pastes_nothing_and_is_no_command() {
+    use crate::types::PopupMode;
+
+    let mut editor = PromptEditor::with_text_on_the_clipboard(false);
+    assert_eq!(editor.viewer().surface.mode, PopupMode::Normal);
+
+    editor.ctrl_v(0, KeyEventKind::Press).await;
+    assert_eq!(
+        editor.text(),
+        "abc",
+        "Ctrl-V at rest in vim pastes nothing from the clipboard"
+    );
+    assert_eq!(
+        editor.viewer().surface.mode,
+        PopupMode::Normal,
+        "the mode is still normal"
+    );
+    assert!(
+        editor.viewer().surface.vim_state.visual.is_none(),
+        "no visual mode started"
+    );
+    assert!(
+        !crate::vim_textarea::insert_pending(&editor.viewer().surface.vim_state),
+        "no literal insert waits"
+    );
+    assert!(
+        editor.app.prompt_creator_state.editing && !editor.app.prompt_editor_holds_unsaved_work(),
+        "the prompt editor is open and the prompt is not unsaved"
+    );
+    editor
+        .key(120, KeyCode::Char('x'), KeyModifiers::NONE)
+        .await;
+    assert_eq!(
+        editor.text(),
+        "bc",
+        "the next x is the delete under the cursor: the engine waited for no further key"
+    );
+}
+
+#[tokio::test]
+async fn in_vim_visual_mode_the_paste_key_in_the_prompt_pastes_nothing_keeps_the_selection_and_d_then_deletes_it()
+ {
+    use crate::types::PopupMode;
+    use crate::vim_textarea::VisualMode;
+    use rsi_tui_base::textarea_cursor::CursorPos;
+
+    let mut editor = PromptEditor::with_text_on_the_clipboard(false);
+    editor.key(0, KeyCode::Char('v'), KeyModifiers::NONE).await;
+    editor.key(0, KeyCode::Char('l'), KeyModifiers::NONE).await;
+    let selection = |editor: &PromptEditor| {
+        let surface = &editor.viewer().surface;
+        (
+            surface.vim_state.visual,
+            surface.vim_state.visual_anchor,
+            surface.textarea.cursor_pos(),
+            surface.mode,
+        )
+    };
+    let before = selection(&editor);
+    assert_eq!(
+        before,
+        (
+            Some(VisualMode::Char),
+            Some((0, 0)),
+            (0, 1),
+            PopupMode::Normal
+        ),
+        "v and l select the two characters ab"
+    );
+
+    editor.ctrl_v(120, KeyEventKind::Press).await;
+    assert_eq!(
+        editor.text(),
+        "abc",
+        "Ctrl-V in vim visual mode pastes nothing from the clipboard"
+    );
+    assert_eq!(
+        selection(&editor),
+        before,
+        "visual mode is still on with the same anchor and cursor: Ctrl-V is not v"
+    );
+    assert!(
+        editor.app.prompt_creator_state.editing && !editor.app.prompt_editor_holds_unsaved_work(),
+        "the prompt editor is open and the prompt is not unsaved"
+    );
+
+    editor
+        .key(120, KeyCode::Char('d'), KeyModifiers::NONE)
+        .await;
+    assert_eq!(
+        editor.text(),
+        "c",
+        "d deletes exactly the selection that stood"
+    );
+    assert!(
+        editor.viewer().surface.vim_state.visual.is_none(),
+        "and d ends visual mode"
+    );
+}
+
+#[tokio::test]
 async fn a_terminal_paste_lands_in_the_prompt_at_the_cursor_in_vim_at_rest_in_vim_insert_mode_and_in_standard_editing()
  {
     use crate::prompt_creator_keys::try_paste_text_prompt_editor;

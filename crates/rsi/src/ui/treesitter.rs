@@ -520,12 +520,14 @@ mod tests {
 
     #[test]
     fn rust_borrow_of_a_variable_named_raw_is_an_ordinary_identifier() {
+        let _theme = theme::pin_theme_state();
         let lines = highlight_file("fn f() { g(&raw); h(&value); }", "rs", 0..usize::MAX);
         assert_eq!(span_style(&lines, "raw"), span_style(&lines, "value"));
     }
 
     #[test]
     fn javascript_await_of_a_parenthesised_expression_stays_a_keyword() {
+        let _theme = theme::pin_theme_state();
         let code = "async function f() { const v = await (g()).h(); }";
         let lines = highlight_file(code, "js", 0..usize::MAX);
         assert_eq!(
@@ -536,6 +538,7 @@ mod tests {
 
     #[test]
     fn python_template_string_is_one_string_span() {
+        let _theme = theme::pin_theme_state();
         let lines = highlight_file("x = t\"hi\"\n", "py", 0..usize::MAX);
         assert_eq!(
             span_style(&lines, "t\"hi\""),
@@ -545,6 +548,7 @@ mod tests {
 
     #[test]
     fn go_nested_index_expression_highlights_operands_as_variables() {
+        let _theme = theme::pin_theme_state();
         let code = "package p\n\nfunc f() {\n\tv := table[k[j]] != 0\n}\n";
         let lines = highlight_file(code, "go", 0..usize::MAX);
         assert_eq!(span_style(&lines, "k"), span_style(&lines, "v"));
@@ -552,6 +556,7 @@ mod tests {
 
     #[test]
     fn bash_positional_zero_highlights_like_a_named_variable() {
+        let _theme = theme::pin_theme_state();
         let lines = highlight_file("echo \"$0\" \"$x\"\n", "sh", 0..usize::MAX);
         assert_eq!(span_style(&lines, "0"), span_style(&lines, "x"));
     }

@@ -111,6 +111,9 @@ pub(super) fn dispatch(app: &mut App, action: LcAction) {
                 app.opening_the_prompt_creator_shows_an_unsaved_prompt_again();
             let tab = &mut app.tabs[app.active_tab];
             let focused = tab.focused_pane;
+            if tab.layout.find_pane(focused).is_none() {
+                return;
+            }
             if let Some(pane) = tab.layout.find_pane_mut(focused) {
                 if matches!(pane, Pane::PromptCreator) {
                     crate::prompt_creator_keys::close_prompt_creator(app);
@@ -1266,6 +1269,263 @@ mod tests {
         );
     }
 
+    const E37_UNSAVED_PROMPT: &str = "E37: No write since last change (add ! to override)";
+
+    fn assert_the_prompt_is_saved(app: &App, text: &str, state: &str) {
+        assert!(
+            app.prompt_creator_state.editing && app.prompt_creator_viewer.is_some(),
+            "{state}: the prompt editor is open"
+        );
+        assert_eq!(prompt_text(app), text, "{state}: the text is as it was");
+        assert!(
+            !app.prompt_editor_holds_unsaved_work(),
+            "{state}: a key that changed no text leaves the prompt saved"
+        );
+    }
+
+    fn notice_texts(app: &App) -> Vec<String> {
+        app.notifications
+            .iter()
+            .map(|notice| notice.message.clone())
+            .collect()
+    }
+
+    const PROMPT_LIST_REFRESH_WITH_NO_DAEMON: &str =
+        "Failed to list prompts: Not connected to daemon";
+
+    fn assert_the_prompt_editor_closed_and_only_the_list_refresh_spoke(
+        app: &App,
+        notices: &[String],
+        state: &str,
+    ) {
+        assert!(
+            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
+            "{state}: the prompt editor closed"
+        );
+        assert!(
+            matches!(app.focused_pane(), Some(Pane::PromptCreator)),
+            "{state}: the pane shows the prompt list"
+        );
+        let after = notice_texts(app);
+        let added = after.strip_prefix(notices).unwrap_or_else(|| {
+            panic!("{state}: the notices raised before are as they were: {after:?}")
+        });
+        assert_eq!(
+            added.to_vec(),
+            [PROMPT_LIST_REFRESH_WITH_NO_DAEMON],
+            "{state}: neither a refusal nor E37 was raised: the one notice is the prompt list's refresh after the close, which no daemon answers in this test"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_a_key_that_moves_selects_or_copies_leaves_the_prompt_saved_and_esc_closes_it_with_no_refusal()
+     {
+        const TEXT: &str = "alpha beta";
+        const END: (KeyCode, KeyModifiers) = (KeyCode::End, KeyModifiers::NONE);
+        const SHIFT_LEFT: (KeyCode, KeyModifiers) = (KeyCode::Left, KeyModifiers::SHIFT);
+        const CASES: [(&str, &[(KeyCode, KeyModifiers)], bool); 5] = [
+            ("Right", &[(KeyCode::Right, KeyModifiers::NONE)], false),
+            ("End", &[END], false),
+            (
+                "End, Ctrl-Left",
+                &[END, (KeyCode::Left, KeyModifiers::CONTROL)],
+                false,
+            ),
+            ("End, Shift-Left", &[END, SHIFT_LEFT], true),
+            (
+                "End, Shift-Left, Ctrl-C",
+                &[END, SHIFT_LEFT, (KeyCode::Char('c'), KeyModifiers::CONTROL)],
+                true,
+            ),
+        ];
+        for (name, keys, a_selection_is_open) in CASES {
+            let mut app = prompt_editor_over_a_session_jumplist(TEXT);
+            standard_editing_on(&mut app);
+            let start = prompt_cursor(&app);
+            let notices = notice_texts(&app);
+            for (code, modifiers) in keys {
+                chord(&mut app, *code, *modifiers).await;
+                assert_the_prompt_is_saved(&app, TEXT, name);
+            }
+            assert_ne!(
+                prompt_cursor(&app),
+                start,
+                "{name}: the keys reached the prompt's text: its cursor moved"
+            );
+            assert_eq!(
+                prompt_selection(&app).is_some(),
+                a_selection_is_open,
+                "{name}: Shift-Left opens a selection and Ctrl-C keeps it"
+            );
+            assert_eq!(notice_texts(&app), notices, "{name}: no notice so far");
+            if a_selection_is_open {
+                chord(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+                assert_eq!(
+                    prompt_selection(&app),
+                    None,
+                    "{name}: the first Esc dismisses the selection"
+                );
+                assert_the_prompt_is_saved(&app, TEXT, name);
+            }
+            chord(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+            assert_the_prompt_editor_closed_and_only_the_list_refresh_spoke(&app, &notices, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn in_standard_editing_a_character_typed_and_deleted_again_leaves_the_prompt_unsaved_and_esc_is_refused()
+     {
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        standard_editing_on(&mut app);
+        chord(&mut app, KeyCode::Right, KeyModifiers::NONE).await;
+        assert_the_prompt_is_saved(&app, "abc", "Right");
+        chord(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).await;
+        assert!(
+            app.prompt_editor_holds_unsaved_work() && prompt_text(&app) == "axbc",
+            "one typed character changed the text: the prompt is unsaved"
+        );
+        chord(&mut app, KeyCode::Backspace, KeyModifiers::NONE).await;
+        assert_eq!(
+            prompt_text(&app),
+            "abc",
+            "Backspace deleted the typed character"
+        );
+        assert!(
+            app.prompt_editor_holds_unsaved_work(),
+            "a text changed and typed back by hand stays unsaved"
+        );
+        let notices = app.notifications.len();
+        chord(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert_esc_kept_the_unsaved_prompt(&app, "abc", notices, "Esc after x and Backspace");
+    }
+
+    #[tokio::test]
+    async fn in_vim_entering_and_leaving_insert_mode_leaves_the_prompt_saved_and_colon_q_closes_it_with_no_e37()
+     {
+        use crate::types::PopupMode;
+        use crate::vim_conflict_tests::press;
+
+        for enter in ["i", "A"] {
+            let mut app = prompt_editor_over_a_session_jumplist("abc");
+            let notices = notice_texts(&app);
+            press(&mut app, enter).await;
+            assert_eq!(
+                prompt_mode(&app),
+                PopupMode::Insert,
+                "{enter} enters insert mode"
+            );
+            assert_the_prompt_is_saved(&app, "abc", enter);
+            press(&mut app, "<Esc>").await;
+            assert_eq!(
+                prompt_mode(&app),
+                PopupMode::Normal,
+                "{enter}: Esc leaves insert mode"
+            );
+            assert_the_prompt_is_saved(&app, "abc", enter);
+            press(&mut app, ":q<CR>").await;
+            assert_the_prompt_editor_closed_and_only_the_list_refresh_spoke(&app, &notices, enter);
+        }
+    }
+
+    #[tokio::test]
+    async fn in_vim_one_typed_character_or_one_typed_and_deleted_again_leaves_the_prompt_unsaved_and_colon_q_is_refused_with_e37()
+     {
+        use crate::vim_conflict_tests::press;
+
+        for (keys, text) in [("ix<Esc>", "xabc"), ("ix<BS><Esc>", "abc")] {
+            let mut app = prompt_editor_over_a_session_jumplist("abc");
+            press(&mut app, keys).await;
+            assert_eq!(prompt_text(&app), text, "{keys}");
+            assert!(
+                app.prompt_editor_holds_unsaved_work(),
+                "{keys}: a key changed the text, so the prompt is unsaved"
+            );
+            let notices = app.notifications.len();
+            press(&mut app, ":q<CR>").await;
+            assert!(
+                app.prompt_creator_state.editing && app.prompt_editor_holds_unsaved_work(),
+                "{keys}: :q does not close the unsaved prompt"
+            );
+            assert_eq!(prompt_text(&app), text, "{keys}: the text is whole");
+            assert_eq!(app.notifications.len(), notices + 1, "{keys}: one notice");
+            let notice = app.notifications.back().expect("a notice");
+            assert_eq!(notice.message, E37_UNSAVED_PROMPT, "{keys}");
+            assert_eq!(
+                notice.kind,
+                crate::types::NotificationKind::OperationFailed,
+                "{keys}: E37 is an error, as before"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn in_vim_ctrl_o_after_i_and_esc_opens_its_session_over_the_prompt_creator_with_no_refusal()
+     {
+        use crate::vim_conflict_tests::press;
+
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        press(&mut app, "i<Esc>").await;
+        assert_the_prompt_is_saved(&app, "abc", "i and Esc");
+        let pane_id = app.active_tab().focused_pane;
+        let session_id = app.session_jumplist[0];
+        let notices = notice_texts(&app);
+        ctrl(&mut app, 'o').await;
+        assert_eq!(app.jumplist_cursor, 0, "the jumplist cursor moved back");
+        assert!(
+            matches!(
+                app.active_tab().layout.find_pane(pane_id),
+                Some(Pane::SessionDetail { session_id: shown }) if *shown == session_id
+            ),
+            "the pane shows the session the jumplist names, over the prompt creator"
+        );
+        assert_eq!(notice_texts(&app), notices, "no refusal, no notice");
+    }
+
+    #[tokio::test]
+    async fn in_vim_ctrl_o_after_one_typed_character_and_esc_is_refused_over_the_unsaved_prompt() {
+        use crate::vim_conflict_tests::press;
+
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        press(&mut app, "ix<Esc>").await;
+        let before = jump_state(&app);
+        ctrl(&mut app, 'o').await;
+        assert_the_jump_was_refused_over_the_prompt(
+            &app,
+            &before,
+            "xabc",
+            "Ctrl-O after ix and Esc",
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_the_prompt_creator_in_a_second_pane_after_i_and_esc_in_the_first_is_not_refused_and_resets_the_saved_prompt()
+     {
+        use crate::vim_conflict_tests::press;
+
+        let mut app = prompt_editor_over_a_session_jumplist("abc");
+        press(&mut app, "i<Esc>").await;
+        assert_the_prompt_is_saved(&app, "abc", "i and Esc");
+        let (second, _) = split_and_focus_the_second_pane(&mut app).await;
+        let notices = notice_texts(&app);
+        dispatch(&mut app, LcAction::OpenPromptCreator);
+        assert!(
+            matches!(
+                app.active_tab().layout.find_pane(second),
+                Some(Pane::PromptCreator)
+            ),
+            "the creator opens in the second pane: a prompt whose text did not change shuts nothing out"
+        );
+        assert!(
+            !app.prompt_creator_state.editing && app.prompt_creator_viewer.is_none(),
+            "and the one prompt editor is reset, as for a prompt no key reached"
+        );
+        assert_eq!(
+            notice_texts(&app),
+            notices,
+            "neither the refusal nor the shown-again notice was raised"
+        );
+    }
+
     const UNSAVED_PROMPT_SHOWN_AGAIN: &str =
         "Unsaved prompt shown again: save it (Ctrl-S) or close it without saving (Ctrl-Q)";
 
@@ -1582,5 +1842,58 @@ mod tests {
             "a stale slot beside a live Issues leaf that keeps a session list",
         )
         .await;
+    }
+
+    #[test]
+    fn opening_the_prompt_creator_when_the_focused_pane_id_names_no_leaf_writes_no_pane_and_raises_no_shown_again_notice()
+     {
+        let mut app = crate::app::app_test_helpers::with_session_list(1);
+        open_the_prompt_editor(&mut app, "abc");
+        app.prompt_creator_viewer
+            .as_mut()
+            .expect("the prompt editor holds a viewer")
+            .dirty = true;
+        let missing = app.alloc_pane_id();
+        app.active_tab_mut().focused_pane = missing;
+        assert!(
+            app.active_tab().layout.find_pane(missing).is_none(),
+            "the tab's focused pane id names no leaf"
+        );
+        assert!(
+            app.opening_the_prompt_creator_shows_an_unsaved_prompt_again(),
+            "an unsaved prompt no live leaf brings back: the state the notice is for"
+        );
+        let leaves = app.active_tab().layout.leaf_ids();
+        let notices: Vec<String> = app
+            .notifications
+            .iter()
+            .map(|notice| notice.message.clone())
+            .collect();
+        dispatch(&mut app, LcAction::OpenPromptCreator);
+        assert_eq!(
+            app.active_tab().layout.leaf_ids(),
+            leaves,
+            "the layout has the leaves it had"
+        );
+        assert!(
+            !leaves.into_iter().any(|id| matches!(
+                app.active_tab().layout.find_pane(id),
+                Some(Pane::PromptCreator)
+            )),
+            "no pane was written: no leaf shows the prompt creator"
+        );
+        assert_eq!(
+            app.notifications
+                .iter()
+                .map(|notice| notice.message.clone())
+                .collect::<Vec<_>>(),
+            notices,
+            "no notice: the prompt was not shown again"
+        );
+        assert!(
+            app.prompt_creator_state.editing && app.prompt_editor_holds_unsaved_work(),
+            "the unsaved prompt is still on the App"
+        );
+        assert_eq!(prompt_text(&app), "abc", "with its text");
     }
 }

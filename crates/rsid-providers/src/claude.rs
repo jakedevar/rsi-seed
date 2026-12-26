@@ -505,6 +505,40 @@ pub(crate) fn boundary_mail_hook_command(rsi_rpc: Option<&Path>, args: &[&str]) 
     Some(command)
 }
 
+// #9658: Format a validated Seed boundary-mail hook command using the unified `worker_isolation`
+// #9658: helper/parent-dir trust standard and a provider-specific mode flag.
+fn seed_boundary_mail_hook_command_with_flag(rsi_rpc: Option<&Path>, flag: &str) -> Option<String> {
+    let trusted = crate::worker_isolation::trusted_seed_helper_executable(rsi_rpc?)?;
+    let path = trusted
+        .to_str()
+        .filter(|path| !path.contains('\'') && !path.contains('\n'))?;
+    Some(format!(
+        "'{path}' --seed {} {flag}",
+        rsi_common::boundary_mail_hook::HOOK_SUBCOMMAND,
+    ))
+}
+
+/// The shell command a Seed Claude boundary-mail hook runs (#9658):
+/// `'<abs seed-rpc>' --seed boundary-mail-hook --no-spill`, preserving
+/// `HookOutputDialect::Claude` (`#7082` forged-envelope escaping and `#7300`
+/// credential redaction) while suppressing `[rsi-spill]`.
+pub(crate) fn seed_claude_boundary_mail_hook_command(rsi_rpc: Option<&Path>) -> Option<String> {
+    seed_boundary_mail_hook_command_with_flag(
+        rsi_rpc,
+        rsi_common::boundary_mail_hook::NO_SPILL_FLAG,
+    )
+}
+
+/// The shell command a Seed Codex boundary-mail hook runs (#9658):
+/// `'<abs seed-rpc>' --seed boundary-mail-hook --mail-only`, keeping
+/// `HookOutputDialect::Codex` (mail delivery only, no `updatedToolOutput`).
+pub(crate) fn seed_codex_boundary_mail_hook_command(rsi_rpc: Option<&Path>) -> Option<String> {
+    seed_boundary_mail_hook_command_with_flag(
+        rsi_rpc,
+        rsi_common::boundary_mail_hook::MAIL_ONLY_FLAG,
+    )
+}
+
 pub(crate) fn required_boundary_mail_hook_command(
     path: Option<&Path>,
     args: &[&str],
@@ -918,10 +952,20 @@ impl ClaudeClient {
     fn agent_mcp_config(&self, config: &LaunchConfig, hook_ask_tool: bool) -> Option<String> {
         config.rsi_session_id?;
         config.rsi_session_token.as_ref()?;
+        // #9658: Reject symlinked `seed-agent-mcp` in Seed mode to match `worker_isolation.rs`.
         let Some(path) = self
             .agent_mcp_path
             .as_deref()
-            .filter(|path| path.is_absolute() && path.is_file())
+            .filter(|path| {
+                if !path.is_absolute() {
+                    return false;
+                }
+                if config.seed_agent_tools {
+                    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+                } else {
+                    path.is_file()
+                }
+            })
             .and_then(Path::to_str)
         else {
             tracing::warn!(
@@ -1216,17 +1260,44 @@ impl ClaudeClient {
         // #1049: deliver mail at tool boundaries. Only sessions rsid launches
         // with its own attribution token get the per-session `--settings`
         // PostToolUse hook; the operator's global settings are never touched.
-        // #9635: Seed S1 has no boundary-mail hook verb, so skip mandatory `seed-rpc` hook when `seed_agent_tools` is true.
-        let lifecycle = self.lifecycle_hooks();
-        let hook_command = if config.rsi_session_token.is_some() && !config.seed_agent_tools {
-            Some(required_boundary_mail_hook_command(
-                self.boundary_mail_hook_path.as_deref(),
-                &[],
-            )?)
+        // #9658: Seed launches optionally install minimal mail-only `--settings`
+        // #9658: (`AskUserQuestion` + `PostToolUse`) when both session id and token are set,
+        // #9658: skipping all old-harness shell/file guards and lifecycle hooks.
+        let lifecycle = if config.seed_agent_tools {
+            rsi_common::provider_lifecycle_hooks::LifecycleHookSet::default()
         } else {
-            None
+            self.lifecycle_hooks()
         };
-        let session_start_hook = config.inject_harness_preamble
+        let (hook_command, seed_hook_command) = if config.seed_agent_tools {
+            if config.rsi_session_id.is_some() && config.rsi_session_token.is_some() {
+                match seed_claude_boundary_mail_hook_command(
+                    self.boundary_mail_hook_path.as_deref(),
+                ) {
+                    Some(command) => (None, Some(command)),
+                    None => {
+                        tracing::warn!(
+                            path = ?self.boundary_mail_hook_path,
+                            "seed-rpc sibling missing or unusable; Claude seed session gets no boundary-mail hook"
+                        );
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            }
+        } else if config.rsi_session_token.is_some() {
+            (
+                Some(required_boundary_mail_hook_command(
+                    self.boundary_mail_hook_path.as_deref(),
+                    &[],
+                )?),
+                None,
+            )
+        } else {
+            (None, None)
+        };
+        let session_start_hook = !config.seed_agent_tools
+            && config.inject_harness_preamble
             && hook_command.is_some()
             && lifecycle
                 .contains(rsi_common::provider_lifecycle_hooks::LifecycleHookEvent::SessionStart);
@@ -1238,7 +1309,12 @@ impl ClaudeClient {
             .rsi_session_id
             .filter(|_| config.inject_harness_preamble)
             .map_or(1, crate::session_start_preamble::part_count);
-        if let Some(command) = hook_command.as_deref() {
+        if let Some(command) = seed_hook_command.as_deref() {
+            cmd.arg("--settings")
+                .arg(rsi_common::boundary_mail_hook::claude_seed_settings_json(
+                    command,
+                ));
+        } else if let Some(command) = hook_command.as_deref() {
             cmd.arg("--settings").arg(
                 rsi_common::provider_lifecycle_hooks::claude_settings_json_with_parts(
                     command, lifecycle, parts,
@@ -6066,5 +6142,421 @@ mod seed_instruction_tests {
         let _ = proc.wait().await;
         rsi_common::session_token_redaction::untrack_live_verifier(&verifier);
         assert!(saw_parse_error, "expected parse_error event");
+    }
+
+    // #9658: Verify Seed Claude (`--no-spill`) and Codex (`--mail-only`) hook command resolvers
+    // #9658: enforce canonical `0700`/non-group-world-writable parent dirs, executable non-setuid
+    // #9658: regular non-symlink binaries, uid ownership, and `$HOME`/`$SEED_HOME`/old-harness fences.
+    #[test]
+    fn seed_boundary_mail_hook_command_validates_non_symlink_regular_paths_9658() {
+        let make_dir = |path: &Path, mode: u32| {
+            std::fs::create_dir_all(path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        };
+        let write_helper = |path: &Path, mode: u32| {
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        };
+
+        let tmp = tempfile::Builder::new()
+            .prefix("seed-claude-hook-cmd")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let bin_dir = root.join("bin");
+        make_dir(&bin_dir, 0o700);
+        let regular = bin_dir.join(rsi_common::identity::HELPER_RPC);
+        write_helper(&regular, 0o755);
+
+        assert_eq!(
+            seed_claude_boundary_mail_hook_command(Some(&regular)),
+            Some(format!(
+                "'{}' --seed boundary-mail-hook --no-spill",
+                regular.display()
+            ))
+        );
+        assert_eq!(
+            seed_codex_boundary_mail_hook_command(Some(&regular)),
+            Some(format!(
+                "'{}' --seed boundary-mail-hook --mail-only",
+                regular.display()
+            ))
+        );
+
+        let spaced_dir = root.join("dir with spaces");
+        make_dir(&spaced_dir, 0o700);
+        let spaced = spaced_dir.join(rsi_common::identity::HELPER_RPC);
+        write_helper(&spaced, 0o700);
+        assert_eq!(
+            seed_claude_boundary_mail_hook_command(Some(&spaced)),
+            Some(format!(
+                "'{}' --seed boundary-mail-hook --no-spill",
+                spaced.display()
+            ))
+        );
+
+        let quoted = bin_dir.join("seed'rpc");
+        write_helper(&quoted, 0o755);
+        assert_eq!(seed_claude_boundary_mail_hook_command(Some(&quoted)), None);
+        assert_eq!(seed_codex_boundary_mail_hook_command(Some(&quoted)), None);
+
+        assert_eq!(seed_claude_boundary_mail_hook_command(None), None);
+        assert_eq!(
+            seed_claude_boundary_mail_hook_command(Some(Path::new("seed-rpc"))),
+            None
+        );
+        assert_eq!(
+            seed_claude_boundary_mail_hook_command(Some(&bin_dir.join("missing-seed-rpc"))),
+            None
+        );
+        assert_eq!(seed_claude_boundary_mail_hook_command(Some(&bin_dir)), None);
+
+        // #9658: Reject parent dirs holding `daemon.operator-key`, `$HOME`, `$SEED_HOME`, or old harness.
+        let key_dir = root.join("with-key");
+        make_dir(&key_dir, 0o700);
+        let key_rpc = key_dir.join(rsi_common::identity::HELPER_RPC);
+        write_helper(&key_rpc, 0o755);
+        std::fs::write(
+            key_dir.join(rsi_common::identity::OPERATOR_KEY_FILENAME),
+            "secret",
+        )
+        .unwrap();
+        assert_eq!(seed_claude_boundary_mail_hook_command(Some(&key_rpc)), None);
+
+        let fake_home = root.join("fake-home");
+        let fake_seed_home = root.join("fake-seed-home");
+        let fake_sandbox_base = root.join("fake-sandboxes");
+        let old_root = root.join("fake-old-harness");
+        for dir in [&fake_home, &fake_seed_home, &fake_sandbox_base, &old_root] {
+            make_dir(dir, 0o700);
+            write_helper(&dir.join(rsi_common::identity::HELPER_RPC), 0o755);
+        }
+        let prop = rsi_common::identity::old_harness::Property::none().with_root(&old_root);
+        let euid = crate::worker_isolation::current_effective_uid();
+        assert_eq!(
+            crate::worker_isolation::trusted_seed_helper_executable_with_euid(
+                &regular,
+                euid,
+                std::slice::from_ref(&fake_home),
+                Some(&fake_seed_home),
+                Some(&fake_sandbox_base),
+                None,
+                &prop,
+            ),
+            Some(regular.clone())
+        );
+        for rejected in [
+            fake_home.join(rsi_common::identity::HELPER_RPC),
+            fake_seed_home.join(rsi_common::identity::HELPER_RPC),
+            fake_sandbox_base.join(rsi_common::identity::HELPER_RPC),
+            old_root.join(rsi_common::identity::HELPER_RPC),
+        ] {
+            assert_eq!(
+                crate::worker_isolation::trusted_seed_helper_executable_with_euid(
+                    &rejected,
+                    euid,
+                    std::slice::from_ref(&fake_home),
+                    Some(&fake_seed_home),
+                    Some(&fake_sandbox_base),
+                    None,
+                    &prop,
+                ),
+                None,
+                "anchor/old-harness overlap must be refused: {}",
+                rejected.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = bin_dir.join("seed-rpc-link");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert_eq!(seed_claude_boundary_mail_hook_command(Some(&link)), None);
+
+            let dangling = bin_dir.join("seed-rpc-dangling");
+            std::os::unix::fs::symlink(bin_dir.join("nope"), &dangling).unwrap();
+            assert_eq!(
+                seed_claude_boundary_mail_hook_command(Some(&dangling)),
+                None
+            );
+
+            let newline = bin_dir.join("seed\nrpc");
+            write_helper(&newline, 0o755);
+            assert_eq!(seed_claude_boundary_mail_hook_command(Some(&newline)), None);
+
+            // #9658: Reject symlinked ancestor directory.
+            let link_parent = root.join("bin-link");
+            std::os::unix::fs::symlink(&bin_dir, &link_parent).unwrap();
+            assert_eq!(
+                seed_claude_boundary_mail_hook_command(Some(
+                    &link_parent.join(rsi_common::identity::HELPER_RPC)
+                )),
+                None
+            );
+
+            // #9658: Reject group/world-writable parent dirs (`0o775`, `0o777`).
+            for (name, dir_mode) in [("dir-0775", 0o775), ("dir-0777", 0o777)] {
+                let d = root.join(name);
+                make_dir(&d, dir_mode);
+                let h = d.join(rsi_common::identity::HELPER_RPC);
+                write_helper(&h, 0o755);
+                assert_eq!(
+                    seed_claude_boundary_mail_hook_command(Some(&h)),
+                    None,
+                    "writable parent dir {name} must be refused"
+                );
+            }
+
+            // #9658: Reject non-executable, group/world-writable, and setuid/setgid binaries.
+            for (name, file_mode) in [
+                ("nonexec-0644", 0o644),
+                ("nonexec-0600", 0o600),
+                ("group-write-0775", 0o775),
+                ("world-write-0777", 0o777),
+                ("setuid-4755", 0o4755),
+                ("setgid-2755", 0o2755),
+            ] {
+                let h = bin_dir.join(format!("seed-rpc-{name}"));
+                write_helper(&h, file_mode);
+                assert_eq!(
+                    seed_claude_boundary_mail_hook_command(Some(&h)),
+                    None,
+                    "untrusted helper mode {name} must be refused"
+                );
+            }
+
+            // #9658: Deterministic wrong-UID refusal via pure UID/mode check (works even as root)
+            // #9658: plus filesystem check when running as a non-root UID.
+            assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+                2000, 0o100755, 1000
+            ));
+            if euid != 0 {
+                let foreign_euid = euid.wrapping_add(1).max(1);
+                assert_eq!(
+                    crate::worker_isolation::trusted_seed_helper_executable_with_euid(
+                        &regular,
+                        foreign_euid,
+                        std::slice::from_ref(&fake_home),
+                        Some(&fake_seed_home),
+                        Some(&fake_sandbox_base),
+                        None,
+                        &prop,
+                    ),
+                    None
+                );
+            }
+        }
+    }
+
+    // #9658: Verify Seed Claude launches install minimal `--no-spill` `--settings` while ignoring
+    // #9658: `provider_lifecycle_hooks`, skip symlinks/writable/non-exec/missing siblings gracefully,
+    // #9658: stay token- and session-id-gated, and preserve legacy `seed_agent_tools: false`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_seed_agent_tools_installs_minimal_mail_hook_and_ignores_lifecycle_hooks_9658() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("seed-claude-launch-9658")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (binary_path, args_path) = super::tests::install_fake_claude(&root);
+        let trusted_dir = root.join("trusted-bin");
+        std::fs::create_dir_all(&trusted_dir).unwrap();
+        std::fs::set_permissions(&trusted_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let seed_rpc = trusted_dir.join(rsi_common::identity::HELPER_RPC);
+        std::fs::write(&seed_rpc, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&seed_rpc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let symlink_rpc = trusted_dir.join("seed-rpc-symlink");
+        std::os::unix::fs::symlink(&seed_rpc, &symlink_rpc).unwrap();
+        let nonexec_rpc = trusted_dir.join("seed-rpc-nonexec");
+        std::fs::write(&nonexec_rpc, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&nonexec_rpc, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let writable_dir = root.join("writable-bin");
+        std::fs::create_dir_all(&writable_dir).unwrap();
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let writable_dir_rpc = writable_dir.join(rsi_common::identity::HELPER_RPC);
+        std::fs::write(&writable_dir_rpc, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&writable_dir_rpc, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let runtime_config = RuntimeConfig::from_config(&crate::config::Config::from_env());
+        runtime_config
+            .update_field(
+                "provider_lifecycle_hooks",
+                &serde_json::json!("StopFailure,PreCompact,SessionStart"),
+            )
+            .expect("enable all lifecycle hooks");
+
+        let make_client = |hook_path: Option<PathBuf>| ClaudeClient {
+            binary_path: binary_path.clone(),
+            runtime_config: Some(Arc::clone(&runtime_config)),
+            agent_mcp_path: None,
+            boundary_mail_hook_path: hook_path,
+        };
+
+        let base_cfg = LaunchConfig {
+            working_dir: Some(root.clone()),
+            provider: Some(rsi_common::types::SessionProvider::Claude),
+            rsi_session_id: Some(uuid::Uuid::new_v4()),
+            rsi_session_token: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+            inject_harness_preamble: true,
+            seed_agent_tools: true,
+            ..LaunchConfig::for_query("seed claude mail hook")
+        };
+
+        // #9658: Tokened Seed launch with trusted `seed-rpc` installs ONLY AskUserQuestion + PostToolUse
+        // #9658: running `--seed boundary-mail-hook --no-spill`.
+        let (mut proc, mut rx) = make_client(Some(seed_rpc.clone()))
+            .launch(
+                &base_cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .unwrap();
+        while rx.recv().await.is_some() {}
+        assert!(proc.wait().await.unwrap().success());
+        let args = super::tests::read_nul_args(&args_path);
+        let pos = args
+            .iter()
+            .position(|a| a == "--settings")
+            .unwrap_or_else(|| panic!("expected --settings in {args:?}"));
+        let expected_cmd = format!(
+            "'{}' --seed boundary-mail-hook --no-spill",
+            seed_rpc.display()
+        );
+        assert_eq!(
+            args[pos + 1],
+            rsi_common::boundary_mail_hook::claude_seed_settings_json(&expected_cmd)
+        );
+        let settings: serde_json::Value = serde_json::from_str(&args[pos + 1]).unwrap();
+        let hooks = settings["hooks"].as_object().unwrap();
+        assert_eq!(hooks.len(), 2, "{hooks:?}");
+        assert_eq!(hooks["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            hooks["PreToolUse"][0]["matcher"],
+            rsi_common::boundary_mail_hook::ASK_USER_QUESTION_TOOL
+        );
+        assert_eq!(hooks["PostToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(hooks["PostToolUse"][0]["matcher"], "*");
+        for forbidden in [
+            "StopFailure",
+            "PreCompact",
+            "SessionStart",
+            "UserPromptSubmit",
+        ] {
+            assert!(!hooks.contains_key(forbidden), "{forbidden} in {hooks:?}");
+        }
+
+        // #9658: Symlinked, non-exec, world-writable-dir, missing, or None `seed-rpc` skips `--settings`.
+        for skipped_path in [
+            Some(symlink_rpc),
+            Some(nonexec_rpc),
+            Some(writable_dir_rpc),
+            Some(trusted_dir.join("missing-seed-rpc")),
+            None,
+        ] {
+            let (mut p, mut r) = make_client(skipped_path.clone())
+                .launch(
+                    &base_cfg,
+                    CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("seed launch must skip gracefully ({skipped_path:?}): {e}")
+                });
+            while r.recv().await.is_some() {}
+            assert!(p.wait().await.unwrap().success());
+            let a = super::tests::read_nul_args(&args_path);
+            assert!(
+                a.iter().all(|arg| arg != "--settings"),
+                "unexpected --settings for {skipped_path:?}: {a:?}"
+            );
+        }
+
+        // #9658: Missing session token or missing session id never installs `--settings`.
+        for (sid, tok) in [
+            (base_cfg.rsi_session_id, None),
+            (None, base_cfg.rsi_session_token.clone()),
+        ] {
+            let mut gated = base_cfg.clone();
+            gated.rsi_session_id = sid;
+            gated.rsi_session_token = tok;
+            let (mut p, mut r) = make_client(Some(seed_rpc.clone()))
+                .launch(
+                    &gated,
+                    CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+                )
+                .unwrap();
+            while r.recv().await.is_some() {}
+            assert!(p.wait().await.unwrap().success());
+            let a = super::tests::read_nul_args(&args_path);
+            assert!(a.iter().all(|arg| arg != "--settings"), "{a:?}");
+        }
+
+        // #9658: Symlinked `seed-agent-mcp` is rejected in Seed mode (no `--mcp-config`).
+        let real_mcp = trusted_dir.join(rsi_common::identity::HELPER_AGENT_MCP);
+        std::fs::write(&real_mcp, "#!/bin/sh\n").unwrap();
+        let symlink_mcp = trusted_dir.join("seed-agent-mcp-symlink");
+        std::os::unix::fs::symlink(&real_mcp, &symlink_mcp).unwrap();
+        let mcp_link_client = ClaudeClient {
+            binary_path: binary_path.clone(),
+            runtime_config: Some(Arc::clone(&runtime_config)),
+            agent_mcp_path: Some(symlink_mcp),
+            boundary_mail_hook_path: None,
+        };
+        let (mut mp, mut mr) = mcp_link_client
+            .launch(
+                &base_cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .unwrap();
+        while mr.recv().await.is_some() {}
+        assert!(mp.wait().await.unwrap().success());
+        let mcp_link_args = super::tests::read_nul_args(&args_path);
+        assert!(
+            mcp_link_args.iter().all(|a| a != "--mcp-config"),
+            "symlinked seed-agent-mcp must be rejected in Seed mode: {mcp_link_args:?}"
+        );
+
+        // #9658: Legacy `seed_agent_tools: false` retains Bash/file guards and enabled lifecycle hooks.
+        let mut legacy_cfg = base_cfg;
+        legacy_cfg.seed_agent_tools = false;
+        let (mut p, mut r) = make_client(Some(seed_rpc))
+            .launch(
+                &legacy_cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .unwrap();
+        while r.recv().await.is_some() {}
+        assert!(p.wait().await.unwrap().success());
+        let legacy_args = super::tests::read_nul_args(&args_path);
+        let legacy_pos = legacy_args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("legacy --settings");
+        let legacy_settings: serde_json::Value =
+            serde_json::from_str(&legacy_args[legacy_pos + 1]).unwrap();
+        let legacy_hooks = legacy_settings["hooks"].as_object().unwrap();
+        assert_eq!(legacy_hooks["PreToolUse"][0]["matcher"], "Bash");
+        assert!(legacy_hooks.contains_key("StopFailure"));
+        assert!(legacy_hooks.contains_key("PreCompact"));
+        assert!(legacy_hooks.contains_key("SessionStart"));
     }
 }

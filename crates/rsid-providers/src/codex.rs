@@ -660,8 +660,11 @@ impl CodexClient {
         if config.rsi_session_id.is_some() && config.rsi_session_token.is_some() {
             if config.seed_agent_tools {
                 // #9635: Seed S1 registers `identity::MCP_SERVER_NAME` ("seed-agent") with `args=["--seed"]`,
-                // #9635: skips boundary-mail/lifecycle hooks, and warns+skips MCP when sibling is absent.
-                if !self.agent_mcp_path.is_absolute() || !self.agent_mcp_path.is_file() {
+                // #9658: rejects symlinks to match `worker_isolation.rs`, and warns+skips MCP when absent.
+                if !self.agent_mcp_path.is_absolute()
+                    || !std::fs::symlink_metadata(&self.agent_mcp_path)
+                        .is_ok_and(|meta| meta.file_type().is_file())
+                {
                     tracing::warn!(
                         path = %self.agent_mcp_path.display(),
                         "seed-agent-mcp sibling missing; Codex seed session gets no native agent MCP tools"
@@ -683,6 +686,23 @@ impl CodexClient {
                             rsi_common::identity::ENV_SESSION_TOKEN,
                             rsi_common::identity::ENV_SOCKET
                         ));
+                }
+                // #9658: Optionally install minimal mail-only PostToolUse boundary-mail hook +
+                // #9658: single-key trust state independently of `seed-agent-mcp` presence.
+                match crate::claude::seed_codex_boundary_mail_hook_command(
+                    self.boundary_mail_hook_path.as_deref(),
+                ) {
+                    Some(command) => {
+                        for hook_override in codex_seed_session_hook_overrides(&command) {
+                            cmd.arg("-c").arg(hook_override);
+                        }
+                    }
+                    None => {
+                        tracing::warn!(
+                            path = ?self.boundary_mail_hook_path,
+                            "seed-rpc sibling missing or unusable; Codex seed session gets no boundary-mail hook"
+                        );
+                    }
                 }
             } else {
                 if !self.agent_mcp_path.is_absolute() || !self.agent_mcp_path.is_file() {
@@ -864,6 +884,7 @@ impl CodexClient {
     fn session_start_hook_installed(&self, config: &LaunchConfig) -> bool {
         // #9566: match build_cmd_with_custom_provider and claude.rs:1182,1191.
         // #9635: Seed S1 launches install no boundary-mail/lifecycle hook.
+        // #9658: Seed S6d installs only PostToolUse mail hook; SessionStart remains disabled.
         config.inject_harness_preamble
             && !config.seed_agent_tools
             && config.rsi_session_id.is_some()
@@ -1644,6 +1665,19 @@ pub(crate) fn codex_session_hook_overrides(command: &str) -> [String; 3] {
         codex_boundary_mail_hook_override(command),
         codex_custody_hook_override(command),
         codex_boundary_mail_hook_trust_override(command),
+    ]
+}
+
+/// #9658: The two `-c` values a Seed Codex launch passes to install and trust
+/// only the mail-only boundary-mail `PostToolUse` hook (zero custody
+/// `PreToolUse` hook and zero lifecycle hooks).
+pub(crate) fn codex_seed_session_hook_overrides(command: &str) -> [String; 2] {
+    [
+        codex_boundary_mail_hook_override(command),
+        format!(
+            "hooks.state={{\"{CODEX_BOUNDARY_MAIL_HOOK_KEY}\"={{trusted_hash=\"{}\"}}}}",
+            codex_boundary_mail_hook_trust_hash(command)
+        ),
     ]
 }
 
@@ -9382,5 +9416,229 @@ mod seed_instruction_and_token_gate_tests {
         assert!(!captured.contains(bearer), "{captured}");
 
         rsi_common::session_token_redaction::untrack_live_verifier(&verifier);
+    }
+
+    // #9658: Verify Seed Codex launches emit ONLY PostToolUse + single-key hooks.state regardless
+    // #9658: of `provider_lifecycle_hooks` or missing `seed-agent-mcp`, skip symlink/writable/non-exec
+    // #9658: or missing `seed-rpc` gracefully, stay token/id-gated, and preserve legacy behavior.
+    #[test]
+    fn codex_seed_agent_tools_installs_minimal_post_tool_use_mail_hook_and_ignores_lifecycle_hooks_9658()
+     {
+        let dir = tempfile::Builder::new()
+            .prefix("seed-codex-launch-9658")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let trusted_bin = root.join("trusted-bin");
+        std::fs::create_dir_all(&trusted_bin).unwrap();
+        let mcp = trusted_bin.join(rsi_common::identity::HELPER_AGENT_MCP);
+        let rpc = trusted_bin.join(rsi_common::identity::HELPER_RPC);
+        std::fs::write(&mcp, "#!/bin/sh\n").unwrap();
+        std::fs::write(&rpc, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&trusted_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&rpc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rc = RuntimeConfig::from_config(&crate::config::Config::from_env());
+        rc.update_field(
+            "provider_lifecycle_hooks",
+            &serde_json::json!("StopFailure,PreCompact,SessionStart"),
+        )
+        .expect("enable all lifecycle hooks");
+
+        let expected_cmd = format!("'{}' --seed boundary-mail-hook --mail-only", rpc.display());
+
+        // #9658: Fresh and resumed Seed Codex launches work both with and without `seed-agent-mcp`.
+        for (mcp_path, expect_mcp) in [
+            (mcp.clone(), true),
+            (PathBuf::from("/nonexistent/seed-agent-mcp"), false),
+        ] {
+            let client = CodexClient::with_paths_for_test(
+                PathBuf::from("/usr/bin/true"),
+                mcp_path,
+                Arc::clone(&rc),
+            )
+            .with_boundary_mail_hook_path_for_test(Some(rpc.clone()))
+            .without_resume_history_validation_for_test();
+            for resume in [None, Some("thread-9658".to_string())] {
+                let cfg = LaunchConfig {
+                    working_dir: Some(root.clone()),
+                    provider: Some(rsi_common::types::SessionProvider::Codex),
+                    rsi_session_id: Some(uuid::Uuid::new_v4()),
+                    rsi_session_token: Some(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                    ),
+                    resume_session_id: resume.clone(),
+                    inject_harness_preamble: true,
+                    seed_agent_tools: true,
+                    ..LaunchConfig::for_query("seed codex mail hook")
+                };
+                assert!(
+                    !client.session_start_hook_installed(&cfg),
+                    "Seed Codex launch must never install SessionStart hook"
+                );
+                let args = super::tests::cmd_args(&client.build_cmd(&cfg).unwrap());
+                assert_eq!(
+                    args.iter()
+                        .any(|a| a.starts_with("mcp_servers.seed-agent.")),
+                    expect_mcp,
+                    "{args:?}"
+                );
+                let overrides: Vec<toml::Table> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-c" && pair[1].starts_with("hooks."))
+                    .map(|pair| toml::from_str(&pair[1]).expect("valid TOML hook override"))
+                    .collect();
+                assert_eq!(
+                    overrides.len(),
+                    2,
+                    "Seed Codex must emit exactly 2 hook overrides ({resume:?}): {args:?}"
+                );
+                let group = &overrides[0]["hooks"]["PostToolUse"][0];
+                assert_eq!(group["matcher"].as_str(), Some("*"));
+                let handler = &group["hooks"][0];
+                assert_eq!(handler["type"].as_str(), Some("command"));
+                assert_eq!(handler["command"].as_str(), Some(expected_cmd.as_str()));
+                assert_eq!(
+                    handler["timeout"].as_integer(),
+                    Some(rsi_common::boundary_mail_hook::CLAUDE_HOOK_TIMEOUT_SECS as i64)
+                );
+                assert_eq!(handler["additionalContextLimit"].as_integer(), Some(0));
+
+                let state = overrides[1]["hooks"]["state"]
+                    .as_table()
+                    .expect("hooks.state table");
+                assert_eq!(
+                    state.len(),
+                    1,
+                    "only CODEX_BOUNDARY_MAIL_HOOK_KEY may be trusted: {state:?}"
+                );
+                assert_eq!(
+                    state[CODEX_BOUNDARY_MAIL_HOOK_KEY]["trusted_hash"].as_str(),
+                    Some(codex_boundary_mail_hook_trust_hash(&expected_cmd).as_str())
+                );
+                assert!(state.get(CODEX_CUSTODY_HOOK_KEY).is_none());
+                assert!(args.iter().all(|a| !a.starts_with("hooks.PreToolUse")
+                    && !a.starts_with("hooks.PreCompact")
+                    && !a.starts_with("hooks.SessionStart")
+                    && !a.starts_with("hooks.UserPromptSubmit")
+                    && !a.contains("bypass-hook-trust")));
+            }
+        }
+
+        // #9658: Symlinked, non-exec, world-writable-dir, missing, or None `seed-rpc` skips hooks cleanly.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut skipped_paths = vec![None, Some(trusted_bin.join("missing-seed-rpc"))];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let symlink_rpc = trusted_bin.join("seed-rpc-symlink");
+            std::os::unix::fs::symlink(&rpc, &symlink_rpc).unwrap();
+            skipped_paths.push(Some(symlink_rpc));
+
+            let nonexec_rpc = trusted_bin.join("seed-rpc-nonexec");
+            std::fs::write(&nonexec_rpc, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&nonexec_rpc, std::fs::Permissions::from_mode(0o644)).unwrap();
+            skipped_paths.push(Some(nonexec_rpc));
+
+            let writable_dir = root.join("writable-bin");
+            std::fs::create_dir_all(&writable_dir).unwrap();
+            std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            let writable_rpc = writable_dir.join(rsi_common::identity::HELPER_RPC);
+            std::fs::write(&writable_rpc, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&writable_rpc, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            skipped_paths.push(Some(writable_rpc));
+        }
+        let base_cfg = LaunchConfig {
+            working_dir: Some(root),
+            provider: Some(rsi_common::types::SessionProvider::Codex),
+            rsi_session_id: Some(uuid::Uuid::new_v4()),
+            rsi_session_token: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+            inject_harness_preamble: true,
+            seed_agent_tools: true,
+            ..LaunchConfig::for_query("seed codex optional hook")
+        };
+        for skipped in skipped_paths {
+            let client = CodexClient::with_paths_for_test(
+                PathBuf::from("/usr/bin/true"),
+                mcp.clone(),
+                Arc::clone(&rc),
+            )
+            .with_boundary_mail_hook_path_for_test(skipped.clone());
+            let args = super::tests::cmd_args(&client.build_cmd(&base_cfg).unwrap());
+            assert!(
+                args.iter().all(|a| !a.starts_with("hooks.")),
+                "skipped path {skipped:?} must emit no hooks: {args:?}"
+            );
+        }
+
+        // #9658: Symlinked `seed-agent-mcp` is rejected in Seed mode (zero `mcp_servers.seed-agent.*`).
+        #[cfg(unix)]
+        {
+            let symlink_mcp = trusted_bin.join("seed-agent-mcp-symlink");
+            std::os::unix::fs::symlink(&mcp, &symlink_mcp).unwrap();
+            let mcp_link_client = CodexClient::with_paths_for_test(
+                PathBuf::from("/usr/bin/true"),
+                symlink_mcp,
+                Arc::clone(&rc),
+            )
+            .with_boundary_mail_hook_path_for_test(None);
+            let mcp_link_args =
+                super::tests::cmd_args(&mcp_link_client.build_cmd(&base_cfg).unwrap());
+            assert!(
+                mcp_link_args.iter().all(|a| !a.starts_with("mcp_servers.")),
+                "symlinked seed-agent-mcp must be rejected in Seed mode: {mcp_link_args:?}"
+            );
+        }
+
+        // #9658: Tokenless or ID-less Seed Codex launches never emit `hooks.*` overrides.
+        let present_client =
+            CodexClient::with_paths_for_test(PathBuf::from("/usr/bin/true"), mcp, Arc::clone(&rc))
+                .with_boundary_mail_hook_path_for_test(Some(rpc));
+        for (sid, tok) in [
+            (base_cfg.rsi_session_id, None),
+            (None, base_cfg.rsi_session_token.clone()),
+        ] {
+            let mut gated = base_cfg.clone();
+            gated.rsi_session_id = sid;
+            gated.rsi_session_token = tok;
+            let args = super::tests::cmd_args(&present_client.build_cmd(&gated).unwrap());
+            assert!(
+                args.iter().all(|a| !a.starts_with("hooks.")),
+                "ungated launch must emit no hooks: {args:?}"
+            );
+        }
+
+        // #9658: Legacy `seed_agent_tools: false` retains custody PreToolUse and lifecycle hooks.
+        let mut legacy_cfg = base_cfg;
+        legacy_cfg.seed_agent_tools = false;
+        assert!(present_client.session_start_hook_installed(&legacy_cfg));
+        let legacy_args = super::tests::cmd_args(&present_client.build_cmd(&legacy_cfg).unwrap());
+        assert!(
+            legacy_args
+                .iter()
+                .any(|a| a.starts_with("hooks.PreToolUse=")),
+            "{legacy_args:?}"
+        );
+        assert!(
+            legacy_args
+                .iter()
+                .any(|a| a.starts_with("hooks.SessionStart=")),
+            "{legacy_args:?}"
+        );
+        assert!(
+            legacy_args
+                .iter()
+                .any(|a| a.starts_with("hooks.PreCompact=")),
+            "{legacy_args:?}"
+        );
     }
 }

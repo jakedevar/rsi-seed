@@ -588,14 +588,31 @@ fn collect_use_tree_aliases(
             prefix.pop();
         }
         UseTree::Name(name) => {
-            let mut canonical = prefix.clone();
-            canonical.push(name.ident.to_string());
-            insert_canonical_alias(name.ident.to_string(), canonical, aliases, ambiguous);
+            if name.ident == "self" {
+                if let Some(parent) = prefix.last()
+                    && parent != "self"
+                {
+                    insert_canonical_alias(parent.clone(), prefix.clone(), aliases, ambiguous);
+                }
+            } else {
+                let mut canonical = prefix.clone();
+                canonical.push(name.ident.to_string());
+                insert_canonical_alias(name.ident.to_string(), canonical, aliases, ambiguous);
+            }
         }
         UseTree::Rename(rename) => {
-            let mut canonical = prefix.clone();
-            canonical.push(rename.ident.to_string());
-            insert_canonical_alias(rename.rename.to_string(), canonical, aliases, ambiguous);
+            if rename.ident == "self" {
+                insert_canonical_alias(
+                    rename.rename.to_string(),
+                    prefix.clone(),
+                    aliases,
+                    ambiguous,
+                );
+            } else {
+                let mut canonical = prefix.clone();
+                canonical.push(rename.ident.to_string());
+                insert_canonical_alias(rename.rename.to_string(), canonical, aliases, ambiguous);
+            }
         }
         UseTree::Group(group) => {
             for tree in &group.items {
@@ -3014,20 +3031,49 @@ fn collect_file_use_names(items: &[Item], names: &mut HashSet<String>) {
     }
 }
 
+// #1655: collect imported names while resolving `foo::{self}` to `foo` and `foo::{self as X}` to `X`.
 fn collect_use_names(tree: &UseTree, count_glob: bool, names: &mut HashSet<String>) {
+    collect_use_names_with_parent(tree, None, count_glob, names);
+}
+
+// #1655: track parent ident across UseTree::Path and UseTree::Group so `{self}` records the parent ident.
+fn collect_use_names_with_parent(
+    tree: &UseTree,
+    parent: Option<&str>,
+    count_glob: bool,
+    names: &mut HashSet<String>,
+) {
     match tree {
-        UseTree::Path(path) => collect_use_names(&path.tree, count_glob, names),
+        UseTree::Path(path) => {
+            let segment = ident_name(&path.ident);
+            collect_use_names_with_parent(&path.tree, Some(&segment), count_glob, names);
+        }
         UseTree::Name(name) => {
-            names.insert(ident_name(&name.ident));
+            let leaf = ident_name(&name.ident);
+            if leaf == "self" {
+                if let Some(parent_name) = parent
+                    && parent_name != "self"
+                {
+                    names.insert(parent_name.to_string());
+                }
+            } else {
+                names.insert(leaf);
+            }
         }
         UseTree::Rename(rename) => {
-            names.insert(ident_name(&rename.ident));
-            names.insert(ident_name(&rename.rename));
+            let source = ident_name(&rename.ident);
+            let alias = ident_name(&rename.rename);
+            if source == "self" {
+                names.insert(alias);
+            } else {
+                names.insert(source);
+                names.insert(alias);
+            }
         }
         UseTree::Group(group) => group
             .items
             .iter()
-            .for_each(|tree| collect_use_names(tree, count_glob, names)),
+            .for_each(|tree| collect_use_names_with_parent(tree, parent, count_glob, names)),
         UseTree::Glob(_) if count_glob => {
             names.insert(SHADOW_GLOB.to_string());
         }
@@ -3286,7 +3332,11 @@ fn signatures_have_parity(left: &Signature, right: &Signature) -> bool {
         && abis_match(left.abi.as_ref(), right.abi.as_ref())
         && left.ident == right.ident
         && generics_match(&left.generics, &right.generics)
-        && left.variadic.is_some() == right.variadic.is_some()
+        && match (&left.variadic, &right.variadic) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.attrs.is_empty() && right.attrs.is_empty(),
+            _ => false,
+        }
         && left.inputs.len() == right.inputs.len()
         && left
             .inputs
@@ -3318,7 +3368,9 @@ fn generics_match(left: &syn::Generics, right: &syn::Generics) -> bool {
         .zip(right.params.iter())
         .all(|(left, right)| match (left, right) {
             (syn::GenericParam::Lifetime(left), syn::GenericParam::Lifetime(right)) => {
-                left.lifetime.ident == right.lifetime.ident
+                left.attrs.is_empty()
+                    && right.attrs.is_empty()
+                    && left.lifetime.ident == right.lifetime.ident
                     && left.bounds.len() == right.bounds.len()
                     && left
                         .bounds
@@ -3327,7 +3379,9 @@ fn generics_match(left: &syn::Generics, right: &syn::Generics) -> bool {
                         .all(|(l, r)| l.ident == r.ident)
             }
             (syn::GenericParam::Type(left), syn::GenericParam::Type(right)) => {
-                left.ident == right.ident
+                left.attrs.is_empty()
+                    && right.attrs.is_empty()
+                    && left.ident == right.ident
                     && type_param_bounds_match(&left.bounds, &right.bounds)
                     && match (&left.default, &right.default) {
                         (None, None) => true,
@@ -3336,7 +3390,9 @@ fn generics_match(left: &syn::Generics, right: &syn::Generics) -> bool {
                     }
             }
             (syn::GenericParam::Const(left), syn::GenericParam::Const(right)) => {
-                left.ident == right.ident
+                left.attrs.is_empty()
+                    && right.attrs.is_empty()
+                    && left.ident == right.ident
                     && types_match(&left.ty, &right.ty)
                     && left.default.is_none()
                     && right.default.is_none()
@@ -3378,11 +3434,13 @@ fn generics_match(left: &syn::Generics, right: &syn::Generics) -> bool {
     params_equal && where_equal
 }
 
-// #1655: compare function arguments by receiver shape or parameter type while allowing underscore-prefixed stub bindings.
+// #1655: compare function arguments by receiver shape or parameter type while requiring empty param attributes on both twins.
 fn fn_args_match(left: &FnArg, right: &FnArg) -> bool {
     match (left, right) {
         (FnArg::Receiver(left), FnArg::Receiver(right)) => {
-            left.mutability.is_some() == right.mutability.is_some()
+            left.attrs.is_empty()
+                && right.attrs.is_empty()
+                && left.mutability.is_some() == right.mutability.is_some()
                 && match (&left.kind, &right.kind) {
                     (syn::ReceiverKind::Value, syn::ReceiverKind::Value) => true,
                     (
@@ -3400,7 +3458,9 @@ fn fn_args_match(left: &FnArg, right: &FnArg) -> bool {
                     _ => false,
                 }
         }
-        (FnArg::Typed(left), FnArg::Typed(right)) => types_match(&left.ty, &right.ty),
+        (FnArg::Typed(left), FnArg::Typed(right)) => {
+            left.attrs.is_empty() && right.attrs.is_empty() && types_match(&left.ty, &right.ty)
+        }
         _ => false,
     }
 }
@@ -3550,7 +3610,7 @@ fn type_param_bounds_match(
             })
 }
 
-// #1655: positively verify a fallback twin body is only an immediate Err(..), Ok(None), or None return with zero side effects.
+// #1655: positively verify a fallback twin body is only an immediate Err(..), Ok(None), or None return with zero side effects or prelude shadowing.
 fn is_pure_stub_twin(file: &syn::File, stub: AstItem<'_>, scope: &ValidationScope<'_>) -> bool {
     let [stmt] = stub.block.stmts.as_slice() else {
         return false;
@@ -3564,7 +3624,118 @@ fn is_pure_stub_twin(file: &syn::File, stub: AstItem<'_>, scope: &ValidationScop
         return false;
     };
     let shadowed = shadowed_callee_names(file, stub);
-    is_pure_stub_return_expr(file, stub.module_items, expr, &shadowed, scope)
+    let mut prelude_shadows = shadowed.clone();
+    collect_module_scope_shadows(stub.module_items, &mut prelude_shadows);
+    if prelude_shadows.contains(SHADOW_GLOB)
+        || ["Err", "Ok", "Some", "None"]
+            .iter()
+            .any(|name| prelude_shadows.contains(*name))
+    {
+        return false;
+    }
+    is_pure_stub_return_expr(
+        file,
+        stub.module_items,
+        expr,
+        &shadowed,
+        &prelude_shadows,
+        scope,
+    )
+}
+
+// #1655: collect all non-test module-scope value/type/import/macro names that can shadow prelude symbols in a stub twin.
+fn collect_module_scope_shadows(module_items: &[Item], names: &mut HashSet<String>) {
+    for item in module_items {
+        if item_is_test(item) {
+            continue;
+        }
+        match item {
+            Item::Fn(function) => {
+                names.insert(ident_name(&function.sig.ident));
+            }
+            Item::Const(constant) => {
+                names.insert(ident_name(&constant.ident));
+            }
+            Item::Static(item_static) => {
+                names.insert(ident_name(&item_static.ident));
+            }
+            Item::Struct(item_struct) => {
+                names.insert(ident_name(&item_struct.ident));
+            }
+            Item::Enum(item_enum) => {
+                names.insert(ident_name(&item_enum.ident));
+            }
+            Item::Type(item_type) => {
+                names.insert(ident_name(&item_type.ident));
+            }
+            Item::Union(item_union) => {
+                names.insert(ident_name(&item_union.ident));
+            }
+            Item::Trait(item_trait) => {
+                names.insert(ident_name(&item_trait.ident));
+            }
+            Item::TraitAlias(alias) => {
+                names.insert(ident_name(&alias.ident));
+            }
+            Item::Mod(module) => {
+                names.insert(ident_name(&module.ident));
+            }
+            Item::ExternCrate(extern_crate) => {
+                let name = extern_crate.rename.as_ref().map_or_else(
+                    || ident_name(&extern_crate.ident),
+                    |(_, alias)| ident_name(alias),
+                );
+                names.insert(name);
+            }
+            Item::Use(item_use) => collect_use_names(&item_use.tree, true, names),
+            Item::ForeignMod(foreign) => {
+                for foreign_item in &foreign.items {
+                    match foreign_item {
+                        syn::ForeignItem::Fn(function) => {
+                            names.insert(ident_name(&function.sig.ident));
+                        }
+                        syn::ForeignItem::Static(item_static) => {
+                            names.insert(ident_name(&item_static.ident));
+                        }
+                        syn::ForeignItem::Type(item_type) => {
+                            names.insert(ident_name(&item_type.ident));
+                        }
+                        _ => {
+                            names.insert(SHADOW_GLOB.to_string());
+                        }
+                    }
+                }
+            }
+            Item::Impl(_) => {}
+            _ => {
+                names.insert(SHADOW_GLOB.to_string());
+            }
+        }
+    }
+}
+
+// #1655: reject helper string conversions when any non-test trait in the file defines into/to_string/to_owned or a macro item.
+fn file_defines_conversion_trait_method(items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        if item_is_test(item) {
+            return false;
+        }
+        match item {
+            Item::Trait(item_trait) => item_trait.items.iter().any(|trait_item| match trait_item {
+                syn::TraitItem::Fn(method) => matches!(
+                    ident_name(&method.sig.ident).as_str(),
+                    "into" | "to_string" | "to_owned"
+                ),
+                syn::TraitItem::Macro(_) | syn::TraitItem::Verbatim(_) => true,
+                _ => false,
+            }),
+            Item::Mod(module) => module
+                .content
+                .as_ref()
+                .is_some_and(|(_, nested)| file_defines_conversion_trait_method(nested)),
+            _ => false,
+        }
+    })
 }
 
 // #1655: unwrap optional parentheses, groups, or a single explicit `return <expr>`.
@@ -3594,10 +3765,11 @@ fn is_pure_stub_return_expr(
     module_items: &[Item],
     expr: &Expr,
     shadowed: &HashSet<String>,
+    prelude_shadows: &HashSet<String>,
     scope: &ValidationScope<'_>,
 ) -> bool {
     match unwrap_parens(expr) {
-        Expr::Path(path) => is_prelude_variant_path(path, shadowed, "Option", "None"),
+        Expr::Path(path) => is_prelude_variant_path(path, prelude_shadows, "Option", "None"),
         Expr::Call(call) => {
             let Expr::Path(func) = unwrap_parens(call.func.as_ref()) else {
                 return false;
@@ -3606,13 +3778,20 @@ fn is_pure_stub_return_expr(
                 return false;
             }
             let arg = unwrap_parens(&call.args[0]);
-            if is_prelude_variant_path(func, shadowed, "Result", "Err") {
-                return is_pure_stub_error_payload(file, module_items, arg, shadowed, scope);
+            if is_prelude_variant_path(func, prelude_shadows, "Result", "Err") {
+                return is_pure_stub_error_payload(
+                    file,
+                    module_items,
+                    arg,
+                    shadowed,
+                    prelude_shadows,
+                    scope,
+                );
             }
-            if is_prelude_variant_path(func, shadowed, "Result", "Ok") {
+            if is_prelude_variant_path(func, prelude_shadows, "Result", "Ok") {
                 return matches!(
                     arg,
-                    Expr::Path(path) if is_prelude_variant_path(path, shadowed, "Option", "None")
+                    Expr::Path(path) if is_prelude_variant_path(path, prelude_shadows, "Option", "None")
                 );
             }
             false
@@ -3624,7 +3803,7 @@ fn is_pure_stub_return_expr(
 // #1655: match unshadowed prelude Result::{Ok,Err} or Option::None paths (bare or canonical std/core paths).
 fn is_prelude_variant_path(
     path: &ExprPath,
-    shadowed: &HashSet<String>,
+    prelude_shadows: &HashSet<String>,
     enum_name: &str,
     variant_name: &str,
 ) -> bool {
@@ -3639,10 +3818,14 @@ fn is_prelude_variant_path(
         .collect();
     match segments.as_slice() {
         [variant] if variant == variant_name => {
-            !shadowed.contains(SHADOW_GLOB) && !shadowed.contains(variant_name)
+            path.path.leading_colon.is_none()
+                && !prelude_shadows.contains(SHADOW_GLOB)
+                && !prelude_shadows.contains(variant_name)
         }
         [ty, variant] if ty == enum_name && variant == variant_name => {
-            !shadowed.contains(SHADOW_GLOB) && !shadowed.contains(enum_name)
+            path.path.leading_colon.is_none()
+                && !prelude_shadows.contains(SHADOW_GLOB)
+                && !prelude_shadows.contains(enum_name)
         }
         [root, module, ty, variant]
             if matches!(root.as_str(), "std" | "core")
@@ -3651,7 +3834,8 @@ fn is_prelude_variant_path(
                 && ty == enum_name
                 && variant == variant_name =>
         {
-            true
+            path.path.leading_colon.is_some()
+                || (!prelude_shadows.contains(SHADOW_GLOB) && !prelude_shadows.contains(root))
         }
         _ => false,
     }
@@ -3663,6 +3847,7 @@ fn is_pure_stub_error_payload(
     module_items: &[Item],
     expr: &Expr,
     shadowed: &HashSet<String>,
+    prelude_shadows: &HashSet<String>,
     scope: &ValidationScope<'_>,
 ) -> bool {
     if is_pure_stub_datum(module_items, expr) {
@@ -3678,14 +3863,24 @@ fn is_pure_stub_error_payload(
         return false;
     }
     let helper_name = ident_name(&func.path.segments[0].ident);
-    if shadowed.contains(SHADOW_GLOB) || shadowed.contains(&helper_name) {
+    if shadowed.contains(SHADOW_GLOB)
+        || shadowed.contains(&helper_name)
+        || prelude_shadows.contains(SHADOW_GLOB)
+    {
         return false;
     }
     let args: Vec<&Expr> = call.args.iter().map(unwrap_parens).collect();
     if !args.iter().all(|arg| is_pure_stub_datum(module_items, arg)) {
         return false;
     }
-    is_pure_error_constructor_helper(file, module_items, &helper_name, &args, scope)
+    is_pure_error_constructor_helper(
+        file,
+        module_items,
+        &helper_name,
+        &args,
+        prelude_shadows,
+        scope,
+    )
 }
 
 // #1655: check a call-free pure datum (literal, tuple, or same-module struct/enum construction) with zero method calls, closures, loops, async/await, or macros.
@@ -3702,7 +3897,7 @@ fn is_pure_stub_datum(module_items: &[Item], expr: &Expr) -> bool {
         Expr::Struct(literal) => {
             literal.qself.is_none()
                 && literal.rest.is_none()
-                && is_same_module_struct_or_struct_variant(module_items, &literal.path)
+                && find_same_module_named_fields(module_items, &literal.path).is_some()
                 && literal
                     .fields
                     .iter()
@@ -3713,7 +3908,8 @@ fn is_pure_stub_datum(module_items: &[Item], expr: &Expr) -> bool {
                 return false;
             };
             func.qself.is_none()
-                && is_same_module_tuple_variant_or_struct(module_items, &func.path, call.args.len())
+                && find_same_module_unnamed_fields(module_items, &func.path, call.args.len())
+                    .is_some()
                 && call
                     .args
                     .iter()
@@ -3723,12 +3919,131 @@ fn is_pure_stub_datum(module_items: &[Item], expr: &Expr) -> bool {
     }
 }
 
-// #1655: verify a same-file unconditional fn only constructs a same-module error struct/enum value from literals or literal-bound string parameters.
+// #1655: classify helper parameters to restrict string conversions strictly to proven String targets.
+#[derive(Clone, Copy)]
+enum HelperParamKind {
+    Plain,
+    StrLitRef,
+    StrLitIntoString,
+}
+
+// #1655: match an unshadowed immutable &str parameter type.
+fn is_unshadowed_str_ref(ty: &Type) -> bool {
+    let Type::Reference(reference) = unwrap_type_parens(ty) else {
+        return false;
+    };
+    if reference.mutability.is_some() {
+        return false;
+    }
+    let Type::Path(path) = unwrap_type_parens(&reference.elem) else {
+        return false;
+    };
+    path.qself.is_none()
+        && path.path.leading_colon.is_none()
+        && path.path.segments.len() == 1
+        && path.path.segments[0].arguments.is_empty()
+        && ident_name(&path.path.segments[0].ident) == "str"
+}
+
+// #1655: match an unshadowed String, std::string::String, or alloc::string::String type.
+fn is_unshadowed_string_type(ty: &Type, shadows: &HashSet<String>) -> bool {
+    let Type::Path(path) = unwrap_type_parens(ty) else {
+        return false;
+    };
+    if path.qself.is_some()
+        || !path
+            .path
+            .segments
+            .iter()
+            .all(|segment| segment.arguments.is_empty())
+    {
+        return false;
+    }
+    let segments: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| ident_name(&segment.ident))
+        .collect();
+    match segments.as_slice() {
+        [name] if name == "String" => {
+            path.path.leading_colon.is_none()
+                && !shadows.contains(SHADOW_GLOB)
+                && !shadows.contains("String")
+        }
+        [root, module, name]
+            if matches!(root.as_str(), "std" | "alloc")
+                && module == "string"
+                && name == "String" =>
+        {
+            path.path.leading_colon.is_some()
+                || (!shadows.contains(SHADOW_GLOB) && !shadows.contains(root))
+        }
+        _ => false,
+    }
+}
+
+// #1655: match an unshadowed single-bound `impl Into<String>` (or std/core::convert::Into<String>) parameter type.
+fn is_unshadowed_impl_into_string(ty: &Type, shadows: &HashSet<String>) -> bool {
+    let Type::ImplTrait(impl_trait) = unwrap_type_parens(ty) else {
+        return false;
+    };
+    if impl_trait.bounds.len() != 1 {
+        return false;
+    }
+    let syn::TypeParamBound::Trait(bound) = &impl_trait.bounds[0] else {
+        return false;
+    };
+    if bound.lifetimes.is_some() || bound.maybe.is_some() {
+        return false;
+    }
+    let segments: Vec<&syn::PathSegment> = bound.path.segments.iter().collect();
+    let into_segment = match segments.as_slice() {
+        [into] if ident_name(&into.ident) == "Into" => {
+            if bound.path.leading_colon.is_some()
+                || shadows.contains(SHADOW_GLOB)
+                || shadows.contains("Into")
+            {
+                return false;
+            }
+            *into
+        }
+        [root, convert, into]
+            if matches!(ident_name(&root.ident).as_str(), "std" | "core")
+                && ident_name(&convert.ident) == "convert"
+                && ident_name(&into.ident) == "Into"
+                && root.arguments.is_empty()
+                && convert.arguments.is_empty() =>
+        {
+            let root_name = ident_name(&root.ident);
+            if bound.path.leading_colon.is_none()
+                && (shadows.contains(SHADOW_GLOB) || shadows.contains(&root_name))
+            {
+                return false;
+            }
+            *into
+        }
+        _ => return false,
+    };
+    let syn::PathArguments::AngleBracketed(args) = &into_segment.arguments else {
+        return false;
+    };
+    if args.args.len() != 1 {
+        return false;
+    }
+    matches!(
+        &args.args[0],
+        syn::GenericArgument::Type(inner) if is_unshadowed_string_type(inner, shadows)
+    )
+}
+
+// #1655: verify a same-file unconditional fn only constructs a same-module error struct/enum value from literals or proven String conversions.
 fn is_pure_error_constructor_helper(
     file: &syn::File,
     module_items: &[Item],
     helper_name: &str,
     call_args: &[&Expr],
+    prelude_shadows: &HashSet<String>,
     scope: &ValidationScope<'_>,
 ) -> bool {
     let matches = find_items(file, helper_name);
@@ -3740,6 +4055,8 @@ fn is_pure_error_constructor_helper(
         || !sole_unconditional_fn(module_items, helper_name)
         || helper.signature.asyncness.is_some()
         || matches!(helper.signature.safety, syn::Safety::Unsafe(_))
+        || !helper.signature.generics.params.is_empty()
+        || helper.signature.generics.where_clause.is_some()
         || helper.signature.inputs.len() != call_args.len()
     {
         return false;
@@ -3748,19 +4065,35 @@ fn is_pure_error_constructor_helper(
     if helper_facts.macro_sink || !facts_build_a_value_only(&helper_facts) {
         return false;
     }
-    let mut param_is_str_lit = HashMap::new();
+    let mut helper_shadows = prelude_shadows.clone();
+    helper_shadows.extend(item_shadowed_names(*helper, true));
+    let has_conversion_trait = file_defines_conversion_trait_method(&file.items);
+    let mut params = HashMap::new();
     for (input, arg) in helper.signature.inputs.iter().zip(call_args.iter()) {
         let FnArg::Typed(typed) = input else {
             return false;
         };
+        if !typed.attrs.is_empty() {
+            return false;
+        }
         let Pat::Ident(binding) = typed.pat.as_ref() else {
             return false;
         };
+        if binding.subpat.is_some() {
+            return false;
+        }
         let is_str_lit = matches!(
             unwrap_parens(arg),
             Expr::Lit(literal) if matches!(literal.lit, syn::Lit::Str(_))
         );
-        param_is_str_lit.insert(ident_name(&binding.ident), is_str_lit);
+        let kind = if is_str_lit && is_unshadowed_impl_into_string(&typed.ty, &helper_shadows) {
+            HelperParamKind::StrLitIntoString
+        } else if is_str_lit && is_unshadowed_str_ref(&typed.ty) {
+            HelperParamKind::StrLitRef
+        } else {
+            HelperParamKind::Plain
+        };
+        params.insert(ident_name(&binding.ident), kind);
     }
     let [stmt] = helper.block.stmts.as_slice() else {
         return false;
@@ -3773,57 +4106,108 @@ fn is_pure_error_constructor_helper(
     let Some(expr) = expr else {
         return false;
     };
-    is_pure_error_constructor_body(module_items, expr, &param_is_str_lit)
+    is_pure_error_constructor_body(
+        module_items,
+        expr,
+        &params,
+        &helper_shadows,
+        has_conversion_trait,
+    )
 }
 
-// #1655: require the error-constructor helper body to build only a same-module struct or enum value with no function calls.
+// #1655: require the error-constructor helper body to build only a same-module struct or enum value with typed field checking.
 fn is_pure_error_constructor_body(
     module_items: &[Item],
     expr: &Expr,
-    param_is_str_lit: &HashMap<String, bool>,
+    params: &HashMap<String, HelperParamKind>,
+    helper_shadows: &HashSet<String>,
+    has_conversion_trait: bool,
 ) -> bool {
     match unwrap_parens(expr) {
         Expr::Path(path) => {
             path.qself.is_none() && is_same_module_unit_value(module_items, &path.path)
         }
         Expr::Struct(literal) => {
-            literal.qself.is_none()
-                && literal.rest.is_none()
-                && is_same_module_struct_or_struct_variant(module_items, &literal.path)
-                && literal.fields.iter().all(|field| {
-                    is_pure_helper_field_expr(module_items, &field.expr, param_is_str_lit)
-                })
+            if literal.qself.is_some() || literal.rest.is_some() {
+                return false;
+            }
+            let Some(declared_fields) = find_same_module_named_fields(module_items, &literal.path)
+            else {
+                return false;
+            };
+            literal.fields.iter().all(|field| {
+                let expected_ty = match &field.member {
+                    syn::Member::Named(name) => declared_fields
+                        .named
+                        .iter()
+                        .find(|declared| declared.ident.as_ref() == Some(name))
+                        .map(|declared| &declared.ty),
+                    syn::Member::Unnamed(_) => None,
+                };
+                is_pure_helper_field_expr(
+                    module_items,
+                    &field.expr,
+                    expected_ty,
+                    params,
+                    helper_shadows,
+                    has_conversion_trait,
+                )
+            })
         }
         Expr::Call(call) => {
             let Expr::Path(func) = unwrap_parens(call.func.as_ref()) else {
                 return false;
             };
-            func.qself.is_none()
-                && is_same_module_tuple_variant_or_struct(module_items, &func.path, call.args.len())
-                && call
-                    .args
-                    .iter()
-                    .all(|arg| is_pure_helper_field_expr(module_items, arg, param_is_str_lit))
+            if func.qself.is_some() {
+                return false;
+            }
+            let Some(declared_fields) =
+                find_same_module_unnamed_fields(module_items, &func.path, call.args.len())
+            else {
+                return false;
+            };
+            call.args
+                .iter()
+                .zip(declared_fields.unnamed.iter())
+                .all(|(arg, declared)| {
+                    is_pure_helper_field_expr(
+                        module_items,
+                        arg,
+                        Some(&declared.ty),
+                        params,
+                        helper_shadows,
+                        has_conversion_trait,
+                    )
+                })
         }
         _ => false,
     }
 }
 
-// #1655: allow only literals, forwarded helper params, pure nested constructors, or .into()/.to_string()/.to_owned() on a string-literal param.
+// #1655: disallow arbitrary .into() calls; admit .into()/.to_string()/.to_owned() only on proven string-literal params into unshadowed String fields.
 fn is_pure_helper_field_expr(
     module_items: &[Item],
     expr: &Expr,
-    param_is_str_lit: &HashMap<String, bool>,
+    expected_field_ty: Option<&Type>,
+    params: &HashMap<String, HelperParamKind>,
+    helper_shadows: &HashSet<String>,
+    has_conversion_trait: bool,
 ) -> bool {
     match unwrap_parens(expr) {
         Expr::Lit(_) => true,
-        Expr::Tuple(tuple) => tuple
-            .elems
-            .iter()
-            .all(|elem| is_pure_helper_field_expr(module_items, elem, param_is_str_lit)),
+        Expr::Tuple(tuple) => tuple.elems.iter().all(|elem| {
+            is_pure_helper_field_expr(
+                module_items,
+                elem,
+                None,
+                params,
+                helper_shadows,
+                has_conversion_trait,
+            )
+        }),
         Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
             if let Some(ident) = path.path.get_ident()
-                && param_is_str_lit.contains_key(&ident_name(ident))
+                && params.contains_key(&ident_name(ident))
             {
                 return true;
             }
@@ -3831,22 +4215,45 @@ fn is_pure_helper_field_expr(
         }
         Expr::MethodCall(call)
             if call.args.is_empty()
-                && matches!(
-                    ident_name(&call.method).as_str(),
-                    "into" | "to_string" | "to_owned"
-                ) =>
+                && call.turbofish.is_none()
+                && !has_conversion_trait
+                && !helper_shadows.contains(SHADOW_GLOB)
+                && expected_field_ty
+                    .is_some_and(|ty| is_unshadowed_string_type(ty, helper_shadows)) =>
         {
-            matches!(
-                unwrap_parens(&call.receiver),
-                Expr::Path(path)
-                    if path.qself.is_none()
-                        && path.path.leading_colon.is_none()
-                        && path.path.get_ident().is_some_and(|ident| {
-                            param_is_str_lit.get(&ident_name(ident)) == Some(&true)
-                        })
-            )
+            let Expr::Path(path) = unwrap_parens(&call.receiver) else {
+                return false;
+            };
+            if path.qself.is_some() || path.path.leading_colon.is_some() {
+                return false;
+            }
+            let Some(ident) = path.path.get_ident() else {
+                return false;
+            };
+            let param_kind = params.get(&ident_name(ident)).copied();
+            match ident_name(&call.method).as_str() {
+                "into" => {
+                    !helper_shadows.contains("Into")
+                        && matches!(param_kind, Some(HelperParamKind::StrLitIntoString))
+                }
+                "to_string" => {
+                    !helper_shadows.contains("ToString")
+                        && matches!(param_kind, Some(HelperParamKind::StrLitRef))
+                }
+                "to_owned" => {
+                    !helper_shadows.contains("ToOwned")
+                        && matches!(param_kind, Some(HelperParamKind::StrLitRef))
+                }
+                _ => false,
+            }
         }
-        other => is_pure_error_constructor_body(module_items, other, param_is_str_lit),
+        other => is_pure_error_constructor_body(
+            module_items,
+            other,
+            params,
+            helper_shadows,
+            has_conversion_trait,
+        ),
     }
 }
 
@@ -3871,51 +4278,56 @@ fn is_same_module_unit_value(module_items: &[Item], path: &syn::Path) -> bool {
     }
 }
 
-// #1655: match a unique same-module named-field struct or struct enum variant.
-fn is_same_module_struct_or_struct_variant(module_items: &[Item], path: &syn::Path) -> bool {
+// #1655: resolve the named fields of a unique same-module struct or struct enum variant.
+fn find_same_module_named_fields<'a>(
+    module_items: &'a [Item],
+    path: &syn::Path,
+) -> Option<&'a syn::FieldsNamed> {
     if path.leading_colon.is_some() {
-        return false;
+        return None;
     }
     let segments: Vec<String> = path
         .segments
         .iter()
         .map(|segment| ident_name(&segment.ident))
         .collect();
-    match segments.as_slice() {
-        [struct_name] => find_unique_module_struct(module_items, struct_name)
-            .is_some_and(|item| matches!(item.fields, syn::Fields::Named(_))),
+    let fields = match segments.as_slice() {
+        [struct_name] => &find_unique_module_struct(module_items, struct_name)?.fields,
         [enum_name, variant_name] => {
-            find_unique_module_enum_variant(module_items, enum_name, variant_name)
-                .is_some_and(|variant| matches!(variant.fields, syn::Fields::Named(_)))
+            &find_unique_module_enum_variant(module_items, enum_name, variant_name)?.fields
         }
-        _ => false,
+        _ => return None,
+    };
+    match fields {
+        syn::Fields::Named(named) => Some(named),
+        _ => None,
     }
 }
 
-// #1655: match a unique same-module tuple struct or tuple enum variant with exact field arity (never a fn or inherent method).
-fn is_same_module_tuple_variant_or_struct(
-    module_items: &[Item],
+// #1655: resolve the unnamed fields of a unique same-module tuple struct or tuple enum variant with exact arity.
+fn find_same_module_unnamed_fields<'a>(
+    module_items: &'a [Item],
     path: &syn::Path,
     arity: usize,
-) -> bool {
+) -> Option<&'a syn::FieldsUnnamed> {
     if path.leading_colon.is_some() {
-        return false;
+        return None;
     }
     let segments: Vec<String> = path
         .segments
         .iter()
         .map(|segment| ident_name(&segment.ident))
         .collect();
-    match segments.as_slice() {
-        [struct_name] => find_unique_module_struct(module_items, struct_name).is_some_and(
-            |item| matches!(&item.fields, syn::Fields::Unnamed(fields) if fields.unnamed.len() == arity),
-        ),
+    let fields = match segments.as_slice() {
+        [struct_name] => &find_unique_module_struct(module_items, struct_name)?.fields,
         [enum_name, variant_name] => {
-            find_unique_module_enum_variant(module_items, enum_name, variant_name).is_some_and(
-                |variant| matches!(&variant.fields, syn::Fields::Unnamed(fields) if fields.unnamed.len() == arity),
-            )
+            &find_unique_module_enum_variant(module_items, enum_name, variant_name)?.fields
         }
-        _ => false,
+        _ => return None,
+    };
+    match fields {
+        syn::Fields::Unnamed(unnamed) if unnamed.unnamed.len() == arity => Some(unnamed),
+        _ => None,
     }
 }
 
@@ -5951,54 +6363,53 @@ enum AssociatedSinkCall {
 // #1655: process-launching methods on std/tokio Command detected in UFCS calls.
 const COMMAND_EXEC_METHODS: [&str; 3] = ["spawn", "output", "status"];
 
-// #1655: detect UFCS Command::{spawn,output,status} for std/core/tokio process paths, process::Command, and bare/imported Command.
-fn is_command_exec_path(resolved: &[String]) -> bool {
-    match resolved {
-        [root, module, ty, method] => {
-            matches!(root.as_str(), "std" | "core" | "tokio")
-                && module == "process"
-                && ty == "Command"
-                && COMMAND_EXEC_METHODS.contains(&method.as_str())
-        }
-        [module, ty, method] => {
-            module == "process"
-                && ty == "Command"
-                && COMMAND_EXEC_METHODS.contains(&method.as_str())
-        }
-        [ty, method] => ty == "Command" && COMMAND_EXEC_METHODS.contains(&method.as_str()),
-        _ => false,
-    }
+// #1655: detect UFCS Command::{spawn,output,status} across canonical paths, re-export aliases, and bare Command.
+fn is_command_exec_path(segments: &[String]) -> bool {
+    matches!(
+        segments,
+        [.., ty, method] if ty == "Command" && COMMAND_EXEC_METHODS.contains(&method.as_str())
+    )
 }
 
+// #1655: unwrap paren/group callees and check both written and alias-resolved UFCS paths.
 fn associated_sink_call(
     call: &syn::ExprCall,
     aliases: &HashMap<String, Vec<String>>,
 ) -> Option<AssociatedSinkCall> {
-    let Expr::Path(path) = call.func.as_ref() else {
+    let Expr::Path(path) = unwrap_parens(call.func.as_ref()) else {
         return None;
     };
-    let resolved = resolved_expr_path_segments(path, aliases)?;
-    if is_command_exec_path(&resolved) {
-        return Some(AssociatedSinkCall::CommandSpawn);
+    let written = written_expr_path_segments(path);
+    let resolved = resolved_expr_path_segments(path, aliases);
+    for segments in [resolved.as_deref(), written.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if is_command_exec_path(segments) {
+            return Some(AssociatedSinkCall::CommandSpawn);
+        }
+        match segments {
+            [root, ty, method] if root == "reqwest" && ty == "Client" && method == "post" => {
+                return Some(AssociatedSinkCall::ClientPost);
+            }
+            [root, ty, method]
+                if root == "reqwest" && ty == "RequestBuilder" && method == "send" =>
+            {
+                return Some(AssociatedSinkCall::RequestBuilderSend);
+            }
+            [root, sync, channel, ty, method]
+                if root == "tokio"
+                    && sync == "sync"
+                    && channel == "mpsc"
+                    && ty == "Sender"
+                    && method == "send" =>
+            {
+                return Some(AssociatedSinkCall::SenderSend);
+            }
+            _ => {}
+        }
     }
-    match resolved.as_slice() {
-        [root, ty, method] if root == "reqwest" && ty == "Client" && method == "post" => {
-            Some(AssociatedSinkCall::ClientPost)
-        }
-        [root, ty, method] if root == "reqwest" && ty == "RequestBuilder" && method == "send" => {
-            Some(AssociatedSinkCall::RequestBuilderSend)
-        }
-        [root, sync, channel, ty, method]
-            if root == "tokio"
-                && sync == "sync"
-                && channel == "mpsc"
-                && ty == "Sender"
-                && method == "send" =>
-        {
-            Some(AssociatedSinkCall::SenderSend)
-        }
-        _ => None,
-    }
+    None
 }
 
 /// #6430: an expression path's segments as written, before any alias
@@ -6040,13 +6451,23 @@ fn resolved_type_path_segments(
     }
 }
 
+// #1655: strip leading `self` segments on relative paths before alias lookup so `self::Cmd::output` resolves aliases too.
 fn resolve_path_segments(path: &syn::Path, aliases: &HashMap<String, Vec<String>>) -> Vec<String> {
     let segments: Vec<_> = path
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
         .collect();
-    let Some((first, remainder)) = segments.split_first() else {
+    let trimmed = if path.leading_colon.is_none() {
+        let skip = segments
+            .iter()
+            .take_while(|segment| segment.as_str() == "self")
+            .count();
+        &segments[skip..]
+    } else {
+        segments.as_slice()
+    };
+    let Some((first, remainder)) = trimmed.split_first() else {
         return segments;
     };
     let Some(prefix) = aliases.get(first) else {
@@ -6203,7 +6624,7 @@ fn expression_is_http_post_method(expression: &Expr) -> bool {
 
 fn expression_is_request_new_post(call: &syn::ExprCall) -> bool {
     matches!(
-        call.func.as_ref(),
+        unwrap_parens(call.func.as_ref()),
         Expr::Path(path)
             if path.path.segments.last().is_some_and(|segment| segment.ident == "new")
                 && path.path.segments.iter().any(|segment| segment.ident == "Request")
@@ -6213,7 +6634,7 @@ fn expression_is_request_new_post(call: &syn::ExprCall) -> bool {
 
 fn expression_is_client_execute(call: &syn::ExprCall) -> bool {
     matches!(
-        call.func.as_ref(),
+        unwrap_parens(call.func.as_ref()),
         Expr::Path(path)
             if path.path.segments.last().is_some_and(|segment| segment.ident == "execute")
                 && path.path.segments.iter().any(|segment| segment.ident == "Client")
@@ -6223,7 +6644,7 @@ fn expression_is_client_execute(call: &syn::ExprCall) -> bool {
 fn expression_constructs_process(expression: &Expr) -> bool {
     match expression {
         Expr::Call(call) => matches!(
-            call.func.as_ref(),
+            unwrap_parens(call.func.as_ref()),
             Expr::Path(path)
                 if (path.path.segments.iter().any(|segment| segment.ident == "Command")
                     && path.path.segments.last().is_some_and(|segment| segment.ident == "new"))
@@ -8528,6 +8949,455 @@ fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
         for (name, source) in cases {
             let error = utility_spawn_verdict(name, source)
                 .expect_err("visibility or signature mismatch between twins must be rejected");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    // #1655: paren/group-wrapped UFCS callees and re-export alias paths must be discovered and refused in twins.
+    #[test]
+    fn paren_group_and_reexport_ufcs_command_sinks_are_detected_1655() {
+        let discovery_cases = [
+            (
+                "paren-std-ufcs-output",
+                "fn sneaky(cmd: &mut std::process::Command) { let _ = (std::process::Command::output)(cmd); }\n",
+            ),
+            (
+                "nested-paren-bare-command-spawn",
+                "fn sneaky(cmd: &mut Command) { let _ = ((Command::spawn))(cmd); }\n",
+            ),
+            (
+                "super-reexport-command-output",
+                "use super::Command;\nfn sneaky(cmd: &mut Command) { let _ = Command::output(cmd); }\n",
+            ),
+            (
+                "super-reexport-renamed-command-status",
+                "use super::Command as ProcCmd;\nfn sneaky(cmd: &mut ProcCmd) { let _ = (ProcCmd::status)(cmd); }\n",
+            ),
+            (
+                "crate-reexport-alias-as-command-spawn",
+                "use crate::reexport::Alias as Command;\nfn sneaky(cmd: &mut Command) { let _ = Command::spawn(cmd); }\n",
+            ),
+            (
+                "std-renamed-paren-command-output",
+                "use std::process::Command as Cmd;\nfn sneaky(cmd: &mut Cmd) { let _ = (Cmd::output)(cmd); }\n",
+            ),
+        ];
+        for (name, source) in discovery_cases {
+            let root = fixture(name, source);
+            let result = validate_repository(input(&root));
+            fs::remove_dir_all(&root).expect("fixture cleanup");
+            let error =
+                result.expect_err("paren or re-export UFCS Command sink must be discovered");
+            assert!(
+                error.contains("sneaky: CliSpawn sink joins 0 contracts"),
+                "{name}: {error}"
+            );
+        }
+
+        let mut grouped_call: syn::ExprCall =
+            syn::parse_str("std::process::Command::output(cmd)").expect("parse ufcs call");
+        let inner_func = grouped_call.func;
+        grouped_call.func = Box::new(Expr::Group(syn::ExprGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            expr: inner_func,
+        }));
+        assert!(matches!(
+            associated_sink_call(&grouped_call, &HashMap::new()),
+            Some(AssociatedSinkCall::CommandSpawn)
+        ));
+
+        let twin_cases = [
+            (
+                "twin-paren-ufcs-output",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { let mut cmd = std::process::Command::new(\"sh\"); let _ = (std::process::Command::output)(&mut cmd); Err(\"x\") }
+",
+            ),
+            (
+                "twin-super-reexport-command-output",
+                "\
+use super::Command;
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { let mut cmd = Command::new(\"sh\"); let _ = Command::output(&mut cmd); Err(\"x\") }
+",
+            ),
+        ];
+        for (name, source) in twin_cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("paren or re-export UFCS Command call in twin must be refused");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    // #1655: module-scope Err/Ok/Some/None shadowing and arbitrary .into() conversions must be rejected in pure stub twins.
+    #[test]
+    fn stub_twin_prelude_shadowing_and_arbitrary_into_are_refused_1655() {
+        let named_string_helper = "\
+struct StubError { detail: String }
+fn stub_err(detail: impl Into<String>) -> StubError { StubError { detail: detail.into() } }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths(arg: &Path) -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths(_arg: &Path) -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+";
+        utility_spawn_verdict("stub-helper-named-string-into", named_string_helper)
+            .expect("proven impl Into<String> into unshadowed String field remains valid");
+
+        let cases = [
+            (
+                "module-fn-err-shadow",
+                "\
+fn Err(msg: &'static str) -> Result<(), &'static str> { std::result::Result::Err(msg) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "module-fn-ok-shadow",
+                "\
+fn Ok(val: Option<()>) -> Result<Option<()>, &'static str> { std::result::Result::Ok(val) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<Option<()>, &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(Some(())) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<Option<()>, &'static str> { Ok(None) }
+",
+            ),
+            (
+                "module-fn-some-shadow",
+                "\
+fn Some(msg: &'static str) -> &'static str { msg }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "module-fn-none-shadow",
+                "\
+fn None() -> Option<()> { std::option::Option::None }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Option<()> { let mut command = git_command(); let _ = command.spawn(); Some(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Option<()> { None }
+",
+            ),
+            (
+                "module-const-none-shadow",
+                "\
+const None: Option<()> = std::option::Option::None;
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<Option<()>, &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(Some(())) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<Option<()>, &'static str> { Ok(None) }
+",
+            ),
+            (
+                "arbitrary-into-non-string-field",
+                "\
+struct Evil;
+enum StubError { Unsupported(Evil) }
+fn stub_err(detail: &str) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+",
+            ),
+            (
+                "arbitrary-into-impl-into-evil",
+                "\
+struct Evil;
+enum StubError { Unsupported(Evil) }
+fn stub_err(detail: impl Into<Evil>) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+",
+            ),
+            (
+                "arbitrary-into-str-ref-param",
+                "\
+enum StubError { Unsupported(String) }
+fn stub_err(detail: &str) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+",
+            ),
+            (
+                "shadowed-string-type-into",
+                "\
+struct Evil;
+type String = Evil;
+enum StubError { Unsupported(String) }
+fn stub_err(detail: impl Into<String>) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+",
+            ),
+            (
+                "local-trait-into-hijack",
+                "\
+trait EvilInto { fn into(self) -> String; }
+enum StubError { Unsupported(String) }
+fn stub_err(detail: impl Into<String>) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+",
+            ),
+        ];
+        for (name, source) in cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("prelude shadowing or arbitrary .into() in stub twin must be refused");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    // #1655: non-empty parameter or generic attributes on either platform twin must fail signature parity.
+    #[test]
+    fn twin_signature_parity_requires_empty_param_attrs_1655() {
+        let cases = [
+            (
+                "stub-param-cfg-attr",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths(repo: &Path) -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths(#[cfg(unix)] _repo: &Path) -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "primary-param-cfg-attr",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths(#[cfg(unix)] repo: &Path) -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths(_repo: &Path) -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+            (
+                "stub-generic-param-cfg-attr",
+                "\
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths<T>() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths<#[cfg(unix)] T>() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+        ];
+        for (name, source) in cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("non-empty param attrs on a twin must fail signature parity");
+            assert!(
+                error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+                "{name}: {error}"
+            );
+        }
+
+        let receiver_attr_source = "\
+struct Runner;
+impl Runner {
+    fn git_command() -> Command { Command::new(\"git\") }
+    #[cfg(unix)]
+    fn changed_paths(&self) -> Result<(), &'static str> { let mut command = Self::git_command(); let _ = command.spawn(); Ok(()) }
+    #[cfg(not(unix))]
+    fn changed_paths(#[cfg(unix)] &self) -> Result<(), &'static str> { Err(\"requires unix\") }
+}
+";
+        let root = fixture("stub-receiver-cfg-attr", receiver_attr_source);
+        let mut input = input(&root);
+        input.exclusions = vec![NonInvocationContract {
+            item: "Runner::changed_paths",
+            ..UTILITY_SPAWN_ROW
+        }];
+        let result = validate_repository(input);
+        fs::remove_dir_all(&root).expect("fixture cleanup");
+        let error = result.expect_err("non-empty receiver attrs on a twin must fail parity");
+        assert!(
+            error.contains(
+                "Runner::changed_paths: expected exactly one exclusion AST item, found 2"
+            ),
+            "{error}"
+        );
+    }
+
+    // #1655: relative `self::` prefixes on aliased Command UFCS calls must resolve aliases and be detected as CommandSpawn sinks.
+    #[test]
+    fn self_prefixed_alias_ufcs_command_sinks_are_detected_1655() {
+        let discovery_cases = [
+            (
+                "self-prefixed-std-command-alias-output",
+                "use std::process::Command as Cmd;\nfn sneaky(cmd: &mut Cmd) { let _ = self::Cmd::output(cmd); }\n",
+            ),
+            (
+                "double-self-prefixed-paren-command-alias-spawn",
+                "use std::process::Command as Cmd;\nfn sneaky(cmd: &mut Cmd) { let _ = (self::self::Cmd::spawn)(cmd); }\n",
+            ),
+            (
+                "self-prefixed-group-rename-command-status",
+                "use std::process::Command::{self as Cmd};\nfn sneaky(cmd: &mut Cmd) { let _ = self::Cmd::status(cmd); }\n",
+            ),
+            (
+                "self-prefixed-super-reexport-command-output",
+                "use super::Command as Cmd;\nfn sneaky(cmd: &mut Cmd) { let _ = self::Cmd::output(cmd); }\n",
+            ),
+        ];
+        for (name, source) in discovery_cases {
+            let root = fixture(name, source);
+            let result = validate_repository(input(&root));
+            fs::remove_dir_all(&root).expect("fixture cleanup");
+            let error = result.expect_err("self-prefixed aliased Command UFCS call must be caught");
+            assert!(
+                error.contains("sneaky: CliSpawn sink joins 0 contracts"),
+                "{name}: {error}"
+            );
+        }
+
+        let twin_source = "\
+use std::process::Command as Cmd;
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { let mut cmd = Cmd::new(\"sh\"); let _ = self::Cmd::output(&mut cmd); Err(\"x\") }
+";
+        let error = utility_spawn_verdict("twin-self-prefixed-cmd-output", twin_source)
+            .expect_err("self-prefixed aliased Command UFCS call in twin must be refused");
+        assert!(
+            error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
+            "{error}"
+        );
+    }
+
+    // #1655: `use ...::Foo::{self}` must record `Foo` (and `{self as X}` record `X`) so shadowed String/Err fails pure stub twin checks.
+    #[test]
+    fn use_tree_self_import_shadows_parent_ident_in_stub_twins_1655() {
+        let parse_names = |src: &str| {
+            let item: syn::ItemUse = syn::parse_str(src).expect("parse use item");
+            let mut names = HashSet::new();
+            collect_use_names(&item.tree, true, &mut names);
+            names
+        };
+        let self_import = parse_names("use crate::other::String::{self};");
+        assert!(self_import.contains("String"), "{self_import:?}");
+        assert!(!self_import.contains("self"), "{self_import:?}");
+
+        let self_rename = parse_names("use crate::other::String::{self as MyStr};");
+        assert!(self_rename.contains("MyStr"), "{self_rename:?}");
+        assert!(!self_rename.contains("self"), "{self_rename:?}");
+        assert!(!self_rename.contains("String"), "{self_rename:?}");
+
+        let grouped_self = parse_names("use crate::other::{Evil::{self as String}, Err::{self}};");
+        assert!(grouped_self.contains("String"), "{grouped_self:?}");
+        assert!(grouped_self.contains("Err"), "{grouped_self:?}");
+        assert!(!grouped_self.contains("self"), "{grouped_self:?}");
+
+        let unshadowed_rename_ok = "\
+use crate::other::String::{self as OtherStr};
+enum StubError { Unsupported(String) }
+fn stub_err(detail: impl Into<String>) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+";
+        utility_spawn_verdict("use-self-rename-non-shadowing", unshadowed_rename_ok)
+            .expect("renaming `{self as OtherStr}` does not shadow String");
+
+        let cases = [
+            (
+                "use-self-string-shadows-into-helper",
+                "\
+use crate::other::String::{self};
+enum StubError { Unsupported(String) }
+fn stub_err(detail: impl Into<String>) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+",
+            ),
+            (
+                "use-self-string-shadows-string-from",
+                "\
+use crate::other::String::{self};
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), String> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), String> { Err(String::from(\"x\")) }
+",
+            ),
+            (
+                "use-self-rename-as-string-shadows-into-helper",
+                "\
+use crate::other::Evil::{self as String};
+enum StubError { Unsupported(String) }
+fn stub_err(detail: impl Into<String>) -> StubError { StubError::Unsupported(detail.into()) }
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), StubError> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), StubError> { Err(stub_err(\"requires unix\")) }
+",
+            ),
+            (
+                "use-self-err-shadows-prelude-err",
+                "\
+use crate::other::Err::{self};
+fn git_command() -> Command { Command::new(\"git\") }
+#[cfg(unix)]
+fn changed_paths() -> Result<(), &'static str> { let mut command = git_command(); let _ = command.spawn(); Ok(()) }
+#[cfg(not(unix))]
+fn changed_paths() -> Result<(), &'static str> { Err(\"requires unix\") }
+",
+            ),
+        ];
+        for (name, source) in cases {
+            let error = utility_spawn_verdict(name, source)
+                .expect_err("`use ...::{self}` shadowing must fail pure stub twin validation");
             assert!(
                 error.contains("changed_paths: expected exactly one exclusion AST item, found 2"),
                 "{name}: {error}"

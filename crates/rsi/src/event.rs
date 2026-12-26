@@ -380,7 +380,7 @@ async fn step_once_with_clock<C: EventClock>(
             crate::overlay::try_paste_overlay(app)
                 || crate::file_viewer::try_paste_clipboard_file_viewer(app)
         } else {
-            // A visible file viewer owns the paste; otherwise the input bar.
+            // #1380: A visible file viewer owns the paste; then the prompt editor in Standard editing; otherwise the input bar.
             crate::file_viewer::try_paste_clipboard_file_viewer(app)
                 || crate::prompt_creator_keys::try_paste_clipboard_prompt_editor(app)
                 || crate::input_bar::try_paste_input_bar(app)

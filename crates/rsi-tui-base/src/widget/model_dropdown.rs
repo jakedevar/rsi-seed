@@ -40,6 +40,14 @@ pub enum ModelDropdownAction {
     Ignored,
 }
 
+/// Whether `key` carries neither Control nor Alt (Shift alone is plain). The
+/// picker's `/`, `j` `k` `g` `G`, `1` to `9` and Space act only then: a chord
+/// of one of them is a key the picker does not know (#1380).
+fn is_plain(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// Handle a key event for the model dropdown.
 /// Returns `ModelDropdownAction` indicating what happened.
 pub fn handle_model_dropdown_key(
@@ -60,6 +68,7 @@ pub fn handle_model_dropdown_key_with_providers(
     standard: bool,
 ) -> ModelDropdownAction {
     state.reconcile_filter_selection();
+    let plain = is_plain(key);
     // While the filter is being typed, printable keys are query text: they
     // never reach vim navigation, numeric selection, `q` or a parent's leader.
     // A query edit re-highlights the first match, so typing then Enter picks
@@ -129,7 +138,7 @@ pub fn handle_model_dropdown_key_with_providers(
             }
             _ => {}
         }
-    } else if key.code == KeyCode::Char('/') {
+    } else if plain && key.code == KeyCode::Char('/') {
         state.filter_editing = true;
         return ModelDropdownAction::Consumed;
     }
@@ -150,7 +159,7 @@ pub fn handle_model_dropdown_key_with_providers(
         KeyCode::Home => Some(KeyCode::Char('g')),
         KeyCode::End => Some(KeyCode::Char('G')),
         KeyCode::Up | KeyCode::Down => Some(key.code),
-        KeyCode::Char('j' | 'k' | 'g' | 'G') if !state.filter_editing => Some(key.code),
+        KeyCode::Char('j' | 'k' | 'g' | 'G') if plain && !state.filter_editing => Some(key.code),
         _ => None,
     };
     if let Some(code) = nav_key {
@@ -184,7 +193,7 @@ pub fn handle_model_dropdown_key_with_providers(
                 ModelDropdownAction::Consumed
             }
         }
-        KeyCode::Char(c @ '1'..='9') if !state.filter_editing => {
+        KeyCode::Char(c @ '1'..='9') if plain && !state.filter_editing => {
             let idx = (c as usize) - ('1' as usize);
             if let Some(source_index) = indices.get(idx) {
                 let (model_id, _) = &state.models[*source_index];
@@ -193,7 +202,10 @@ pub fn handle_model_dropdown_key_with_providers(
                 ModelDropdownAction::Consumed
             }
         }
-        KeyCode::Esc | KeyCode::Char('q') => ModelDropdownAction::Dismissed,
+        KeyCode::Esc => ModelDropdownAction::Dismissed,
+        KeyCode::Char('q') if !key.modifiers.contains(KeyModifiers::ALT) => {
+            ModelDropdownAction::Dismissed
+        }
         _ if state.filter_editing => ModelDropdownAction::Consumed,
         _ => ModelDropdownAction::Ignored,
     }
@@ -213,6 +225,7 @@ fn handle_multi_select_key(
             .contains(&state.selected_index)
             .then(|| state.models[state.selected_index].0.clone())
     };
+    let plain = is_plain(key);
     match key.code {
         KeyCode::Enter if state.filter_editing => {
             if let Some(model) = highlighted(state) {
@@ -222,13 +235,13 @@ fn handle_multi_select_key(
             Some(ModelDropdownAction::Consumed)
         }
         KeyCode::Enter => Some(ModelDropdownAction::Confirmed),
-        KeyCode::Char(' ') if !state.filter_editing => {
+        KeyCode::Char(' ') if plain && !state.filter_editing => {
             if let Some(model) = highlighted(state) {
                 state.toggle_checked(&model);
             }
             Some(ModelDropdownAction::Consumed)
         }
-        KeyCode::Char(c @ '1'..='9') if !state.filter_editing => {
+        KeyCode::Char(c @ '1'..='9') if plain && !state.filter_editing => {
             let index = (c as usize) - ('1' as usize);
             if let Some(source) = state.filtered_indices().get(index).copied() {
                 state.selected_index = source;
@@ -849,6 +862,228 @@ mod tests {
         assert_eq!(action, ModelDropdownAction::Ignored);
     }
 
+    const PICKER_CHORDS: [(&str, KeyModifiers); 2] =
+        [("Ctrl", KeyModifiers::CONTROL), ("Alt", KeyModifiers::ALT)];
+
+    fn nine_models() -> Vec<(String, String)> {
+        [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        ]
+        .into_iter()
+        .map(|id| (id.to_string(), format!("Pick {id}")))
+        .collect()
+    }
+
+    fn picker_on_the_fifth_of_nine(check_boxes: bool) -> ModelDropdownState {
+        let mut state = if check_boxes {
+            ModelDropdownState::new_multi(SessionProvider::Claude, nine_models(), Vec::new())
+        } else {
+            ModelDropdownState::new(SessionProvider::Claude, nine_models(), None)
+        };
+        state.selected_index = 4;
+        state
+    }
+
+    fn picker_with_the_filter_typed(check_boxes: bool) -> ModelDropdownState {
+        let mut state = picker_on_the_fifth_of_nine(check_boxes);
+        type_query(&mut state, "pick");
+        assert!(state.filter_editing, "the filter is being typed");
+        assert_eq!(state.filtered_indices().len(), 9, "every model matches");
+        state.selected_index = 4;
+        state
+    }
+
+    type PickerSeen = (
+        bool,
+        usize,
+        bool,
+        String,
+        Option<Vec<(SessionProvider, String)>>,
+    );
+
+    fn picker_seen(state: &ModelDropdownState) -> PickerSeen {
+        (
+            state.open,
+            state.selected_index,
+            state.filter_editing,
+            state.filter_query.clone(),
+            state.checked.clone(),
+        )
+    }
+
+    fn chord_of(c: char, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), modifiers)
+    }
+
+    #[test]
+    fn a_control_or_alt_chord_of_a_picker_key_is_a_key_the_picker_does_not_know_in_both_filter_states_and_in_check_box_mode()
+     {
+        for check_boxes in [false, true] {
+            for filter_typed in [false, true] {
+                for (name, modifiers) in PICKER_CHORDS {
+                    for c in ['/', 'j', 'k', 'g', 'G', '1', '5', '9', ' '] {
+                        let mut state = if filter_typed {
+                            picker_with_the_filter_typed(check_boxes)
+                        } else {
+                            picker_on_the_fifth_of_nine(check_boxes)
+                        };
+                        let before = picker_seen(&state);
+                        let action =
+                            handle_model_dropdown_key(&mut state, &chord_of(c, modifiers), &[]);
+                        let unknown_key = if filter_typed {
+                            ModelDropdownAction::Consumed
+                        } else {
+                            ModelDropdownAction::Ignored
+                        };
+                        let case = format!(
+                            "{name}-{c:?}, check boxes {check_boxes}, filter typed {filter_typed}"
+                        );
+                        assert_eq!(
+                            action, unknown_key,
+                            "{case}: the answer is the one for a key the picker does not know"
+                        );
+                        assert_eq!(
+                            picker_seen(&state),
+                            before,
+                            "{case}: the selection, the filter and the checked models are as they were"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_plain_picker_keys_act_as_before_and_shift_alone_is_plain() {
+        for check_boxes in [false, true] {
+            let mut state = picker_on_the_fifth_of_nine(check_boxes);
+            let moves = [
+                ('j', KeyModifiers::NONE, 5),
+                ('k', KeyModifiers::NONE, 4),
+                ('g', KeyModifiers::NONE, 0),
+                ('G', KeyModifiers::SHIFT, 8),
+            ];
+            for (c, modifiers, selected) in moves {
+                assert_eq!(
+                    handle_model_dropdown_key(&mut state, &chord_of(c, modifiers), &[]),
+                    ModelDropdownAction::Consumed,
+                    "{c:?}, check boxes {check_boxes}"
+                );
+                assert_eq!(
+                    state.selected_index, selected,
+                    "{c:?} moved the selection, check boxes {check_boxes}"
+                );
+            }
+            assert_eq!(
+                handle_model_dropdown_key(&mut state, &make_key(KeyCode::Char('/')), &[]),
+                ModelDropdownAction::Consumed
+            );
+            assert!(
+                state.filter_editing,
+                "plain / opens the filter, check boxes {check_boxes}"
+            );
+        }
+
+        let mut single = picker_on_the_fifth_of_nine(false);
+        assert_eq!(
+            handle_model_dropdown_key(&mut single, &make_key(KeyCode::Char(' ')), &[]),
+            ModelDropdownAction::Ignored,
+            "Space is no key of the single-pick picker, as before"
+        );
+        assert_eq!(
+            handle_model_dropdown_key(&mut single, &make_key(KeyCode::Char('5')), &[]),
+            ModelDropdownAction::Selected("echo".into()),
+            "a plain digit picks its row"
+        );
+
+        let mut multi = picker_on_the_fifth_of_nine(true);
+        assert_eq!(
+            handle_model_dropdown_key(&mut multi, &make_key(KeyCode::Char(' ')), &[]),
+            ModelDropdownAction::Consumed
+        );
+        assert!(
+            multi.is_checked("echo"),
+            "plain Space checks the highlighted model"
+        );
+        assert_eq!(
+            handle_model_dropdown_key(&mut multi, &make_key(KeyCode::Char('9')), &[]),
+            ModelDropdownAction::Consumed
+        );
+        assert!(
+            multi.is_checked("india") && multi.selected_index == 8,
+            "a plain digit checks its row and moves the selection to it"
+        );
+    }
+
+    #[test]
+    fn plain_q_and_ctrl_q_dismiss_the_picker_in_both_filter_states_and_alt_q_does_not() {
+        for check_boxes in [false, true] {
+            for standard in [false, true] {
+                let case = format!("check boxes {check_boxes}, Standard editing {standard}");
+                let mut state = picker_on_the_fifth_of_nine(check_boxes);
+                assert_eq!(
+                    super::handle_model_dropdown_key(
+                        &mut state,
+                        &make_key(KeyCode::Char('q')),
+                        &[],
+                        standard
+                    ),
+                    ModelDropdownAction::Dismissed,
+                    "{case}: plain q dismisses, as before"
+                );
+                assert_eq!(
+                    super::handle_model_dropdown_key(
+                        &mut state,
+                        &chord_of('q', KeyModifiers::CONTROL),
+                        &[],
+                        standard
+                    ),
+                    ModelDropdownAction::Dismissed,
+                    "{case}: Ctrl-Q dismisses with the filter not typed"
+                );
+                let before = picker_seen(&state);
+                assert_eq!(
+                    super::handle_model_dropdown_key(
+                        &mut state,
+                        &chord_of('q', KeyModifiers::ALT),
+                        &[],
+                        standard
+                    ),
+                    ModelDropdownAction::Ignored,
+                    "{case}: Alt-q is a key the picker does not know"
+                );
+                assert_eq!(picker_seen(&state), before, "{case}: Alt-q changed nothing");
+
+                let mut typed = picker_with_the_filter_typed(check_boxes);
+                let before = picker_seen(&typed);
+                assert_eq!(
+                    super::handle_model_dropdown_key(
+                        &mut typed,
+                        &chord_of('q', KeyModifiers::ALT),
+                        &[],
+                        standard
+                    ),
+                    ModelDropdownAction::Consumed,
+                    "{case}: Alt-q with the filter typed is consumed and does nothing"
+                );
+                assert_eq!(
+                    picker_seen(&typed),
+                    before,
+                    "{case}: Alt-q changed nothing with the filter typed"
+                );
+                assert_eq!(
+                    super::handle_model_dropdown_key(
+                        &mut typed,
+                        &chord_of('q', KeyModifiers::CONTROL),
+                        &[],
+                        standard
+                    ),
+                    ModelDropdownAction::Dismissed,
+                    "{case}: Ctrl-Q dismisses with the filter typed"
+                );
+            }
+        }
+    }
     #[test]
     fn test_tab_cycles_provider_forward() {
         let mut state = ModelDropdownState::new(SessionProvider::Claude, sample_models(), None);

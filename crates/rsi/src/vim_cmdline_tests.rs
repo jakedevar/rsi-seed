@@ -364,6 +364,44 @@ async fn the_prompt_editor_draws_its_command_line_matches_and_messages() {
     assert!(!app.prompt_creator_state.editing);
 }
 
+const PROMPT_NAME: &str = "vim-cmdline-prompt.md";
+
+/// What the prompt editor's title row draws right after the prompt's name.
+fn after_the_prompt_name(screen: &Buffer) -> String {
+    rows(screen)
+        .iter()
+        .find_map(|row| {
+            row.split_once(PROMPT_NAME)
+                .map(|(_, after)| after.to_string())
+        })
+        .unwrap_or_else(|| panic!("the prompt's name is drawn\n{}", dump(screen)))
+}
+
+#[tokio::test]
+async fn the_prompt_editors_title_shows_the_unsaved_mark_after_one_typed_character_and_not_after_i_and_esc()
+ {
+    let _theme = fresh_search_state();
+    let mut app = creator_app("abc");
+
+    press(&mut app, "i<Esc>").await;
+    let screen = draw(&mut app);
+    let after = after_the_prompt_name(&screen);
+    check(
+        after.starts_with(' ') && !after.starts_with(" [+]"),
+        "after i and Esc the title is the name alone: the text did not change",
+        &screen,
+    );
+
+    press(&mut app, "ix<Esc>").await;
+    assert_eq!(creator_text(&app), "xabc");
+    let screen = draw(&mut app);
+    check(
+        after_the_prompt_name(&screen).starts_with(" [+] "),
+        "after one typed character the title marks the prompt unsaved",
+        &screen,
+    );
+}
+
 // ---- a line longer than its row ----
 
 const NARROW: (u16, u16) = (50, 30);

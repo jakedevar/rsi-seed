@@ -327,7 +327,7 @@ impl App {
     /// leaf is closed. Only the leaf id is asked. A live leaf keeps its
     /// entry whatever it shows now: Settings can lie over the Issues
     /// workspace, and a session can be written over it (#1380).
-    fn prune_pre_issues_panes_of_closed_leaves(&mut self) {
+    pub(super) fn prune_pre_issues_panes_of_closed_leaves(&mut self) {
         let live: std::collections::HashSet<PaneId> = self
             .tabs
             .iter()
@@ -527,6 +527,230 @@ mod tests {
             kept(&app),
             vec![first, second],
             "the closed tab's entry is gone and the entries of the tab that lives stay"
+        );
+    }
+
+    fn project(name: &str) -> rsi_common::types::Project {
+        rsi_common::types::Project {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            path: None,
+            description: None,
+            color: rsi_common::types::Project::DEFAULT_COLOR.into(),
+            context_files: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            updated_at: chrono::DateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_projects_list_without_a_tabs_project_removes_the_tab_with_its_issues_entries_and_keeps_those_of_the_other_tab()
+     {
+        let mut app = crate::app::app_test_helpers::with_session_list(1);
+        let stays = project("stays");
+        let leaves = project("leaves");
+        assert!(
+            app.update_projects(vec![stays.clone(), leaves.clone()]),
+            "the projects list holds both projects"
+        );
+        app.tabs[app.active_tab].project_id = Some(stays.id);
+        let first = app.open_or_focus_issues();
+        app.open_project_workspace(leaves.id);
+        let second = app.open_or_focus_issues();
+        assert_eq!(
+            (app.tabs.len(), app.active_tab),
+            (2, 1),
+            "two project tabs, the second one active"
+        );
+        assert_eq!(
+            kept(&app),
+            vec![first, second],
+            "an Issues entry on a leaf of each tab"
+        );
+
+        assert!(
+            app.update_projects(vec![stays.clone()]),
+            "the projects list came back without one project: a tab was removed"
+        );
+        assert_eq!(
+            app.tabs
+                .iter()
+                .map(|tab| tab.project_id)
+                .collect::<Vec<_>>(),
+            vec![Some(stays.id)],
+            "the tab of the project that is gone is removed"
+        );
+        assert_eq!(
+            app.active_tab, 0,
+            "the active tab is the one tab that is left"
+        );
+        assert_eq!(
+            kept(&app),
+            vec![first],
+            "the removed tab's entry is gone and the other tab's entry stays"
+        );
+        assert!(
+            app.restore_pre_issues_pane(),
+            "the Issues workspace of the tab that is left still closes onto the pane it replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn when_the_only_tab_loses_its_project_no_leaf_closes_and_every_issues_entry_stays() {
+        let (mut app, first, second) = two_issues_entries_on_live_leaves();
+        assert!(
+            app.update_projects(Vec::new()),
+            "the only tab's project is not in the list"
+        );
+        assert_eq!(app.tabs.len(), 1, "the only tab is not removed");
+        assert_eq!(app.tabs[0].project_id, None, "it shows every project now");
+        let mut leaves = app.active_tab().layout.leaf_ids();
+        leaves.sort_by_key(|id| id.0);
+        assert_eq!(leaves, vec![first, second], "no leaf closed");
+        assert_eq!(
+            kept(&app),
+            vec![first, second],
+            "every entry stays: each is under a live leaf"
+        );
+    }
+
+    async fn settings_over_an_issues_workspace() -> (App, PaneId, Pane) {
+        let mut app = crate::app::app_test_helpers::with_session_list(1);
+        app.tabs[app.active_tab].project_id = Some(Uuid::new_v4());
+        let leaf = app.active_tab().focused_pane;
+        let replaced = app
+            .active_tab()
+            .layout
+            .find_pane(leaf)
+            .cloned()
+            .expect("the focused pane");
+        assert_eq!(
+            app.open_or_focus_issues(),
+            leaf,
+            "the Issues workspace replaced the focused leaf"
+        );
+        crate::action_handler::dispatch_lc_action(
+            &mut app,
+            crate::modalkit_types::LcAction::OpenSettings,
+        )
+        .await;
+        assert!(
+            matches!(
+                app.active_tab().layout.find_pane(leaf),
+                Some(Pane::Settings)
+            ),
+            "Settings is written over the Issues workspace"
+        );
+        assert_eq!(
+            kept(&app),
+            vec![leaf],
+            "the leaf's Issues entry is kept under Settings"
+        );
+        (app, leaf, replaced)
+    }
+
+    fn assert_closing_settings_and_then_the_issues_workspace_gives_the_replaced_pane_back(
+        app: &mut App,
+        leaf: PaneId,
+        replaced: &Pane,
+    ) {
+        assert_eq!(
+            app.active_tab().focused_pane,
+            leaf,
+            "the leaf that shows Settings is focused"
+        );
+        crate::settings_keys::close_settings(app);
+        assert!(
+            matches!(
+                app.active_tab().layout.find_pane(leaf),
+                Some(Pane::Issues(_))
+            ),
+            "closing Settings shows the Issues workspace again"
+        );
+        assert!(app.restore_pre_issues_pane(), "the Issues workspace closes");
+        assert_eq!(
+            app.active_tab().layout.find_pane(leaf),
+            Some(replaced),
+            "and the leaf shows the pane the workspace replaced"
+        );
+        assert_eq!(kept(app), Vec::<PaneId>::new(), "the entry is used up");
+    }
+
+    #[tokio::test]
+    async fn closing_another_pane_keeps_the_issues_entry_of_a_live_leaf_that_shows_settings_and_closing_both_gives_the_replaced_pane_back()
+     {
+        let (mut app, leaf, replaced) = settings_over_an_issues_workspace().await;
+        app.split_focused(SplitDirection::Vertical);
+        app.focus_neighbor(crate::app::NavDirection::Right);
+        let other = app.open_or_focus_issues();
+        assert_ne!(other, leaf, "the second pane has its own Issues workspace");
+        assert_eq!(kept(&app), vec![leaf, other]);
+        app.close_focused_pane();
+        assert_eq!(
+            app.active_tab().layout.leaf_ids(),
+            vec![leaf],
+            "the second pane is closed"
+        );
+        assert_eq!(
+            kept(&app),
+            vec![leaf],
+            "the closed leaf's entry is gone; the live leaf keeps its entry though it shows Settings now"
+        );
+        assert_closing_settings_and_then_the_issues_workspace_gives_the_replaced_pane_back(
+            &mut app, leaf, &replaced,
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_a_tab_keeps_the_issues_entry_of_a_live_leaf_that_shows_settings_and_closing_both_gives_the_replaced_pane_back()
+     {
+        let (mut app, leaf, replaced) = settings_over_an_issues_workspace().await;
+        app.create_tab();
+        let other = app.open_or_focus_issues();
+        assert_eq!(
+            kept(&app),
+            vec![leaf, other],
+            "the new tab's Issues workspace has its entry too"
+        );
+        app.close_tab();
+        assert_eq!(app.tabs.len(), 1, "the new tab is closed");
+        assert_eq!(
+            kept(&app),
+            vec![leaf],
+            "the closed tab's entry is gone; the live leaf keeps its entry though it shows Settings now"
+        );
+        assert_closing_settings_and_then_the_issues_workspace_gives_the_replaced_pane_back(
+            &mut app, leaf, &replaced,
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_the_other_panes_keeps_the_issues_entry_of_the_focused_leaf_that_shows_settings_and_closing_both_gives_the_replaced_pane_back()
+     {
+        let (mut app, leaf, replaced) = settings_over_an_issues_workspace().await;
+        app.split_focused(SplitDirection::Vertical);
+        app.focus_neighbor(crate::app::NavDirection::Right);
+        let other = app.open_or_focus_issues();
+        assert_eq!(kept(&app), vec![leaf, other]);
+        app.focus_neighbor(crate::app::NavDirection::Left);
+        assert_eq!(
+            app.active_tab().focused_pane,
+            leaf,
+            "the focus is back on the leaf that shows Settings"
+        );
+        app.close_other_panes();
+        assert_eq!(
+            app.active_tab().layout.leaf_ids(),
+            vec![leaf],
+            "only the focused leaf is left"
+        );
+        assert_eq!(
+            kept(&app),
+            vec![leaf],
+            "the closed leaf's entry is gone; the focused leaf keeps its entry though it shows Settings now"
+        );
+        assert_closing_settings_and_then_the_issues_workspace_gives_the_replaced_pane_back(
+            &mut app, leaf, &replaced,
         );
     }
 }

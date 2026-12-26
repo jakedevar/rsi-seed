@@ -132,9 +132,15 @@ pub const VIM_CONFLICTS: &[VimConflict] = &[
         key: "CTRL-V",
         vim_meaning: "visual block mode; insert the next character literally",
         surfaces: VimSurface::ALL,
-        rsi_binding: "Ctrl-V: paste the clipboard (checked before every other handler); \
-                      CTRL-Q starts blockwise visual mode and, in insert mode, inserts \
-                      literally, where Ctrl-Q does not close the surface",
+        rsi_binding: "Ctrl-V: paste the clipboard where the surface's owner takes the paste \
+                      key (the paste table is checked before every other handler): the \
+                      input bar, every overlay, the file viewer, and the prompt editor in \
+                      Standard editing. In the prompt editor in vim mode and in an Issue's \
+                      text field no owner takes it and the key goes on to the surface: vim \
+                      insert mode inserts the next key literally, vim normal mode has no \
+                      command for it, vim visual mode ignores it, and Standard editing \
+                      does nothing with it. CTRL-Q starts blockwise visual mode and, in \
+                      insert mode, inserts literally, where Ctrl-Q does not close the surface",
         cap: None,
     },
     VimConflict {

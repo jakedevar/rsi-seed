@@ -186,6 +186,47 @@ fn text_overlay_is_in_normal_mode(overlay: &OverlayState) -> bool {
     }
 }
 
+/// Whether `key` is Ctrl-M, the chord that opens and closes a model picker.
+fn is_model_picker_toggle_key(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'))
+        && key.modifiers == KeyModifiers::CONTROL
+}
+
+/// Whether a key an open model picker answered `Ignored` for goes on to what
+/// lies behind the picker (#1380). Every other ignored key stops at the
+/// picker: its caller answers true and nothing behind the picker changes.
+/// `?` goes on to the help and Ctrl-M to the handler that toggles the picker.
+/// Plain Space (no Control, no Alt) goes on only where the caller says it
+/// closes the picker (`space_closes_picker`): on a Settings Model Roles row
+/// and on the Model row of a prompt's settings side. The global picker's
+/// caller never asks about Ctrl-M: `dismissed_by_the_toggle_key` answers it
+/// first.
+pub(crate) fn passes_open_model_picker(key: KeyEvent, space_closes_picker: bool) -> bool {
+    if launch_settings::is_help_key(key) || is_model_picker_toggle_key(key) {
+        return true;
+    }
+    space_closes_picker
+        && key.code == KeyCode::Char(' ')
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// The global picker's answer to `key` (#1380): a Ctrl-M the picker ignored
+/// dismisses it where the key stands, which is what the keymap's toggle does
+/// with the picker open. Passing the key on would not reach that toggle over
+/// a typing input bar, where Ctrl-M is a line break in the draft.
+fn dismissed_by_the_toggle_key(
+    action: crate::widget::model_dropdown::ModelDropdownAction,
+    key: KeyEvent,
+) -> crate::widget::model_dropdown::ModelDropdownAction {
+    use crate::widget::model_dropdown::ModelDropdownAction;
+    if matches!(action, ModelDropdownAction::Ignored) && is_model_picker_toggle_key(key) {
+        return ModelDropdownAction::Dismissed;
+    }
+    action
+}
+
 fn is_uppercase_n_key(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('N')
         && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
@@ -412,7 +453,9 @@ pub async fn handle_overlay_key(app: &mut App, key: KeyEvent) -> bool {
             &app.settings.custom_providers,
             standard_editing,
         );
-        let consumed = !matches!(action, ModelDropdownAction::Ignored);
+        let action = dismissed_by_the_toggle_key(action, key);
+        let consumed = !matches!(action, ModelDropdownAction::Ignored)
+            || !passes_open_model_picker(key, false);
         match action {
             ModelDropdownAction::Selected(model_id) => {
                 // A pick commits the browsed provider, endpoint and catalog
@@ -709,6 +752,8 @@ pub async fn handle_overlay_key(app: &mut App, key: KeyEvent) -> bool {
 async fn handle_overlay_prompt_keys(app: &mut App, key: KeyEvent) -> bool {
     let standard_editing = app.standard_editing();
     let mut selected_override_model = None;
+    let space_closes_picker =
+        launch_settings::space_toggles_model_picker(app, launch_settings::PromptSlot::Regular);
     // Model dropdown intercept: when the prompt's dropdown is open, route keys to it
     if let OverlayState::Prompt {
         model_dropdown,
@@ -725,7 +770,8 @@ async fn handle_overlay_prompt_keys(app: &mut App, key: KeyEvent) -> bool {
                 &app.settings.custom_providers,
                 standard_editing,
             );
-            let consumed = !matches!(action, ModelDropdownAction::Ignored);
+            let consumed = !matches!(action, ModelDropdownAction::Ignored)
+                || !passes_open_model_picker(key, space_closes_picker);
             match action {
                 ModelDropdownAction::Selected(model_id) => {
                     selected_override_model = Some((model_dropdown.provider, model_id.clone()));
@@ -1176,6 +1222,8 @@ async fn handle_focused_input_prompt_keys(app: &mut App, key: KeyEvent) -> bool 
     let idx = app.focused_input_idx;
     let standard_editing = app.standard_editing();
     let mut selected_override_model = None;
+    let space_closes_picker =
+        launch_settings::space_toggles_model_picker(app, launch_settings::PromptSlot::Input(idx));
 
     // Model dropdown intercept: when the prompt's dropdown is open, route keys to it
     if let Some(OverlayState::Prompt {
@@ -1193,7 +1241,8 @@ async fn handle_focused_input_prompt_keys(app: &mut App, key: KeyEvent) -> bool 
                 &app.settings.custom_providers,
                 standard_editing,
             );
-            let consumed = !matches!(action, ModelDropdownAction::Ignored);
+            let consumed = !matches!(action, ModelDropdownAction::Ignored)
+                || !passes_open_model_picker(key, space_closes_picker);
             match action {
                 ModelDropdownAction::Selected(model_id) => {
                     selected_override_model = Some((model_dropdown.provider, model_id.clone()));

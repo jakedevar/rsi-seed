@@ -128,6 +128,7 @@ impl App {
                 }
             }
             self.sync_project_filter();
+            self.prune_pre_issues_panes_of_closed_leaves();
             return true;
         }
 

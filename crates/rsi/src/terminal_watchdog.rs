@@ -264,7 +264,16 @@ mod tests {
         let (master, slave) = open_pty_slave_file()?;
         assert!(!terminal_is_gone(slave.as_fd(), true));
         drop(master);
-        assert!(terminal_is_gone(slave.as_fd(), true));
+        let gone = (0..200).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            terminal_is_gone(slave.as_fd(), true)
+        });
+        assert!(
+            gone,
+            "the slave did not report the hang-up within two seconds of the master's drop"
+        );
         Ok(())
     }
 

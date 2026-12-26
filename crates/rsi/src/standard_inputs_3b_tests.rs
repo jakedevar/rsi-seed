@@ -120,6 +120,152 @@ async fn issue_editor_edits_in_place_with_vim_keys_in_vim_mode() {
     assert_eq!(editor_title(&app), "raf!t");
 }
 
+fn pasted_text_on_the_clipboard(
+    _paste_dir: &std::path::Path,
+) -> crate::clipboard::ClipboardContent {
+    crate::clipboard::ClipboardContent::Text("PASTED".to_string())
+}
+
+fn issue_text_surface(app: &App) -> &crate::input_surface::InputSurface {
+    match app.focused_pane() {
+        Some(Pane::Issues(state)) => state
+            .transient
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.text.surface()),
+        _ => None,
+    }
+    .expect("the Issue editor's text field has a surface")
+}
+
+#[tokio::test]
+async fn in_vim_insert_mode_the_paste_key_in_an_issue_text_field_pastes_nothing_and_is_the_engines_literal_insert()
+ {
+    let mut app = issues_app("vim");
+    app.clipboard_reader = pasted_text_on_the_clipboard;
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL).await;
+    assert_eq!(
+        editor_title(&app),
+        "Draft",
+        "Ctrl-V in vim insert mode pastes nothing from the clipboard"
+    );
+    assert!(
+        crate::vim_textarea::insert_pending(&issue_text_surface(&app).vim_state),
+        "the engine waits for the key to insert literally"
+    );
+    type_text(&mut app, "k").await;
+    assert_eq!(editor_title(&app), "Draftk", "the next key is inserted");
+    assert!(
+        !crate::vim_textarea::insert_pending(&issue_text_surface(&app).vim_state),
+        "and the literal insert is over"
+    );
+}
+
+#[tokio::test]
+async fn at_rest_in_vim_the_paste_key_in_an_issue_text_field_pastes_nothing_and_is_no_command() {
+    let mut app = issues_app("vim");
+    app.clipboard_reader = pasted_text_on_the_clipboard;
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+    assert_eq!(
+        issue_text_surface(&app).mode,
+        crate::types::PopupMode::Normal,
+        "Esc leaves insert mode"
+    );
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL).await;
+    assert_eq!(
+        editor_title(&app),
+        "Draft",
+        "Ctrl-V at rest in vim pastes nothing from the clipboard"
+    );
+    let surface = issue_text_surface(&app);
+    assert_eq!(
+        surface.mode,
+        crate::types::PopupMode::Normal,
+        "the mode is still normal"
+    );
+    assert!(surface.vim_state.visual.is_none(), "no visual mode started");
+    type_text(&mut app, "x").await;
+    assert_eq!(
+        editor_title(&app),
+        "Draf",
+        "the next x is the delete under the cursor: the engine waited for no further key"
+    );
+}
+
+#[tokio::test]
+async fn in_vim_visual_mode_the_paste_key_in_an_issue_text_field_pastes_nothing_keeps_the_selection_and_d_then_deletes_it()
+ {
+    use crate::types::PopupMode;
+    use crate::vim_textarea::VisualMode;
+    use rsi_tui_base::textarea_cursor::CursorPos;
+
+    let mut app = issues_app("vim");
+    app.clipboard_reader = pasted_text_on_the_clipboard;
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE).await;
+    type_text(&mut app, "vh").await;
+    let selection = |app: &App| {
+        let surface = issue_text_surface(app);
+        (
+            surface.vim_state.visual,
+            surface.vim_state.visual_anchor,
+            surface.textarea.cursor_pos(),
+            surface.mode,
+        )
+    };
+    let before = selection(&app);
+    assert_eq!(
+        before,
+        (
+            Some(VisualMode::Char),
+            Some((0, 4)),
+            (0, 3),
+            PopupMode::Normal
+        ),
+        "v and h select the two characters ft"
+    );
+
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL).await;
+    assert_eq!(
+        editor_title(&app),
+        "Draft",
+        "Ctrl-V in vim visual mode pastes nothing from the clipboard"
+    );
+    assert_eq!(
+        selection(&app),
+        before,
+        "visual mode is still on with the same anchor and cursor: Ctrl-V is not v"
+    );
+
+    type_text(&mut app, "d").await;
+    assert_eq!(
+        editor_title(&app),
+        "Dra",
+        "d deletes exactly the selection that stood"
+    );
+    assert!(
+        issue_text_surface(&app).vim_state.visual.is_none(),
+        "and d ends visual mode"
+    );
+}
+
+#[tokio::test]
+async fn in_standard_editing_the_paste_key_in_an_issue_text_field_pastes_nothing() {
+    let mut app = issues_app("standard");
+    app.clipboard_reader = pasted_text_on_the_clipboard;
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL).await;
+    assert_eq!(
+        editor_title(&app),
+        "Draft",
+        "Ctrl-V in Standard editing pastes nothing from the clipboard"
+    );
+    type_text(&mut app, "x").await;
+    assert_eq!(
+        editor_title(&app),
+        "Draftx",
+        "the next character is typed at the cursor"
+    );
+}
+
 // ---- model-dropdown filter ----
 
 #[test]

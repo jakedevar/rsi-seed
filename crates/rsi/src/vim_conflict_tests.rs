@@ -167,10 +167,13 @@ fn ctrl_event(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
-/// `CTRL-V` is the clipboard paste on every surface: the paste table is checked
-/// before every handler (`event::step_once`), so no surface hands it to the
-/// engine (which would read it as a plain `v`). A real paste reads the host
-/// clipboard, so the probe asserts the binding, not a paste.
+/// `CTRL-V` is bound in the paste table, which is checked before every handler
+/// (`event::step_once`). The owner of the input bar, of an overlay, of the
+/// file viewer and, in Standard editing, of the prompt editor pastes the
+/// clipboard there. In the prompt editor in vim mode and in an Issue's text
+/// field no owner takes the paste key, and it goes on to the surface (#1380).
+/// A real paste reads the host clipboard, so the probe asserts the binding,
+/// not a paste.
 fn ctrl_v_is_the_paste(rows: &mut Rows) {
     use crate::key_tables::{PASTE_KEYS, PasteEffect, PasteGuard};
     let entry = crate::key_tables::lookup(PASTE_KEYS, ctrl_event('v'), |g| {

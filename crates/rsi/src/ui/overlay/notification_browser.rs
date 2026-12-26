@@ -1063,8 +1063,10 @@ mod tests {
         for (kind, session, first, second) in cases {
             for (width, height) in [(80u16, 24u16), (100, 30)] {
                 let mut app = crate::app::app_test_helpers::with_session_list(0);
+                let one_instant = std::time::Instant::now();
                 let raise = |app: &mut App, text: &str| {
-                    app.push_notification(
+                    app.push_notification_at(
+                        one_instant,
                         kind,
                         NotificationPriority::High,
                         text.to_owned(),

@@ -639,65 +639,409 @@ fn private_cargo_target(provider: FenceProvider, sandbox: &host::SandboxFsFacts)
     })
 }
 
-// #9635: Verify a candidate sibling helper binary directory without following symlinks and
-// #9635: reject `$HOME`, `$SEED_HOME`, `daemon.operator-key`, sandbox roots, old-harness
-// #9635: property, or any never-grantable path.
-fn trusted_seed_helper_dir_from(dir: &Path, anchors: &HostAnchors) -> Option<PathBuf> {
+// #9658: Effective UID for unified Seed helper trust validation (parameterized in unit tests).
+#[cfg(unix)]
+pub(crate) fn current_effective_uid() -> u32 {
+    nix::unistd::Uid::effective().as_raw()
+}
+
+// #9658: Non-Unix fallback for effective UID helper.
+#[cfg(not(unix))]
+pub(crate) fn current_effective_uid() -> u32 {
+    0
+}
+
+// #9658: Pure Unix UID/mode check for a Seed helper executable, testable deterministically
+// #9658: even when tests run as root (`uid == 0`).
+#[cfg(unix)]
+pub(crate) fn is_trusted_seed_helper_uid_mode(file_uid: u32, file_mode: u32, euid: u32) -> bool {
+    if file_uid != euid && file_uid != 0 {
+        return false;
+    }
+    if (file_mode & 0o022) != 0 || (file_mode & 0o6000) != 0 || (file_mode & 0o111) == 0 {
+        return false;
+    }
+    if file_uid == euid && (file_mode & 0o100) == 0 {
+        return false;
+    }
+    true
+}
+
+// #9658: Pure Unix UID/mode check for the immediate parent directory of Seed helpers:
+// #9658: must be owned by `euid` or root (`0`) and never group/world-writable (even sticky `/tmp`).
+#[cfg(unix)]
+pub(crate) fn is_trusted_immediate_dir_uid_mode(dir_uid: u32, dir_mode: u32, euid: u32) -> bool {
+    (dir_uid == euid || dir_uid == 0) && (dir_mode & 0o022) == 0
+}
+
+// #9658: True when `/proc/self/uid_map` maps host root UID `0` into this user namespace.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn uid_map_maps_host_root(map: &str) -> bool {
+    map.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let (Some(_inside), Some(outside), Some(len)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        let (Ok(outside), Ok(len)) = (outside.parse::<u64>(), len.parse::<u64>()) else {
+            return false;
+        };
+        outside == 0 && len > 0
+    })
+}
+
+// #9658: System root UID visible on `/` for proper-ancestor checks. On a normal host where host
+// #9658: UID 0 is mapped this is strictly `0`; only inside a Linux rootless user namespace where
+// #9658: host UID 0 is unmapped and `/` reports `overflowuid` does it return `overflowuid` so
+// #9658: system ancestors (`/`, `/var`, `/var/tmp`) remain recognizable while immediate helper
+// #9658: dirs and binaries still strictly require `euid` or `0`.
+#[cfg(unix)]
+fn trusted_ancestor_root_uid() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let host_root_mapped = std::fs::read_to_string("/proc/self/uid_map")
+            .ok()
+            .as_deref()
+            .is_none_or(uid_map_maps_host_root);
+        if !host_root_mapped
+            && let Ok(overflow) = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+            && let Ok(overflow_uid) = overflow.trim().parse::<u32>()
+            && std::fs::symlink_metadata("/").is_ok_and(|meta| meta.uid() == overflow_uid)
+        {
+            return overflow_uid;
+        }
+    }
+    0
+}
+
+// #9658: Pure Unix UID/mode check for every proper ancestor above the immediate helper dir:
+// #9658: must be owned by `euid`, root (`0`), or `anc_root_uid` (strictly `0` outside unmapped
+// #9658: rootless Linux userns) and either non-group/world-writable (`0o022`) or sticky (`0o1000`).
+#[cfg(unix)]
+pub(crate) fn is_trusted_ancestor_dir_uid_mode(
+    anc_uid: u32,
+    anc_mode: u32,
+    euid: u32,
+    anc_root_uid: u32,
+) -> bool {
+    (anc_uid == euid || anc_uid == 0 || anc_uid == anc_root_uid)
+        && ((anc_mode & 0o022) == 0 || (anc_mode & 0o1000) != 0)
+}
+
+// #9658: Validate that `meta` (from `symlink_metadata`) describes a trusted regular non-symlink
+// #9658: executable owned by `euid` or root (`0`), not group/world-writable (`0o022`), and not
+// #9658: setuid/setgid (`0o6000`).
+pub(crate) fn is_trusted_seed_helper_file_meta(meta: &std::fs::Metadata, euid: u32) -> bool {
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if !is_trusted_seed_helper_uid_mode(meta.uid(), meta.mode(), euid) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = euid;
+    true
+}
+
+// #9658: Validate that `dir` is an absolute, non-root, canonical, non-symlink directory owned by
+// #9658: `euid` or root (`0`), strictly non-group/world-writable (`0o022`), free of
+// #9658: `daemon.operator-key`, and that every proper ancestor above `dir` is a non-symlink dir
+// #9658: owned by `euid` or root (`0`) that is either non-writable or sticky (`0o1000`).
+pub(crate) fn validate_trusted_seed_helper_parent_dir(dir: &Path, euid: u32) -> Option<PathBuf> {
     if !dir.is_absolute() || dir.parent().is_none() {
         return None;
     }
-    let meta = std::fs::symlink_metadata(dir).ok()?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
         return None;
     }
     let real_dir = std::fs::canonicalize(dir).ok()?;
     if real_dir != dir {
         return None;
     }
-    // #9635: Require a regular (non-symlink) `seed-agent-mcp` file inside the verified directory.
-    if !std::fs::symlink_metadata(real_dir.join(rsi_common::identity::HELPER_AGENT_MCP))
-        .is_ok_and(|meta| meta.file_type().is_file())
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt as _;
+        if !is_trusted_immediate_dir_uid_mode(dir_meta.uid(), dir_meta.mode(), euid) {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = euid;
+    if !matches!(
+        std::fs::symlink_metadata(real_dir.join(rsi_common::identity::OPERATOR_KEY_FILENAME)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
         return None;
     }
-    if real_dir == anchors.home
-        || anchors.home.starts_with(&real_dir)
-        || real_dir.starts_with(&anchors.data_dir)
-        || anchors.data_dir.starts_with(&real_dir)
-        || real_dir.starts_with(&anchors.sandbox_base)
-        || real_dir
-            .join(rsi_common::identity::OPERATOR_KEY_FILENAME)
-            .exists()
+    // #9658: Walk every proper ancestor above `real_dir` with POSIX sticky-bit ownership checks.
+    #[cfg(unix)]
+    let anc_root_uid = trusted_ancestor_root_uid();
+    for anc in real_dir.ancestors().skip(1) {
+        let anc_meta = std::fs::symlink_metadata(anc).ok()?;
+        if !anc_meta.is_dir() || anc_meta.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if !is_trusted_ancestor_dir_uid_mode(
+                anc_meta.uid(),
+                anc_meta.mode(),
+                euid,
+                anc_root_uid,
+            ) {
+                return None;
+            }
+        }
+        if anc.parent().is_some()
+            && std::fs::symlink_metadata(anc.join(rsi_common::identity::OPERATOR_KEY_FILENAME))
+                .is_ok()
+        {
+            return None;
+        }
+    }
+    Some(real_dir)
+}
+
+// #9658: Resolve host user homes from passwd + `$HOME` without adding new crate dependencies.
+fn host_user_homes_for_seed_helper() -> Vec<PathBuf> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut homes = rsi_common::identity::old_harness::user_homes();
+    #[cfg(unix)]
+    if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        && !user.dir.as_os_str().is_empty()
+        && !homes.contains(&user.dir)
     {
-        return None;
+        homes.push(user.dir);
     }
-    if rsi_common::worker_fs_isolation::old_harness_conflict(&real_dir, anchors).is_some() {
-        return None;
+    homes
+}
+
+// #9658: Resolve explicit sandbox base override from `SEED_SANDBOX_DIR` or `SEED_SANDBOX_BASE`.
+fn host_sandbox_base_override() -> Option<PathBuf> {
+    rsi_common::identity::env_nonempty("SEED_SANDBOX_DIR")
+        .or_else(|_| rsi_common::identity::env_nonempty("SEED_SANDBOX_BASE"))
+        .ok()
+        .map(PathBuf::from)
+}
+
+// #9658: Check whether `real_dir` overlaps `root` (or its canonicalized reading) in either direction.
+fn dir_overlaps_path(real_dir: &Path, root: &Path) -> bool {
+    if real_dir.starts_with(root) || root.starts_with(real_dir) {
+        return true;
     }
-    if rsi_common::identity::old_harness::Property::for_user_homes(std::slice::from_ref(
-        &anchors.home,
-    ))
-    .overlaps(&real_dir)
-    .is_some()
+    if let Ok(canonical) = std::fs::canonicalize(root)
+        && (real_dir.starts_with(&canonical) || canonical.starts_with(real_dir))
     {
+        return true;
+    }
+    false
+}
+
+// #9658: Unified protected-path rejection shared by Seed hook executable resolution AND
+// #9658: `worker_isolation` sibling helper directory grants so both reject the exact same
+// #9658: protected anchors (`$HOME`, default `~/.rsi-seed`, active `$SEED_HOME`/`data_dir`,
+// #9658: `sandbox_base`/`SEED_SANDBOX_DIR`, old-harness roots, and `never_grant` rules).
+fn is_protected_seed_helper_dir(
+    real_dir: &Path,
+    homes: &[PathBuf],
+    seed_home: Option<&Path>,
+    sandbox_base: Option<&Path>,
+    anchors: Option<&HostAnchors>,
+    old_harness: &rsi_common::identity::old_harness::Property,
+) -> bool {
+    let mut all_homes = homes.to_vec();
+    if let Some(a) = anchors
+        && !all_homes.contains(&a.home)
+    {
+        all_homes.push(a.home.clone());
+    }
+    for home in &all_homes {
+        let mut variants = vec![home.clone()];
+        if let Ok(canonical) = std::fs::canonicalize(home)
+            && !variants.contains(&canonical)
+        {
+            variants.push(canonical);
+        }
+        for home_variant in &variants {
+            if real_dir == *home_variant || home_variant.starts_with(real_dir) {
+                return true;
+            }
+            let default_seed_home = home_variant.join(rsi_common::identity::HOME_DIR_NAME);
+            if dir_overlaps_path(real_dir, &default_seed_home) {
+                return true;
+            }
+        }
+    }
+    if let Some(seed_home) = seed_home
+        && dir_overlaps_path(real_dir, seed_home)
+    {
+        return true;
+    }
+    if let Some(sandbox_base) = sandbox_base
+        && dir_overlaps_path(real_dir, sandbox_base)
+    {
+        return true;
+    }
+    if old_harness.overlaps(real_dir).is_some() {
+        return true;
+    }
+    if rsi_common::identity::old_harness::Property::for_user_homes(&all_homes)
+        .overlaps(real_dir)
+        .is_some()
+    {
+        return true;
+    }
+    if let Some(anchors) = anchors {
+        if dir_overlaps_path(real_dir, &anchors.data_dir)
+            || dir_overlaps_path(real_dir, &anchors.sandbox_base)
+        {
+            return true;
+        }
+        if rsi_common::worker_fs_isolation::old_harness_conflict(real_dir, anchors).is_some() {
+            return true;
+        }
+        let rules = rsi_common::worker_fs_isolation::never_grant(anchors);
+        if rsi_common::worker_fs_isolation::never_grant_conflict(real_dir, &rules).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+// #9658: Validate a Seed helper executable (`seed-rpc`) against the unified parent/ancestor dir,
+// #9658: uid, mode, `$HOME`, `~/.rsi-seed`, `$SEED_HOME`, `sandbox_base`, `never_grant`, and
+// #9658: old-harness trust standard.
+pub(crate) fn trusted_seed_helper_executable_with_euid(
+    path: &Path,
+    euid: u32,
+    homes: &[PathBuf],
+    seed_home: Option<&Path>,
+    sandbox_base: Option<&Path>,
+    anchors: Option<&HostAnchors>,
+    old_harness: &rsi_common::identity::old_harness::Property,
+) -> Option<PathBuf> {
+    if !path.is_absolute() {
         return None;
     }
-    let rules = rsi_common::worker_fs_isolation::never_grant(anchors);
-    if rsi_common::worker_fs_isolation::never_grant_conflict(&real_dir, &rules).is_some() {
+    let parent = path.parent()?;
+    let real_dir = validate_trusted_seed_helper_parent_dir(parent, euid)?;
+    let file_name = path.file_name()?;
+    let real_path = real_dir.join(file_name);
+    if real_path != path {
+        return None;
+    }
+    let file_meta = std::fs::symlink_metadata(&real_path).ok()?;
+    if !is_trusted_seed_helper_file_meta(&file_meta, euid) {
+        return None;
+    }
+    if is_protected_seed_helper_dir(
+        &real_dir,
+        homes,
+        seed_home,
+        sandbox_base,
+        anchors,
+        old_harness,
+    ) {
+        return None;
+    }
+    Some(real_path)
+}
+
+// #9658: Validate a Seed helper executable against the live host effective UID, homes, `SEED_HOME`,
+// #9658: `SEED_SANDBOX_DIR`/`SEED_SANDBOX_BASE`, `HostAnchors`/`never_grant`, and `old_harness_property()`.
+pub(crate) fn trusted_seed_helper_executable(path: &Path) -> Option<PathBuf> {
+    let homes = host_user_homes_for_seed_helper();
+    let seed_home = rsi_common::identity::env_nonempty(rsi_common::identity::ENV_HOME)
+        .ok()
+        .map(PathBuf::from);
+    let sandbox_base = host_sandbox_base_override();
+    let host_anchors = anchors();
+    trusted_seed_helper_executable_with_euid(
+        path,
+        current_effective_uid(),
+        &homes,
+        seed_home.as_deref(),
+        sandbox_base.as_deref(),
+        host_anchors.as_ref(),
+        rsi_common::identity::old_harness_property(),
+    )
+}
+
+// #9658: (#9635) Verify a candidate sibling helper binary directory without following symlinks and
+// #9658: (#9635) reject `$HOME`, `$SEED_HOME`, `daemon.operator-key`, sandbox roots, old-harness
+// #9658: (#9635) property, or any never-grantable path.
+fn trusted_seed_helper_dir_from(dir: &Path, anchors: &HostAnchors) -> Option<PathBuf> {
+    trusted_seed_helper_dir_from_with_euid(dir, anchors, current_effective_uid())
+}
+
+// #9658: Parameterized `euid` implementation of `trusted_seed_helper_dir_from` enforcing unified
+// #9658: dir/ancestor/helper uid, mode, fail-closed sibling error handling, and protected anchors.
+fn trusted_seed_helper_dir_from_with_euid(
+    dir: &Path,
+    anchors: &HostAnchors,
+    euid: u32,
+) -> Option<PathBuf> {
+    let real_dir = validate_trusted_seed_helper_parent_dir(dir, euid)?;
+    // #9658: Fail closed if either sibling helper (`seed-agent-mcp` or `seed-rpc`) exists in any
+    // #9658: untrusted state (symlink, non-regular, wrong uid, writable, setuid/setgid, or non-exec)
+    // #9658: or returns any non-`NotFound` metadata error; require at least one trusted helper.
+    let mut has_trusted_helper = false;
+    for helper in [
+        rsi_common::identity::HELPER_AGENT_MCP,
+        rsi_common::identity::HELPER_RPC,
+    ] {
+        match std::fs::symlink_metadata(real_dir.join(helper)) {
+            Ok(helper_meta) => {
+                if !is_trusted_seed_helper_file_meta(&helper_meta, euid) {
+                    return None;
+                }
+                has_trusted_helper = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    if !has_trusted_helper {
+        return None;
+    }
+    let homes = host_user_homes_for_seed_helper();
+    let seed_home = rsi_common::identity::env_nonempty(rsi_common::identity::ENV_HOME)
+        .ok()
+        .map(PathBuf::from);
+    let sandbox_base = host_sandbox_base_override();
+    if is_protected_seed_helper_dir(
+        &real_dir,
+        &homes,
+        seed_home.as_deref(),
+        sandbox_base.as_deref(),
+        Some(anchors),
+        rsi_common::identity::old_harness_property(),
+    ) {
         return None;
     }
     Some(real_dir)
 }
 
 // #9635: Push a verified sibling helper binary dir into `host.provider_binary_dirs` when
-// #9635: `seed_agent_tools` is enabled with a live session token (preserving `missing=0`).
+// #9658: `seed_agent_tools`, `rsi_session_id`, and `rsi_session_token` are all set (preserving `missing=0`).
 fn maybe_grant_seed_helper_dir_from(
     config: &LaunchConfig,
     anchors: &HostAnchors,
     host: &mut host::HostFsFacts,
     candidate_dir: Option<&Path>,
 ) {
-    if !(config.seed_agent_tools && config.rsi_session_token.is_some()) {
+    if !(config.seed_agent_tools
+        && config.rsi_session_id.is_some()
+        && config.rsi_session_token.is_some())
+    {
         return;
     }
     let Some(parent) = candidate_dir else {
@@ -3539,11 +3883,18 @@ mod tests {
             &data_sub,
             &old_home_bin,
         ] {
-            std::fs::write(
-                target.join(rsi_common::identity::HELPER_AGENT_MCP),
-                "#!/bin/sh\n",
-            )
-            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let helper = target.join(rsi_common::identity::HELPER_AGENT_MCP);
+            std::fs::write(&helper, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         std::fs::write(
             bin_with_key.join(rsi_common::identity::OPERATOR_KEY_FILENAME),
@@ -3598,7 +3949,7 @@ mod tests {
             );
         }
 
-        // #9635: Only active when both `seed_agent_tools` and `rsi_session_token` are set.
+        // #9658: Only active when `seed_agent_tools`, `rsi_session_id`, and `rsi_session_token` are set.
         let mut host = host::HostFsFacts::default();
         let mut cfg = LaunchConfig::for_query("seed helper test");
         maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
@@ -3610,6 +3961,11 @@ mod tests {
 
         cfg.rsi_session_token =
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
+        // #9658: Missing `rsi_session_id` must NOT grant the helper directory.
+        maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
+        assert!(host.provider_binary_dirs.is_empty());
+
+        cfg.rsi_session_id = Some(uuid::Uuid::new_v4());
         maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
         maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
         assert_eq!(host.provider_binary_dirs, vec![bin_seed.clone()]);
@@ -3650,6 +4006,416 @@ mod tests {
                 "expected missing=0, got {:?}",
                 fence.missing()
             );
+        }
+    }
+
+    // #9658: Verify unified helper trust enforcement across `trusted_seed_helper_dir_from` and
+    // #9658: `trusted_seed_helper_executable_with_euid`: regular executable `seed-rpc`/`seed-agent-mcp`,
+    // #9658: symlink/directory/writable/setuid/setgid/non-exec/wrong-uid/symlink-ancestor rejection,
+    // #9658: fail-closed sibling error handling, and clean single Landlock grant (`missing=0`).
+    #[test]
+    fn trusted_seed_helper_dir_enforces_seed_rpc_and_symlink_parity_9658() {
+        let write_exec = |path: &Path, mode: u32| {
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        };
+        let make_dir = |path: &Path, mode: u32| {
+            std::fs::create_dir_all(path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        };
+
+        let tmp = tempfile::Builder::new()
+            .prefix("seed-helper-rpc-parity")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let data_dir = root.join("seed-home");
+        let sandbox = root.join("sandboxes").join("s1");
+        let bin_both = root.join("bin-both");
+        let bin_rpc_only = root.join("bin-rpc-only");
+        let bin_rpc_dir_only = root.join("bin-rpc-dir-only");
+        let bin_mcp_ok_rpc_dir = root.join("bin-mcp-ok-rpc-dir");
+        for path in [
+            &home,
+            &data_dir,
+            &sandbox,
+            &bin_both,
+            &bin_rpc_only,
+            &bin_rpc_dir_only,
+            &bin_mcp_ok_rpc_dir,
+        ] {
+            make_dir(path, 0o700);
+        }
+        write_exec(
+            &bin_both.join(rsi_common::identity::HELPER_AGENT_MCP),
+            0o755,
+        );
+        write_exec(&bin_both.join(rsi_common::identity::HELPER_RPC), 0o755);
+        write_exec(&bin_rpc_only.join(rsi_common::identity::HELPER_RPC), 0o700);
+        make_dir(
+            &bin_rpc_dir_only.join(rsi_common::identity::HELPER_RPC),
+            0o700,
+        );
+        write_exec(
+            &bin_mcp_ok_rpc_dir.join(rsi_common::identity::HELPER_AGENT_MCP),
+            0o755,
+        );
+        make_dir(
+            &bin_mcp_ok_rpc_dir.join(rsi_common::identity::HELPER_RPC),
+            0o700,
+        );
+
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: data_dir.clone(),
+            sandbox_base: root.join("sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+
+        assert_eq!(
+            trusted_seed_helper_dir_from(&bin_both, &anchors),
+            Some(bin_both.clone())
+        );
+        assert_eq!(
+            trusted_seed_helper_dir_from(&bin_rpc_only, &anchors),
+            Some(bin_rpc_only.clone())
+        );
+        assert_eq!(
+            trusted_seed_helper_dir_from(&bin_rpc_dir_only, &anchors),
+            None
+        );
+        // #9658: A non-file `seed-rpc` directory alongside a valid `seed-agent-mcp` must fail closed.
+        assert_eq!(
+            trusted_seed_helper_dir_from(&bin_mcp_ok_rpc_dir, &anchors),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // #9658: Pure UID/mode checks hold deterministically regardless of runner UID (even root).
+            assert!(is_trusted_seed_helper_uid_mode(1000, 0o100755, 1000));
+            assert!(is_trusted_seed_helper_uid_mode(0, 0o100755, 1000));
+            assert!(!is_trusted_seed_helper_uid_mode(2000, 0o100755, 1000));
+            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o100644, 1000));
+            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o100775, 1000));
+            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o104755, 1000));
+            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o102755, 1000));
+
+            assert!(is_trusted_immediate_dir_uid_mode(1000, 0o040700, 1000));
+            assert!(is_trusted_immediate_dir_uid_mode(0, 0o040755, 1000));
+            assert!(!is_trusted_immediate_dir_uid_mode(0, 0o041777, 1000));
+            assert!(!is_trusted_immediate_dir_uid_mode(2000, 0o040700, 1000));
+
+            assert!(is_trusted_ancestor_dir_uid_mode(0, 0o041777, 1000, 0));
+            assert!(is_trusted_ancestor_dir_uid_mode(1000, 0o040700, 1000, 0));
+            assert!(!is_trusted_ancestor_dir_uid_mode(2000, 0o041777, 1000, 0));
+            assert!(!is_trusted_ancestor_dir_uid_mode(65534, 0o041777, 1000, 0));
+            assert!(is_trusted_ancestor_dir_uid_mode(
+                65534, 0o041777, 1000, 65534
+            ));
+            assert!(!is_trusted_ancestor_dir_uid_mode(1000, 0o040777, 1000, 0));
+            assert!(!is_trusted_ancestor_dir_uid_mode(1000, 0o040775, 1000, 0));
+            assert!(uid_map_maps_host_root("         0          0 4294967295\n"));
+            assert!(!uid_map_maps_host_root("1000 1000 1\n"));
+            assert!(!uid_map_maps_host_root("0 1000 1\n"));
+            assert!(!uid_map_maps_host_root(""));
+
+            // #9658: Filesystem wrong-UID refusal when not running as root (`uid 0` is trusted).
+            if current_effective_uid() != 0 {
+                let foreign_euid = current_effective_uid().wrapping_add(1).max(1);
+                assert_eq!(
+                    trusted_seed_helper_dir_from_with_euid(&bin_both, &anchors, foreign_euid),
+                    None
+                );
+                assert_eq!(
+                    trusted_seed_helper_executable_with_euid(
+                        &bin_both.join(rsi_common::identity::HELPER_RPC),
+                        foreign_euid,
+                        std::slice::from_ref(&home),
+                        Some(&data_dir),
+                        Some(&anchors.sandbox_base),
+                        Some(&anchors),
+                        &rsi_common::identity::old_harness::Property::none(),
+                    ),
+                    None
+                );
+            }
+
+            // #9658: Non-sticky writable intermediate ancestors (`0o777` and `0o775`) above a `0o700`
+            // #9658: helper dir are rejected by BOTH executable validation and directory grants,
+            // #9658: while a `0o700` dir under sticky `/tmp` (`1777`) succeeds.
+            for (label, anc_mode) in [("shared-0777", 0o777), ("shared-0775", 0o775)] {
+                let anc = root.join(label);
+                let inner_bin = anc.join("bin-0700");
+                make_dir(&anc, anc_mode);
+                make_dir(&inner_bin, 0o700);
+                let inner_rpc = inner_bin.join(rsi_common::identity::HELPER_RPC);
+                write_exec(&inner_rpc, 0o755);
+                assert_eq!(
+                    trusted_seed_helper_dir_from(&inner_bin, &anchors),
+                    None,
+                    "non-sticky writable ancestor {label} must fail dir grant"
+                );
+                assert_eq!(
+                    trusted_seed_helper_executable(&inner_rpc),
+                    None,
+                    "non-sticky writable ancestor {label} must fail executable trust"
+                );
+            }
+            let owned_anc = root.join("owned-0700");
+            let owned_inner = owned_anc.join("bin-0700");
+            make_dir(&owned_anc, 0o700);
+            make_dir(&owned_inner, 0o700);
+            let owned_rpc = owned_inner.join(rsi_common::identity::HELPER_RPC);
+            write_exec(&owned_rpc, 0o755);
+            assert_eq!(
+                trusted_seed_helper_dir_from(&owned_inner, &anchors),
+                Some(owned_inner.clone())
+            );
+            assert_eq!(trusted_seed_helper_executable(&owned_rpc), Some(owned_rpc));
+
+            // #9658: Default `~/.rsi-seed/custom-bin` under `anchors.home` is rejected even when
+            // #9658: `anchors.data_dir` points to a completely separate directory.
+            let default_seed_custom_bin = home
+                .join(rsi_common::identity::HOME_DIR_NAME)
+                .join("custom-bin");
+            make_dir(&default_seed_custom_bin, 0o700);
+            let default_seed_rpc = default_seed_custom_bin.join(rsi_common::identity::HELPER_RPC);
+            write_exec(&default_seed_rpc, 0o755);
+            assert_eq!(
+                trusted_seed_helper_dir_from(&default_seed_custom_bin, &anchors),
+                None,
+                "default ~/.rsi-seed/custom-bin must be refused even when data_dir points elsewhere"
+            );
+            assert_eq!(
+                trusted_seed_helper_executable_with_euid(
+                    &default_seed_rpc,
+                    current_effective_uid(),
+                    std::slice::from_ref(&home),
+                    Some(&data_dir),
+                    Some(&anchors.sandbox_base),
+                    Some(&anchors),
+                    &rsi_common::identity::old_harness::Property::none(),
+                ),
+                None
+            );
+
+            // #9658: Ancestor holding `daemon.operator-key` is also refused.
+            let anc_with_key = root.join("anc-with-key");
+            let anc_key_bin = anc_with_key.join("bin");
+            make_dir(&anc_with_key, 0o700);
+            make_dir(&anc_key_bin, 0o700);
+            std::fs::write(
+                anc_with_key.join(rsi_common::identity::OPERATOR_KEY_FILENAME),
+                "secret",
+            )
+            .unwrap();
+            let anc_key_rpc = anc_key_bin.join(rsi_common::identity::HELPER_RPC);
+            write_exec(&anc_key_rpc, 0o755);
+            assert_eq!(trusted_seed_helper_dir_from(&anc_key_bin, &anchors), None);
+            assert_eq!(trusted_seed_helper_executable(&anc_key_rpc), None);
+
+            // #9658: Group-writable (`0o775`) and world-writable (`0o777`) parent dirs are refused.
+            let bin_dir_group_w = root.join("bin-dir-0775");
+            let bin_dir_world_w = root.join("bin-dir-0777");
+            make_dir(&bin_dir_group_w, 0o775);
+            make_dir(&bin_dir_world_w, 0o777);
+            write_exec(
+                &bin_dir_group_w.join(rsi_common::identity::HELPER_RPC),
+                0o755,
+            );
+            write_exec(
+                &bin_dir_world_w.join(rsi_common::identity::HELPER_RPC),
+                0o755,
+            );
+
+            // #9658: Untrusted helper modes (non-exec, group/world-writable, setuid, setgid) fail
+            // #9658: closed even when the sibling helper is a valid executable.
+            let mut bad_mode_dirs = Vec::new();
+            for (label, mode) in [
+                ("nonexec-0644", 0o644),
+                ("nonexec-0600", 0o600),
+                ("group-write-0775", 0o775),
+                ("world-write-0777", 0o777),
+                ("setuid-4755", 0o4755),
+                ("setgid-2755", 0o2755),
+            ] {
+                let d = root.join(format!("bin-bad-rpc-{label}"));
+                make_dir(&d, 0o700);
+                write_exec(&d.join(rsi_common::identity::HELPER_AGENT_MCP), 0o755);
+                write_exec(&d.join(rsi_common::identity::HELPER_RPC), mode);
+                bad_mode_dirs.push(d);
+            }
+
+            // #9658: Symlinked ancestor directory is rejected by `canonicalize(dir) == dir`.
+            let ancestor_link = root.join("ancestor-link");
+            let real_parent = root.join("real-parent");
+            let nested_bin = real_parent.join("bin");
+            make_dir(&nested_bin, 0o700);
+            write_exec(&nested_bin.join(rsi_common::identity::HELPER_RPC), 0o755);
+            std::os::unix::fs::symlink(&real_parent, &ancestor_link).unwrap();
+            let via_symlink_ancestor = ancestor_link.join("bin");
+
+            let bin_rpc_symlink_only = root.join("bin-rpc-symlink-only");
+            let bin_mcp_ok_rpc_symlink = root.join("bin-mcp-ok-rpc-symlink");
+            let bin_mcp_symlink_rpc_ok = root.join("bin-mcp-symlink-rpc-ok");
+            let bin_mcp_ok_rpc_dangling = root.join("bin-mcp-ok-rpc-dangling");
+            for path in [
+                &bin_rpc_symlink_only,
+                &bin_mcp_ok_rpc_symlink,
+                &bin_mcp_symlink_rpc_ok,
+                &bin_mcp_ok_rpc_dangling,
+            ] {
+                make_dir(path, 0o700);
+            }
+            std::os::unix::fs::symlink(
+                bin_both.join(rsi_common::identity::HELPER_RPC),
+                bin_rpc_symlink_only.join(rsi_common::identity::HELPER_RPC),
+            )
+            .unwrap();
+            write_exec(
+                &bin_mcp_ok_rpc_symlink.join(rsi_common::identity::HELPER_AGENT_MCP),
+                0o755,
+            );
+            std::os::unix::fs::symlink(
+                bin_both.join(rsi_common::identity::HELPER_RPC),
+                bin_mcp_ok_rpc_symlink.join(rsi_common::identity::HELPER_RPC),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                bin_both.join(rsi_common::identity::HELPER_AGENT_MCP),
+                bin_mcp_symlink_rpc_ok.join(rsi_common::identity::HELPER_AGENT_MCP),
+            )
+            .unwrap();
+            write_exec(
+                &bin_mcp_symlink_rpc_ok.join(rsi_common::identity::HELPER_RPC),
+                0o755,
+            );
+            write_exec(
+                &bin_mcp_ok_rpc_dangling.join(rsi_common::identity::HELPER_AGENT_MCP),
+                0o755,
+            );
+            std::os::unix::fs::symlink(
+                root.join("nonexistent-target"),
+                bin_mcp_ok_rpc_dangling.join(rsi_common::identity::HELPER_RPC),
+            )
+            .unwrap();
+
+            for rejected in [
+                bin_dir_group_w.as_path(),
+                bin_dir_world_w.as_path(),
+                via_symlink_ancestor.as_path(),
+                bin_rpc_symlink_only.as_path(),
+                bin_mcp_ok_rpc_symlink.as_path(),
+                bin_mcp_symlink_rpc_ok.as_path(),
+                bin_mcp_ok_rpc_dangling.as_path(),
+            ]
+            .into_iter()
+            .chain(bad_mode_dirs.iter().map(PathBuf::as_path))
+            {
+                assert_eq!(
+                    trusted_seed_helper_dir_from(rejected, &anchors),
+                    None,
+                    "untrusted directory must be refused: {}",
+                    rejected.display()
+                );
+            }
+
+            // #9658: Non-`NotFound` metadata error (EACCES on `0o000` dir for non-root) fails closed.
+            if current_effective_uid() != 0 {
+                let unreadable = root.join("bin-unreadable");
+                make_dir(&unreadable, 0o700);
+                write_exec(&unreadable.join(rsi_common::identity::HELPER_RPC), 0o755);
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let res = trusted_seed_helper_dir_from(&unreadable, &anchors);
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                assert_eq!(res, None, "non-NotFound metadata error must fail closed");
+            }
+        }
+
+        // #9658: Both `bin_both` and `bin_rpc_only` produce one clean RO directory grant with missing=0
+        // #9658: only when `seed_agent_tools`, `rsi_session_id`, and `rsi_session_token` are all set.
+        let mut cfg = LaunchConfig::for_query("seed helper rpc parity");
+        cfg.seed_agent_tools = true;
+        cfg.rsi_session_id = Some(uuid::Uuid::new_v4());
+        cfg.rsi_session_token =
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
+        for (dir, check_mcp) in [(&bin_both, true), (&bin_rpc_only, false)] {
+            let env: Vec<(String, Option<OsString>)> =
+                vec![("PATH".into(), Some("/usr/bin:/bin".into()))];
+            let mut gathered = host::gather_host(
+                &anchors,
+                &|name| lookup(&env, name),
+                Some(Path::new("/bin/sh")),
+            );
+            maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut gathered, Some(dir));
+            maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut gathered, Some(dir));
+            assert_eq!(
+                gathered
+                    .provider_binary_dirs
+                    .iter()
+                    .filter(|d| *d == dir)
+                    .count(),
+                1,
+                "single directory grant must not duplicate: {:?}",
+                gathered.provider_binary_dirs
+            );
+            let inputs = EnforceInputs {
+                provider: FenceProvider::ClaudeCli,
+                anchors: anchors.clone(),
+                host: gathered,
+                sandbox: host::SandboxFsFacts {
+                    working_dir: sandbox.clone(),
+                    ..host::SandboxFsFacts::default()
+                },
+                env,
+                extra: Arc::default(),
+                session: None,
+            };
+            let policy = launch_policy(&inputs, None);
+            assert!(policy.refused.is_empty(), "{:?}", policy.refused);
+            assert!(policy.allows(
+                &dir.join(rsi_common::identity::HELPER_RPC),
+                rsi_common::worker_fs_isolation::FsAccess::Ro
+            ));
+            if check_mcp {
+                assert!(policy.allows(
+                    &dir.join(rsi_common::identity::HELPER_AGENT_MCP),
+                    rsi_common::worker_fs_isolation::FsAccess::Ro
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            if landlock::kernel_abi().unwrap_or(0) >= 3 {
+                let fence = landlock::LandlockFence::from_policy(&policy).unwrap();
+                assert!(
+                    fence.missing().is_empty(),
+                    "expected missing=0, got {:?}",
+                    fence.missing()
+                );
+            }
         }
     }
 }

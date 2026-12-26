@@ -272,8 +272,8 @@ fn dispatch_normal(
             return VimAction::Consumed;
         }
 
-        // CTRL-A / CTRL-X: add or subtract [count] (#6585 S6). Before the
-        // plain `a` / `x` arms, which ignore modifiers.
+        // #1380: CTRL-A / CTRL-X: add or subtract [count] (#6585 S6). The `a` and
+        // #1380: `x` arms below take the plain key only, so a chord never reaches them.
         KeyCode::Char(c @ ('a' | 'x'))
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 && (c == 'x' || caps.has(VimCap::Increment)) =>

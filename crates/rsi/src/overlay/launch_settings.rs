@@ -226,6 +226,16 @@ fn selected_row(app: &App, slot: PromptSlot) -> Option<LaunchSettingRow> {
     setting_rows(purpose).get(launch.selected).copied()
 }
 
+/// Whether plain Space on this prompt reaches `toggle_model_picker`: the
+/// settings side shows and its Model row is selected. With the prompt's model
+/// picker open, that Space closes the picker (#1380).
+pub(crate) fn space_toggles_model_picker(app: &App, slot: PromptSlot) -> bool {
+    let Some(OverlayState::Prompt { launch, .. }) = slot.get(app) else {
+        return false;
+    };
+    launch.open && selected_row(app, slot) == Some(LaunchSettingRow::Model)
+}
+
 fn change_selected(app: &mut App, slot: PromptSlot, step: Step) {
     match selected_row(app, slot) {
         Some(LaunchSettingRow::Model) => toggle_model_picker(app, slot),

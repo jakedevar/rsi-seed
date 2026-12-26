@@ -981,6 +981,396 @@ fn mark_extra_fds_cloexec() -> std::io::Result<()> {
     }
 }
 
+// #1656: Seatbelt SBPL top-level forms for macOS turn-policy network and Mach DNS-SD confinement.
+#[cfg(any(target_os = "macos", test))]
+const SBPL_VERSION_1: &str = "(version 1)";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_ALLOW_DEFAULT: &str = "(allow default)";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_DENY_FILE_ALL: &str = "(deny file*)";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_DENY_UNIX_OUTBOUND: &str = "(deny network-outbound (remote unix-socket))";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_ALLOW_MDNS_RESPONDER: &str = "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_DENY_NETWORK_ALL: &str = "(deny network*)";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_DENY_IP_OUTBOUND: &str = "(deny network-outbound (remote ip))";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_DENY_IP_INBOUND: &str = "(deny network-inbound (local ip))";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_DENY_IP_BIND: &str = "(deny network-bind (local ip))";
+#[cfg(any(target_os = "macos", test))]
+const SBPL_DENY_MACH_DNSSD: &str = "(deny mach-lookup (global-name \"com.apple.dnssd.service\"))";
+#[cfg(target_os = "macos")]
+const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
+
+// #1656: Strip SBPL `;` comments while respecting double-quoted string literals and backslash escapes, failing closed on NUL or unterminated strings.
+#[cfg(any(target_os = "macos", test))]
+fn strip_sbpl_comments(profile: &str) -> Result<String, SeedPolicyRunError> {
+    if profile.contains('\0') {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt profile contains an interior NUL byte".into(),
+        ));
+    }
+    let mut out = String::with_capacity(profile.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for ch in profile.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                out.push('\n');
+            }
+            continue;
+        }
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            ';' => in_comment = true,
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    if in_string || escaped {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt profile contains an unterminated string literal".into(),
+        ));
+    }
+    Ok(out)
+}
+
+// #1656: Parse comment-stripped SBPL into active balanced top-level parenthesized forms, failing closed on stray tokens or unbalanced parens.
+#[cfg(any(target_os = "macos", test))]
+fn parse_sbpl_top_level_forms(stripped: &str) -> Result<Vec<String>, SeedPolicyRunError> {
+    let mut forms = Vec::new();
+    let mut depth: usize = 0;
+    let mut form_start: Option<usize> = None;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in stripped.char_indices() {
+        if depth == 0 {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch == '(' {
+                depth = 1;
+                form_start = Some(idx);
+                continue;
+            }
+            return Err(SeedPolicyRunError::ExecutionFailed(
+                "policy Seatbelt profile contains unexpected top-level token outside S-expression"
+                    .into(),
+            ));
+        }
+
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '(' => depth = depth.saturating_add(1),
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let start = form_start.take().ok_or_else(|| {
+                        SeedPolicyRunError::ExecutionFailed(
+                            "policy Seatbelt profile internal parser state error".into(),
+                        )
+                    })?;
+                    forms.push(stripped[start..=idx].trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if depth != 0 || in_string || escaped {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt profile has unbalanced parentheses or unterminated string".into(),
+        ));
+    }
+    Ok(forms)
+}
+
+// #1656: Extract all operation atoms of a top-level `(allow ...)` SBPL form before its first subform or string literal.
+#[cfg(any(target_os = "macos", test))]
+fn sbpl_allow_operations(form: &str) -> Vec<&str> {
+    let Some(inner) = form.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return Vec::new();
+    };
+    let mut rest = inner.trim_start();
+    let action_end = rest
+        .find(|ch: char| ch.is_whitespace() || ch == '(' || ch == ')' || ch == '"')
+        .unwrap_or(rest.len());
+    if &rest[..action_end] != "allow" {
+        return Vec::new();
+    }
+    rest = &rest[action_end..];
+    let mut ops = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('(') || rest.starts_with('"') {
+            break;
+        }
+        let end = rest
+            .find(|ch: char| ch.is_whitespace() || ch == '(' || ch == ')' || ch == '"')
+            .unwrap_or(rest.len());
+        if end == 0 {
+            break;
+        }
+        ops.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    ops
+}
+
+// #1656: Return true when an active top-level SBPL form allows any network operation.
+#[cfg(any(target_os = "macos", test))]
+fn is_allow_network_form(form: &str) -> bool {
+    sbpl_allow_operations(form)
+        .into_iter()
+        .any(|op| op.starts_with("network"))
+}
+
+// #1656: Return true when an active top-level SBPL form allows Mach lookup/wildcard operations that could reopen DNS-SD.
+#[cfg(any(target_os = "macos", test))]
+fn is_allow_mach_lookup_form(form: &str) -> bool {
+    sbpl_allow_operations(form)
+        .into_iter()
+        .any(|op| op == "mach-lookup" || op == "mach*")
+}
+
+// #1656: Structurally verify active top-level SBPL forms retain default-deny files, deny all network and Mach DNS-SD, and leave zero active network allows.
+#[cfg(any(target_os = "macos", test))]
+fn verify_macos_policy_profile(profile: &str) -> Result<(), SeedPolicyRunError> {
+    let stripped = strip_sbpl_comments(profile)?;
+    let forms = parse_sbpl_top_level_forms(&stripped)?;
+
+    if forms.first().map(String::as_str) != Some(SBPL_VERSION_1)
+        || forms
+            .iter()
+            .filter(|f| f.as_str() == SBPL_VERSION_1)
+            .count()
+            != 1
+    {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt profile lacks a single leading active (version 1) form".into(),
+        ));
+    }
+    if forms.get(1).map(String::as_str) != Some(SBPL_ALLOW_DEFAULT)
+        || forms
+            .iter()
+            .filter(|f| f.as_str() == SBPL_ALLOW_DEFAULT)
+            .count()
+            != 1
+    {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt profile lacks a single active (allow default) form".into(),
+        ));
+    }
+    for required in [
+        SBPL_DENY_FILE_ALL,
+        SBPL_DENY_UNIX_OUTBOUND,
+        SBPL_DENY_NETWORK_ALL,
+        SBPL_DENY_IP_OUTBOUND,
+        SBPL_DENY_IP_INBOUND,
+        SBPL_DENY_IP_BIND,
+        SBPL_DENY_MACH_DNSSD,
+    ] {
+        if forms.iter().filter(|f| f.as_str() == required).count() != 1 {
+            return Err(SeedPolicyRunError::ExecutionFailed(format!(
+                "policy Seatbelt profile lacks exact active rule {required}"
+            )));
+        }
+    }
+    if forms.iter().any(|form| {
+        is_allow_network_form(form)
+            || is_allow_mach_lookup_form(form)
+            || form.contains("mDNSResponder")
+    }) {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt profile still contains an active network or DNS-SD allowance".into(),
+        ));
+    }
+    Ok(())
+}
+
+// #1656: Structurally parse active SBPL forms, strip mDNSResponder, insert network* / IP / Mach DNS-SD denies, and fail closed on any unexpected form.
+#[cfg(any(target_os = "macos", test))]
+fn harden_macos_policy_profile(base_profile: &str) -> Result<String, SeedPolicyRunError> {
+    let stripped = strip_sbpl_comments(base_profile)?;
+    let forms = parse_sbpl_top_level_forms(&stripped)?;
+
+    if forms.first().map(String::as_str) != Some(SBPL_VERSION_1)
+        || forms
+            .iter()
+            .filter(|f| f.as_str() == SBPL_VERSION_1)
+            .count()
+            != 1
+    {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "base policy Seatbelt profile lacks a single leading active (version 1) form".into(),
+        ));
+    }
+    if forms.get(1).map(String::as_str) != Some(SBPL_ALLOW_DEFAULT)
+        || forms
+            .iter()
+            .filter(|f| f.as_str() == SBPL_ALLOW_DEFAULT)
+            .count()
+            != 1
+    {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "base policy Seatbelt profile lacks a single active (allow default) form".into(),
+        ));
+    }
+    if forms
+        .iter()
+        .filter(|f| f.as_str() == SBPL_DENY_FILE_ALL)
+        .count()
+        != 1
+    {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "base policy Seatbelt profile lacks exact active (deny file*) form".into(),
+        ));
+    }
+
+    let unix_indices: Vec<usize> = forms
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, form)| (form == SBPL_DENY_UNIX_OUTBOUND).then_some(idx))
+        .collect();
+    let mdns_indices: Vec<usize> = forms
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, form)| (form == SBPL_ALLOW_MDNS_RESPONDER).then_some(idx))
+        .collect();
+    let ([unix_idx], [mdns_idx]) = (unix_indices.as_slice(), mdns_indices.as_slice()) else {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "base policy Seatbelt profile lacks exact single active unix-socket/mDNSResponder forms"
+                .into(),
+        ));
+    };
+    if *mdns_idx != *unix_idx + 1 {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "base policy Seatbelt profile unix-socket/mDNSResponder forms are not contiguous"
+                .into(),
+        ));
+    }
+
+    if forms.iter().enumerate().any(|(idx, form)| {
+        idx != *mdns_idx
+            && (is_allow_network_form(form)
+                || is_allow_mach_lookup_form(form)
+                || form.contains("mDNSResponder")
+                || form.contains("com.apple.dnssd.service"))
+    }) {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "base policy Seatbelt profile contains unexpected active network or DNS-SD allowance"
+                .into(),
+        ));
+    }
+
+    let mut hardened_forms = Vec::with_capacity(forms.len() + 4);
+    for (idx, form) in forms.into_iter().enumerate() {
+        if idx == *mdns_idx {
+            hardened_forms.push(SBPL_DENY_NETWORK_ALL.to_string());
+            hardened_forms.push(SBPL_DENY_IP_OUTBOUND.to_string());
+            hardened_forms.push(SBPL_DENY_IP_INBOUND.to_string());
+            hardened_forms.push(SBPL_DENY_IP_BIND.to_string());
+            hardened_forms.push(SBPL_DENY_MACH_DNSSD.to_string());
+        } else {
+            hardened_forms.push(form);
+        }
+    }
+    let mut hardened = hardened_forms.join("\n");
+    hardened.push('\n');
+    verify_macos_policy_profile(&hardened)?;
+    Ok(hardened)
+}
+
+// #1656: Extract the rendered Seatbelt SBPL string from a fence Command, failing closed on any wrapper layout drift.
+#[cfg(target_os = "macos")]
+fn extract_seatbelt_profile<'a>(
+    base_cmd: &'a Command,
+    staged_exe: &Path,
+) -> Result<&'a str, SeedPolicyRunError> {
+    if base_cmd.get_program() != std::ffi::OsStr::new(SANDBOX_EXEC_PATH) {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt command did not wrap via /usr/bin/sandbox-exec".into(),
+        ));
+    }
+    let args: Vec<&std::ffi::OsStr> = base_cmd.get_args().collect();
+    let [flag, profile, sep, exe] = args.as_slice() else {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt command wrapper had unexpected argument layout".into(),
+        ));
+    };
+    if *flag != std::ffi::OsStr::new("-p")
+        || *sep != std::ffi::OsStr::new("--")
+        || *exe != staged_exe.as_os_str()
+    {
+        return Err(SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt command wrapper did not match `-p <profile> -- <exe>`".into(),
+        ));
+    }
+    profile.to_str().ok_or_else(|| {
+        SeedPolicyRunError::ExecutionFailed(
+            "policy Seatbelt profile argument is not valid UTF-8".into(),
+        )
+    })
+}
+
+// #1656: Rebuild the macOS sandbox-exec Command with the IP/DNS-hardened Seatbelt profile, nesting guard, and fd cloexec pre_exec hook.
+#[cfg(target_os = "macos")]
+fn build_macos_confined_command(
+    base_cmd: &Command,
+    staged_exe: &Path,
+) -> Result<Command, SeedPolicyRunError> {
+    use std::os::unix::process::CommandExt;
+
+    let base_profile = extract_seatbelt_profile(base_cmd, staged_exe)?;
+    let hardened_profile = harden_macos_policy_profile(base_profile)?;
+    let mut cmd = Command::new(SANDBOX_EXEC_PATH);
+    cmd.arg("-p")
+        .arg(&hardened_profile)
+        .arg("--")
+        .arg(staged_exe);
+    let nested = rsid_leaf::worker_fs_isolation::seatbelt::already_confined();
+    // SAFETY: checks a captured boolean and runs async-signal-safe fcntl(F_SETFD, FD_CLOEXEC) before execve.
+    unsafe {
+        cmd.pre_exec(move || {
+            if nested {
+                return Err(std::io::Error::from_raw_os_error(nix::libc::EPERM));
+            }
+            mark_extra_fds_cloexec()
+        });
+    }
+    Ok(cmd)
+}
+
 #[cfg(unix)]
 fn build_confined_command(
     staged: &StagedPolicyImage,
@@ -1014,9 +1404,9 @@ fn build_confined_command(
 
     #[cfg(target_os = "macos")]
     {
-        // #9603: `command_then` runs Seatbelt's nesting guard and marks all fds >= 3 cloexec
-        // #9603: before `execve("/usr/bin/sandbox-exec", ...)`.
-        Ok(fence.command_then(&staged.exe_path, mark_extra_fds_cloexec))
+        // #1656: Harden the LandlockFence::from_policy Seatbelt profile to deny IP sockets and mDNSResponder while preserving every existing protection.
+        let base_cmd = fence.command(&staged.exe_path);
+        build_macos_confined_command(&base_cmd, &staged.exe_path)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1448,13 +1838,21 @@ mod tests {
     use std::path::PathBuf;
     use uuid::Uuid;
 
+    // #1656: Print a visible stderr marker when skipping a live Seatbelt test inside an already-confined process.
     #[cfg(target_os = "macos")]
-    fn skip_nested_seatbelt() -> bool {
-        rsid_leaf::worker_fs_isolation::seatbelt::already_confined()
+    fn skip_nested_seatbelt(test_name: &str) -> bool {
+        if rsid_leaf::worker_fs_isolation::seatbelt::already_confined() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "seatbelt-skip: {test_name} already confined"
+            );
+            return true;
+        }
+        false
     }
 
     #[cfg(not(target_os = "macos"))]
-    const fn skip_nested_seatbelt() -> bool {
+    const fn skip_nested_seatbelt(_test_name: &str) -> bool {
         false
     }
 
@@ -1540,7 +1938,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn valid_policy_runs_confined_with_clean_env_closed_fds_and_cleaned_runtime() {
-        if skip_nested_seatbelt() {
+        if skip_nested_seatbelt(
+            "valid_policy_runs_confined_with_clean_env_closed_fds_and_cleaned_runtime",
+        ) {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1800,7 +2200,9 @@ printf '{{"schema_version":1,"recall_query":"WAL","recall_limit":3,"include_pers
     #[cfg(unix)]
     #[test]
     fn timeout_setsid_grandchild_and_oversized_stdout_never_hang_and_fail_closed() {
-        if skip_nested_seatbelt() {
+        if skip_nested_seatbelt(
+            "timeout_setsid_grandchild_and_oversized_stdout_never_hang_and_fail_closed",
+        ) {
             return;
         }
         let snap = sample_snapshot(false, false);
@@ -1864,7 +2266,9 @@ printf '{{"schema_version":1,"recall_query":"WAL","recall_limit":3,"include_pers
     #[cfg(unix)]
     #[test]
     fn in_place_overwrite_and_unlink_after_prepare_execute_immutable_staged_copy() {
-        if skip_nested_seatbelt() {
+        if skip_nested_seatbelt(
+            "in_place_overwrite_and_unlink_after_prepare_execute_immutable_staged_copy",
+        ) {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1923,7 +2327,7 @@ printf '{{"schema_version":1,"recall_query":"WAL","recall_limit":3,"include_pers
     fn socket_creation_and_connect_denied_under_confinement() {
         use std::os::unix::net::UnixListener;
 
-        if skip_nested_seatbelt() {
+        if skip_nested_seatbelt("socket_creation_and_connect_denied_under_confinement") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1935,11 +2339,14 @@ printf '{{"schema_version":1,"recall_query":"WAL","recall_limit":3,"include_pers
         let unix_listener = UnixListener::bind(&unix_sock_path).unwrap();
         unix_listener.set_nonblocking(true).unwrap();
 
-        #[cfg(all(
-            target_os = "linux",
-            target_pointer_width = "64",
-            target_endian = "little",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         let (tcp_listener, tcp_port) = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1948,11 +2355,14 @@ printf '{{"schema_version":1,"recall_query":"WAL","recall_limit":3,"include_pers
             (listener, port)
         };
 
-        #[cfg(all(
-            target_os = "linux",
-            target_pointer_width = "64",
-            target_endian = "little",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         let tcp_probe_block = format!(
             r#"
@@ -1962,11 +2372,14 @@ fi
 tcp_err="$(tr -cd 'A-Za-z0-9 :._=/()-' < "$cwd/tcp.err")"
 "#,
         );
-        #[cfg(not(all(
-            target_os = "linux",
-            target_pointer_width = "64",
-            target_endian = "little",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         )))]
         let tcp_probe_block = "tcp_err=\"no-seccomp-tcp-filter\"\n".to_string();
 
@@ -2015,12 +2428,15 @@ printf '{{"schema_version":1,"tail_guidance":"UNIX_DENIED=[%s] TCP_DENIED=[%s]",
             ),
         }
 
-        // #9603: On Linux x86_64/aarch64 verify ZERO TCP connections succeeded and seccomp returned EPERM.
-        #[cfg(all(
-            target_os = "linux",
-            target_pointer_width = "64",
-            target_endian = "little",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        // #1656: On Linux x86_64/aarch64 and macOS Seatbelt verify ZERO TCP connections succeeded and EPERM was returned.
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         {
             match tcp_listener.accept() {
@@ -2031,9 +2447,417 @@ printf '{{"schema_version":1,"tail_guidance":"UNIX_DENIED=[%s] TCP_DENIED=[%s]",
             }
             assert!(
                 guidance.contains("Operation not permitted"),
-                "seccomp filter must deny socket syscalls with EPERM: {guidance}"
+                "confinement must deny TCP socket connect with EPERM: {guidance}"
             );
         }
+    }
+
+    // #1656: Verify structural macOS Seatbelt profile hardening strips comments, denies network* and Mach DNS-SD, and rejects commented or trailing active bypasses.
+    #[test]
+    fn macos_policy_profile_hardening_denies_ip_and_mdns_and_fails_closed() {
+        let base = concat!(
+            "(version 1)\n",
+            "(allow default)\n",
+            "(deny file*)\n",
+            "(allow file-read-metadata)\n",
+            "(allow file-read* file-map-executable (subpath \"/private/tmp/run;semi\"))\n",
+            "(allow file-read* file-map-executable file-write* file-ioctl file-clone file-link (subpath \"/private/tmp/cwd\"))\n",
+            "(deny network-outbound (remote unix-socket))\n",
+            "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
+            "(deny process-exec* (literal \"/bin/launchctl\"))\n",
+            "(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))\n",
+        );
+
+        let hardened = harden_macos_policy_profile(base).unwrap();
+        let active = parse_sbpl_top_level_forms(&strip_sbpl_comments(&hardened).unwrap()).unwrap();
+        for required in [
+            SBPL_VERSION_1,
+            SBPL_ALLOW_DEFAULT,
+            SBPL_DENY_FILE_ALL,
+            SBPL_DENY_UNIX_OUTBOUND,
+            SBPL_DENY_NETWORK_ALL,
+            SBPL_DENY_IP_OUTBOUND,
+            SBPL_DENY_IP_INBOUND,
+            SBPL_DENY_IP_BIND,
+            SBPL_DENY_MACH_DNSSD,
+        ] {
+            assert_eq!(
+                active.iter().filter(|f| f.as_str() == required).count(),
+                1,
+                "missing active {required} in:\n{hardened}"
+            );
+        }
+        assert!(hardened.contains("/private/tmp/run;semi"));
+        assert!(!hardened.contains("mDNSResponder"));
+        assert!(!active.iter().any(|form| is_allow_network_form(form)));
+
+        let hardened_stanza = format!(
+            "{SBPL_DENY_UNIX_OUTBOUND}\n{SBPL_DENY_NETWORK_ALL}\n{SBPL_DENY_IP_OUTBOUND}\n{SBPL_DENY_IP_INBOUND}\n{SBPL_DENY_IP_BIND}\n{SBPL_DENY_MACH_DNSSD}\n"
+        );
+        let original_stanza = format!("{SBPL_DENY_UNIX_OUTBOUND}\n{SBPL_ALLOW_MDNS_RESPONDER}\n");
+        let restored = hardened.replacen(&hardened_stanza, &original_stanza, 1);
+        assert_eq!(restored, base);
+
+        for malformed in [
+            base.replace(&format!("{SBPL_DENY_FILE_ALL}\n"), ""),
+            base.replace(&format!("{SBPL_ALLOW_DEFAULT}\n"), ""),
+            base.replace(&format!("{SBPL_DENY_UNIX_OUTBOUND}\n"), ""),
+            base.replace(&format!("{SBPL_ALLOW_MDNS_RESPONDER}\n"), ""),
+            base.replace(SBPL_DENY_UNIX_OUTBOUND, &format!("; {SBPL_DENY_UNIX_OUTBOUND}")),
+            base.replace(SBPL_DENY_FILE_ALL, &format!("; {SBPL_DENY_FILE_ALL}")),
+            base.replace(
+                SBPL_DENY_UNIX_OUTBOUND,
+                "(allow file-read* (literal \"/tmp/(deny network-outbound (remote unix-socket))\"))",
+            ),
+            format!(
+                "{base}(allow network-outbound (remote unix-socket (path-literal \"/tmp/s\")))\n"
+            ),
+            format!("{base}(allow network-outbound (remote ip))\n"),
+            format!("{base}(allow file-read* network-outbound (remote ip))\n"),
+            format!("{base}(allow network*)\n"),
+            format!("{base}(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n"),
+            format!("{base}(version 1)\n"),
+            format!("{base}(allow default)\n"),
+            format!("{base}(deny network-outbound (remote unix-socket))\n"),
+            format!("{base}(allow file-read* (literal \"unterminated))\n"),
+            format!("{base}(deny file*))\n"),
+            format!("{base}\0"),
+        ] {
+            let err = harden_macos_policy_profile(&malformed).unwrap_err();
+            assert_eq!(err.code(), ERR_POLICY_EXECUTION_FAILED, "{malformed}");
+        }
+
+        for required in [
+            SBPL_VERSION_1,
+            SBPL_ALLOW_DEFAULT,
+            SBPL_DENY_FILE_ALL,
+            SBPL_DENY_UNIX_OUTBOUND,
+            SBPL_DENY_NETWORK_ALL,
+            SBPL_DENY_IP_OUTBOUND,
+            SBPL_DENY_IP_INBOUND,
+            SBPL_DENY_IP_BIND,
+            SBPL_DENY_MACH_DNSSD,
+        ] {
+            let stripped = hardened.replacen(&format!("{required}\n"), "", 1);
+            assert_eq!(
+                verify_macos_policy_profile(&stripped).unwrap_err().code(),
+                ERR_POLICY_EXECUTION_FAILED,
+                "removing {required} must fail closed"
+            );
+            let commented = hardened.replacen(required, &format!("; {required}"), 1);
+            assert_eq!(
+                verify_macos_policy_profile(&commented).unwrap_err().code(),
+                ERR_POLICY_EXECUTION_FAILED,
+                "commenting out {required} must fail closed"
+            );
+        }
+        for trailing_bypass in [
+            format!("{hardened}{SBPL_ALLOW_MDNS_RESPONDER}\n"),
+            format!("{hardened}(allow network-outbound (remote ip))\n"),
+            format!("{hardened}(allow file-read* network*)\n"),
+            format!("{hardened}(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n"),
+        ] {
+            assert_eq!(
+                verify_macos_policy_profile(&trailing_bypass)
+                    .unwrap_err()
+                    .code(),
+                ERR_POLICY_EXECUTION_FAILED,
+                "trailing active bypass must fail closed: {trailing_bypass}"
+            );
+        }
+
+        // #1656: Verify bracketed guidance parser separates MDNS and DNS labels and rejects duplicates.
+        let parsed = parse_guidance_fields(
+            "MDNS=[* Immediate connect fail for /private/var/run/mDNSResponder: Operation not permitted] DNS=[curl: (6) Could not resolve host: example.com] DSCACHE=[EMPTY]",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed.get("MDNS").copied(),
+            Some(
+                "* Immediate connect fail for /private/var/run/mDNSResponder: Operation not permitted"
+            )
+        );
+        assert_eq!(
+            parsed.get("DNS").copied(),
+            Some("curl: (6) Could not resolve host: example.com")
+        );
+        assert_eq!(parsed.get("DSCACHE").copied(), Some("EMPTY"));
+        assert!(parse_guidance_fields("DNS=[a] DNS=[b]").is_err());
+    }
+
+    // #1656: Parse space-delimited `LABEL=[VALUE]` guidance tokens into a unique label map so suffix labels like DNS never match MDNS.
+    fn parse_guidance_fields(
+        guidance: &str,
+    ) -> Result<std::collections::HashMap<&str, &str>, String> {
+        let mut fields = std::collections::HashMap::new();
+        let mut rest = guidance;
+        while !rest.is_empty() {
+            let open = rest
+                .find("=[")
+                .ok_or_else(|| format!("missing `=[` delimiter in `{rest}`"))?;
+            let label = &rest[..open];
+            if label.is_empty() || label.contains(' ') {
+                return Err(format!("invalid field label `{label}` in `{guidance}`"));
+            }
+            let after_open = &rest[open + 2..];
+            let close = after_open
+                .find(']')
+                .ok_or_else(|| format!("unterminated `]` for `{label}` in `{guidance}`"))?;
+            let value = &after_open[..close];
+            if fields.insert(label, value).is_some() {
+                return Err(format!("duplicate field label `{label}` in `{guidance}`"));
+            }
+            let tail = &after_open[close + 1..];
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail
+                .strip_prefix(' ')
+                .ok_or_else(|| format!("expected space after `{label}` in `{guidance}`"))?;
+        }
+        Ok(fields)
+    }
+
+    // #1656: Verify live macOS build_confined_command renders IP/DNS denies with zero dropped rules versus LandlockFence::from_policy.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_confined_command_profile_denies_ip_and_mdns_without_dropping_protections() {
+        use rsid_leaf::worker_fs_isolation::landlock::LandlockFence;
+
+        if skip_nested_seatbelt(
+            "macos_confined_command_profile_denies_ip_and_mdns_without_dropping_protections",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+        let runtime_dir = canonical.join("runtime");
+        let run_dir = runtime_dir.join(".run-profile");
+        fs::create_dir_all(&run_dir).unwrap();
+        let exe_path = run_dir.join(POLICY_EXECUTABLE_NAME);
+        fs::write(&exe_path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o500)).unwrap();
+        let cwd_guard = PolicyCwdGuard::create_in(&runtime_dir).unwrap();
+        let staged = StagedPolicyImage {
+            runtime_dir: runtime_dir.clone(),
+            run_dir: run_dir.clone(),
+            exe_path: exe_path.clone(),
+        };
+
+        let fs_policy = build_policy_fs_policy(&staged.run_dir, cwd_guard.path());
+        let old_cmd = LandlockFence::from_policy(&fs_policy)
+            .unwrap()
+            .command(&staged.exe_path);
+        let old_profile = extract_seatbelt_profile(&old_cmd, &staged.exe_path)
+            .unwrap()
+            .to_owned();
+
+        let new_cmd = build_confined_command(&staged, cwd_guard.path()).unwrap();
+        let new_profile = extract_seatbelt_profile(&new_cmd, &staged.exe_path)
+            .unwrap()
+            .to_owned();
+
+        assert!(old_profile.contains(SBPL_ALLOW_MDNS_RESPONDER));
+        assert!(!old_profile.contains(SBPL_DENY_NETWORK_ALL));
+        assert!(!old_profile.contains(SBPL_DENY_IP_OUTBOUND));
+        assert!(!old_profile.contains(SBPL_DENY_IP_INBOUND));
+        assert!(!old_profile.contains(SBPL_DENY_MACH_DNSSD));
+
+        verify_macos_policy_profile(&new_profile).unwrap();
+        let active =
+            parse_sbpl_top_level_forms(&strip_sbpl_comments(&new_profile).unwrap()).unwrap();
+        for required in [
+            SBPL_DENY_FILE_ALL,
+            SBPL_DENY_UNIX_OUTBOUND,
+            SBPL_DENY_NETWORK_ALL,
+            SBPL_DENY_IP_OUTBOUND,
+            SBPL_DENY_IP_INBOUND,
+            SBPL_DENY_IP_BIND,
+            SBPL_DENY_MACH_DNSSD,
+        ] {
+            assert_eq!(
+                active.iter().filter(|f| f.as_str() == required).count(),
+                1,
+                "missing active {required} in:\n{new_profile}"
+            );
+        }
+        assert!(!new_profile.contains("mDNSResponder"));
+        assert!(!active.iter().any(|form| is_allow_network_form(form)));
+
+        let hardened_stanza = format!(
+            "{SBPL_DENY_UNIX_OUTBOUND}\n{SBPL_DENY_NETWORK_ALL}\n{SBPL_DENY_IP_OUTBOUND}\n{SBPL_DENY_IP_INBOUND}\n{SBPL_DENY_IP_BIND}\n{SBPL_DENY_MACH_DNSSD}\n"
+        );
+        let original_stanza = format!("{SBPL_DENY_UNIX_OUTBOUND}\n{SBPL_ALLOW_MDNS_RESPONDER}\n");
+        let restored = new_profile.replacen(&hardened_stanza, &original_stanza, 1);
+        assert_eq!(restored, old_profile);
+    }
+
+    // #1656: Runtime Darwin proof that Seatbelt network* and Mach DNS-SD rules block IPv4/IPv6 TCP, UDP, local IP bind, mDNSResponder, and system/curl DNS while allowing valid policy execution.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_policy_subprocess_network_rule_blocks_ip_bind_and_dns() {
+        if skip_nested_seatbelt("macos_policy_subprocess_network_rule_blocks_ip_bind_and_dns") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let snap = sample_snapshot(false, false);
+
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp_listener.set_nonblocking(true).unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+
+        let tcp6_listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        tcp6_listener.set_nonblocking(true).unwrap();
+        let tcp6_port = tcp6_listener.local_addr().unwrap().port();
+
+        let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_socket.set_nonblocking(true).unwrap();
+        let udp_port = udp_socket.local_addr().unwrap().port();
+
+        let script = format!(
+            r#"#!/bin/bash
+set -u
+IFS= read -r _snap || true
+if {{ exec 3<>/dev/tcp/127.0.0.1/{tcp_port}; }} 2>./loopback_tcp.err; then
+  echo "ERROR: loopback tcp connected" >&2; exit 51
+fi
+read -r loopback_tcp_err < ./loopback_tcp.err
+
+if {{ exec 3<>/dev/tcp/::1/{tcp6_port}; }} 2>./loopback_tcp6.err; then
+  echo "ERROR: ipv6 loopback tcp connected" >&2; exit 58
+fi
+read -r loopback_tcp6_err < ./loopback_tcp6.err
+
+if {{ exec 3<>/dev/tcp/192.0.2.1/80; }} 2>./remote_tcp.err; then
+  echo "ERROR: remote tcp connected" >&2; exit 52
+fi
+read -r remote_tcp_err < ./remote_tcp.err
+
+if {{ exec 3<>/dev/udp/127.0.0.1/{udp_port}; }} 2>./loopback_udp.err; then
+  echo "ERROR: loopback udp connected" >&2; exit 53
+fi
+read -r loopback_udp_err < ./loopback_udp.err
+
+if /usr/bin/nc -l 127.0.0.1 0 >/dev/null 2>./bind_ip.err; then
+  echo "ERROR: local ip bind succeeded" >&2; exit 54
+fi
+read -r bind_ip_err < ./bind_ip.err
+
+if /usr/bin/nc -U -w 2 /private/var/run/mDNSResponder </dev/null >/dev/null 2>&1; then
+  echo "ERROR: mDNSResponder unix socket connected via nc" >&2; exit 55
+fi
+if /usr/bin/curl -v -q --silent --show-error --max-time 2 --unix-socket /private/var/run/mDNSResponder http://localhost/ >/dev/null 2>./mdns.err; then
+  echo "ERROR: mDNSResponder unix socket connected via curl" >&2; exit 56
+fi
+mdns_err=""
+while IFS= read -r line; do
+  case "$line" in
+    *"/private/var/run/mDNSResponder"*"Operation not permitted"*)
+      mdns_err="$line"
+      break
+      ;;
+  esac
+done < ./mdns.err
+if [ -z "$mdns_err" ]; then
+  read -r mdns_err < ./mdns.err || true
+fi
+
+if /usr/bin/curl -q --silent --show-error --max-time 2 http://example.com/ >/dev/null 2>./dns.err; then
+  echo "ERROR: DNS lookup or HTTP succeeded" >&2; exit 57
+fi
+read -r dns_err < ./dns.err
+
+/usr/bin/dscacheutil -q host -a name example.com >./dscache.out 2>./dscache.err || true
+if [ -s ./dscache.out ]; then
+  read -r dscache_out < ./dscache.out || true
+else
+  dscache_out="EMPTY"
+fi
+
+printf '{{"schema_version":1,"tail_guidance":"LOOPBACK_TCP=[%s] LOOPBACK_TCP6=[%s] REMOTE_TCP=[%s] LOOPBACK_UDP=[%s] BIND_IP=[%s] MDNS=[%s] DNS=[%s] DSCACHE=[%s]","reason":"network-denied"}}\n' \
+  "${{loopback_tcp_err//[\"\\]/}}" "${{loopback_tcp6_err//[\"\\]/}}" "${{remote_tcp_err//[\"\\]/}}" "${{loopback_udp_err//[\"\\]/}}" "${{bind_ip_err//[\"\\]/}}" "${{mdns_err//[\"\\]/}}" "${{dns_err//[\"\\]/}}" "${{dscache_out//[\"\\]/}}"
+"#,
+            tcp_port = tcp_port,
+            tcp6_port = tcp6_port,
+            udp_port = udp_port,
+        );
+
+        install_policy(dir.path(), &script, true, Some(2000));
+        let plan = evaluate_turn_policy(dir.path(), &snap)
+            .unwrap()
+            .expect("valid JSON plan returned");
+        let guidance = plan.tail_guidance().expect("tail_guidance");
+
+        match tcp_listener.accept() {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            other => panic!(
+                "confined policy must never connect over loopback TCP (accept={other:?}, guidance={guidance})"
+            ),
+        }
+        match tcp6_listener.accept() {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            other => panic!(
+                "confined policy must never connect over IPv6 loopback TCP (accept={other:?}, guidance={guidance})"
+            ),
+        }
+        let mut udp_buf = [0_u8; 16];
+        match udp_socket.recv(&mut udp_buf) {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            other => panic!(
+                "confined policy must never send over loopback UDP (recv={other:?}, guidance={guidance})"
+            ),
+        }
+
+        // #1656: Parse labels uniquely so each probe assertion reads its exact field.
+        let fields = parse_guidance_fields(guidance)
+            .unwrap_or_else(|err| panic!("malformed guidance ({err}): {guidance}"));
+        let expected_labels = [
+            "LOOPBACK_TCP",
+            "LOOPBACK_TCP6",
+            "REMOTE_TCP",
+            "LOOPBACK_UDP",
+            "BIND_IP",
+            "MDNS",
+            "DNS",
+            "DSCACHE",
+        ];
+        assert_eq!(fields.len(), expected_labels.len(), "{guidance}");
+        let field = |label: &str| {
+            *fields
+                .get(label)
+                .unwrap_or_else(|| panic!("missing {label} in {guidance}"))
+        };
+        assert!(
+            field("LOOPBACK_TCP").contains("connect: Operation not permitted"),
+            "{guidance}"
+        );
+        assert!(
+            field("LOOPBACK_TCP6").contains("connect: Operation not permitted"),
+            "{guidance}"
+        );
+        assert!(
+            field("REMOTE_TCP").contains("connect: Operation not permitted"),
+            "{guidance}"
+        );
+        assert!(
+            field("LOOPBACK_UDP").contains("connect: Operation not permitted"),
+            "{guidance}"
+        );
+        assert!(
+            field("BIND_IP").contains("Operation not permitted"),
+            "{guidance}"
+        );
+        assert!(
+            field("MDNS").contains("/private/var/run/mDNSResponder")
+                && field("MDNS").contains("Operation not permitted"),
+            "{guidance}"
+        );
+        assert!(
+            field("DNS").contains("Could not resolve host"),
+            "{guidance}"
+        );
+        assert_eq!(field("DSCACHE"), "EMPTY", "{guidance}");
     }
 
     // #9621: Verify detail() is unprefixed while Display prefixes code() once across all 6 variants.

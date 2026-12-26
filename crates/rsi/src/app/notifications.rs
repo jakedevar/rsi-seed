@@ -585,19 +585,38 @@ mod tests {
         );
     }
 
+    fn raise_error_at(app: &mut super::App, at: std::time::Instant, text: impl Into<String>) {
+        app.push_notification_at(
+            at,
+            NotificationKind::OperationFailed,
+            NotificationPriority::High,
+            text.into(),
+            None,
+        );
+    }
+
     #[test]
     fn a_report_is_not_replaced_by_the_next_notice_of_its_kind() {
         let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let one_instant = std::time::Instant::now();
         let report = "Emergency stop NOT confirmed: timed out\n\
                       Process exits: 1 alive, 0 unknown, 0 clear of 1 target";
-        app.notify_error(report);
-        app.notify_error("Failed to list ~/.claude/skills: closed");
+        raise_error_at(&mut app, one_instant, report);
+        raise_error_at(
+            &mut app,
+            one_instant,
+            "Failed to list ~/.claude/skills: closed",
+        );
         assert_eq!(
             crate::app::app_test_helpers::notification_texts(&app),
             [report, "Failed to list ~/.claude/skills: closed"]
         );
         // One-line notices of one kind still replace one another.
-        app.notify_error("Failed to list ~/.claude/hooks: closed");
+        raise_error_at(
+            &mut app,
+            one_instant,
+            "Failed to list ~/.claude/hooks: closed",
+        );
         assert_eq!(
             crate::app::app_test_helpers::notification_texts(&app),
             [report, "(2) Failed to list ~/.claude/hooks: closed"]
@@ -607,20 +626,29 @@ mod tests {
     #[test]
     fn a_long_one_line_notice_is_not_replaced_by_the_next_of_its_kind() {
         use crate::app::app_test_helpers::{notification_texts, with_session_list};
+        let one_instant = std::time::Instant::now();
         let at_the_bound = "x".repeat(super::LONG_NOTICE_CELLS);
         let past_the_bound = "y".repeat(super::LONG_NOTICE_CELLS + 1);
 
         let mut app = with_session_list(0);
-        app.notify_error(at_the_bound);
-        app.notify_error("Failed to list ~/.claude/skills: closed");
+        raise_error_at(&mut app, one_instant, at_the_bound);
+        raise_error_at(
+            &mut app,
+            one_instant,
+            "Failed to list ~/.claude/skills: closed",
+        );
         assert_eq!(
             notification_texts(&app),
             ["(2) Failed to list ~/.claude/skills: closed"]
         );
 
         let mut app = with_session_list(0);
-        app.notify_error(past_the_bound.clone());
-        app.notify_error("Failed to list ~/.claude/skills: closed");
+        raise_error_at(&mut app, one_instant, past_the_bound.clone());
+        raise_error_at(
+            &mut app,
+            one_instant,
+            "Failed to list ~/.claude/skills: closed",
+        );
         assert_eq!(
             notification_texts(&app),
             [
@@ -628,7 +656,11 @@ mod tests {
                 "Failed to list ~/.claude/skills: closed"
             ]
         );
-        app.notify_error("Failed to list ~/.claude/hooks: closed");
+        raise_error_at(
+            &mut app,
+            one_instant,
+            "Failed to list ~/.claude/hooks: closed",
+        );
         assert_eq!(
             notification_texts(&app),
             [
@@ -637,13 +669,17 @@ mod tests {
             ]
         );
 
-        app.notify_error(past_the_bound.clone());
+        raise_error_at(&mut app, one_instant, past_the_bound.clone());
         let counted = format!("(3) {past_the_bound}");
         assert_eq!(
             notification_texts(&app),
             [past_the_bound.as_str(), counted.as_str()]
         );
-        app.notify_error("Failed to list ~/.claude/skills: closed");
+        raise_error_at(
+            &mut app,
+            one_instant,
+            "Failed to list ~/.claude/skills: closed",
+        );
         assert_eq!(app.notifications.len(), 3);
     }
 
