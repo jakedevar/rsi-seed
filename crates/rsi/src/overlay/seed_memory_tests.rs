@@ -2455,7 +2455,8 @@ async fn in_standard_mode_the_keys_that_open_a_line_in_vim_are_typed_into_the_te
 }
 
 #[tokio::test]
-async fn a_command_line_longer_than_the_last_row_of_a_memory_form_is_cut_at_the_rows_edge() {
+async fn a_command_line_longer_than_the_last_row_of_a_memory_form_keeps_its_cursor_on_the_rows_last_cell()
+ {
     let size = (40, 10);
     let wide = "東京都港区".repeat(8);
     for form in BOTH_FORMS {
@@ -2472,8 +2473,8 @@ async fn a_command_line_longer_than_the_last_row_of_a_memory_form_is_cut_at_the_
         let open = view(&mut app, size);
         assert_eq!(
             open[last],
-            format!(":{}", "x".repeat(31)),
-            "{form:?}: the first 32 cells of the line"
+            format!(":…{}", "x".repeat(29)),
+            "{form:?}: the line's first character, the mark, and the 29 cells before the cursor"
         );
         assert_eq!(open[..last], at_rest[..last], "{form:?}");
         assert_eq!(
@@ -2483,16 +2484,23 @@ async fn a_command_line_longer_than_the_last_row_of_a_memory_form_is_cut_at_the_
         );
         assert_eq!(
             last_row(&mut app, size).1,
-            Vec::<usize>::new(),
-            "{form:?}: the cursor is past the row's edge and is not drawn"
+            [31],
+            "{form:?}: the cursor's blank is the row's last cell"
         );
-        for _ in 0..10 {
+        for _ in 0..9 {
             press(&mut app, KeyCode::Left).await;
         }
         assert_eq!(
-            last_row(&mut app, size).1,
-            [31],
-            "{form:?}: moved back ten characters it is in the row's last cell"
+            last_row(&mut app, size),
+            (format!(":…{}", "x".repeat(30)), vec![31]),
+            "{form:?}: moved back nine characters the cursor would still fall right of the row"
+        );
+        press(&mut app, KeyCode::Left).await;
+        assert_eq!(
+            last_row(&mut app, size),
+            (format!(":{}", "x".repeat(31)), vec![31]),
+            "{form:?}: moved back ten characters it is in the row's last cell, and the line is \
+             drawn from its start"
         );
         press(&mut app, KeyCode::Esc).await;
         assert_eq!(view(&mut app, size), at_rest, "{form:?}");
@@ -2500,13 +2508,30 @@ async fn a_command_line_longer_than_the_last_row_of_a_memory_form_is_cut_at_the_
         press_char(&mut app, '/').await;
         type_text(&mut app, &wide).await;
         let open = view(&mut app, size);
-        assert!(open[last].starts_with("/東"), "{form:?}: {open:?}");
+        let end: String = wide.chars().skip(26).map(|ch| format!("{ch} ")).collect();
+        assert_eq!(
+            open[last],
+            format!("/… {}", end.trim_end()),
+            "{form:?}: 29 cells have room for 14 characters two cells wide, and a blank \
+             follows the mark"
+        );
         assert!(open[last].chars().count() <= 32, "{form:?}: {open:?}");
         assert_eq!(open[..last], at_rest[..last], "{form:?}");
         assert_eq!(
             corners(&mut app, size),
             stood,
             "{form:?}: the border is whole"
+        );
+        assert_eq!(
+            last_row(&mut app, size).1,
+            [31],
+            "{form:?}: the cursor's blank is the row's last cell"
+        );
+        press(&mut app, KeyCode::Left).await;
+        assert_eq!(
+            last_row(&mut app, size).1,
+            [30],
+            "{form:?}: on the last character, its two cells are the row's last two"
         );
         press(&mut app, KeyCode::Esc).await;
         assert_eq!(view(&mut app, size), at_rest, "{form:?}");
@@ -2816,6 +2841,112 @@ async fn on_a_narrow_screen_left_and_right_choose_as_on_a_wide_one_and_the_chose
         ],
         "the same choices on a wide screen"
     );
+    assert_eq!(notes(&stub), Vec::<Value>::new());
+    assert_eq!(list_requests(&stub).len(), 1);
+}
+
+/// The last row the pop-up draws between its borders on a screen of `size`,
+/// the pop-up alone on an empty screen: what its cells show, with the blanks
+/// at its end, and which of them, counted from its first, are drawn reversed.
+fn last_row_alone(app: &mut App, (width, height): (u16, u16)) -> (String, Vec<usize>) {
+    use ratatui::style::Modifier;
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal
+        .draw(|frame| crate::ui::overlay::render_overlay(frame, frame.area(), app))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let corner = |symbol: &str| {
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .find(|at| buffer[*at].symbol() == symbol)
+            .expect("the pop-up's corner")
+    };
+    let (left, bottom) = corner("└");
+    let (right, _) = corner("┘");
+    let cells: Vec<_> = (left + 2..right - 1)
+        .map(|x| &buffer[(x, bottom - 1)])
+        .collect();
+    let reversed = cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| cell.modifier.contains(Modifier::REVERSED))
+        .map(|(at, _)| at)
+        .collect();
+    (cells.iter().map(|cell| cell.symbol()).collect(), reversed)
+}
+
+#[tokio::test]
+async fn on_a_narrow_screen_a_line_typed_past_the_last_row_of_the_new_note_starts_with_the_mark_and_ends_on_the_cursor()
+ {
+    let narrow = (24, 10);
+    crate::vim_textarea::reset_search_state();
+    let (stub, mut app) = opened_in("vim").await;
+    press_char(&mut app, 'a').await;
+    type_text(&mut app, "alpha beta").await;
+    press(&mut app, KeyCode::Esc).await;
+    let at_rest = pop_up_alone(&mut app, narrow);
+    assert_eq!(at_rest.len(), 6, "16 cells of content: {at_rest:?}");
+
+    press_char(&mut app, ':').await;
+    type_text(&mut app, "s/alpha/beta/g").await;
+    assert_eq!(
+        last_row_alone(&mut app, narrow),
+        (":s/alpha/beta/g ".to_string(), vec![15]),
+        "15 characters and the cursor's blank are the row's 16 cells: the line from its start"
+    );
+    press_char(&mut app, 'c').await;
+    assert_eq!(
+        note_command_line(&app),
+        Some((":s/alpha/beta/gc".to_string(), 15))
+    );
+    assert_eq!(
+        last_row_alone(&mut app, narrow),
+        (":…alpha/beta/gc ".to_string(), vec![15]),
+        "one character more: the row starts with the mark and ends on the cursor"
+    );
+    assert_eq!(
+        pop_up_alone(&mut app, narrow)[..5],
+        at_rest[..5],
+        "no other row moves"
+    );
+    type_text(&mut app, " and more").await;
+    assert_eq!(
+        last_row_alone(&mut app, narrow),
+        (":…a/gc and more ".to_string(), vec![15]),
+        "the row follows what is typed"
+    );
+
+    press(&mut app, KeyCode::Left).await;
+    assert_eq!(
+        last_row_alone(&mut app, narrow),
+        (":…ta/gc and more".to_string(), vec![15]),
+        "Left: the cursor is on the last character, and still the row's last cell"
+    );
+    press(&mut app, KeyCode::Home).await;
+    assert_eq!(
+        note_command_line(&app),
+        Some((":s/alpha/beta/gc and more".to_string(), 0))
+    );
+    assert_eq!(
+        last_row_alone(&mut app, narrow),
+        (":s/alpha/beta/gc".to_string(), vec![1]),
+        "Home: the line from its start, cut at the row's edge with no mark"
+    );
+    press(&mut app, KeyCode::End).await;
+    assert_eq!(
+        last_row_alone(&mut app, narrow),
+        (":…a/gc and more ".to_string(), vec![15]),
+        "End: the row ends on the cursor again"
+    );
+
+    press(&mut app, KeyCode::Esc).await;
+    assert_eq!(
+        pop_up_alone(&mut app, narrow),
+        at_rest,
+        "Esc closes the line and the keys are back"
+    );
+    assert_eq!(note_command_line(&app), None);
+    assert_eq!(note_form(&app).text, "alpha beta");
     assert_eq!(notes(&stub), Vec::<Value>::new());
     assert_eq!(list_requests(&stub).len(), 1);
 }

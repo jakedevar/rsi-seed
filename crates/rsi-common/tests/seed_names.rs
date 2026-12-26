@@ -356,6 +356,18 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+// #9627: true when an entry's top crate directory (`crates/<crate>`) exists under `root`,
+// #9627: or when the suffix is crate-agnostic (such as `/build.rs`).
+fn entry_crate_exists(root: &Path, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("crates/") else {
+        return true;
+    };
+    let Some((krate, _)) = rest.split_once('/') else {
+        return true;
+    };
+    root.join("crates").join(krate).exists()
+}
+
 fn is_test_tree(relative: &str) -> bool {
     relative.contains("/tests/") || relative.contains("/benches/")
 }
@@ -575,9 +587,13 @@ fn sources() -> Vec<(String, String)> {
 
 #[test]
 fn non_test_source_names_the_old_harness_only_in_the_identity_module() {
+    let root = workspace_root();
+    // #9627: full Rsi / rsi-seed workspaces carry crates/seedd; standalone 2-crate protocol-rsi-seed carries rsi-scoped-receipt + rsi-common.
+    let full_workspace = root.join("crates/seedd").exists();
     let sources = sources();
+    let min_sources = if full_workspace { 1000 } else { 200 };
     assert!(
-        sources.len() > 1000,
+        sources.len() > min_sources,
         "the scan found only {} files",
         sources.len()
     );
@@ -586,8 +602,16 @@ fn non_test_source_names_the_old_harness_only_in_the_identity_module() {
         .flat_map(|(relative, text)| declarations(relative, text))
         .collect();
     let rules = rules();
+    let active_allow: Vec<&(&str, &str, &str, &str)> = if full_workspace {
+        ALLOW.iter().collect()
+    } else {
+        ALLOW
+            .iter()
+            .filter(|(suffix, _, _, _)| entry_crate_exists(&root, suffix))
+            .collect()
+    };
     let mut violations = Vec::new();
-    let mut used = vec![false; ALLOW.len()];
+    let mut used = vec![false; active_allow.len()];
     let mut scanned = 0_usize;
     let mut raw_recursive_deletes: Vec<String> = Vec::new();
     let mut read_although_named_like_a_test = Vec::new();
@@ -625,7 +649,7 @@ fn non_test_source_names_the_old_harness_only_in_the_identity_module() {
                 if (!rule.comments && is_comment(line)) || !(rule.hit)(line) {
                     continue;
                 }
-                let allowed = ALLOW.iter().position(|(suffix, name, fragment, _)| {
+                let allowed = active_allow.iter().position(|(suffix, name, fragment, _)| {
                     *name == rule.name && relative.ends_with(suffix) && line.contains(fragment)
                 });
                 match allowed {
@@ -639,11 +663,24 @@ fn non_test_source_names_the_old_harness_only_in_the_identity_module() {
             }
         }
     }
-    assert!(scanned > 1000, "only {scanned} non-test files were read");
+    let min_scanned = if full_workspace { 1000 } else { 150 };
+    assert!(
+        scanned > min_scanned,
+        "only {scanned} non-test files were read"
+    );
     // #9517: a recursive delete asks the old harness's list (`identity::remove_dir_all_owned`)
     // or its file is on the inventory below. A file that is not listed fails here, and so does
     // a listed file that no longer deletes directly, so the inventory only shrinks.
-    let listed: Vec<&str> = RAW_RECURSIVE_DELETES.to_vec();
+    // #9627: scope inventory to crates present under root when running in standalone 2-crate protocol-rsi-seed.
+    let listed: Vec<&str> = if full_workspace {
+        RAW_RECURSIVE_DELETES.to_vec()
+    } else {
+        RAW_RECURSIVE_DELETES
+            .iter()
+            .copied()
+            .filter(|path| entry_crate_exists(&root, path))
+            .collect()
+    };
     let found: Vec<&str> = raw_recursive_deletes.iter().map(String::as_str).collect();
     assert!(
         found == listed,
@@ -657,10 +694,13 @@ fn non_test_source_names_the_old_harness_only_in_the_identity_module() {
             .join("\n")
     );
     // The production module the first version of this check skipped by its name.
-    assert!(
-        read_although_named_like_a_test.contains(&"crates/rsid-ops/src/executed_tests.rs"),
-        "{read_although_named_like_a_test:?}"
-    );
+    // #9627: executed_tests.rs belongs to rsid-ops, which is absent in standalone 2-crate protocol-rsi-seed.
+    if full_workspace {
+        assert!(
+            read_although_named_like_a_test.contains(&"crates/rsid-ops/src/executed_tests.rs"),
+            "{read_although_named_like_a_test:?}"
+        );
+    }
     let shown: Vec<&str> = violations.iter().take(80).map(String::as_str).collect();
     assert!(
         violations.is_empty(),
@@ -672,7 +712,7 @@ fn non_test_source_names_the_old_harness_only_in_the_identity_module() {
         shown.len(),
         shown.join("\n")
     );
-    let stale: Vec<String> = ALLOW
+    let stale: Vec<String> = active_allow
         .iter()
         .zip(&used)
         .filter(|(_, used)| !**used)
@@ -740,7 +780,13 @@ fn every_binary_enters_the_process_first() {
             ));
         }
     }
-    assert!(binaries.len() >= 13, "found only {binaries:?}");
+    // #9627: standalone 2-crate protocol-rsi-seed carries 9 binaries (8 in rsi-common + 1 in rsi-scoped-receipt).
+    let min_binaries = if workspace_root().join("crates/seedd").exists() {
+        13
+    } else {
+        9
+    };
+    assert!(binaries.len() >= min_binaries, "found only {binaries:?}");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -769,7 +815,13 @@ fn every_shell_guard_site_consults_the_old_harness_list() {
             );
         }
     }
-    assert!(sites >= 3, "only {sites} shell guard sites found");
+    // #9627: standalone 2-crate protocol-rsi-seed carries the rsi-common boundary_mail_hook shell guard site.
+    let min_sites = if workspace_root().join("crates/seedd").exists() {
+        3
+    } else {
+        1
+    };
+    assert!(sites >= min_sites, "only {sites} shell guard sites found");
 }
 
 #[test]

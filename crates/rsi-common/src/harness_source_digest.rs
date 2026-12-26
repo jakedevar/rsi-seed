@@ -365,9 +365,15 @@ mod tests {
         let paths = parse_path_list(PATH_LIST).unwrap();
         assert!(paths.iter().any(|p| p.path == "crates/rsid-harness/"));
         let root = Path::new(crate::manifest_dir!()).join("../..");
+        // #9627: crates/rsi-common/ entries exist unconditionally; gate sibling-crate checks on full-workspace
+        // #9627: identity (crates/seedd or crates/rsid) so deleting crates/rsid-harness in a full workspace still fails.
+        let is_full_workspace =
+            root.join("crates/seedd").exists() || root.join("crates/rsid").exists();
         for entry in &paths {
             // The digest inventory still names the original daemon sources.
-            if !entry.path.starts_with("crates/rsid/") {
+            if entry.path.starts_with("crates/rsi-common/")
+                || (!entry.path.starts_with("crates/rsid/") && is_full_workspace)
+            {
                 assert!(root.join(entry.git_path()).exists(), "{}", entry.path);
             }
             assert!(!entry.reason.is_empty());

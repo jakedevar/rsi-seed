@@ -6379,6 +6379,53 @@ pub(crate) fn cmdline_line(
     ]))
 }
 
+/// The longest run at the end of `chars` that is at most `cells` wide.
+fn widest_tail(chars: &[char], cells: usize) -> String {
+    (0..=chars.len())
+        .map(|from| chars[from..].iter().collect::<String>())
+        .find(|tail| crate::ui::navigator_layout::display_width(tail) <= cells)
+        .unwrap_or_default()
+}
+
+/// [`cmdline_line`] as a row of `width` cells of its own draws it. While the
+/// cursor's cell is on the row when the line is drawn from its start, it is
+/// that line, and the row cuts its right end. When the cursor's cell would
+/// fall right of the row, the row is the line's first character (`/`, `?` or
+/// `:`), `…`, and the run of the line that ends on the cursor's cell, which
+/// is the row's last cell; a blank follows the `…` when a character two cells
+/// wide would otherwise be cut in half. Under three cells it is
+/// [`cmdline_line`]'s line.
+#[must_use]
+pub(crate) fn cmdline_row(
+    state: &crate::vim_textarea::VimState,
+    background: Color,
+    width: usize,
+) -> Option<Line<'static>> {
+    use crate::ui::navigator_layout::display_width;
+    let whole = cmdline_line(state, background)?;
+    let [before, under, after] = whole.spans.as_slice() else {
+        return Some(whole);
+    };
+    let cursor_cells = display_width(&under.content).max(1);
+    if width < 3 || display_width(&before.content) + cursor_cells <= width {
+        return Some(whole);
+    }
+    let mut typed = before.content.chars();
+    let first: String = typed.next().into_iter().collect();
+    let typed: Vec<char> = typed.collect();
+    let room = width.saturating_sub(1 + cursor_cells);
+    let mark_cells = room.min(1);
+    let run = widest_tail(&typed, room - mark_cells);
+    let blanks = room - mark_cells - display_width(&run);
+    let mark = format!("{}{}", "…".repeat(mark_cells), " ".repeat(blanks));
+    Some(Line::from(vec![
+        Span::styled(first, before.style),
+        Span::styled(mark, after.style),
+        Span::styled(run, before.style),
+        under.clone(),
+    ]))
+}
+
 /// The search matches a vim surface highlights (#6673): those of the pattern
 /// its open `/` or `?` line previews ('incsearch'), otherwise those of the
 /// engine's last pattern while 'hlsearch' is on (`:noh` turns it off until
@@ -14524,6 +14571,231 @@ mod tests {
         assert_eq!(block.row_cols(0), Some((1, 5)));
         assert_eq!(block.row_cols(1), Some((1, 5)));
         assert!(block.contains(1, 2) && !block.contains(0, 0) && !block.contains(0, 5));
+    }
+
+    /// A form's text box in Vim's normal mode with `opener` pressed, `typed`
+    /// typed into the line it opens and Left pressed `back` times.
+    fn text_box_with_a_line(opener: char, typed: &str, back: usize) -> crate::form_text::FormText {
+        use crate::form_text::{FieldSpec, FormText};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        crate::vim_textarea::reset_search_state();
+        let mut field = FormText::default();
+        field.load(0, "alpha beta", FieldSpec::MULTILINE, false);
+        let keys = [KeyCode::Esc, KeyCode::Char(opener)]
+            .into_iter()
+            .chain(typed.chars().map(KeyCode::Char))
+            .chain(std::iter::repeat_n(KeyCode::Left, back));
+        for code in keys {
+            field.handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                FieldSpec::MULTILINE,
+                false,
+            );
+        }
+        assert!(field.cmdline_open(), "the line is open");
+        field
+    }
+
+    /// The Vim state of the text box `field`.
+    fn line_state(field: &crate::form_text::FormText) -> &crate::vim_textarea::VimState {
+        &field.surface().expect("the text box").vim_state
+    }
+
+    /// `line` drawn as a row of `width` cells: what the cells show, which of
+    /// them are bold and which are reversed. A character two cells wide is in
+    /// its first cell, and the cell it covers shows a blank.
+    fn row_cells(line: Line<'static>, width: u16) -> (String, Vec<u16>, Vec<u16>) {
+        let area = Rect::new(0, 0, width, 1);
+        let mut screen = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(Paragraph::new(line), area, &mut screen);
+        let cells_with = |modifier: Modifier| {
+            (0..width)
+                .filter(|x| screen[(*x, 0)].modifier.contains(modifier))
+                .collect::<Vec<_>>()
+        };
+        let text = (0..width).map(|x| screen[(x, 0)].symbol()).collect();
+        (
+            text,
+            cells_with(Modifier::BOLD),
+            cells_with(Modifier::REVERSED),
+        )
+    }
+
+    #[test]
+    fn a_command_line_whose_cursor_is_on_the_row_is_the_line_cmdline_line_gives() {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let wide = "東京都港区東京都港区";
+        let cases = [
+            (':', "noh", 0, 12),
+            (':', "s/alpha/beta/g", 0, 16),
+            (':', "s/alpha/beta/g", 4, 12),
+            (':', "s/alpha/beta/g", 14, 12),
+            ('/', "alpha beta gamma", 10, 8),
+            ('/', wide, 7, 10),
+            ('/', wide, 10, 10),
+        ];
+        for (opener, typed, back, width) in cases {
+            let case = format!("{opener}{typed}, Left {back} times, in {width} cells");
+            let field = text_box_with_a_line(opener, typed, back);
+            let state = line_state(&field);
+            let as_today = cmdline_line(state, background).expect("the line is open");
+            let row = cmdline_row(state, background, usize::from(width)).expect("the line is open");
+            assert_eq!(row, as_today, "{case}");
+            let (_, _, reversed) = row_cells(row, width);
+            assert_eq!(reversed.len(), 1, "{case}: the cursor's cell is drawn");
+        }
+
+        let field = text_box_with_a_line(':', "s/alpha/beta/g", 4);
+        let row = cmdline_row(line_state(&field), background, 12).expect("the line is open");
+        assert_eq!(
+            row_cells(row, 12),
+            (":s/alpha/bet".to_string(), (0..=10).collect(), vec![11]),
+            "moved back onto the row's last cell: the line from its start, its right end cut \
+             with no mark"
+        );
+    }
+
+    #[test]
+    fn a_command_line_whose_cursor_would_fall_right_of_the_row_ends_on_its_cursor_behind_a_mark() {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let bold_but_the_mark: Vec<u16> = [0].into_iter().chain(2..=10).collect();
+
+        let field = text_box_with_a_line(':', "s/alpha/beta/g", 0);
+        let state = line_state(&field);
+        let as_today = cmdline_line(state, background).expect("the line is open");
+        assert_eq!(
+            row_cells(as_today.clone(), 12),
+            (":s/alpha/bet".to_string(), (0..=11).collect(), Vec::new()),
+            "`cmdline_line`'s line in 12 cells: cut at the edge, and no cursor"
+        );
+        let row = cmdline_row(state, background, 12).expect("the line is open");
+        let said: Vec<&str> = row.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(said, [":", "…", "ha/beta/g", " "]);
+        assert_eq!(row.spans[0].style, as_today.spans[0].style, "bold");
+        assert_eq!(
+            row.spans[1].style, as_today.spans[2].style,
+            "the mark: plain"
+        );
+        assert_eq!(row.spans[2].style, as_today.spans[0].style, "bold");
+        assert_eq!(row.spans[3], as_today.spans[1], "the cursor's cell");
+        assert_eq!(
+            row_cells(row, 12),
+            (
+                ":…ha/beta/g ".to_string(),
+                bold_but_the_mark.clone(),
+                vec![11]
+            ),
+            "the cursor's blank is the row's last cell"
+        );
+
+        let field = text_box_with_a_line(':', "s/alpha/beta/g", 3);
+        let row = cmdline_row(line_state(&field), background, 12).expect("the line is open");
+        assert_eq!(
+            row_cells(row, 12),
+            (":…alpha/beta".to_string(), bold_but_the_mark, vec![11]),
+            "Left three times: the cursor is on `a`, one cell right of the row from the start"
+        );
+
+        let field = text_box_with_a_line('/', "alpha beta gamma", 0);
+        let row = cmdline_row(line_state(&field), background, 8).expect("the line is open");
+        assert_eq!(
+            row_cells(row, 8),
+            (
+                "/…gamma ".to_string(),
+                [0].into_iter().chain(2..=6).collect(),
+                vec![7]
+            ),
+            "a search line keeps its `/`"
+        );
+    }
+
+    #[test]
+    fn a_character_two_cells_wide_in_a_long_command_line_counts_as_two_and_is_not_cut_in_half() {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let drawn = |back: usize, width: u16| {
+            let field = text_box_with_a_line('/', "ab東京都港区", back);
+            let row = cmdline_row(line_state(&field), background, usize::from(width))
+                .expect("the line is open");
+            let cells: usize = row
+                .spans
+                .iter()
+                .map(|span| crate::ui::navigator_layout::display_width(&span.content))
+                .sum();
+            assert_eq!(cells, usize::from(width), "the row is {width} cells");
+            let (text, _, reversed) = row_cells(row, width);
+            (text, reversed)
+        };
+        assert_eq!(
+            drawn(0, 11),
+            ("/…京 都 港 区  ".to_string(), vec![10]),
+            "eight cells of the line before the cursor's blank"
+        );
+        assert_eq!(
+            drawn(0, 10),
+            ("/… 都 港 区  ".to_string(), vec![9]),
+            "seven cells have no room for `京`: a blank follows the mark"
+        );
+        assert_eq!(
+            drawn(1, 10),
+            ("/…京 都 港 区 ".to_string(), vec![8]),
+            "the cursor on `区`: its two cells are the row's last two"
+        );
+        assert_eq!(
+            drawn(1, 3),
+            ("/区 ".to_string(), vec![1]),
+            "three cells have no room for the mark"
+        );
+    }
+
+    #[test]
+    fn at_every_width_from_0_to_20_a_long_command_line_is_drawn_and_from_3_cells_its_cursor_is_on_the_row()
+     {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let plain = "s/alpha/beta/g and more of it";
+        let wide = "ab東京都港区東京都港区";
+        let cases = [
+            (':', plain, 0, 1),
+            (':', plain, 5, 1),
+            ('/', wide, 0, 1),
+            ('/', wide, 1, 2),
+        ];
+        for (opener, typed, back, cursor_cells) in cases {
+            let field = text_box_with_a_line(opener, typed, back);
+            let state = line_state(&field);
+            let as_today = cmdline_line(state, background).expect("the line is open");
+            for width in 0..=20u16 {
+                let case = format!("{opener}{typed}, Left {back} times, in {width} cells");
+                let row =
+                    cmdline_row(state, background, usize::from(width)).expect("the line is open");
+                let (text, _, reversed) = row_cells(row.clone(), width);
+                if width < 3 {
+                    assert_eq!(row, as_today, "{case}");
+                    continue;
+                }
+                assert_eq!(
+                    reversed,
+                    [width - cursor_cells],
+                    "{case}: the cursor ends the row: {text:?}"
+                );
+                assert!(text.starts_with(opener), "{case}: {text:?}");
+                let cells: usize = row
+                    .spans
+                    .iter()
+                    .map(|span| crate::ui::navigator_layout::display_width(&span.content))
+                    .sum();
+                assert_eq!(cells, usize::from(width), "{case}: {text:?}");
+                let marked = text.chars().nth(1) == Some('…');
+                assert_eq!(
+                    marked,
+                    width >= 2 + cursor_cells,
+                    "{case}: the mark is the second cell wherever it has room: {text:?}"
+                );
+            }
+        }
     }
 }
 

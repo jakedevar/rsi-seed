@@ -452,8 +452,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const GROUPED_GRAPH: &str =
-        include_str!("../../../remote/contracts/canvas/v1/fixtures/graph3d-grouped.json");
+    // #9627: load crate-local canvas fixture so exported and standalone workspaces compile cleanly.
+    const GROUPED_GRAPH: &str = include_str!("../fixtures/canvas/graph3d-grouped.json");
 
     fn html(content: Value) -> Value {
         json!({"idempotency_key": Uuid::new_v4(), "title": "Example", "kind": "html", "content": content})
@@ -557,8 +557,8 @@ mod tests {
 
     #[test]
     fn canvas_plain_graph_fixture_keeps_its_digest() {
-        let graph =
-            include_str!("../../../remote/contracts/canvas/v1/fixtures/graph3d-concept.json");
+        // #9627: load crate-local plain graph fixture preserving canonical SHA-256 digest.
+        let graph = include_str!("../fixtures/canvas/graph3d-concept.json");
         let plain = ValidatedCanvas::from_json(&graph_request(graph)).unwrap();
         assert_eq!(plain.payload().len(), 3971);
         assert_eq!(
@@ -576,7 +576,8 @@ mod tests {
     fn canvas_grouped_graph_fixtures_preserve_annotations_and_legend_order() {
         for graph in [
             GROUPED_GRAPH,
-            include_str!("../../../remote/contracts/canvas/v1/fixtures/how-rsi-fits-together.json"),
+            // #9627: load sanitized crate-local grouped graph fixture.
+            include_str!("../fixtures/canvas/how-seed-fits-together.json"),
         ] {
             let input = ValidatedCanvas::from_json(&graph_request(graph)).unwrap();
             let canonical: Value = serde_json::from_slice(input.payload()).unwrap();

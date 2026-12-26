@@ -1,0 +1,7 @@
+# #9627: Crate-local prebuild sibling list for the terminal E2E test harness.
+# #9627: One "PACKAGE BINARY" pair per line; kept inside crates/rsi/tests/fixtures/
+# #9627: so exported Seed and standalone terminal workspaces compile --all-targets cleanly.
+seedd seedd
+rsi-common seed-agent-mcp
+rsi-common seed-rpc
+rsi-turn-shim seed-turn-shim

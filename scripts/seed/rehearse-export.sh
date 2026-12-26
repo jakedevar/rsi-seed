@@ -14,7 +14,7 @@ Usage: rehearse-export.sh [--out DIR] [--check-only] [--verify-cargo-check] [--r
 
   --out DIR             Target empty-or-new directory for fresh export (or existing export dir with --check-only).
   --check-only          Validate without leaving an exported directory (or validate an existing --out directory in place).
-  --verify-cargo-check  Run offline locked `cargo check` for the 5 Seed binaries against the exported tree.
+  --verify-cargo-check  Run offline locked `cargo check --workspace --all-targets` against the exported tree.
   --repo DIR            Source Git repository root (defaults to the repository containing this script).
   --allowlist FILE      Allowlist file (defaults to <repo>/scripts/seed/export-allowlist.txt).
   -h, --help            Show this usage text.
@@ -699,8 +699,410 @@ verify_seed_binary_targets() {
     done
 }
 
+# #9627: verify every compile-time include_str!/include_bytes! literal across all exported .rs files
+# #9627: (production and test targets alike) resolves to an existing non-symlink file inside target_dir.
+# #9627: portable POSIX awk (no {n,m} intervals, no ARGIND); skips comments, char literals, and string literals.
+verify_rust_compile_time_includes() {
+    local target_dir="$1"
+    local file_list="$2"
+    local includes_file="$tmp_root/verify.rust_includes"
+    local bad=0
+    local src_rel inc_line inc_macro norm_rel shown_src shown_norm
+
+    awk -v root="$target_dir" -v out_file="$includes_file" "$AWK_REDACT_LIB"'
+        function is_ident_start(ch) {
+            return (ch ~ /^[A-Za-z_]$/)
+        }
+        function is_ident_char(ch) {
+            return (ch ~ /^[A-Za-z0-9_]$/)
+        }
+        function is_ws(ch) {
+            return (ch == " " || ch == "\t" || ch == "\r" || ch == "\n")
+        }
+        # #9627: normalize dirname(src_rel)/raw_inc relative to export root; sets norm_err and returns "" on .git, root escape, or invalid path.
+        function normalize_include_path(src_rel, raw_inc,    dir, combined, n, i, parts, sp, seg, out) {
+            norm_err = ""
+            if (raw_inc == "" || substr(raw_inc, 1, 1) == "/" || index(raw_inc, "\\") > 0) {
+                norm_err = "invalid"
+                return ""
+            }
+            if (index(raw_inc, "\t") > 0 || index(raw_inc, "\n") > 0 || index(raw_inc, "\r") > 0) {
+                norm_err = "invalid"
+                return ""
+            }
+            dir = src_rel
+            if (index(dir, "/") > 0) {
+                sub(/\/[^\/]*$/, "", dir)
+                combined = dir "/" raw_inc
+            } else {
+                combined = raw_inc
+            }
+            n = split(combined, parts, "/")
+            sp = 0
+            for (i = 1; i <= n; i++) {
+                if (parts[i] == "" || parts[i] == ".") {
+                    continue
+                }
+                if (parts[i] == ".git") {
+                    norm_err = "git"
+                    return ""
+                }
+                if (parts[i] == "..") {
+                    if (sp == 0) {
+                        norm_err = "escape"
+                        return ""
+                    }
+                    sp--
+                } else {
+                    sp++
+                    seg[sp] = parts[i]
+                }
+            }
+            if (sp == 0) {
+                norm_err = "invalid"
+                return ""
+            }
+            out = seg[1]
+            for (i = 2; i <= sp; i++) {
+                out = out "/" seg[i]
+            }
+            return out
+        }
+        function emit_include(src_rel, inc_line, inc_macro, inc_path,    norm, shown_src, shown_inc, in_verified) {
+            shown_src = redact_rel(src_rel)
+            shown_inc = redact_rel(inc_path)
+            if (inc_path == "" || substr(inc_path, 1, 1) == "/" || index(inc_path, "\\") > 0 \
+                || index(inc_path, "\t") > 0 || index(inc_path, "\n") > 0 || index(inc_path, "\r") > 0) {
+                printf "rehearse-export: invalid compile-time include path: %s:%d (%s! -> %s)\n", \
+                    shown_src, inc_line, inc_macro, shown_inc > "/dev/stderr"
+                bad++
+                return
+            }
+            norm = normalize_include_path(src_rel, inc_path)
+            if (norm == "") {
+                if (norm_err == "git") {
+                    printf "rehearse-export: compile-time include references forbidden .git path: %s:%d (%s! -> %s)\n", \
+                        shown_src, inc_line, inc_macro, shown_inc > "/dev/stderr"
+                } else if (norm_err == "escape") {
+                    printf "rehearse-export: compile-time include escapes export root: %s:%d (%s! -> %s)\n", \
+                        shown_src, inc_line, inc_macro, shown_inc > "/dev/stderr"
+                } else {
+                    printf "rehearse-export: invalid compile-time include path: %s:%d (%s! -> %s)\n", \
+                        shown_src, inc_line, inc_macro, shown_inc > "/dev/stderr"
+                }
+                bad++
+                return
+            }
+            in_verified = (norm in verified_file) ? 1 : 0
+            printf "%s\t%d\t%s\t%s\t%s\t%s\t%d\n", \
+                src_rel, inc_line, inc_macro, norm, shown_src, redact_rel(norm), in_verified > out_file
+        }
+        BEGIN {
+            bad = 0
+            rs_count = 0
+            sq = sprintf("%c", 39)
+            printf "" > out_file
+        }
+        {
+            # #9627: record every verified non-symlink exported file outside .git before scanning .rs files.
+            if ($0 != "") {
+                verified_file[$0] = 1
+                if ($0 ~ /\.rs$/) {
+                    rs_count++
+                    rs_list[rs_count] = $0
+                }
+            }
+        }
+        END {
+            for (rs_idx = 1; rs_idx <= rs_count; rs_idx++) {
+                rel = rs_list[rs_idx]
+                full = root "/" rel
+                # #9627: fast line scan skips files with zero include_str/include_bytes mentions.
+                has_inc = 0
+                while ((rc = (getline line < full)) > 0) {
+                    if (index(line, "include_str") > 0 || index(line, "include_bytes") > 0) {
+                        has_inc = 1
+                        break
+                    }
+                }
+                close(full)
+                if (rc < 0) {
+                    printf "rehearse-export: cannot read exported Rust file: %s\n", redact_rel(rel) > "/dev/stderr"
+                    exit 1
+                }
+                if (!has_inc) {
+                    continue
+                }
+
+                # #9627: stateful Rust lexer skips line comments, nested block comments, char literals,
+                # #9627: normal strings (honoring Rust backslash line-continuation whitespace elision),
+                # #9627: and raw strings while capturing single-line and multi-line include_str!/include_bytes!.
+                state = 0
+                bc_depth = 0
+                raw_hashes = 0
+                cap_str = 0
+                cont_skip_ws = 0
+                inc_stage = 0
+                inc_macro = ""
+                inc_line = 0
+                inc_close = ""
+                inc_path = ""
+                line_no = 0
+                while ((rc = (getline line < full)) > 0) {
+                    line_no++
+                    len = length(line)
+                    i = 1
+                    while (i <= len) {
+                        if (state == 1) {
+                            two = substr(line, i, 2)
+                            if (two == "/*") {
+                                bc_depth++
+                                i += 2
+                            } else if (two == "*/") {
+                                bc_depth--
+                                i += 2
+                                if (bc_depth == 0) {
+                                    state = 0
+                                }
+                            } else {
+                                i++
+                            }
+                            continue
+                        }
+                        if (state == 2) {
+                            ch = substr(line, i, 1)
+                            # #9627: after a trailing unescaped backslash in a non-raw string literal, skip all leading ASCII whitespace across continuation lines.
+                            if (cont_skip_ws) {
+                                if (ch == " " || ch == "\t" || ch == "\r") {
+                                    i++
+                                    continue
+                                }
+                                cont_skip_ws = 0
+                            }
+                            if (ch == "\\") {
+                                if (i == len || (i + 1 == len && substr(line, i + 1, 1) == "\r")) {
+                                    cont_skip_ws = 1
+                                    i = len + 1
+                                    continue
+                                }
+                                if (cap_str) {
+                                    nxt = substr(line, i + 1, 1)
+                                    if (nxt == "\"" || nxt == "\\") {
+                                        inc_path = inc_path nxt
+                                    } else if (nxt == "n") {
+                                        inc_path = inc_path "\n"
+                                    } else if (nxt == "t") {
+                                        inc_path = inc_path "\t"
+                                    } else if (nxt == "r") {
+                                        inc_path = inc_path "\r"
+                                    } else {
+                                        inc_path = inc_path "\\" nxt
+                                    }
+                                }
+                                i += 2
+                                continue
+                            }
+                            if (ch == "\"") {
+                                state = 0
+                                cont_skip_ws = 0
+                                if (cap_str) {
+                                    cap_str = 0
+                                    inc_stage = 4
+                                }
+                                i++
+                                continue
+                            }
+                            if (cap_str) {
+                                inc_path = inc_path ch
+                            }
+                            i++
+                            continue
+                        }
+                        if (state == 3) {
+                            ch = substr(line, i, 1)
+                            if (ch == "\"") {
+                                h = 0
+                                while (h < raw_hashes && substr(line, i + 1 + h, 1) == "#") {
+                                    h++
+                                }
+                                if (h == raw_hashes) {
+                                    state = 0
+                                    if (cap_str) {
+                                        cap_str = 0
+                                        inc_stage = 4
+                                    }
+                                    i += 1 + raw_hashes
+                                    continue
+                                }
+                            }
+                            if (cap_str) {
+                                inc_path = inc_path ch
+                            }
+                            i++
+                            continue
+                        }
+
+                        ch = substr(line, i, 1)
+                        if (is_ws(ch)) {
+                            i++
+                            continue
+                        }
+                        two = substr(line, i, 2)
+                        if (two == "//") {
+                            break
+                        }
+                        if (two == "/*") {
+                            state = 1
+                            bc_depth = 1
+                            i += 2
+                            continue
+                        }
+                        if (ch == "\"") {
+                            state = 2
+                            cont_skip_ws = 0
+                            if (inc_stage == 3) {
+                                cap_str = 1
+                                inc_path = ""
+                            } else {
+                                cap_str = 0
+                                inc_stage = 0
+                            }
+                            i++
+                            continue
+                        }
+                        if (ch == sq) {
+                            # #9627: skip char/byte literals while leaving Rust lifetimes intact.
+                            nxt = substr(line, i + 1, 1)
+                            if (nxt == "\\") {
+                                inc_stage = 0
+                                j = i + 2
+                                if (j <= len) {
+                                    j++
+                                }
+                                while (j <= len && substr(line, j, 1) != sq) {
+                                    j++
+                                }
+                                i = (j <= len) ? j + 1 : len + 1
+                                continue
+                            }
+                            if (i + 2 <= len && substr(line, i + 2, 1) == sq) {
+                                inc_stage = 0
+                                i += 3
+                                continue
+                            }
+                            inc_stage = 0
+                            i++
+                            continue
+                        }
+                        if (is_ident_start(ch)) {
+                            j = i + 1
+                            while (j <= len && is_ident_char(substr(line, j, 1))) {
+                                j++
+                            }
+                            tok = substr(line, i, j - i)
+                            if ((tok == "r" || tok == "br" || tok == "cr") && j <= len) {
+                                k = j
+                                while (k <= len && substr(line, k, 1) == "#") {
+                                    k++
+                                }
+                                if (k <= len && substr(line, k, 1) == "\"") {
+                                    raw_hashes = k - j
+                                    state = 3
+                                    if (inc_stage == 3 && tok == "r") {
+                                        cap_str = 1
+                                        inc_path = ""
+                                    } else {
+                                        cap_str = 0
+                                        inc_stage = 0
+                                    }
+                                    i = k + 1
+                                    continue
+                                }
+                            }
+                            if (tok == "include_str" || tok == "include_bytes") {
+                                inc_stage = 1
+                                inc_macro = tok
+                                inc_line = line_no
+                            } else {
+                                inc_stage = 0
+                            }
+                            i = j
+                            continue
+                        }
+
+                        if (inc_stage == 1 && ch == "!") {
+                            inc_stage = 2
+                            i++
+                            continue
+                        }
+                        if (inc_stage == 2 && (ch == "(" || ch == "[" || ch == "{")) {
+                            inc_stage = 3
+                            inc_close = (ch == "(" ? ")" : (ch == "[" ? "]" : "}"))
+                            i++
+                            continue
+                        }
+                        if (inc_stage == 4 && ch == ",") {
+                            inc_stage = 5
+                            i++
+                            continue
+                        }
+                        if ((inc_stage == 4 || inc_stage == 5) && ch == inc_close) {
+                            emit_include(rel, inc_line, inc_macro, inc_path)
+                            inc_stage = 0
+                            inc_path = ""
+                            i++
+                            continue
+                        }
+                        inc_stage = 0
+                        i++
+                    }
+                    # #9627: preserve newline only when not inside a backslash line continuation.
+                    if (state == 2 && cap_str && !cont_skip_ws) {
+                        inc_path = inc_path "\n"
+                    } else if (state == 3 && cap_str) {
+                        inc_path = inc_path "\n"
+                    }
+                }
+                close(full)
+                if (rc < 0) {
+                    printf "rehearse-export: cannot read exported Rust file: %s\n", redact_rel(rel) > "/dev/stderr"
+                    exit 1
+                }
+            }
+            close(out_file)
+            if (bad > 0) {
+                exit 1
+            }
+        }
+    ' "$file_list" || exit 1
+
+    local in_verified
+    while IFS=$'\t' read -r src_rel inc_line inc_macro norm_rel shown_src shown_norm in_verified; do
+        [ -n "$src_rel" ] || continue
+        if [ -L "$target_dir/$norm_rel" ]; then
+            printf 'rehearse-export: compile-time include target is a symlink: %s:%s (%s! -> %s)\n' \
+                "$shown_src" "$inc_line" "$inc_macro" "$shown_norm" >&2
+            bad=$((bad + 1))
+        elif [ ! -f "$target_dir/$norm_rel" ]; then
+            printf 'rehearse-export: compile-time include target missing in exported tree: %s:%s (%s! -> %s)\n' \
+                "$shown_src" "$inc_line" "$inc_macro" "$shown_norm" >&2
+            bad=$((bad + 1))
+        elif [ "$in_verified" != "1" ]; then
+            # #9627: require membership in the verified non-symlink file list outside .git (blocks intermediate symlinks).
+            printf 'rehearse-export: compile-time include target is outside verified exported files: %s:%s (%s! -> %s)\n' \
+                "$shown_src" "$inc_line" "$inc_macro" "$shown_norm" >&2
+            bad=$((bad + 1))
+        fi
+    done < "$includes_file"
+
+    if [ "$bad" -gt 0 ]; then
+        die "refused export ($bad compile-time include violation(s))"
+    fi
+}
+
 # #9592: verify paths, symlinks, bidirectional allowlist completeness, mandatory Seed workspace files,
 # #9592: content hygiene, workspace members, all 5 Seed binary targets, and optional cargo check.
+# #9627: also verifies compile-time Rust include closure unconditionally and checks --workspace --all-targets when requested.
 # #9592: runs on private staging BEFORE git init/commit or publishing --out, and in-place for --check-only.
 verify_tree_contents() {
     local target_dir="$1"
@@ -877,6 +1279,9 @@ verify_tree_contents() {
     # #9592: verify content hygiene (PEM keys, provider/cloud tokens, personal paths, old-harness local-state leaks).
     scan_tree_content "$target_dir" "$found_files"
 
+    # #9627: verify every compile-time include_str!/include_bytes! across all exported .rs files resolves inside target_dir.
+    verify_rust_compile_time_includes "$target_dir" "$found_files"
+
     # #9592: verify every exported Cargo.toml [workspace].members path exists and all 5 Seed binaries resolve offline.
     manifests_file="$tmp_root/verify.manifests"
     collect_manifests "$target_dir" "$manifests_file"
@@ -928,19 +1333,16 @@ verify_tree_contents() {
 
     verify_seed_binary_targets "$target_dir"
 
-    # #9592: optionally verify offline locked compilation of all 5 Seed binaries using an external target dir.
+    # #9627: optionally verify offline locked compilation of the full exported workspace (--all-targets)
+    # #9627: after verify_seed_binary_targets has already confirmed all 5 Seed binaries exist in offline metadata.
     if [ "$verify_cargo_check" = "yes" ]; then
         local check_target="$tmp_root/cargo-check-target"
         mkdir -p "$check_target"
         CARGO_TARGET_DIR="$check_target" cargo check \
             --manifest-path "$target_dir/Cargo.toml" \
             --offline --locked \
-            --bin seed \
-            --bin seedd \
-            --bin seed-agent-mcp \
-            --bin seed-rpc \
-            --bin seed-turn-shim \
-            || die "cargo check --offline --locked failed for the 5 Seed binaries"
+            --workspace --all-targets \
+            || die "cargo check --offline --locked --workspace --all-targets failed on exported tree"
     fi
 }
 

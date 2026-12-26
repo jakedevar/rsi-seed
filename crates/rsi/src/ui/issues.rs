@@ -1088,12 +1088,10 @@ fn local_row_line(
 /// column. Empty when it holds none, and while the board is not read yet.
 /// Nothing in it is counted from the table page: the page is not refreshed
 /// while the board is the active view, and the board is not read with the
-/// table's filters.
+/// table's filters. It does not ask whether the board is the active view:
+/// [`issue_signal_line`], its one caller, does.
 fn board_only_signal_line(state: &IssueWorkspaceState) -> Line<'static> {
     use rsi_common::issue_workspace::IssueBoardColumnV1;
-    if state.active_tab != IssueWorkspaceTab::Local || !state.board_view() {
-        return Line::default();
-    }
     let Some(board) = state.transient.board.as_ref() else {
         return Line::default();
     };

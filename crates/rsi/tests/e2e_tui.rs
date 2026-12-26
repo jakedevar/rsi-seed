@@ -467,7 +467,8 @@ fn daemon_sibling() -> E2eResult<PathBuf> {
 /// unrelated assertion (a Codex launch failing with `provider_spawn_failed`).
 /// Fail at harness setup instead, naming the single shared prebuild list.
 fn require_prebuilt_siblings(bin_dir: &Path) -> E2eResult<()> {
-    let missing: Vec<&str> = include_str!("../../../scripts/e2e-prebuild-bins.txt")
+    // #9627: include crate-local sibling list so exported and standalone terminal workspaces compile --all-targets cleanly.
+    let missing: Vec<&str> = include_str!("fixtures/e2e-prebuild-bins.txt")
         .lines()
         .filter_map(|line| {
             let line = line.trim();
@@ -482,7 +483,7 @@ fn require_prebuilt_siblings(bin_dir: &Path) -> E2eResult<()> {
         return Ok(());
     }
     Err(test_error(format!(
-        "e2e prebuild incomplete: {missing:?} not found in {}; build them first with scripts/e2e.sh or scripts/scoped-test (list: scripts/e2e-prebuild-bins.txt)",
+        "e2e prebuild incomplete: {missing:?} not found in {}; build them first (list: crates/rsi/tests/fixtures/e2e-prebuild-bins.txt)",
         bin_dir.display()
     )))
 }

@@ -334,7 +334,8 @@ mod tests {
         let body = dir.join("fake-systemd-run.sh");
         write_executable(
             &body,
-            include_str!("../../../scripts/tests/lib/fake-systemd-run.sh"),
+            // #9627: load crate-local fake systemd-run fixture so exported workspaces compile cleanly.
+            include_str!("../fixtures/fake-systemd-run.sh"),
         );
         let runner = dir.join(format!("systemd-run-{version}"));
         write_executable(

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "groups": [
+    {"id": "daemon", "label": "Daemon core"},
+    {"id": "store", "label": "Store"}
+  ],
+  "nodes": [
+    {
+      "id": "rsid",
+      "label": "The daemon",
+      "position": [0, 0, 0],
+      "group": "daemon",
+      "explanation": "Starts agent sessions, keeps their state, and answers clients.",
+      "path": "crates/rsid"
+    },
+    {
+      "id": "rsid-store",
+      "label": "SQLite store and migrations",
+      "position": [0, -290, 230],
+      "group": "store"
+    }
+  ],
+  "edges": [
+    {"source": "rsid", "target": "rsid-store"}
+  ]
+}

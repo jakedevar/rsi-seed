@@ -269,7 +269,7 @@ fn separator(
 }
 
 fn draw_row(frame: &mut Frame, content: Rect, y: u16, text: String, style: Style) {
-    if y >= content.y + content.height {
+    if y < content.y || y >= content.bottom() {
         return;
     }
     frame.render_widget(
@@ -279,8 +279,9 @@ fn draw_row(frame: &mut Frame, content: Rect, y: u16, text: String, style: Style
 }
 
 /// The last row of a form: its keys in `hints`, or, while the `/`, `?` or `:`
-/// line of its text box is open, that line as it is typed. A line longer than
-/// the row is cut at the row's right edge.
+/// line of its text box is open, that line as it is typed. A line whose
+/// cursor would fall right of the row is drawn with its cursor on the row's
+/// last cell ([`crate::ui::session::cmdline_row`]).
 fn draw_keys_or_open_line(
     frame: &mut Frame,
     content: Rect,
@@ -288,13 +289,17 @@ fn draw_keys_or_open_line(
     text_box: Option<&InputSurface>,
     hints: &[Hint],
 ) {
-    if y >= content.y + content.height {
+    if y < content.y || y >= content.bottom() {
         return;
     }
     let open_line = text_box
         .filter(|surface| surface.cmdline_open())
         .and_then(|surface| {
-            crate::ui::session::cmdline_line(&surface.vim_state, theme::overlay_bg())
+            crate::ui::session::cmdline_row(
+                &surface.vim_state,
+                theme::overlay_bg(),
+                usize::from(content.width),
+            )
         });
     let Some(line) = open_line else {
         draw_row(
@@ -962,6 +967,145 @@ mod tests {
             "and neither are the keys"
         );
         assert_eq!(last_row_on(text_box, under + 9), Vec::new());
+    }
+
+    /// A text box in normal mode whose `:` line is open and holds `typed`.
+    fn text_box_with_the_line(typed: &str) -> crate::form_text::FormText {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut field = crate::form_text::FormText::default();
+        field.load(0, "alpha beta", FieldSpec::MULTILINE, false);
+        let keys = [KeyCode::Esc, KeyCode::Char(':')]
+            .into_iter()
+            .chain(typed.chars().map(KeyCode::Char));
+        for code in keys {
+            field.handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                FieldSpec::MULTILINE,
+                false,
+            );
+        }
+        assert!(field.cmdline_open(), "the line is open");
+        field
+    }
+
+    /// The cells `draw_row` writes when it draws `a row` on row `y`.
+    fn row_on(y: u16) -> Vec<(u16, u16, String)> {
+        cells_written(|frame| draw_row(frame, CONTENT, y, "a row".to_string(), Style::default()))
+    }
+
+    #[test]
+    fn a_row_above_the_content_or_under_it_is_written_by_neither_helper() {
+        let field = text_box_with_the_line("noh");
+        let text_box = field.surface();
+        let above = CONTENT.y - 1;
+        let under = CONTENT.bottom();
+
+        let unguarded = cells_written(|frame| {
+            frame.render_widget(
+                Paragraph::new(":noh"),
+                Rect::new(CONTENT.x, above, CONTENT.width, 1),
+            );
+        });
+        assert_eq!(
+            said(&unguarded),
+            ":noh",
+            "the screen has the row above the content, and a draw on it is seen"
+        );
+        assert!(all_on_row(&unguarded, above), "{unguarded:?}");
+        assert_eq!(
+            last_row_on(text_box, above),
+            Vec::new(),
+            "the open line is not drawn above the content"
+        );
+        assert_eq!(
+            last_row_on(None, above),
+            Vec::new(),
+            "and neither are the keys"
+        );
+
+        for y in CONTENT.y..CONTENT.bottom() {
+            let row = row_on(y);
+            assert_eq!(said(&row), "a row", "row {y} is in the content");
+            assert!(all_on_row(&row, y), "{row:?}");
+        }
+        assert_eq!(row_on(above), Vec::new(), "no row above the content");
+        assert_eq!(row_on(under), Vec::new(), "and none under it");
+    }
+
+    #[test]
+    fn a_content_that_ends_past_the_last_row_a_u16_counts_panics_in_neither_helper() {
+        let content = Rect {
+            x: 2,
+            y: u16::MAX - 1,
+            width: 12,
+            height: 3,
+        };
+        assert_eq!(
+            Rect::new(content.x, content.y, content.width, content.height).height,
+            1,
+            "`Rect::new` cuts the height, so the content is built field by field"
+        );
+        assert_eq!(content.bottom(), u16::MAX, "the bottom stops at the limit");
+        let field = text_box_with_the_line("noh");
+        let hints = [(5, "Ctrl-S save"), (4, "Esc cancel")];
+        for y in [0, 3, u16::MAX - 2, u16::MAX - 1, u16::MAX] {
+            let written = cells_written(|frame| {
+                draw_row(frame, content, y, "a row".to_string(), Style::default());
+                draw_keys_or_open_line(frame, content, y, field.surface(), &hints);
+                draw_keys_or_open_line(frame, content, y, None, &hints);
+            });
+            assert_eq!(
+                written,
+                Vec::new(),
+                "row {y}: no row of the content is on the screen"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_row_of_a_form_keeps_the_cursor_of_a_line_longer_than_the_row_on_its_last_cell() {
+        let typed = "s/alpha/beta/g";
+        let field = text_box_with_the_line(typed);
+        let last = CONTENT.bottom() - 1;
+        let line = last_row_on(field.surface(), last);
+        assert_eq!(
+            said(&line),
+            ":…ha/beta/g",
+            "12 cells: the mark, then the end of the line"
+        );
+        assert!(all_on_row(&line, last), "{line:?}");
+        assert_eq!(
+            line.last(),
+            Some(&(CONTENT.right() - 1, last, " ".to_string())),
+            "the cursor's blank is the content's last cell"
+        );
+
+        let hints = [(5, "Ctrl-S save"), (4, "Esc cancel")];
+        for width in 0..=20u16 {
+            let content = Rect::new(0, 1, width, 3);
+            let cells = cells_written(|frame| {
+                draw_keys_or_open_line(frame, content, 3, field.surface(), &hints);
+            });
+            assert!(
+                cells.iter().all(|(x, y, _)| *y == 3 && *x < width),
+                "{width} cells: {cells:?}"
+            );
+            if width < 3 {
+                continue;
+            }
+            let text: String = cells.iter().map(|(_, _, symbol)| symbol.as_str()).collect();
+            if width > 15 {
+                assert_eq!(text.trim_end(), ":s/alpha/beta/g", "{width} cells: it fits");
+                continue;
+            }
+            let end = &typed[typed.len() + 3 - usize::from(width)..];
+            assert_eq!(text, format!(":…{end} "), "{width} cells");
+            assert_eq!(
+                cells.last(),
+                Some(&(width - 1, 3, " ".to_string())),
+                "{width} cells: the cursor's blank is the row's last cell"
+            );
+        }
     }
 
     /// A pop-up that stands in the project `name` with the new-note form

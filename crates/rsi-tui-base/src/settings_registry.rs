@@ -4260,13 +4260,29 @@ mod tests {
 
     #[test]
     fn live_apply_audit_covers_every_setting_and_converted_control() {
-        let audit = include_str!("../../../docs/settings-live-apply-audit.md");
-        for spec in SETTINGS {
-            assert!(
-                audit.contains(&format!("(`{:?}`)", spec.id)),
-                "{:?} audit row",
-                spec.id
-            );
+        // #9627: load docs/settings-live-apply-audit.md at runtime so exported Seed and standalone terminal workspaces without docs/ compile cleanly.
+        let audit_path = std::path::Path::new(rsi_common::manifest_dir!())
+            .join("../../docs/settings-live-apply-audit.md");
+        match std::fs::read_to_string(&audit_path) {
+            Ok(audit) => {
+                for spec in SETTINGS {
+                    assert!(
+                        audit.contains(&format!("(`{:?}`)", spec.id)),
+                        "{:?} audit row",
+                        spec.id
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                assert!(
+                    !std::path::Path::new(rsi_common::manifest_dir!())
+                        .join("../../docs")
+                        .exists(),
+                    "docs/ exists at workspace root but {} is missing",
+                    audit_path.display()
+                );
+            }
+            Err(err) => panic!("failed to read {}: {err}", audit_path.display()),
         }
         for id in [
             SettingId::RetryOnStall,
