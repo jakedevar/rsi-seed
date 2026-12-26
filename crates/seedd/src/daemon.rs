@@ -55,6 +55,15 @@ pub struct Daemon {
     pub operator_key: crate::authority::OperatorKey,
     // #9635: Verifier-only in-memory registry for live peer-bound session tokens.
     pub tokens: Arc<crate::tokens::TokenRegistry>,
+    // #9646: Per-parent active `AgentSpawnChild` slot reservations (`<= 8` direct-child cap).
+    pub child_spawn_inflight: std::sync::Mutex<HashMap<Uuid, usize>>,
+    // #9646: Per-`(caller, key_hash)` async mutexes serializing concurrent `AgentSpawnChild` calls.
+    pub child_spawn_key_locks:
+        std::sync::Mutex<HashMap<(Uuid, String), std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    // #9646: Per-parent async mutexes serializing slot reservation and `(recheck + insert + release)`
+    // #9646: so concurrent spawns never transiently double-count a newly inserted row + in-flight slot.
+    pub child_spawn_cap_locks:
+        std::sync::Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// The socket this daemon listens on (`identity` resolved it).
     pub listen_path: PathBuf,
     pub store: Arc<Mutex<Store>>,
@@ -274,6 +283,9 @@ impl Daemon {
             home: bound.home.clone(),
             operator_key: crate::authority::OperatorKey::rotate(&bound.home)?,
             tokens: Arc::new(crate::tokens::TokenRegistry::default()),
+            child_spawn_inflight: std::sync::Mutex::new(HashMap::new()),
+            child_spawn_key_locks: std::sync::Mutex::new(HashMap::new()),
+            child_spawn_cap_locks: std::sync::Mutex::new(HashMap::new()),
             listen_path: bound.socket.clone(),
             store,
             bus,

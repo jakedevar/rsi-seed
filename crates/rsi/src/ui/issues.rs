@@ -236,7 +236,8 @@ fn render_local_side(frame: &mut Frame, area: Rect, state: &mut IssueWorkspaceSt
         editor.sync_text(standard);
     }
     if let Some(editor) = &state.transient.editor {
-        render_editor(frame, area, editor);
+        let help = editor.help_key_opens_help(state.transient.pending_mutation.is_some(), standard);
+        render_editor(frame, area, editor, help);
     } else if state.local.inspector_open {
         render_inspector(frame, area, state, app);
     }
@@ -463,6 +464,9 @@ struct EditorRow {
     field: Option<usize>,
     /// The row that takes the leftover height (the Issue body).
     flex: bool,
+    /// The bytes of `value` that are the hint's `? help` pointer, when the
+    /// row shows it.
+    pointer: Option<std::ops::Range<usize>>,
 }
 
 impl EditorRow {
@@ -487,16 +491,107 @@ impl EditorRow {
             value,
             field: typed,
             flex: false,
+            pointer: None,
         }
     }
 
-    fn text(value: String) -> Self {
+    /// The hint row. `keys` ends with the keys line (`... · Esc cancel`);
+    /// while a help key opens help the pointer follows it, and `tail` (the
+    /// saving line, the reconciliation block, the error) follows unchanged.
+    fn hint(keys: String, help: bool, tail: &str) -> Self {
+        let pointer = help.then(|| keys.len() + 1..keys.len() + HELP_POINTER.len());
+        let shown = if help { HELP_POINTER } else { "" };
         Self {
             label: String::new(),
-            value,
+            value: format!("{keys}{shown}{tail}"),
             field: None,
             flex: false,
+            pointer,
         }
+    }
+}
+
+/// What the keys line of the editor's hint ends with while a help key (`?`)
+/// opens contextual help
+/// ([`crate::types::IssueEditorState::help_key_opens_help`]).
+const HELP_POINTER: &str = " · ? help";
+
+/// How many blanks `line` starts with: what a continuation row of it is
+/// indented by.
+fn leading_blanks(line: &str) -> usize {
+    line[..line.len() - line.trim_start().len()].chars().count()
+}
+
+/// The rows one line of a field's value is drawn on, as byte ranges of the
+/// line: the breaks of [`crate::ui::session::render_wrapped_textarea`], whose
+/// rows are whole slices of the line. An empty line takes one row.
+fn wrapped_line_rows(line: &str, width: usize) -> Vec<std::ops::Range<usize>> {
+    if line.is_empty() {
+        return vec![0..0];
+    }
+    let continued = width.saturating_sub(leading_blanks(line)).max(1);
+    let mut rows = Vec::new();
+    let mut from = 0;
+    while from < line.len() {
+        let rest = &line[from..];
+        let room = if from == 0 { width } else { continued };
+        let taken = if rest.len() <= room {
+            rest.len()
+        } else {
+            crate::ui::session::word_boundary_break(rest, room)
+        };
+        if taken == 0 {
+            break;
+        }
+        rows.push(from..from + taken);
+        from += taken;
+    }
+    rows
+}
+
+/// The cells, as (row, column) inside a value area `width` cells wide, that
+/// the characters in the bytes `range` of `value` start in.
+fn wrapped_cells(value: &str, width: usize, range: &std::ops::Range<usize>) -> Vec<(usize, usize)> {
+    let mut cells = Vec::new();
+    let mut row = 0;
+    let mut line_start = 0;
+    for line in value.split('\n') {
+        let indent = leading_blanks(line);
+        for (index, chunk) in wrapped_line_rows(line, width).into_iter().enumerate() {
+            let lead = if index == 0 { 0 } else { indent };
+            cells.extend(
+                line[chunk.clone()]
+                    .char_indices()
+                    .filter(|(at, _)| range.contains(&(line_start + chunk.start + at)))
+                    .map(|(at, _)| {
+                        let before = &line[chunk.start..chunk.start + at];
+                        (row, lead + display_width(before))
+                    }),
+            );
+            row += 1;
+        }
+        line_start += line.len() + 1;
+    }
+    cells
+}
+
+/// Give the cells of a hint row's `? help` pointer the hint colour, as the
+/// prompt draws its own. `area` is where the row was drawn (a hint row has no
+/// label). The row is drawn as one plain text, so the pointer's cells are
+/// found by the breaks that text was wrapped at; a cell below the area was
+/// not drawn and is left.
+fn dim_help_pointer(frame: &mut Frame, area: Rect, row: &EditorRow) {
+    let Some(pointer) = &row.pointer else {
+        return;
+    };
+    let cells = wrapped_cells(&row.value, usize::from(area.width), pointer);
+    let buffer = frame.buffer_mut();
+    let drawn = cells
+        .into_iter()
+        .filter_map(|(y, x)| Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?)))
+        .filter(|(x, y)| *x < area.width && *y < area.height);
+    for (x, y) in drawn {
+        buffer[(area.x + x, area.y + y)].set_fg(theme::overlay_hint());
     }
 }
 
@@ -538,7 +633,15 @@ fn filter_value(editor: &crate::types::IssueEditorState, field: usize) -> String
     }
 }
 
-fn render_editor(frame: &mut Frame, area: Rect, editor: &crate::types::IssueEditorState) {
+/// Draw the editor form. `help` is whether a help key opens contextual help
+/// now ([`crate::types::IssueEditorState::help_key_opens_help`]): the keys
+/// line of the hint then ends with the `? help` pointer.
+fn render_editor(
+    frame: &mut Frame,
+    area: Rect,
+    editor: &crate::types::IssueEditorState,
+    help: bool,
+) {
     use crate::ui::form_field::{Field, field_rows, mode_spans, render_field};
 
     let error_suffix = editor
@@ -566,9 +669,12 @@ fn render_editor(frame: &mut Frame, area: Rect, editor: &crate::types::IssueEdit
                     EditorRow::field(editor, index, label, filter_value(editor, index))
                 })
                 .collect();
-            rows.push(EditorRow::text(format!(
-                "\nTab fields · ↑/↓ choices · Enter select · Ctrl-Enter apply · Esc cancel{error_suffix}"
-            )));
+            rows.push(EditorRow::hint(
+                "\nTab fields · ↑/↓ choices · Enter select · Ctrl-Enter apply · Esc cancel"
+                    .to_string(),
+                help,
+                &error_suffix,
+            ));
             ("Filters", rows)
         }
         IssueEditorMode::Dependency { .. } => {
@@ -603,9 +709,12 @@ fn render_editor(frame: &mut Frame, area: Rect, editor: &crate::types::IssueEdit
                 EditorRow::field(editor, 0, "Direction", direction.to_string()),
                 EditorRow::field(editor, 1, "Candidate query", editor.dependency_text.clone()),
                 EditorRow::field(editor, 2, "Candidates", format!("\n{candidates}")),
-                EditorRow::text(format!(
-                    "\nTab fields · ↑/↓ choose · Enter select · Ctrl-Enter add · Ctrl-D remove · Esc cancel{error_suffix}"
-                )),
+                EditorRow::hint(
+                    "\nTab fields · ↑/↓ choose · Enter select · Ctrl-Enter add · Ctrl-D remove · Esc cancel"
+                        .to_string(),
+                    help,
+                    &error_suffix,
+                ),
             ];
             ("Dependencies", rows)
         }
@@ -684,17 +793,21 @@ fn render_editor(frame: &mut Frame, area: Rect, editor: &crate::types::IssueEdit
                         editor.labels.join(", ")
                     },
                 ),
-                EditorRow::text(format!(
-                    "Status: {}\n\nTab/Shift-Tab fields{select_hint} · Ctrl-Enter save · Esc cancel{}{}{}",
-                    editor.status.map(issue_status_label).unwrap_or("—"),
-                    if editor.submitted {
-                        "\nSaving immutable request…"
-                    } else {
-                        ""
-                    },
-                    reconciliation,
-                    error_suffix,
-                )),
+                EditorRow::hint(
+                    format!(
+                        "Status: {}\n\nTab/Shift-Tab fields{select_hint} · Ctrl-Enter save · Esc cancel",
+                        editor.status.map(issue_status_label).unwrap_or("—"),
+                    ),
+                    help,
+                    &format!(
+                        "{}{reconciliation}{error_suffix}",
+                        if editor.submitted {
+                            "\nSaving immutable request…"
+                        } else {
+                            ""
+                        },
+                    ),
+                ),
             ];
             (
                 match editor.mode {
@@ -780,17 +893,14 @@ fn render_editor(frame: &mut Frame, area: Rect, editor: &crate::types::IssueEdit
     }
     let mut y = inner.y;
     let bottom = inner.y + inner.height;
-    for (field, height) in fields.iter().zip(heights) {
+    for ((field, row), height) in fields.iter().zip(&rows).zip(heights) {
         if y >= bottom {
             break;
         }
         let height = height.min(bottom - y);
-        render_field(
-            frame,
-            Rect::new(inner.x, y, inner.width, height),
-            field,
-            theme::root_bg(),
-        );
+        let field_area = Rect::new(inner.x, y, inner.width, height);
+        render_field(frame, field_area, field, theme::root_bg());
+        dim_help_pointer(frame, field_area, row);
         y += height;
     }
 }
@@ -2410,5 +2520,309 @@ mod tests {
             assert!(rendered.contains(code));
             assert!(rendered.contains("Recurring jobs skip cadence"));
         }
+    }
+
+    use super::editor_test_support::{draw_workspace, editor_inner, rows_in};
+
+    const FORM_KEYS: &str = "Tab/Shift-Tab fields · Ctrl-Enter save · Esc cancel";
+
+    fn create_editor_at_rest(title: &str, body: &str) -> IssueWorkspaceState {
+        let mut state = create_editor_state(title, body, 0);
+        type_into_editor(&mut state, &[crossterm::event::KeyCode::Esc]);
+        state
+    }
+
+    fn hint_colour_cells(screen: &ratatui::buffer::Buffer, area: Rect) -> Vec<(u16, u16)> {
+        (area.y..area.y + area.height)
+            .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
+            .filter(|(x, y)| screen[(*x, *y)].fg == theme::overlay_hint())
+            .map(|(x, y)| (x - area.x, y - area.y))
+            .collect()
+    }
+
+    #[test]
+    fn the_hint_with_the_help_pointer_is_whole_and_in_order_at_a_narrow_and_a_wide_form() {
+        let app = with_session_list(0);
+        let cases: [(u16, u16, &[&str]); 3] = [
+            (
+                300,
+                130,
+                &[
+                    "Status: —",
+                    "",
+                    "Tab/Shift-Tab fields · Ctrl-Enter save · Esc cancel · ? help",
+                ],
+            ),
+            (
+                100,
+                42,
+                &[
+                    "Status: —",
+                    "",
+                    "Tab/Shift-Tab fields · Ctrl-Enter save",
+                    "· Esc cancel · ? help",
+                ],
+            ),
+            (
+                50,
+                20,
+                &[
+                    "Status: —",
+                    "",
+                    "Tab/Shift-Tab",
+                    "fields ·",
+                    "Ctrl-Enter save ·",
+                    "Esc cancel · ? help",
+                ],
+            ),
+        ];
+        for (width, inner_width, hint) in cases {
+            let mut state = create_editor_at_rest("abc", "");
+            let screen = draw_workspace(&app, &mut state, width, 40);
+            let inner = editor_inner(&screen);
+            assert_eq!(
+                inner.width, inner_width,
+                "{width} columns: the cells inside the form's border"
+            );
+            let rows = rows_in(&screen, inner);
+            assert_eq!(rows[0], "> Title: abc", "{width} columns");
+            let start = rows
+                .iter()
+                .position(|row| row == "Status: —")
+                .expect("the hint starts with the status row");
+            assert_eq!(
+                &rows[start..start + hint.len()],
+                hint,
+                "{width} columns: the hint, every character, in order"
+            );
+            assert!(
+                rows[start + hint.len()..].iter().all(String::is_empty),
+                "{width} columns: nothing is drawn under the hint: {rows:?}"
+            );
+            let right_border = inner.x + inner.width;
+            assert!(
+                (inner.y..inner.y + inner.height)
+                    .all(|y| screen[(right_border, y)].symbol() == "│"),
+                "{width} columns: no row runs past the form onto its right border"
+            );
+        }
+    }
+
+    #[test]
+    fn on_a_short_form_the_body_gives_up_rows_down_to_three_and_the_hint_with_the_pointer_stays_whole()
+     {
+        let app = with_session_list(0);
+        let body = (0..10)
+            .map(|n| format!("line{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut state = create_editor_at_rest("abc", &body);
+        let screen = draw_workspace(&app, &mut state, 100, 15);
+        let inner = editor_inner(&screen);
+        assert_eq!((inner.width, inner.height), (42, 11));
+        assert_eq!(
+            rows_in(&screen, inner),
+            [
+                "> Title: abc",
+                "  Body: line0",
+                "        line1",
+                "        line2",
+                "  Priority: clear",
+                "  Assignee: unassigned",
+                "  Labels: none",
+                "Status: —",
+                "",
+                "Tab/Shift-Tab fields · Ctrl-Enter save",
+                "· Esc cancel · ? help",
+            ],
+            "the ten-line body keeps three rows and the four rows of the hint are all drawn"
+        );
+    }
+
+    #[test]
+    fn what_followed_esc_cancel_follows_the_help_pointer_unchanged_and_without_the_pointer_the_hint_is_as_before()
+     {
+        let app = with_session_list(0);
+        let cases = [
+            (true, format!("{FORM_KEYS} · ? help")),
+            (false, FORM_KEYS.to_string()),
+        ];
+        for (at_rest, keys_line) in cases {
+            let mut state = if at_rest {
+                create_editor_at_rest("abc", "")
+            } else {
+                create_editor_state("abc", "", 0)
+            };
+            let editor = state.transient.editor.as_mut().expect("editor");
+            editor.submitted = true;
+            editor.error = Some("TITLE REQUIRED".to_string());
+            let screen = draw_workspace(&app, &mut state, 300, 40);
+            let rows = rows_in(&screen, editor_inner(&screen));
+            let start = rows
+                .iter()
+                .position(|row| row == "Status: —")
+                .expect("the hint starts with the status row");
+            assert_eq!(
+                &rows[start..start + 5],
+                [
+                    "Status: —",
+                    "",
+                    keys_line.as_str(),
+                    "Saving immutable request…",
+                    "TITLE REQUIRED",
+                ],
+                "the title at rest: {at_rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_help_pointer_is_drawn_in_the_hint_colour_and_no_other_cell_of_the_form_is() {
+        let _theme = crate::ui::theme::pin_theme_state();
+        assert_ne!(theme::overlay_hint(), theme::text());
+        let app = with_session_list(0);
+        let mut state = create_editor_at_rest("abc", "");
+        let screen = draw_workspace(&app, &mut state, 100, 40);
+        let inner = editor_inner(&screen);
+        let rows = rows_in(&screen, inner);
+        let last = rows
+            .iter()
+            .position(|row| row == "· Esc cancel · ? help")
+            .expect("at 42 cells the keys line ends on a row of its own");
+        let y = u16::try_from(last).expect("a row of the form");
+        assert_eq!(
+            hint_colour_cells(&screen, inner),
+            (13..21).map(|x| (x, y)).collect::<Vec<_>>(),
+            "the eight cells of `· ? help`, after `· Esc cancel `"
+        );
+        assert!(
+            (0..13).all(|x| screen[(inner.x + x, inner.y + y)].fg == theme::text()),
+            "`· Esc cancel ` keeps the text colour"
+        );
+        assert!(
+            (0..38).all(|x| screen[(inner.x + x, inner.y + y - 1)].fg == theme::text()),
+            "the row above keeps the text colour"
+        );
+
+        let editor = state.transient.editor.as_ref().expect("editor");
+        assert!(
+            editor.help_key_opens_help(false, false),
+            "the drawing above left the title at rest"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(19, 20)).expect("test terminal");
+        terminal
+            .draw(|frame| render_editor(frame, frame.area(), editor, true))
+            .expect("draw the form 19 cells wide");
+        let narrow = terminal.backend().buffer().clone();
+        let inner = Rect::new(1, 1, 17, 18);
+        let rows = rows_in(&narrow, inner);
+        let split = rows
+            .iter()
+            .position(|row| row == "· Esc cancel ·")
+            .expect("at 17 cells the pointer is split after its dot");
+        assert_eq!(rows[split + 1], "? help");
+        let y = u16::try_from(split).expect("a row of the form");
+        let mut pointer = vec![(13, y), (14, y)];
+        pointer.extend((0..6).map(|x| (x, y + 1)));
+        assert_eq!(
+            hint_colour_cells(&narrow, inner),
+            pointer,
+            "the dot and the blank after it, then `? help` on the next row"
+        );
+    }
+
+    #[test]
+    fn the_cells_found_for_a_range_of_a_wrapped_value_are_the_cells_it_is_drawn_in_on_an_indented_line_too()
+     {
+        use crate::ui::form_field::{Field, render_field};
+
+        let _theme = crate::ui::theme::pin_theme_state();
+        let row = EditorRow {
+            label: String::new(),
+            value: "ab\n\n  cd ef gh".to_string(),
+            field: None,
+            flex: false,
+            pointer: Some(9..14),
+        };
+        assert_eq!(&row.value[9..14], "ef gh");
+        let area = Rect::new(0, 0, 5, 5);
+        let mut terminal = Terminal::new(TestBackend::new(5, 5)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let field = Field {
+                    label: row.label.clone(),
+                    label_style: Style::default(),
+                    value: &row.value,
+                    surface: None,
+                    min_rows: 1,
+                    max_rows: 400,
+                };
+                render_field(frame, area, &field, theme::root_bg());
+                dim_help_pointer(frame, area, &row);
+            })
+            .expect("draw one field");
+        let screen = terminal.backend().buffer().clone();
+        assert_eq!(
+            rows_in(&screen, area),
+            ["ab", "", "  cd", "  ef", "  gh"],
+            "a continuation row is indented as its line is"
+        );
+        let cells = hint_colour_cells(&screen, area);
+        assert_eq!(cells, [(2, 3), (3, 3), (4, 3), (2, 4), (3, 4)]);
+        let drawn: String = cells
+            .iter()
+            .map(|(x, y)| screen[(*x, *y)].symbol())
+            .collect();
+        assert_eq!(drawn, "ef gh");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod editor_test_support {
+    use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    pub(crate) fn draw_workspace(
+        app: &App,
+        state: &mut IssueWorkspaceState,
+        width: u16,
+        height: u16,
+    ) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| render_issue_workspace(frame, frame.area(), true, state, app))
+            .expect("draw the Issues workspace");
+        terminal.backend().buffer().clone()
+    }
+
+    pub(crate) fn editor_inner(screen: &Buffer) -> Rect {
+        let area = screen.area;
+        let corner = |x: u16, y: u16| screen[(x, y)].symbol() == "┌";
+        let top = (0..area.height)
+            .find(|y| (0..area.width).any(|x| corner(x, *y)))
+            .expect("a border is drawn");
+        let left = (0..area.width)
+            .rev()
+            .find(|x| corner(*x, top))
+            .expect("the editor's border starts on that row");
+        Rect::new(
+            left + 1,
+            top + 1,
+            area.width - left - 2,
+            area.height - top - 2,
+        )
+    }
+
+    pub(crate) fn rows_in(screen: &Buffer, area: Rect) -> Vec<String> {
+        (area.y..area.y + area.height)
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| screen[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
     }
 }

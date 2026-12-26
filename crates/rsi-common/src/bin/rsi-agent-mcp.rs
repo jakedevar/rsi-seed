@@ -1410,7 +1410,7 @@ mod tests {
             .filter_map(|v| v.tool_name)
             .collect();
         assert_eq!(names, expected);
-        // #9642: S3/S5 expands Seed MCP tools to 8 (catalog + 5 Issue tools + status + read events).
+        // #9646: S6/S4c expands Seed MCP tools to 11 (catalog + 5 Issue + status + read events + spawn/continue/halt).
         assert_eq!(
             names,
             vec![
@@ -1422,6 +1422,9 @@ mod tests {
                 "rsi_control_update_issue_status",
                 "rsi_control_get_status",
                 "rsi_control_read_session_events",
+                "rsi_control_spawn_child",
+                "rsi_control_continue_child",
+                "rsi_control_halt",
             ]
         );
         assert!(tools.iter().all(|entry| entry.get("_meta").is_none()));
@@ -1434,7 +1437,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             printed,
-            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events"]"#
+            r#"["rsi_control_authority_catalog","rsi_control_get_issue","rsi_control_list_issues","rsi_control_create_issue","rsi_control_update_issue","rsi_control_update_issue_status","rsi_control_get_status","rsi_control_read_session_events","rsi_control_spawn_child","rsi_control_continue_child","rsi_control_halt"]"#
         );
 
         let ok = handle_request_for(
@@ -1487,10 +1490,15 @@ mod tests {
         }
 
         // #9642: Dropped legacy `AgentReadSessionEvents` params and malformed prefixes are rejected locally.
+        // #9646: Dropped S6/S4c child lifecycle params, container kinds, and targetless halt are rejected locally.
         for bad_call in [
             json!({"name": "rsi_control_get_status", "arguments": {"session_id": "--------"}}),
             json!({"name": "rsi_control_read_session_events", "arguments": {"session_id": "12345678", "final_message_full": true}}),
             json!({"name": "rsi_control_read_session_events", "arguments": {"session_id": "12345678", "full_fields": true}}),
+            json!({"name": "rsi_control_spawn_child", "arguments": {"query": "q", "idempotency_key": "k1", "kind": "Epic"}}),
+            json!({"name": "rsi_control_spawn_child", "arguments": {"query": "q", "idempotency_key": "k1", "working_dir": "/tmp"}}),
+            json!({"name": "rsi_control_continue_child", "arguments": {"session_id": "12345678", "query": "q", "idempotency_key": "k1"}}),
+            json!({"name": "rsi_control_halt", "arguments": {}}),
         ] {
             let rejected = handle_request_for(
                 json!({
@@ -1498,7 +1506,7 @@ mod tests {
                     "method": "tools/call",
                     "params": bad_call,
                 }),
-                |_, _| unreachable!("invalid S3/S5 params must be rejected before dispatch"),
+                |_, _| unreachable!("invalid S3/S6 params must be rejected before dispatch"),
                 seed_listing,
             )
             .unwrap();

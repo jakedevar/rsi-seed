@@ -299,6 +299,31 @@ impl IssueEditorState {
         }
     }
 
+    /// Whether a help key (`?`) opens contextual help in this editor now.
+    /// `false` means the focused text field takes the key: the field is a
+    /// text field, no mutation is pending, and Standard editing is on, or the
+    /// field is not at rest in normal mode (insert or replace mode, a
+    /// half-typed command, a selection, an open `/` `?` `:` line, the one
+    /// command an insert-mode `CTRL-O` waits for). A text field with no
+    /// surface loaded for it is not at rest. Nothing is synced here: the key
+    /// handler and the hint row each sync the text first, then ask (#1380).
+    #[must_use]
+    pub fn help_key_opens_help(&self, mutation_pending: bool, standard: bool) -> bool {
+        if mutation_pending || self.text_field_spec().is_none() {
+            return true;
+        }
+        if standard {
+            return false;
+        }
+        self.text
+            .surface_for(self.active_field)
+            .is_some_and(|surface| {
+                surface.mode == crate::types::PopupMode::Normal
+                    && surface.vim_state.is_idle()
+                    && surface.vim_state.ctrl_o.is_none()
+            })
+    }
+
     /// Point the text surface at the focused field, or drop it when the focused
     /// field is not a text field. A surface that already shows the field's text
     /// keeps its cursor, mode and undo history.
@@ -711,6 +736,144 @@ mod tests {
         assert_eq!(
             state.begin_request(IssueWorkspaceDataKind::LocalPage, identity),
             None
+        );
+    }
+
+    fn issue_editor(mode: IssueEditorMode, active_field: usize) -> IssueEditorState {
+        IssueEditorState {
+            mode,
+            title: "abc".to_string(),
+            body: String::new(),
+            priority: None,
+            assignee: None,
+            labels: Vec::new(),
+            status: None,
+            dependency_issue_id: None,
+            dependency_direction: IssueDependencyDirectionV1::BlockedBy,
+            dependency_candidates: Vec::new(),
+            dependency_selected_row: 0,
+            dependency_text: "abc".to_string(),
+            filter_draft: None,
+            filter_saved_view: None,
+            filter_mine_assignee: None,
+            base_issue: None,
+            latest_issue: None,
+            stale_conflict: false,
+            active_field,
+            dirty: false,
+            discard_armed: false,
+            retry_key: String::new(),
+            error: None,
+            submitted: false,
+            text: Default::default(),
+        }
+    }
+
+    fn create_title_after(keys: &[crossterm::event::KeyEvent]) -> IssueEditorState {
+        let mut editor = issue_editor(IssueEditorMode::Create, 0);
+        let spec = editor.text_field_spec().expect("the title is a text field");
+        editor.sync_text(false);
+        for key in keys {
+            editor.text.handle_key(*key, spec, false);
+        }
+        editor
+    }
+
+    #[test]
+    fn a_help_key_opens_help_on_a_text_field_at_rest_a_field_that_is_not_text_and_a_pending_mutation()
+     {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let plain = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let text_states: [(&str, Vec<KeyEvent>, &str, bool); 7] = [
+            ("insert mode", vec![], "INSERT", false),
+            ("replace mode", vec![esc, plain('R')], "REPLACE", false),
+            ("at rest in normal mode", vec![esc], "NORMAL", true),
+            ("a half-typed f", vec![esc, plain('f')], "NORMAL", false),
+            ("a selection", vec![esc, plain('v')], "VISUAL", false),
+            ("after CTRL-O", vec![ctrl_o], "(INSERT)", false),
+            ("an open / line", vec![esc, plain('/')], "NORMAL", false),
+        ];
+        for (name, keys, label, help) in text_states {
+            let editor = create_title_after(&keys);
+            assert_eq!(
+                editor.text.mode_label(),
+                label,
+                "{name}: the state the keys reach"
+            );
+            assert_eq!(
+                editor.text.content().as_deref(),
+                Some("abc"),
+                "{name}: the keys change no text"
+            );
+            assert_eq!(editor.help_key_opens_help(false, false), help, "{name}");
+            assert!(
+                editor.help_key_opens_help(true, false),
+                "{name}: with a mutation pending the key is help"
+            );
+            assert!(
+                !editor.help_key_opens_help(false, true),
+                "{name}: in Standard editing a text field takes the key"
+            );
+        }
+
+        let mut standard = issue_editor(IssueEditorMode::Create, 0);
+        standard.sync_text(true);
+        assert_eq!(standard.text.mode_label(), "EDIT");
+        assert!(
+            !standard.help_key_opens_help(false, true),
+            "Standard editing on a text field: the field takes the key"
+        );
+        assert!(
+            standard.help_key_opens_help(true, true),
+            "Standard editing with a mutation pending: help"
+        );
+
+        let not_text = [
+            ("the Filter form's saved view", IssueEditorMode::Filter, 0),
+            ("the Filter form's readiness", IssueEditorMode::Filter, 4),
+            (
+                "the Dependency form's direction",
+                IssueEditorMode::Dependency {
+                    issue_id: Uuid::nil(),
+                },
+                0,
+            ),
+            (
+                "the Status form",
+                IssueEditorMode::Status {
+                    issue_id: Uuid::nil(),
+                    row_version: 1,
+                },
+                0,
+            ),
+        ];
+        for (name, mode, field) in not_text {
+            let mut editor = issue_editor(mode, field);
+            assert!(editor.text_field_spec().is_none(), "{name} is not text");
+            for standard in [false, true] {
+                editor.sync_text(standard);
+                assert!(
+                    editor.help_key_opens_help(false, standard),
+                    "{name}, Standard editing {standard}: help"
+                );
+            }
+        }
+
+        let unloaded = issue_editor(IssueEditorMode::Create, 0);
+        assert!(unloaded.text.surface().is_none());
+        assert!(
+            !unloaded.help_key_opens_help(false, false),
+            "a text field with no surface loaded is not at rest"
+        );
+        let mut loaded_for_the_title = create_title_after(&[esc]);
+        assert!(loaded_for_the_title.help_key_opens_help(false, false));
+        loaded_for_the_title.active_field = 1;
+        assert!(
+            !loaded_for_the_title.help_key_opens_help(false, false),
+            "a surface at rest that is loaded for another field does not count for this one"
         );
     }
 }

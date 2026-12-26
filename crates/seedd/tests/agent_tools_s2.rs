@@ -1574,13 +1574,13 @@ fn isolation_unreached_equals_missing_and_parent_reaches_child_issues() {
     assert!(instance.stop().success());
 }
 
-// #9642: Verify `seed-agent-mcp --seed` `tools/list` advertises all MCP tools
-// #9642: matching the 10-verb / 8-MCP-tool `SEED_VERBS` catalog.
+// #9646: Verify `seed-agent-mcp --seed` `tools/list` advertises all MCP tools
+// #9646: matching the 13-verb / 11-MCP-tool `SEED_VERBS` catalog.
 #[test]
 fn seed_agent_mcp_advertises_all_six_s2_tools() {
     use std::io::{BufRead, BufReader, Write};
 
-    assert_eq!(SEED_VERBS.len(), 10);
+    assert_eq!(SEED_VERBS.len(), 13);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -1593,6 +1593,9 @@ fn seed_agent_mcp_advertises_all_six_s2_tools() {
             "rsi_control_update_issue_status",
             "rsi_control_get_status",
             "rsi_control_read_session_events",
+            "rsi_control_spawn_child",
+            "rsi_control_continue_child",
+            "rsi_control_halt",
         ]
     );
 

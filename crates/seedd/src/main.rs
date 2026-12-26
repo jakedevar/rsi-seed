@@ -14,6 +14,7 @@
 mod agent; // #9635: closed SEED_VERBS agent RPC dispatcher.
 mod agent_controls; // #9635: R2 sessions.parent_id ancestry walk.
 mod agent_issues; // #9639: S2 Seed agent Issue binding, Reach/Creator authority, and handlers.
+mod agent_lifecycle; // #9646: S6/S4c Seed agent child lifecycle controls (Agent{SpawnChild,ContinueChild,Halt}).
 mod agent_reads; // #9642: S3/S5 Seed agent session status & event reads under R2 seed_controls.
 mod authority;
 mod daemon;

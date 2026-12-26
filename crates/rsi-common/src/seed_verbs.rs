@@ -13,7 +13,9 @@ use crate::agent_session_events::{
 };
 use crate::agent_status::AgentStatusFields;
 use crate::rpc::SeedIssueRef;
-use crate::types::{EventType, IssueStatus, validate_issue_status_note};
+use crate::types::{
+    EventType, IssueStatus, SessionKind, SessionProvider, validate_issue_status_note,
+};
 
 // #9635: Envelope version of the Seed authority catalog response.
 pub const SEED_AUTHORITY_CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -35,6 +37,27 @@ pub const AGENT_STATUS_INVALID_REQUEST: &str = "agent_status_invalid_request";
 
 // #9642: Structured refusal code for malformed S3/S5 `AgentReadSessionEvents` params.
 pub const AGENT_READ_EVENTS_INVALID_REQUEST: &str = "agent_read_events_invalid_request";
+
+// #9646: Structured refusal codes for S6/S4c child lifecycle verbs.
+pub const AGENT_SPAWN_INVALID_REQUEST: &str = "agent_spawn_invalid_request";
+pub const AGENT_SPAWN_NON_LEAF_KIND: &str = "agent_spawn_non_leaf_kind";
+pub const AGENT_SPAWN_NOT_ROOT: &str = "agent_spawn_not_root";
+pub const AGENT_SPAWN_CHILD_LIMIT_EXCEEDED: &str = "agent_spawn_child_limit_exceeded";
+pub const AGENT_SPAWN_IDEMPOTENCY_CONFLICT: &str = "agent_spawn_idempotency_conflict";
+pub const AGENT_CONTINUE_INVALID_REQUEST: &str = "agent_continue_invalid_request";
+pub const AGENT_CONTINUE_SELF_FORBIDDEN: &str = "agent_continue_self_forbidden";
+pub const AGENT_HALT_INVALID_REQUEST: &str = "agent_halt_invalid_request";
+pub const AGENT_HALT_TARGET_REQUIRED: &str = "agent_halt_target_required";
+
+// #9646: Maximum UTF-8 byte length of agent child `query` prompts (`256 KiB`).
+pub const SEED_AGENT_QUERY_MAX_BYTES: usize = 262_144;
+
+// #9646: Maximum active non-deleted, non-archived direct children per root session.
+pub const SEED_SPAWN_MAX_DIRECT_CHILDREN: usize = 8;
+
+// #9646: Maximum UTF-8 byte length for optional `AgentSpawnChild` `model`/`effort` overrides.
+const MAX_SPAWN_MODEL_BYTES: usize = 256;
+const MAX_SPAWN_EFFORT_BYTES: usize = 256;
 
 // #9642: Uniform structured refusal when target session is missing, deleted, or uncontrolled.
 pub const SEED_SESSION_NOT_FOUND: &str = "session_not_found";
@@ -121,6 +144,7 @@ impl SeedVerb {
     // #9635: Validate request parameters against this verb's narrowed S1 schema.
     // #9639: Extended to validate all 5 S2 `Agent*Issue*` verbs identically across CLI, MCP, and `seedd`.
     // #9642: Extended to validate `AgentGetStatus` and `AgentReadSessionEvents` identically across CLI, MCP, and `seedd`.
+    // #9646: Extended to validate `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt` identically across CLI, MCP, and `seedd`.
     pub fn validate_params(&self, params: &Value) -> Result<(), (&'static str, String)> {
         match self.method {
             "AgentGetAuthorityCatalog" => parse_catalog_request(params).map(|_| ()),
@@ -131,6 +155,9 @@ impl SeedVerb {
             "AgentUpdateIssueStatus" => parse_update_issue_status_request(params).map(|_| ()),
             "AgentGetStatus" => parse_get_status_request(params).map(|_| ()),
             "AgentReadSessionEvents" => parse_read_session_events_request(params).map(|_| ()),
+            "AgentSpawnChild" => parse_spawn_child_request(params).map(|_| ()),
+            "AgentContinueChild" => parse_continue_child_request(params).map(|_| ()),
+            "AgentHalt" => parse_halt_request(params).map(|_| ()),
             "GetHealthStatus" | "GetDaemonCapabilities" => {
                 if params.is_null() {
                     return Ok(());
@@ -155,8 +182,9 @@ impl SeedVerb {
 }
 
 // #9639: Closed Seed verb table (`catalog = dispatch` invariant), expanded for S2 with the
-// #9642: 5 Issue verbs and for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`
-// #9642: (10 entries total, 8 MCP tools).
+// #9646: 5 Issue verbs, for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`, and
+// #9646: for S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`
+// #9646: (13 entries total, 11 MCP tools).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -231,6 +259,36 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         description: "Read a bounded page of conversation events for this session or a controlled non-deleted descendant by canonical UUID or unique >=8-hex prefix. Live bearers are exhaustively redacted before 2000-char field clipping and max_bytes page budgeting.",
         parameters_json: r#"{"type":"object","additionalProperties":false,"required":["session_id"],"properties":{"session_id":{"type":"string","pattern":"^[0-9a-fA-F-]{8,36}$","description":"Target session canonical UUID or unique prefix containing at least 8 ASCII hex digits inside your controlled cohort."},"after_sequence":{"type":["integer","null"],"minimum":0,"default":null,"description":"Forward page: return events with sequence > after_sequence ascending. Omit or pass null for the tail page (newest matching events, ascending)."},"limit":{"type":["integer","null"],"minimum":1,"maximum":100,"default":20,"description":"Maximum matching events to return (1..=100, default 20)."},"event_types":{"type":["array","null"],"maxItems":8,"items":{"type":"string","enum":["Message","ToolUse","ToolResult","System","Thinking","Compressed","CompletionGate"]},"default":null,"description":"Optional event_type filter list (max 8 entries)."},"max_bytes":{"type":["integer","null"],"minimum":1024,"maximum":262144,"default":32768,"description":"Page byte budget over serialized events (1024..=262144, default 32768); always returns at least 1 event when matching events exist."}}}"#,
         example_json: r#"{"session_id":"12345678-1234-4123-8123-123456789abc"}"#,
+    },
+    // #9646: S6/S4c root-only leaf child spawn inheriting caller's launch provenance with atomic <=8 child cap.
+    SeedVerb {
+        method: "AgentSpawnChild",
+        tool_name: Some("rsi_control_spawn_child"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Spawn a leaf child session from a root session (up to 8 active direct children).",
+        description: "Root-only child launch inheriting caller's current project_id and launch workspace provenance, with durable idempotency, atomic <=8 direct-child cap, optional reached Issue binding, and exhaustive bearer redaction.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["query","idempotency_key"],"properties":{"query":{"type":"string","minLength":1,"maxLength":262144,"description":"Task prompt for the spawned leaf child session (1..=262144 UTF-8 bytes, non-empty after trim)."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, NUL-free)."},"kind":{"type":["string","null"],"enum":["Standard","TaskRabbit","Bug","Story","Task","Feature","Refactor","Research",null],"default":"Standard","description":"Spawnable leaf SessionKind (default Standard; Group and Epic are refused)."},"provider":{"type":["string","null"],"enum":["Claude","Codex","Antigravity",null],"default":null,"description":"Optional CLI provider override; omit or pass null to inherit caller's CLI provider."},"model":{"type":["string","null"],"minLength":1,"maxLength":256,"default":null,"description":"Optional model override for the spawned child."},"effort":{"type":["string","null"],"minLength":1,"maxLength":256,"default":null,"description":"Optional reasoning effort override for the spawned child."},"issue":{"oneOf":[{"type":"string","format":"uuid"},{"type":"integer","minimum":1},{"type":"null"}],"default":null,"description":"Optional Issue canonical UUID or positive display_number already reached by caller to bind to the child."}}}"#,
+        example_json: r#"{"query":"Run targeted verification and summarize results","idempotency_key":"spawn-1"}"#,
+    },
+    // #9646: S6/S4c controlled child continuation under R2 `seed_controls` (target != caller, preserves OperatorPause).
+    SeedVerb {
+        method: "AgentContinueChild",
+        tool_name: Some("rsi_control_continue_child"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Continue a settled controlled child session with a follow-up prompt.",
+        description: "Start a new turn on a settled controlled descendant session by canonical UUID or unique >=8-hex prefix. Never continues self and never overrides or clears an active operator pause.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["session_id","query"],"properties":{"session_id":{"type":"string","pattern":"^[0-9a-fA-F-]{8,36}$","description":"Target controlled child session canonical UUID or unique prefix containing at least 8 ASCII hex digits."},"query":{"type":"string","minLength":1,"maxLength":262144,"description":"Follow-up prompt for the settled child session (1..=262144 UTF-8 bytes, non-empty after trim)."}}}"#,
+        example_json: r#"{"session_id":"12345678-1234-4123-8123-123456789abc","query":"Address the review feedback and rerun checks"}"#,
+    },
+    // #9646: S6/S4c controlled halt (child or explicit self_halt) without mutating OperatorPause.
+    SeedVerb {
+        method: "AgentHalt",
+        tool_name: Some("rsi_control_halt"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Halt a controlled child session or explicitly self-halt without mutating operator pause.",
+        description: "Halt a controlled session by canonical UUID or unique >=8-hex prefix, or pass self_halt:true to halt yourself. Revokes target's live token before SIGINT, disables its armed unprotected wakes, and leaves operator pause untouched.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Target controlled session canonical UUID or unique prefix containing at least 8 ASCII hex digits; omit with self_halt:true to halt yourself."},"self_halt":{"type":["boolean","null"],"default":null,"description":"Set true to halt the caller's own session without specifying session_id."}}}"#,
+        example_json: r#"{"self_halt":true}"#,
     },
     SeedVerb {
         method: "GetHealthStatus",
@@ -1100,6 +1158,266 @@ pub fn parse_read_session_events_request(
     })
 }
 
+// #9646: Validate a Seed agent child `query` prompt (non-empty trimmed, 1..=262144 UTF-8 bytes, NUL-free).
+fn validate_agent_query(
+    query: &str,
+    error_code: &'static str,
+) -> Result<(), (&'static str, String)> {
+    if query.trim().is_empty()
+        || query.is_empty()
+        || query.len() > SEED_AGENT_QUERY_MAX_BYTES
+        || query.contains('\0')
+    {
+        return Err((
+            error_code,
+            format!(
+                "`query` must be non-empty after trim, NUL-free, and 1..={SEED_AGENT_QUERY_MAX_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// #9646: Validate `AgentSpawnChild.idempotency_key` (non-empty trimmed, 1..=128 UTF-8 bytes, NUL-free).
+fn validate_spawn_idempotency_key(key: &str) -> Result<(), (&'static str, String)> {
+    if key.trim().is_empty()
+        || key.is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || key.contains('\0')
+    {
+        return Err((
+            AGENT_SPAWN_INVALID_REQUEST,
+            format!(
+                "`idempotency_key` must be non-empty, NUL-free, and 1..={MAX_IDEMPOTENCY_KEY_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// #9646: Parse a spawnable leaf `SessionKind`, refusing `Group`/`Epic` with `agent_spawn_non_leaf_kind`.
+fn parse_spawn_leaf_kind(raw: &str) -> Result<SessionKind, (&'static str, String)> {
+    match raw {
+        "Standard" => Ok(SessionKind::Standard),
+        "TaskRabbit" => Ok(SessionKind::TaskRabbit),
+        "Bug" => Ok(SessionKind::Bug),
+        "Story" => Ok(SessionKind::Story),
+        "Task" => Ok(SessionKind::Task),
+        "Feature" => Ok(SessionKind::Feature),
+        "Refactor" => Ok(SessionKind::Refactor),
+        "Research" => Ok(SessionKind::Research),
+        "Group" | "Epic" => Err((
+            AGENT_SPAWN_NON_LEAF_KIND,
+            format!("`kind` `{raw}` is a container kind; AgentSpawnChild only spawns leaf kinds"),
+        )),
+        other => Err((
+            AGENT_SPAWN_INVALID_REQUEST,
+            format!("unsupported `kind` `{other}`"),
+        )),
+    }
+}
+
+// #9646: Parse an optional CLI `SessionProvider` override for `AgentSpawnChild`.
+fn parse_spawn_cli_provider(raw: &str) -> Result<SessionProvider, (&'static str, String)> {
+    match raw {
+        "Claude" => Ok(SessionProvider::Claude),
+        "Codex" => Ok(SessionProvider::Codex),
+        "Antigravity" => Ok(SessionProvider::Antigravity),
+        other => Err((
+            AGENT_SPAWN_INVALID_REQUEST,
+            format!("unsupported CLI `provider` `{other}`; expected Claude, Codex, or Antigravity"),
+        )),
+    }
+}
+
+// #9646: Raw wire request for S6/S4c `AgentSpawnChild` (rejects all dropped fields via `deny_unknown_fields`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentSpawnChildRequest {
+    query: String,
+    idempotency_key: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    issue: Option<SeedIssueRef>,
+}
+
+// #9646: Validated S6/S4c `AgentSpawnChild` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentSpawnChildRequest {
+    pub query: String,
+    pub idempotency_key: String,
+    pub kind: SessionKind,
+    pub provider: Option<SessionProvider>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub issue: Option<SeedIssueRef>,
+}
+
+// #9646: Parse and validate S6/S4c `AgentSpawnChild` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_spawn_child_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentSpawnChildRequest, (&'static str, String)> {
+    // #9646: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_SPAWN_INVALID_REQUEST,
+            "AgentSpawnChild params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentSpawnChildRequest =
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_SPAWN_INVALID_REQUEST,
+                format!("invalid AgentSpawnChild params: {e}"),
+            )
+        })?;
+    validate_agent_query(&raw.query, AGENT_SPAWN_INVALID_REQUEST)?;
+    validate_spawn_idempotency_key(&raw.idempotency_key)?;
+    let kind = match raw.kind.as_deref() {
+        Some(k) => parse_spawn_leaf_kind(k)?,
+        None => SessionKind::Standard,
+    };
+    let provider = raw
+        .provider
+        .as_deref()
+        .map(parse_spawn_cli_provider)
+        .transpose()?;
+    if let Some(ref model) = raw.model
+        && (model.trim().is_empty() || model.len() > MAX_SPAWN_MODEL_BYTES || model.contains('\0'))
+    {
+        return Err((
+            AGENT_SPAWN_INVALID_REQUEST,
+            format!(
+                "`model` must be non-empty after trim, NUL-free, and <= {MAX_SPAWN_MODEL_BYTES} bytes"
+            ),
+        ));
+    }
+    if let Some(ref effort) = raw.effort
+        && (effort.trim().is_empty()
+            || effort.len() > MAX_SPAWN_EFFORT_BYTES
+            || effort.contains('\0'))
+    {
+        return Err((
+            AGENT_SPAWN_INVALID_REQUEST,
+            format!(
+                "`effort` must be non-empty after trim, NUL-free, and <= {MAX_SPAWN_EFFORT_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(ParsedSeedAgentSpawnChildRequest {
+        query: raw.query,
+        idempotency_key: raw.idempotency_key,
+        kind,
+        provider,
+        model: raw.model,
+        effort: raw.effort,
+        issue: raw.issue,
+    })
+}
+
+// #9646: Raw wire request for S6/S4c `AgentContinueChild` (drops `target_session_id`, `expected_*`, `idempotency_key`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentContinueChildRequest {
+    session_id: String,
+    query: String,
+}
+
+// #9646: Validated S6/S4c `AgentContinueChild` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentContinueChildRequest {
+    pub session_id: SeedSessionSelector,
+    pub query: String,
+}
+
+// #9646: Parse and validate S6/S4c `AgentContinueChild` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_continue_child_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentContinueChildRequest, (&'static str, String)> {
+    // #9646: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_CONTINUE_INVALID_REQUEST,
+            "AgentContinueChild params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentContinueChildRequest =
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_CONTINUE_INVALID_REQUEST,
+                format!("invalid AgentContinueChild params: {e}"),
+            )
+        })?;
+    let session_id = parse_seed_session_selector(&raw.session_id, AGENT_CONTINUE_INVALID_REQUEST)?;
+    validate_agent_query(&raw.query, AGENT_CONTINUE_INVALID_REQUEST)?;
+    Ok(ParsedSeedAgentContinueChildRequest {
+        session_id,
+        query: raw.query,
+    })
+}
+
+// #9646: Raw wire request for S6/S4c `AgentHalt` (explicit `session_id` or `self_halt: true`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentHaltRequest {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    self_halt: Option<bool>,
+}
+
+// #9646: Validated S6/S4c `AgentHalt` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentHaltRequest {
+    pub session_id: Option<SeedSessionSelector>,
+    pub self_halt: Option<bool>,
+}
+
+// #9646: Parse and validate S6/S4c `AgentHalt` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_halt_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentHaltRequest, (&'static str, String)> {
+    // #9646: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_null() && !params.is_object() {
+        return Err((
+            AGENT_HALT_INVALID_REQUEST,
+            "AgentHalt params must be null or a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentHaltRequest = if params.is_null() {
+        RawSeedAgentHaltRequest::default()
+    } else {
+        serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                AGENT_HALT_INVALID_REQUEST,
+                format!("invalid AgentHalt params: {e}"),
+            )
+        })?
+    };
+    let session_id = raw
+        .session_id
+        .as_deref()
+        .map(|s| parse_seed_session_selector(s, AGENT_HALT_INVALID_REQUEST))
+        .transpose()?;
+    if session_id.is_none() && raw.self_halt != Some(true) {
+        return Err((
+            AGENT_HALT_TARGET_REQUIRED,
+            "AgentHalt requires an explicit `session_id` or `self_halt: true`".to_string(),
+        ));
+    }
+    Ok(ParsedSeedAgentHaltRequest {
+        session_id,
+        self_halt: raw.self_halt,
+    })
+}
+
 // #9635: Build the compact `AgentGetAuthorityCatalog` response derived strictly from `SEED_VERBS`.
 pub fn seed_authority_catalog_response(
     session_id: Uuid,
@@ -1175,9 +1493,9 @@ pub fn seed_authority_catalog_response(
 mod tests {
     use super::*;
 
-    // #9642: Verify `SEED_VERBS` holds all 10 S3/S5 entries and 8 MCP tools.
+    // #9646: Verify `SEED_VERBS` holds all 13 S6/S4c entries and 11 MCP tools.
     #[test]
-    fn seed_verbs_s3_table_contains_ten_entries_and_eight_mcp_tools() {
+    fn seed_verbs_s6_table_contains_thirteen_entries_and_eleven_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
@@ -1190,6 +1508,9 @@ mod tests {
                 "AgentUpdateIssueStatus",
                 "AgentGetStatus",
                 "AgentReadSessionEvents",
+                "AgentSpawnChild",
+                "AgentContinueChild",
+                "AgentHalt",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
             ]
@@ -1206,6 +1527,9 @@ mod tests {
                 "rsi_control_update_issue_status",
                 "rsi_control_get_status",
                 "rsi_control_read_session_events",
+                "rsi_control_spawn_child",
+                "rsi_control_continue_child",
+                "rsi_control_halt",
             ]
         );
         for verb in SEED_VERBS {
@@ -1251,10 +1575,17 @@ mod tests {
             controls[7]["native_tool"],
             "rsi_control_read_session_events"
         );
-        assert_eq!(controls[8]["method"], "GetHealthStatus");
-        assert!(controls[8].get("native_tool").is_none());
-        assert_eq!(controls[9]["method"], "GetDaemonCapabilities");
-        assert!(controls[9].get("native_tool").is_none());
+        // #9646: Verify S6/S4c child lifecycle entries occupy slots 8..=10 before RPC-only reads.
+        assert_eq!(controls[8]["method"], "AgentSpawnChild");
+        assert_eq!(controls[8]["native_tool"], "rsi_control_spawn_child");
+        assert_eq!(controls[9]["method"], "AgentContinueChild");
+        assert_eq!(controls[9]["native_tool"], "rsi_control_continue_child");
+        assert_eq!(controls[10]["method"], "AgentHalt");
+        assert_eq!(controls[10]["native_tool"], "rsi_control_halt");
+        assert_eq!(controls[11]["method"], "GetHealthStatus");
+        assert!(controls[11].get("native_tool").is_none());
+        assert_eq!(controls[12]["method"], "GetDaemonCapabilities");
+        assert!(controls[12].get("native_tool").is_none());
 
         let full = seed_authority_catalog_response(sid, &json!({"fields": "full"})).unwrap();
         assert_eq!(full["view"], "full");
@@ -1296,6 +1627,7 @@ mod tests {
         assert_eq!(get_issue["control"]["native_tool"], "rsi_control_get_issue");
 
         // #9642: Verify single-verb catalog lookups for `AgentGetStatus` and `AgentReadSessionEvents`.
+        // #9646: Verify single-verb catalog lookups for `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`.
         for (spelling, method, tool) in [
             ("AgentGetStatus", "AgentGetStatus", "rsi_control_get_status"),
             (
@@ -1312,6 +1644,32 @@ mod tests {
                 "mcp__seed-agent__rsi_control_read_session_events",
                 "AgentReadSessionEvents",
                 "rsi_control_read_session_events",
+            ),
+            (
+                "AgentSpawnChild",
+                "AgentSpawnChild",
+                "rsi_control_spawn_child",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_spawn_child",
+                "AgentSpawnChild",
+                "rsi_control_spawn_child",
+            ),
+            (
+                "AgentContinueChild",
+                "AgentContinueChild",
+                "rsi_control_continue_child",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_continue_child",
+                "AgentContinueChild",
+                "rsi_control_continue_child",
+            ),
+            ("AgentHalt", "AgentHalt", "rsi_control_halt"),
+            (
+                "mcp__seed-agent__rsi_control_halt",
+                "AgentHalt",
+                "rsi_control_halt",
             ),
         ] {
             let detail = seed_authority_catalog_response(sid, &json!({"verb": spelling})).unwrap();
@@ -1340,7 +1698,7 @@ mod tests {
 
         for excluded in [
             "AgentSubmitJob",
-            "AgentSpawnChild",
+            "AgentScheduleWake",
             "rsi_control_submit_job",
             "mcp__seed-agent__rsi_control_status",
             "mcp__rsi-agent__rsi_control_submit_job",
@@ -1527,6 +1885,175 @@ mod tests {
             assert_eq!(
                 events.validate_params(&bad).unwrap_err().0,
                 AGENT_READ_EVENTS_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+    }
+
+    // #9646: Verify strict narrowed schemas, non-leaf kind refusal, and dropped fields
+    // #9646: across `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`.
+    #[test]
+    fn s6_child_lifecycle_validators_enforce_narrowed_schemas() {
+        let sid = Uuid::new_v4();
+        let issue_id = Uuid::new_v4();
+
+        let spawn = by_method("AgentSpawnChild").unwrap();
+        for ok in [
+            json!({"query": "do work", "idempotency_key": "k1"}),
+            json!({
+                "query": "do work",
+                "idempotency_key": "k2",
+                "kind": null,
+                "provider": null,
+                "model": null,
+                "effort": null,
+                "issue": null
+            }),
+            json!({
+                "query": "research task",
+                "idempotency_key": "k3",
+                "kind": "Research",
+                "provider": "Codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "issue": 42
+            }),
+            json!({
+                "query": "bug fix",
+                "idempotency_key": "k4",
+                "kind": "Bug",
+                "provider": "Antigravity",
+                "issue": issue_id
+            }),
+        ] {
+            assert_eq!(spawn.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for leaf in [
+            "Standard",
+            "TaskRabbit",
+            "Bug",
+            "Story",
+            "Task",
+            "Feature",
+            "Refactor",
+            "Research",
+        ] {
+            assert_eq!(
+                spawn.validate_params(&json!({"query": "q", "idempotency_key": "k", "kind": leaf})),
+                Ok(()),
+                "{leaf}"
+            );
+        }
+        for container in ["Group", "Epic"] {
+            assert_eq!(
+                spawn
+                    .validate_params(
+                        &json!({"query": "q", "idempotency_key": "k", "kind": container})
+                    )
+                    .unwrap_err()
+                    .0,
+                AGENT_SPAWN_NON_LEAF_KIND,
+                "{container}"
+            );
+        }
+        for bad in [
+            json!(["ok", "k1"]),
+            json!(["ok", "k1", null, null, null, null, null]),
+            json!({}),
+            json!({"query": "   ", "idempotency_key": "k1"}),
+            json!({"query": "ok", "idempotency_key": ""}),
+            json!({"query": "ok", "idempotency_key": "a\0b"}),
+            json!({"query": "ok", "idempotency_key": "k1", "kind": "Unknown"}),
+            json!({"query": "ok", "idempotency_key": "k1", "provider": "Harness"}),
+            json!({"query": "ok", "idempotency_key": "k1", "provider": "Local"}),
+            json!({"query": "ok", "idempotency_key": "k1", "model": "   "}),
+            json!({"query": "ok", "idempotency_key": "k1", "effort": ""}),
+            json!({"query": "ok", "idempotency_key": "k1", "issue": 0}),
+            json!({"query": "ok", "idempotency_key": "k1", "agent_role": "worker"}),
+            json!({"query": "ok", "idempotency_key": "k1", "topology_node": "n1"}),
+            json!({"query": "ok", "idempotency_key": "k1", "iteration": 1}),
+            json!({"query": "ok", "idempotency_key": "k1", "tags": ["a"]}),
+            json!({"query": "ok", "idempotency_key": "k1", "required_mcp_connectors": []}),
+            json!({"query": "ok", "idempotency_key": "k1", "parent_id": sid}),
+            json!({"query": "ok", "idempotency_key": "k1", "working_dir": "/tmp"}),
+            json!({"query": "ok", "idempotency_key": "k1", "project_id": sid}),
+            json!({"query": "ok", "idempotency_key": "k1", "system_prompt": "hi"}),
+            json!({"query": "ok", "idempotency_key": "k1", "sandbox": {"kind": "GitWorktree"}}),
+            json!({"query": "ok", "idempotency_key": "k1", "title": "custom"}),
+        ] {
+            assert_eq!(
+                spawn.validate_params(&bad).unwrap_err().0,
+                AGENT_SPAWN_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let cont = by_method("AgentContinueChild").unwrap();
+        for ok in [
+            json!({"session_id": sid, "query": "next step"}),
+            json!({"session_id": "01234567", "query": "next step"}),
+            json!({"session_id": "01234567-89AB", "query": "next step"}),
+        ] {
+            assert_eq!(cont.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            json!(["01234567", "next"]),
+            json!({}),
+            json!({"session_id": sid}),
+            json!({"session_id": sid, "query": "   "}),
+            json!({"session_id": "--------", "query": "next"}),
+            json!({"session_id": "1234567", "query": "next"}),
+            json!({"session_id": "1234-5678", "query": "next"}),
+            json!({"session_id": sid, "query": "next", "idempotency_key": "k1"}),
+            json!({"target_session_id": sid, "query": "next"}),
+            json!({"session_id": sid, "query": "next", "expected_generation": 1}),
+            json!({"session_id": sid, "query": "next", "expected_status": "Completed"}),
+        ] {
+            assert_eq!(
+                cont.validate_params(&bad).unwrap_err().0,
+                AGENT_CONTINUE_INVALID_REQUEST,
+                "{bad}"
+            );
+        }
+
+        let halt = by_method("AgentHalt").unwrap();
+        for ok in [
+            json!({"self_halt": true}),
+            json!({"session_id": null, "self_halt": true}),
+            json!({"session_id": sid}),
+            json!({"session_id": sid, "self_halt": false}),
+            json!({"session_id": sid, "self_halt": true}),
+            json!({"session_id": "01234567"}),
+            json!({"session_id": "01234567-89ab", "self_halt": null}),
+        ] {
+            assert_eq!(halt.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for missing_target in [
+            Value::Null,
+            json!({}),
+            json!({"session_id": null}),
+            json!({"self_halt": false}),
+            json!({"session_id": null, "self_halt": false}),
+            json!({"session_id": null, "self_halt": null}),
+        ] {
+            assert_eq!(
+                halt.validate_params(&missing_target).unwrap_err().0,
+                AGENT_HALT_TARGET_REQUIRED,
+                "{missing_target}"
+            );
+        }
+        for bad in [
+            json!([null, true]),
+            json!(["01234567", false]),
+            json!({"session_id": "--------"}),
+            json!({"session_id": "1234567"}),
+            json!({"session_id": "1234-5678"}),
+            json!({"self_halt": true, "force": true}),
+            json!({"session_id": sid, "reason": "stop"}),
+        ] {
+            assert_eq!(
+                halt.validate_params(&bad).unwrap_err().0,
+                AGENT_HALT_INVALID_REQUEST,
                 "{bad}"
             );
         }

@@ -1,6 +1,6 @@
 // #9635: Closed T-only (`SEED_VERBS`) agent RPC dispatch for `Access::Agent` callers.
-// #9635: Never calls `crate::launch::` (enforced by static source check until #9533 lands)
-// #9635: and never falls through to operator handlers.
+// #9646: Routes child lifecycle controls exclusively through `crate::agent_lifecycle::` under
+// #9646: R2 `seed_controls` and root-only spawn, never falling through to operator handlers.
 
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ pub async fn handle(
     daemon: &Arc<Daemon>,
     request: &RpcRequest,
     session_id: Uuid,
-    _invocation_id: Uuid,
+    invocation_id: Uuid,
 ) -> Result<Value> {
     match request.method.as_str() {
         "AgentGetAuthorityCatalog" => seed_authority_catalog_response(session_id, &request.params)
@@ -62,6 +62,15 @@ pub async fn handle(
         "AgentReadSessionEvents" => {
             crate::agent_reads::read_session_events(daemon, session_id, &request.params).await
         }
+        // #9646: S6/S4c Seed agent child lifecycle controls strictly under R2 `seed_controls`.
+        "AgentSpawnChild" => {
+            crate::agent_lifecycle::spawn_child(daemon, session_id, invocation_id, &request.params)
+                .await
+        }
+        "AgentContinueChild" => {
+            crate::agent_lifecycle::continue_child(daemon, session_id, &request.params).await
+        }
+        "AgentHalt" => crate::agent_lifecycle::halt(daemon, session_id, &request.params).await,
         // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
         "GetHealthStatus" => crate::startup_calls::health(daemon).await,
         "GetDaemonCapabilities" => crate::startup_calls::capabilities(),

@@ -1106,10 +1106,13 @@ mod tests {
         for verb in rsi_common::seed_verbs::SEED_VERBS {
             assert!(stdout.contains(verb.method), "{stdout}");
         }
-        // #9642: S3/S5 added `AgentGetStatus` and `AgentReadSessionEvents`; `AgentSpawnChild` stays excluded.
+        // #9646: S6/S4c added `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`; `AgentScheduleWake` stays excluded.
         assert!(stdout.contains("AgentGetStatus"), "{stdout}");
         assert!(stdout.contains("AgentReadSessionEvents"), "{stdout}");
-        assert!(!stdout.contains("AgentSpawnChild"), "{stdout}");
+        assert!(stdout.contains("AgentSpawnChild"), "{stdout}");
+        assert!(stdout.contains("AgentContinueChild"), "{stdout}");
+        assert!(stdout.contains("AgentHalt"), "{stdout}");
+        assert!(!stdout.contains("AgentScheduleWake"), "{stdout}");
 
         for verb in rsi_common::seed_verbs::SEED_VERBS {
             let (code, stdout, stderr, dispatched) =
@@ -1200,6 +1203,55 @@ mod tests {
         assert!(!dispatched);
         let err: Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(err["error"]["code"], "invalid_input");
+
+        // #9646: Validate S6/S4c child lifecycle verbs offline via `seed-rpc --seed <Verb> --validate`.
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentSpawnChild",
+            "--params",
+            r#"{"query":"check tests","idempotency_key":"k1","kind":"Task"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 0);
+        assert!(stdout.is_empty());
+        assert!(!dispatched);
+
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentSpawnChild",
+            "--params",
+            r#"{"query":"check tests","idempotency_key":"k1","kind":"Group"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 1);
+        assert!(!dispatched);
+        let err: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            err["error"]["reason"],
+            rsi_common::seed_verbs::AGENT_SPAWN_NON_LEAF_KIND
+        );
+
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentContinueChild",
+            "--params",
+            r#"{"session_id":"01234567","query":"continue","idempotency_key":"dropped"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 1);
+        assert!(!dispatched);
+        let err: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(err["error"]["code"], "invalid_input");
+
+        let (code, stdout, _, dispatched) =
+            run_offline(&["--seed", "AgentHalt", "--params", r#"{}"#, "--validate"]);
+        assert_eq!(code, 1);
+        assert!(!dispatched);
+        let err: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            err["error"]["reason"],
+            rsi_common::seed_verbs::AGENT_HALT_TARGET_REQUIRED
+        );
 
         // #9635: Unknown or excluded `Agent*` methods are rejected locally in `--seed` mode.
         let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentSubmitJob"]);

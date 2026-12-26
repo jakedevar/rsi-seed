@@ -491,4 +491,163 @@ mod tests {
         assert!(text.surface_for(0).is_none());
         assert!(text.surface_for(1).is_some());
     }
+
+    #[test]
+    fn after_ctrl_o_a_question_mark_opens_the_backward_search_line_and_insert_mode_resumes_when_it_closes()
+     {
+        crate::vim_textarea::reset_search_state();
+        let spec = FieldSpec::SINGLE_LINE;
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let cursor = |text: &FormText| {
+            text.surface()
+                .expect("the field is loaded")
+                .textarea
+                .cursor_pos()
+        };
+        let open_line = |text: &FormText| {
+            text.surface()
+                .and_then(|surface| surface.vim_state.cmdline.as_ref())
+                .map(|line| line.prefix())
+        };
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            let question_mark = KeyEvent::new(KeyCode::Char('?'), modifiers);
+
+            let mut text = loaded("alpha beta", spec);
+            assert_eq!(cursor(&text), (0, 10));
+            assert_eq!(text.handle_key(ctrl_o, spec, false), TextKey::Moved);
+            assert_eq!(text.mode_label(), "(INSERT)", "{modifiers:?}");
+            assert_eq!(
+                cursor(&text),
+                (0, 9),
+                "CTRL-O steps back off the line end ({modifiers:?})"
+            );
+            assert_eq!(text.handle_key(question_mark, spec, false), TextKey::Moved);
+            assert_eq!(
+                open_line(&text),
+                Some('?'),
+                "? is the one command of CTRL-O: the backward search line ({modifiers:?})"
+            );
+            assert!(text.cmdline_open());
+            assert_eq!(
+                text.mode_label(),
+                "(INSERT)",
+                "CTRL-O still waits while the line is open ({modifiers:?})"
+            );
+            assert_eq!(text.content().as_deref(), Some("alpha beta"));
+            type_text(&mut text, spec, "alpha");
+            text.handle_key(key(KeyCode::Enter), spec, false);
+            assert_eq!(open_line(&text), None);
+            assert_eq!(
+                text.mode_label(),
+                "INSERT",
+                "Enter runs the search and insert mode resumes ({modifiers:?})"
+            );
+            assert_eq!(cursor(&text), (0, 0), "on the match ({modifiers:?})");
+            type_text(&mut text, spec, "X");
+            assert_eq!(text.content().as_deref(), Some("Xalpha beta"));
+
+            let mut text = loaded("alpha beta", spec);
+            text.handle_key(ctrl_o, spec, false);
+            text.handle_key(question_mark, spec, false);
+            type_text(&mut text, spec, "zq");
+            assert_eq!(text.content().as_deref(), Some("alpha beta"));
+            text.handle_key(key(KeyCode::Esc), spec, false);
+            assert_eq!(open_line(&text), None);
+            assert_eq!(
+                text.mode_label(),
+                "INSERT",
+                "Esc cancels the line and insert mode resumes ({modifiers:?})"
+            );
+            assert_eq!(
+                cursor(&text),
+                (0, 10),
+                "back at the line end ({modifiers:?})"
+            );
+            type_text(&mut text, spec, "X");
+            assert_eq!(text.content().as_deref(), Some("alpha betaX"));
+        }
+    }
+
+    #[test]
+    fn a_question_mark_that_carries_shift_does_what_the_plain_one_does_in_every_state_of_a_field() {
+        crate::vim_textarea::reset_search_state();
+        let spec = FieldSpec::SINGLE_LINE;
+        let cursor = |text: &FormText| {
+            text.surface()
+                .expect("the field is loaded")
+                .textarea
+                .cursor_pos()
+        };
+        let open_line = |text: &FormText| {
+            text.surface()
+                .and_then(|surface| surface.vim_state.cmdline.as_ref())
+                .map(|line| line.prefix())
+        };
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            let question_mark = KeyEvent::new(KeyCode::Char('?'), modifiers);
+
+            let mut text = loaded("abc", spec);
+            text.handle_key(question_mark, spec, false);
+            assert_eq!(
+                text.content().as_deref(),
+                Some("abc?"),
+                "insert mode types it ({modifiers:?})"
+            );
+
+            let mut text = loaded("abc", spec);
+            text.handle_key(key(KeyCode::Esc), spec, false);
+            type_text(&mut text, spec, "0R");
+            assert_eq!(text.mode_label(), "REPLACE");
+            text.handle_key(question_mark, spec, false);
+            assert_eq!(
+                text.content().as_deref(),
+                Some("?bc"),
+                "replace mode types it over a character ({modifiers:?})"
+            );
+
+            let mut text = loaded("ab?cd", spec);
+            text.handle_key(key(KeyCode::Esc), spec, false);
+            type_text(&mut text, spec, "0f");
+            text.handle_key(question_mark, spec, false);
+            assert_eq!(cursor(&text), (0, 2), "f? ({modifiers:?})");
+            assert_eq!(open_line(&text), None);
+            type_text(&mut text, spec, "0r");
+            text.handle_key(question_mark, spec, false);
+            assert_eq!(
+                text.content().as_deref(),
+                Some("?b?cd"),
+                "r? ({modifiers:?})"
+            );
+
+            let mut text = loaded("abc", spec);
+            text.handle_key(key(KeyCode::Esc), spec, false);
+            type_text(&mut text, spec, "v");
+            text.handle_key(question_mark, spec, false);
+            assert_eq!(
+                open_line(&text),
+                Some('?'),
+                "with a selection it opens the backward search line ({modifiers:?})"
+            );
+            assert_eq!(text.content().as_deref(), Some("abc"));
+
+            let mut text = loaded("abc", spec);
+            text.handle_key(key(KeyCode::Esc), spec, false);
+            text.handle_key(question_mark, spec, false);
+            assert_eq!(
+                open_line(&text),
+                Some('?'),
+                "at rest in normal mode it opens the backward search line ({modifiers:?})"
+            );
+
+            let mut text = FormText::default();
+            text.load(0, "abc", spec, true);
+            assert_eq!(text.mode_label(), "EDIT");
+            text.handle_key(question_mark, spec, true);
+            assert_eq!(
+                text.content().as_deref(),
+                Some("abc?"),
+                "Standard editing types it ({modifiers:?})"
+            );
+        }
+    }
 }

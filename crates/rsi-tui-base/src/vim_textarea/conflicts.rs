@@ -211,8 +211,11 @@ pub const VIM_CONFLICTS: &[VimConflict] = &[
         key: "? (Issue editor)",
         vim_meaning: "search backward",
         surfaces: &[VimSurface::Form],
-        rsi_binding: "the Issue editor takes ? before its text field: contextual help (in \
-                      every other form ? opens the backward search line)",
+        rsi_binding: "the Issue editor takes ? for contextual help while its text field is at \
+                      rest in normal mode (nothing half-typed, no selection, not after \
+                      CTRL-O), on a field that is not text, and while a write is pending; \
+                      otherwise its text field has the key (in every other form ? opens the \
+                      backward search line)",
         cap: None,
     },
     VimConflict {

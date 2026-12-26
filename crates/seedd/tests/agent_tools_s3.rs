@@ -1690,11 +1690,11 @@ fn r2_isolation_uniform_session_not_found_prefix_cohort_and_schema_rejections() 
     assert!(instance.stop().success());
 }
 
-// #9642: Verify `seed-agent-mcp --seed` `tools/list` advertises all 8 S3/S5 MCP tools
-// #9642: matching `SEED_VERBS` and locally refuses dropped params and `"--------"`.
+// #9646: Verify `seed-agent-mcp --seed` `tools/list` advertises all 11 S6/S4c MCP tools
+// #9646: matching `SEED_VERBS` and locally refuses dropped params and `"--------"`.
 #[test]
 fn seed_agent_mcp_advertises_all_eight_s3_tools() {
-    assert_eq!(SEED_VERBS.len(), 10);
+    assert_eq!(SEED_VERBS.len(), 13);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -1707,6 +1707,9 @@ fn seed_agent_mcp_advertises_all_eight_s3_tools() {
             "rsi_control_update_issue_status",
             "rsi_control_get_status",
             "rsi_control_read_session_events",
+            "rsi_control_spawn_child",
+            "rsi_control_continue_child",
+            "rsi_control_halt",
         ]
     );
 

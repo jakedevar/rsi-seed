@@ -1440,7 +1440,11 @@ mod repositories {
 
     /// Runs `git log -1` with its output on a terminal, which is the only way
     /// git starts a pager. What the terminal received stands where a run
-    /// without a terminal has git's stderr.
+    /// without a terminal has git's stderr. The command carries neither
+    /// `GIT_PAGER` nor `PAGER` from the test process: git reads `GIT_PAGER`
+    /// before `core.pager`, so a shell that exports `GIT_PAGER=cat` would keep
+    /// the fixture's pager from starting (#1380). The three repository
+    /// variables go as in `git_command`.
     fn log_on_a_terminal(sandbox: &Path) -> PlainGit {
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
         let pair = native_pty_system()
@@ -1457,6 +1461,15 @@ mod repositories {
         command.env("GIT_CONFIG_NOSYSTEM", "1");
         command.env("GIT_CONFIG_GLOBAL", "/dev/null");
         command.env("TERM", "xterm");
+        for inherited in [
+            "GIT_PAGER",
+            "PAGER",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+        ] {
+            command.env_remove(inherited);
+        }
         let mut child = pair.slave.spawn_command(command).expect("git on a pty");
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().expect("pty reader");

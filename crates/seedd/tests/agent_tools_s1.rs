@@ -601,9 +601,9 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     }
 
     // #9635: Unimplemented Agent* verbs -> INVALID_REQUEST + agent_verb_not_in_seed.
-    // #9642: S3/S5 shipped `AgentGetStatus` and `AgentReadSessionEvents`; `AgentSpawnChild`,
-    // #9642: `AgentSubmitJob`, and `AgentScheduleWake` remain outside `SEED_VERBS`.
-    for agent_method in ["AgentSpawnChild", "AgentSubmitJob", "AgentScheduleWake"] {
+    // #9646: S6/S4c shipped `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`;
+    // #9646: `AgentSubmitJob`, `AgentScheduleWake`, and `AgentCancelWake` remain outside `SEED_VERBS`.
+    for agent_method in ["AgentSubmitJob", "AgentScheduleWake", "AgentCancelWake"] {
         let err = exchange_with_token(&instance.socket, agent_method, json!({}), Some(&tok1))
             .error
             .unwrap_or_else(|| panic!("tokened call served unimplemented {agent_method}"));
@@ -1195,10 +1195,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 // #9635: Verify catalog = dispatch invariant (`seed-agent-mcp --seed` tools/list == SEED_VERBS MCP tools)
-// #9635: and static source guards (`seedd/src/` never calls `update_session_parent`, `agent.rs` never calls `crate::launch::`).
+// #9646: and static source guards (`seedd/src/` never calls `update_session_parent`,
+// #9646: `agent.rs` routes child lifecycle exclusively via `agent_lifecycle` rather than operator `launch::`).
 #[test]
 fn catalog_equals_dispatch_and_seedd_source_invariants() {
-    // #9642: SEED_VERBS table invariant, expanded to 10 entries and 8 MCP tools in S3/S5.
+    // #9646: SEED_VERBS table invariant, expanded to 13 entries and 11 MCP tools in S6/S4c.
     let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
     assert_eq!(
         methods,
@@ -1211,6 +1212,9 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "AgentUpdateIssueStatus",
             "AgentGetStatus",
             "AgentReadSessionEvents",
+            "AgentSpawnChild",
+            "AgentContinueChild",
+            "AgentHalt",
             "GetHealthStatus",
             "GetDaemonCapabilities",
         ]
@@ -1227,6 +1231,9 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
             "rsi_control_update_issue_status",
             "rsi_control_get_status",
             "rsi_control_read_session_events",
+            "rsi_control_spawn_child",
+            "rsi_control_continue_child",
+            "rsi_control_halt",
         ]
     );
 
@@ -1290,7 +1297,8 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
         );
     }
 
-    // #9635: Static AST guard 2 — `crates/seedd/src/agent.rs` NEVER calls `crate::launch::` (pre-#9533 gate).
+    // #9646: Static AST guard 2 — `crates/seedd/src/agent.rs` routes child lifecycle through
+    // #9646: `crate::agent_lifecycle::` and never calls operator `crate::launch::` handlers directly.
     let agent_rs = seedd_src.join("agent.rs");
     let agent_text = fs::read_to_string(&agent_rs).expect("read agent.rs");
     let parsed_agent = syn::parse_file(&agent_text).expect("parse agent.rs");
@@ -1301,7 +1309,7 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
     launch_checker.visit_file(&parsed_agent);
     assert!(
         launch_checker.found.is_empty(),
-        "crates/seedd/src/agent.rs must never reference crate::launch:: before #9533 lands"
+        "crates/seedd/src/agent.rs must route through agent_lifecycle rather than calling crate::launch:: directly"
     );
 }
 

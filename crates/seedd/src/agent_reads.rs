@@ -46,7 +46,8 @@ fn structured_refusal(code: &'static str, detail: impl Into<String>) -> DaemonEr
 
 // #9642: Uniform refusal returned for missing, deleted, or uncontrolled targets
 // #9642: (zero existence probing across full UUIDs and >=8-hex prefixes).
-fn session_not_found() -> DaemonError {
+// #9646: Exposed `pub(crate)` for S6/S4c child lifecycle authorization reuse.
+pub(crate) fn session_not_found() -> DaemonError {
     structured_refusal(SEED_SESSION_NOT_FOUND, "session not found")
 }
 
@@ -74,7 +75,8 @@ fn redact_opt(text: Option<&str>) -> Option<String> {
 
 // #9642: Parse a UUID strictly in canonical 36-char lowercase hyphenated form so SQLite
 // #9642: rows with uppercase/unhyphenated spellings can never alias a canonical foreign row.
-fn parse_canonical_uuid(raw: &str) -> Option<Uuid> {
+// #9646: Exposed `pub(crate)` for S6/S4c child lifecycle and Issue Reach SQL checks.
+pub(crate) fn parse_canonical_uuid(raw: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(raw).ok()?;
     (id.to_string() == raw).then_some(id)
 }
@@ -82,7 +84,8 @@ fn parse_canonical_uuid(raw: &str) -> Option<Uuid> {
 // #9642: Compute the caller's entire non-deleted controlled cohort using ONLY lightweight
 // #9642: `(id, parent_id, status)` SQL queries (exact R2 `seed_controls` semantics up to
 // #9642: `MAX_CONTROL_DEPTH`, cycle-safe) so foreign/uncontrolled rows are NEVER deserialized.
-fn load_controlled_non_deleted_cohort(
+// #9646: Exposed `pub(crate)` for S6/S4c child lifecycle and `caller_reaches_issue` reuse.
+pub(crate) fn load_controlled_non_deleted_cohort(
     conn: &Connection,
     caller_session_id: Uuid,
 ) -> Result<Vec<Uuid>> {
@@ -168,7 +171,8 @@ fn load_controlled_non_deleted_cohort(
 
 // #9642: Authorize and resolve `selector` strictly inside the caller's non-deleted controlled
 // #9642: cohort via lightweight SQL BEFORE decoding any full `Session` row.
-fn resolve_controlled_target_id(
+// #9646: Exposed `pub(crate)` for S6/S4c `AgentContinueChild` and `AgentHalt` target resolution.
+pub(crate) fn resolve_controlled_target_id(
     conn: &Connection,
     caller_session_id: Uuid,
     selector: Option<&SeedSessionSelector>,

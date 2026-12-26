@@ -2028,3 +2028,350 @@ fn a_hold_restricts_uncached_when_its_marked_founder_exits_after_the_founder_rea
     );
     assert!(host.exited(800));
 }
+
+fn unowned_host_with_opaque_root() -> (Fake, DaemonCoalition) {
+    // #1652: include an opaque root process so unplaced contains None and churn forces fail-closed scans.
+    let opaque_root = Proc {
+        uid: 0,
+        readable: false,
+        ..coalition_denied(proc(SYSTEM_COALITION, LAUNCHD, 43))
+    };
+    let host = Fake::host()
+        .with(43, opaque_root)
+        .with(DAEMON, proc(TERMINAL_COALITION, 202, 900))
+        .with(600, proc(TERMINAL_COALITION, DAEMON, 901))
+        .with(601, proc(TERMINAL_COALITION, 600, 902))
+        .with(603, orphan(TERMINAL_COALITION, 902, 903));
+    let own = DaemonCoalition {
+        id: TERMINAL_COALITION,
+        pid: DAEMON,
+        uid: UID,
+        owned: false,
+    };
+    (host, own)
+}
+
+#[test]
+fn verified_founder_cache_reuses_founder_under_churn_without_rescanning_1652() {
+    let (mut host, own) = unowned_host_with_opaque_root();
+    let mut jobs = JobCoalitions::default();
+    let operator = PeerClass::Scope(PeerScope::Unrestricted);
+    let worker = PeerClass::Scope(PeerScope::Worker);
+
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        operator
+    );
+    assert_eq!(host.scans.get(), 1);
+    assert_eq!(
+        jobs.founders.get(&TERMINAL_COALITION),
+        Some(&VerifiedFounder {
+            pid: 200,
+            unique_id: 200,
+            uid: UID,
+            parent: LAUNCHD,
+        })
+    );
+
+    host.churning = true;
+    for _ in 0..16 {
+        assert_eq!(
+            classify(host.peer(202), Some(&own), &host, &mut jobs),
+            operator
+        );
+    }
+    assert_eq!(host.scans.get(), 1);
+    assert_eq!(
+        classify(host.peer(601), Some(&own), &host, &mut jobs),
+        worker
+    );
+    assert_eq!(
+        classify(host.peer(603), Some(&own), &host, &mut jobs),
+        worker
+    );
+    assert_eq!(
+        classify(host.peer(DAEMON), Some(&own), &host, &mut jobs),
+        operator
+    );
+    assert_eq!(host.scans.get(), 1);
+
+    let mut cold = JobCoalitions::default();
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut cold),
+        worker
+    );
+    assert_eq!(host.scans.get(), 1 + COALITION_SCAN_ATTEMPTS);
+    assert!(cold.founders.is_empty());
+}
+
+fn warm_unowned_founder() -> (Fake, DaemonCoalition, JobCoalitions) {
+    let (host, own) = unowned_host_with_opaque_root();
+    let mut jobs = JobCoalitions::default();
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        PeerClass::Scope(PeerScope::Unrestricted)
+    );
+    assert_eq!(host.scans.get(), 1);
+    (host, own, jobs)
+}
+
+#[test]
+fn verified_founder_cache_invalidates_and_rescans_on_founder_changes_1652() {
+    let operator = PeerClass::Scope(PeerScope::Unrestricted);
+    let worker = PeerClass::Scope(PeerScope::Worker);
+
+    let (mut host, own, mut jobs) = warm_unowned_founder();
+    host.procs.remove(&200);
+    if let Some(child) = host.procs.get_mut(&201) {
+        child.parent = LAUNCHD;
+    }
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        worker,
+        "exited founder must invalidate cache and rescan"
+    );
+    assert_eq!(host.scans.get(), 2);
+    assert!(!jobs.founders.contains_key(&TERMINAL_COALITION));
+
+    let (mut host, own, mut jobs) = warm_unowned_founder();
+    if let Some(founder) = host.procs.get_mut(&200) {
+        founder.unique_id = 950;
+    }
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        worker,
+        "reused founder pid with newer unique_id must invalidate cache and rescan"
+    );
+    assert_eq!(host.scans.get(), 2);
+    assert!(!jobs.founders.contains_key(&TERMINAL_COALITION));
+
+    let (mut host, own, mut jobs) = warm_unowned_founder();
+    if let Some(founder) = host.procs.get_mut(&200) {
+        founder.unique_id = 199;
+    }
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        operator,
+        "different unique_id still forces eviction and rescan before caching new founder"
+    );
+    assert_eq!(host.scans.get(), 2);
+    assert_eq!(
+        jobs.founders
+            .get(&TERMINAL_COALITION)
+            .map(|cached| cached.unique_id),
+        Some(199)
+    );
+
+    let (mut host, own, mut jobs) = warm_unowned_founder();
+    if let Some(founder) = host.procs.get_mut(&200) {
+        founder.coalition = Some(JOB_COALITION);
+        founder.kernel = Some(JOB_COALITION);
+    }
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        worker,
+        "founder pid in another coalition must invalidate cache and rescan"
+    );
+    assert_eq!(host.scans.get(), 2);
+    assert!(!jobs.founders.contains_key(&TERMINAL_COALITION));
+
+    let (mut host, own, mut jobs) = warm_unowned_founder();
+    if let Some(founder) = host.procs.get_mut(&200) {
+        founder.spawner = 150;
+    }
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        worker,
+        "founder no longer spawned_by_launchd must invalidate cache and rescan"
+    );
+    assert_eq!(host.scans.get(), 2);
+    assert!(!jobs.founders.contains_key(&TERMINAL_COALITION));
+
+    let (mut host, own, mut jobs) = warm_unowned_founder();
+    if let Some(founder) = host.procs.get_mut(&200) {
+        founder.uid = 0;
+    }
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        operator,
+        "founder uid change must invalidate cache and rescan"
+    );
+    assert_eq!(host.scans.get(), 2);
+    assert_eq!(
+        jobs.founders
+            .get(&TERMINAL_COALITION)
+            .map(|cached| cached.uid),
+        Some(0)
+    );
+
+    let (mut host, own, mut jobs) = warm_unowned_founder();
+    host.procs.insert(150, proc(SYSTEM_COALITION, LAUNCHD, 150));
+    if let Some(founder) = host.procs.get_mut(&200) {
+        founder.parent = 150;
+    }
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        worker,
+        "founder parent change must invalidate cache and rescan"
+    );
+    assert_eq!(host.scans.get(), 2);
+    assert!(!jobs.founders.contains_key(&TERMINAL_COALITION));
+}
+
+#[test]
+fn failed_first_scan_is_never_cached_in_founder_cache_1652() {
+    let operator = PeerClass::Scope(PeerScope::Unrestricted);
+    let worker = PeerClass::Scope(PeerScope::Worker);
+
+    let (mut host, own) = unowned_host_with_opaque_root();
+    host.churning = true;
+    let mut jobs = JobCoalitions::default();
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        worker
+    );
+    assert_eq!(host.scans.get(), COALITION_SCAN_ATTEMPTS);
+    assert!(jobs.founders.is_empty());
+
+    host.churning = false;
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        operator
+    );
+    assert_eq!(host.scans.get(), COALITION_SCAN_ATTEMPTS + 1);
+    assert!(jobs.founders.contains_key(&TERMINAL_COALITION));
+
+    host.churning = true;
+    assert_eq!(
+        classify(host.peer(202), Some(&own), &host, &mut jobs),
+        operator
+    );
+    assert_eq!(host.scans.get(), COALITION_SCAN_ATTEMPTS + 1);
+
+    let (mut unreadable, own) = unowned_host_with_opaque_root();
+    if let Some(member) = unreadable.procs.get_mut(&601) {
+        member.readable = false;
+    }
+    let mut jobs = JobCoalitions::default();
+    assert_eq!(
+        classify(unreadable.peer(202), Some(&own), &unreadable, &mut jobs),
+        worker
+    );
+    assert_eq!(unreadable.scans.get(), 1);
+    assert!(jobs.founders.is_empty());
+
+    let (mut uncounted, own) = unowned_host_with_opaque_root();
+    uncounted.counted = false;
+    let mut jobs = JobCoalitions::default();
+    assert_eq!(
+        classify(uncounted.peer(202), Some(&own), &uncounted, &mut jobs),
+        worker
+    );
+    assert_eq!(uncounted.scans.get(), 1);
+    assert!(jobs.founders.is_empty());
+
+    let (mut non_launchd, own) = unowned_host_with_opaque_root();
+    if let Some(founder) = non_launchd.procs.get_mut(&200) {
+        founder.spawner = 150;
+    }
+    let mut jobs = JobCoalitions::default();
+    assert_eq!(
+        classify(non_launchd.peer(202), Some(&own), &non_launchd, &mut jobs),
+        worker
+    );
+    assert_eq!(non_launchd.scans.get(), 1);
+    assert!(jobs.founders.is_empty());
+}
+
+#[test]
+fn founder_cache_is_bounded_and_never_bypasses_recovery_holds_1652() {
+    const ORPHANS: u64 = 24001;
+    let (host, other) = held_host();
+    let own = host.own();
+    let operator = PeerClass::Scope(PeerScope::Unrestricted);
+    let held_job = PeerClass::JobUnit(None);
+    let mut jobs = JobCoalitions::default();
+
+    assert_eq!(
+        classify(host.peer(801), Some(&own), &host, &mut jobs),
+        operator
+    );
+    assert_eq!(
+        classify(host.peer(902), Some(&own), &host, &mut jobs),
+        operator
+    );
+    assert!(jobs.founders.contains_key(&ORPHANS));
+    assert!(jobs.founders.contains_key(&FORKS));
+    let scans_before_hold = host.scans.get();
+
+    // #1652: a cached verified founder must never skip full member scanning during an active recovery hold.
+    jobs.hold_until(&other, Instant::now() + Duration::from_secs(60));
+    assert_eq!(
+        classify(host.peer(801), Some(&own), &host, &mut jobs),
+        held_job
+    );
+    assert_eq!(
+        classify(host.peer(902), Some(&own), &host, &mut jobs),
+        held_job
+    );
+    assert_eq!(host.scans.get(), scans_before_hold + 2);
+    assert!(!jobs.scanned.contains_key(&ORPHANS));
+    assert!(!jobs.scanned.contains_key(&FORKS));
+
+    let (mut bounded_host, bounded_own) = unowned_host_with_opaque_root();
+    let mut bounded = JobCoalitions::default();
+    for offset in 0..JOB_CACHE_LIMIT {
+        let id = 100_000 + u64::try_from(offset).unwrap_or(0);
+        bounded.founders.insert(
+            id,
+            VerifiedFounder {
+                pid: 99_999,
+                unique_id: id,
+                uid: UID,
+                parent: LAUNCHD,
+            },
+        );
+    }
+    assert_eq!(
+        classify(
+            bounded_host.peer(202),
+            Some(&bounded_own),
+            &bounded_host,
+            &mut bounded
+        ),
+        operator
+    );
+    assert_eq!(bounded.founders.len(), 1);
+    assert!(bounded.founders.contains_key(&TERMINAL_COALITION));
+
+    let mut live_bounded = JobCoalitions::default();
+    for offset in 0..JOB_CACHE_LIMIT {
+        let offset_i32 = i32::try_from(offset).unwrap_or(0);
+        let pid = 20_000 + offset_i32;
+        let coalition = 200_000 + u64::try_from(offset).unwrap_or(0);
+        let unique_id = coalition;
+        bounded_host
+            .procs
+            .insert(pid, proc(coalition, LAUNCHD, unique_id));
+        live_bounded.founders.insert(
+            coalition,
+            VerifiedFounder {
+                pid,
+                unique_id,
+                uid: UID,
+                parent: LAUNCHD,
+            },
+        );
+    }
+    assert_eq!(
+        classify(
+            bounded_host.peer(202),
+            Some(&bounded_own),
+            &bounded_host,
+            &mut live_bounded
+        ),
+        operator
+    );
+    assert_eq!(live_bounded.founders.len(), 1);
+    assert!(live_bounded.founders.contains_key(&TERMINAL_COALITION));
+}

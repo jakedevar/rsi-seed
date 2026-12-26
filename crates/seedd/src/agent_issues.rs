@@ -202,6 +202,75 @@ pub fn remove_session_issue_binding(conn: &Connection, session_id: Uuid) -> Resu
     Ok(())
 }
 
+// #9646: Read a session's current `sessions.project_id` (enforcing canonical lowercase UUID
+// #9646: spelling, NEVER `seed_session_launch_provenance.launch_project_id`) so `Reach`
+// #9646: matches S2 `load_reach_scope` 1-for-1 after `UpdateSessionProject`.
+fn session_current_project_id(conn: &Connection, session_id: Uuid) -> Result<Option<Uuid>> {
+    let sid = session_id.to_string();
+    let session_proj: Option<Option<String>> = conn
+        .query_row(
+            "SELECT project_id FROM sessions WHERE id = ?1",
+            params![&sid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(session_proj
+        .flatten()
+        .as_deref()
+        .and_then(crate::agent_reads::parse_canonical_uuid))
+}
+
+// #9646: Verify `Reach(caller_session_id, issue_id)` inside `project_id` using lightweight
+// #9646: SQL over `seed_controls`, current `sessions.project_id`, `seed_issue_binding:*`,
+// #9646: and `issues.created_by_session_id` BEFORE binding `+issue` to a spawned child
+// #9646: (zero `Reach` laundering, matching S2 `load_reach_scope` 1-for-1).
+pub fn caller_reaches_issue(
+    conn: &Connection,
+    caller_session_id: Uuid,
+    project_id: Uuid,
+    issue_id: Uuid,
+) -> Result<bool> {
+    let Some(issue) =
+        resolve_unarchived_issue_in_project(conn, project_id, SeedIssueRef::Id(issue_id))?
+    else {
+        return Ok(false);
+    };
+    let cohort = crate::agent_reads::load_controlled_non_deleted_cohort(conn, caller_session_id)?;
+    if cohort.is_empty() {
+        return Ok(false);
+    }
+
+    let mut controlled_in_project = HashSet::new();
+    for sid in cohort {
+        if session_current_project_id(conn, sid)? == Some(project_id) {
+            controlled_in_project.insert(sid);
+        }
+    }
+    if !controlled_in_project.contains(&caller_session_id) {
+        return Ok(false);
+    }
+    if issue
+        .created_by_session_id
+        .is_some_and(|creator| controlled_in_project.contains(&creator))
+    {
+        return Ok(true);
+    }
+
+    let mut binding_stmt = conn.prepare("SELECT value FROM daemon_settings WHERE key = ?1")?;
+    for sid in &controlled_in_project {
+        let key = issue_binding_key(*sid);
+        let raw: Option<String> = binding_stmt
+            .query_row(params![key], |row| row.get(0))
+            .optional()?;
+        if let Some(val) = raw
+            && crate::agent_reads::parse_canonical_uuid(val.trim()) == Some(issue.id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // #9639: Precomputed caller project scope, controlled session cohort, and bound Issue IDs.
 struct SeedIssueReachScope {
     project_id: Uuid,

@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rsi_common::model_control::{ModelInvocationPurpose, ModelUsageConfidence};
-use rsi_common::rpc::{ContinueSessionParams, INVALID_PARAMS, LaunchSessionParams};
+use rsi_common::rpc::{ContinueSessionParams, INVALID_PARAMS, LaunchSessionParams, SeedIssueRef};
 use rsi_common::types::{
     ContextUsageConfidence, ConversationEvent, EventType, Project, SandboxCustodyTransitionV1,
     SandboxKind, SandboxSpec, Session, SessionKind, SessionProvider, SessionStatus, TurnMetric,
@@ -372,7 +372,7 @@ impl Turns {
 /// What this daemon launches: the command-line providers. Every other route
 /// needs something this step does not have (the Harness loop, the app-server
 /// protocol, credentials routing) and is refused by name.
-fn require_cli_provider(provider: SessionProvider) -> Result<()> {
+pub(crate) fn require_cli_provider(provider: SessionProvider) -> Result<()> {
     match provider {
         SessionProvider::Claude | SessionProvider::Codex | SessionProvider::Antigravity => Ok(()),
         other => Err(refusal(
@@ -626,11 +626,38 @@ impl From<DaemonError> for SpawnFailure {
     }
 }
 
-async fn run_continue_tx(d: &Daemon, tx: ContinueAttempt, st: &mut Option<bool>) -> Result<i32> {
+async fn run_continue_tx(
+    d: &Daemon,
+    tx: ContinueAttempt,
+    is_agent_continue: bool,
+    st: &mut Option<bool>,
+) -> Result<i32> {
     use ContinueCommit::*;
     let ((sid, inv, _), key) = (tx.ids, tx.key.clone());
     let ans = tx.answer.as_ref().map(|a| a.publication_id);
-    let r = d.write(move |s| Ok(s.commit_continue_attempt(&tx))).await;
+    let r = d
+        .write(move |s| {
+            // #9646: Re-check `OperatorPause` under `daemon.store.lock()` right before
+            // #9646: `commit_continue_attempt` so `AgentContinueChild` never clears a concurrent
+            // #9646: operator pause (race-free with zero `rsid-store` edits).
+            if is_agent_continue {
+                match s.get_operator_pause(sid) {
+                    Ok(OperatorPause::None) => {}
+                    Ok(_) => {
+                        return Ok(RolledBack(refusal(
+                            "operator_paused",
+                            "session is paused by operator",
+                        )));
+                    }
+                    Err(DaemonError::SessionNotFound(_)) => {
+                        return Ok(RolledBack(crate::agent_reads::session_not_found()));
+                    }
+                    Err(error) => return Ok(RolledBack(error)),
+                }
+            }
+            Ok(s.commit_continue_attempt(&tx))
+        })
+        .await;
     let put = |id| match (ans, key) {
         (Some(p), Some((_, fp))) => drop(lock(&d.turns.answer_keys).insert((sid, p), (fp, id))),
         (None, Some((k, fp))) => drop(lock(&d.turns.continue_keys).insert((sid, k), (fp, id))),
@@ -644,6 +671,12 @@ async fn run_continue_tx(d: &Daemon, tx: ContinueAttempt, st: &mut Option<bool>)
         Replayed(orig) => {
             put(orig);
             Err(replay_err(orig))
+        }
+        RolledBack(DaemonError::ContinuationTargetArchived(archived_sid)) if is_agent_continue => {
+            Err(refusal(
+                "continuation_target_archived",
+                format!("session {archived_sid} is archived"),
+            ))
         }
         RolledBack(e) => Err(e),
         Ambiguous(e) => {
@@ -719,7 +752,7 @@ async fn spawn_checked(
     config: &LaunchConfig,
     permit: &AdmissionPermit,
     res: &mut Option<TurnReservation>,
-    commit_tx: Option<ContinueAttempt>,
+    commit_tx: Option<(ContinueAttempt, bool)>,
     token_guard: &crate::tokens::TurnTokenGuard,
 ) -> std::result::Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>, Option<i32>), SpawnFailure> {
     let session_id = res.as_ref().expect("held reservation").session_id;
@@ -773,8 +806,8 @@ async fn spawn_checked(
         };
         let _config = daemon.config_update.lock().await;
         check_runnable(daemon, session_id, permit, provider, config).await?;
-        if let Some(tx) = commit_tx {
-            seq = Some(run_continue_tx(daemon, tx, &mut tx_state).await?);
+        if let Some((tx, is_agent_continue)) = commit_tx {
+            seq = Some(run_continue_tx(daemon, tx, is_agent_continue, &mut tx_state).await?);
         }
         possible_start = true;
         let out = tokio::task::block_in_place(|| {
@@ -1005,9 +1038,18 @@ enum FailedRow {
     Keep(bool),
     Settle(Session, SessionStatus, String, bool),
 }
-// #9639: Final bool marks fresh-launch failures whose `seed_issue_binding:<session_id>` row
+// #9646: 5th field marks fresh-launch failures whose `seed_issue_binding:<session_id>` row
 // #9639: must be removed on cleanup (false for continued turns so existing bindings stay intact).
-struct FailedStart(Uuid, Option<PathBuf>, AdmissionPermit, FailedRow, bool);
+// #9646: 6th field carries a pre-provider `"pending"` `seed_agent_spawn:<caller_id>:<key_hash>`
+// #9646: receipt key to delete inside `fail_start` (propagating any cleanup error).
+struct FailedStart(
+    Uuid,
+    Option<PathBuf>,
+    AdmissionPermit,
+    FailedRow,
+    bool,
+    Option<String>,
+);
 
 pub(crate) async fn settle_row(d: &Daemon, s: &Session) -> Result<()> {
     settle_row_full(d, s, None, false).await
@@ -1026,7 +1068,7 @@ async fn settle_row_full(
         .await
 }
 
-async fn apply_failed(d: &Daemon, FailedStart(_, _, permit, row, _): FailedStart) -> Result<()> {
+async fn apply_failed(d: &Daemon, FailedStart(_, _, permit, row, _, _): FailedStart) -> Result<()> {
     match row {
         FailedRow::Keep(sp) => close_failed(d, &permit, sp).await,
         FailedRow::Settle(mut s, st, why, sp) => {
@@ -1039,13 +1081,14 @@ async fn apply_failed(d: &Daemon, FailedStart(_, _, permit, row, _): FailedStart
 
 async fn unstart(d: &Daemon, p: AdmissionPermit, r: &Res, e: DaemonError) -> DaemonError {
     p.release_dispatch_hold();
-    let f = FailedStart(r.session_id, None, p, FailedRow::Keep(false), false);
+    let f = FailedStart(r.session_id, None, p, FailedRow::Keep(false), false, None);
     let out = fail_start(d, f, &r.slot, Ok(false)).await;
     out.err().unwrap_or(e)
 }
 
 async fn fail_start(d: &Daemon, f: FailedStart, s: &Arc<TurnSlot>, p: Clear<bool>) -> Result<()> {
-    let (sid, inv, clear_binding) = (f.0, f.2.invocation_id(), f.4);
+    let (sid, inv, clear_binding, clear_spawn_receipt) =
+        (f.0, f.2.invocation_id(), f.4, f.5.clone());
     let mut out = clear_clean(d, sid, inv, f.1.as_deref(), p).await;
     let _gate = d.sandboxes.hold_spawns().await;
     let _commit = s.commit.lock().await;
@@ -1055,10 +1098,22 @@ async fn fail_start(d: &Daemon, f: FailedStart, s: &Arc<TurnSlot>, p: Clear<bool
         out = Err(preserve(d, sid, Some(inv), e.to_string()).await);
     }
     // #9639: Remove any `seed_issue_binding:<session_id>` written during a failed fresh launch
-    // #9639: and surface any cleanup failure into `out` when `fail_start` was otherwise clean.
-    if clear_binding
+    // #9646: and any pre-provider `"pending"` `seed_agent_spawn:` receipt, propagating any cleanup
+    // #9646: failure into `out` when `fail_start` was otherwise clean.
+    if (clear_binding || clear_spawn_receipt.is_some())
         && let Err(e) = d
-            .write(move |db| crate::agent_issues::remove_session_issue_binding(&db.conn, sid))
+            .write(move |db| {
+                if clear_binding {
+                    crate::agent_issues::remove_session_issue_binding(&db.conn, sid)?;
+                }
+                if let Some(receipt_key) = clear_spawn_receipt {
+                    db.conn.execute(
+                        "DELETE FROM daemon_settings WHERE key = ?1",
+                        rusqlite::params![receipt_key],
+                    )?;
+                }
+                Ok(())
+            })
             .await
         && out.is_ok()
     {
@@ -2173,7 +2228,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         let root = session.sandbox_root.clone();
         let stop = format!("launch_provenance_failed: {error}");
         let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
-        let failed = FailedStart(session_id, root, permit, row, true);
+        let failed = FailedStart(session_id, root, permit, row, true, None);
         fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
         return Err(error);
     }
@@ -2190,7 +2245,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                 let root = session.sandbox_root.clone();
                 let stop = format!("policy_tail_failed: {error}");
                 let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
-                let failed = FailedStart(session_id, root, permit, row, true);
+                let failed = FailedStart(session_id, root, permit, row, true, None);
                 fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
                 return Err(error);
             }
@@ -2304,12 +2359,521 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
             let root = session.sandbox_root.clone();
             let stop = format!("provider_spawn_failed: {}", f.error);
             let row = FailedRow::Settle(session, SessionStatus::Failed, stop, f.spawned);
-            let failed = FailedStart(session_id, root, permit, row, true);
+            let failed = FailedStart(session_id, root, permit, row, true, None);
             if let Some(rx) = f.quarantined {
                 spawn_quarantine(daemon, rx, failed, f.error.to_string(), redaction_guard);
                 return Err(f.error);
             }
             let res = res.expect("launch reservation");
+            let result = fail_start(daemon, failed, &res.slot, Ok(f.possible_start)).await;
+            let _ = daemon.persistence.barrier().await;
+            if let Some(guard) = redaction_guard {
+                guard.untrack();
+            }
+            result?;
+            Err(f.error)
+        }
+    }
+}
+
+// #9646: Validated, bearer-redacted parameters for launching one leaf child session
+// #9646: from a root session via `AgentSpawnChild`.
+pub(crate) struct AgentChildLaunchSpec {
+    pub caller_session_id: Uuid,
+    pub caller_invocation_id: Uuid,
+    pub working_dir: PathBuf,
+    pub project: Option<Project>,
+    pub project_id: Option<Uuid>,
+    pub provider: SessionProvider,
+    pub kind: SessionKind,
+    pub query: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub bound_issue: Option<(Uuid, i64)>,
+    pub receipt_key: String,
+    pub receipt_fingerprint: String,
+}
+
+// #9646: Launch one leaf child session for `AgentSpawnChild`, sharing the exact kept
+// #9646: admission, sandbox allocation, launch provenance, token minting, and turn monitor
+// #9646: pipeline as `launch_session`, while enforcing the atomic <=8 child cap, caller
+// #9646: project + `+issue` Reach recheck, and two-state (`pending` -> `started`) receipts.
+pub(crate) async fn launch_child_session(
+    daemon: &Arc<Daemon>,
+    spec: AgentChildLaunchSpec,
+    registration: tokio::sync::RwLockReadGuard<'_, ()>,
+    mut slot_guard: crate::agent_lifecycle::ChildSpawnSlotGuard,
+) -> Result<Uuid> {
+    if daemon.shutdown.is_cancelled() {
+        return Err(refusal("daemon_stopping", "this daemon is stopping"));
+    }
+    let child_session_id = Uuid::new_v4();
+    let original_query = spec.query;
+    let mut config = LaunchConfig {
+        title: None,
+        working_dir: Some(spec.working_dir.clone()),
+        provider: Some(spec.provider),
+        model: spec.model,
+        configured_context_window: None,
+        system_prompt: None,
+        session_kind: Some(spec.kind),
+        project_id: spec.project_id,
+        parent_id: Some(spec.caller_session_id),
+        rsi_session_id: Some(child_session_id),
+        rsi_socket: Some(daemon.listen_path.clone()),
+        effort: spec.effort,
+        issue_identifier: spec
+            .bound_issue
+            .map(|(_, display_number)| format!("#{display_number}")),
+        tags: Vec::new(),
+        inject_harness_preamble: false,
+        ..LaunchConfig::for_query(original_query.clone())
+    };
+    // #9646: Agent-supplied `model`/`effort` are never operator pins; keep both pin flags false.
+    let policy_eval = policy::evaluate_turn_policy(
+        daemon,
+        policy::TurnPolicyInput {
+            session_id: child_session_id,
+            fallback_project_id: spec.project_id,
+            use_immutable_provenance_for_snapshot: false,
+            turn_number: 1,
+            is_resume: false,
+            provider: spec.provider,
+            requested_model: config.model.clone(),
+            requested_effort: config.effort.clone(),
+            model_pinned_by_operator: false,
+            effort_pinned_by_operator: false,
+            query: &original_query,
+        },
+    )
+    .await?;
+    if let Some(evaluated) = policy_eval.as_ref() {
+        policy::apply_plan_model_and_effort(daemon, spec.provider, &mut config, evaluated);
+    }
+    ensure_worker_slice(daemon).await?;
+    let facts = LaunchAdmissionFacts {
+        session_id: child_session_id,
+        provider: spec.provider,
+        resolved_project_id: spec.project_id,
+        trigger: "agent_spawn_child",
+        parent_invocation_id: Some(spec.caller_invocation_id),
+        retry_of_invocation_id: None,
+    };
+    let spawns = daemon.sandboxes.hold_spawns().await;
+    if daemon.shutdown.is_cancelled() {
+        return Err(refusal("daemon_stopping", "this daemon is stopping"));
+    }
+    let cancel = daemon.shutdown.child_token();
+    let reservation =
+        Turns::reserve(daemon, child_session_id, cancel.clone()).ok_or_else(|| {
+            refusal(
+                "session_turn_active",
+                format!("session {child_session_id} already has a turn running"),
+            )
+        })?;
+    let permit = match admit(daemon, &mut config, &facts).await? {
+        AdmissionDecision::Admitted(permit) => permit,
+        AdmissionDecision::Duplicate { invocation_id } => {
+            return Err(refusal(
+                "launch_duplicate",
+                format!("model invocation {invocation_id} already covers this launch"),
+            ));
+        }
+    };
+    reservation.tag(&permit);
+    drop(spawns);
+
+    let allocated = match daemon
+        .sandboxes
+        .allocate(
+            &daemon.runtime,
+            child_session_id,
+            &spec.working_dir,
+            spec.project.as_ref().and_then(|p| p.path.as_deref()),
+        )
+        .await
+    {
+        Ok(allocated) => allocated,
+        Err(error) => {
+            drop(registration);
+            return Err(unstart(daemon, permit, &reservation, error).await);
+        }
+    };
+
+    let row_dir = allocated.as_ref().map_or_else(
+        || spec.working_dir.clone(),
+        |sandbox| sandbox.origin.clone(),
+    );
+    let session = build_starting_session(
+        &config,
+        child_session_id,
+        spec.provider,
+        &row_dir,
+        spec.project_id,
+        spec.kind,
+        None,
+        0,
+        allocated.as_ref().map(|sandbox| &sandbox.allocation),
+        None,
+        None,
+    );
+    let launch_working_dir = match spec.working_dir.to_str() {
+        Some(dir) => dir.to_string(),
+        None => {
+            drop(registration);
+            return Err(unstart(
+                daemon,
+                permit,
+                &reservation,
+                DaemonError::InvalidParam("working_dir is not UTF-8".into()),
+            )
+            .await);
+        }
+    };
+
+    // #9646: Serialize `(recheck + insert + slot_guard.release)` under the per-parent async
+    // #9646: cap mutex (never held across `Sandboxes::allocate`) so concurrent spawns never
+    // #9646: transiently double-count a newly inserted SQLite row alongside its in-flight slot.
+    let inserted = {
+        let _cap_lock =
+            crate::agent_lifecycle::ParentCapLockGuard::acquire(daemon, spec.caller_session_id)
+                .await;
+        match allocated {
+            Some(sandbox) => {
+                if let Err(error) = crate::agent_lifecycle::recheck_child_cap_before_insert(
+                    daemon,
+                    spec.caller_session_id,
+                )
+                .await
+                {
+                    drop(_cap_lock);
+                    drop(registration);
+                    return Err(unstart(daemon, permit, &reservation, error).await);
+                }
+                let res = daemon
+                    .sandboxes
+                    .insert_session(&daemon.store, &session, sandbox, permit.invocation_id())
+                    .await;
+                if res.is_ok() {
+                    slot_guard.release();
+                }
+                res
+            }
+            None => {
+                let store = daemon.store.lock().await;
+                if let Err(error) = crate::agent_lifecycle::recheck_child_cap_holding_store(
+                    daemon,
+                    &store,
+                    spec.caller_session_id,
+                ) {
+                    drop(store);
+                    drop(_cap_lock);
+                    drop(registration);
+                    return Err(unstart(daemon, permit, &reservation, error).await);
+                }
+                let res =
+                    store.insert_session_with_model_invocation(&session, permit.invocation_id());
+                if res.is_ok() {
+                    slot_guard.release();
+                }
+                res
+            }
+        }
+    };
+    if let Err(error) = inserted {
+        drop(registration);
+        return Err(unstart(daemon, permit, &reservation, error).await);
+    }
+
+    // #9646: Record false operator pins so agent-supplied model/effort never masquerade as operator pins.
+    policy::record_operator_pins(&daemon.home, child_session_id, false, false);
+
+    // #9646: Atomically recheck caller's current `sessions.project_id` (guarding against
+    // #9646: concurrent `UpdateSessionProject` during `Sandboxes::allocate` for both bound
+    // #9646: and unbound spawns), record launch provenance, optional reached `+issue` binding,
+    // #9646: and `"state": "pending"` idempotency receipt in one IMMEDIATE tx.
+    let provenance_recorded = {
+        let store = daemon.store.lock().await;
+        let caller_id = spec.caller_session_id;
+        let expected_project_id = spec.project_id;
+        let pending_receipt_key = spec.receipt_key.clone();
+        let pending_receipt_json = json!({
+            "state": "pending",
+            "fingerprint": &spec.receipt_fingerprint,
+            "child_session_id": child_session_id,
+        })
+        .to_string();
+        tokio::task::block_in_place(|| -> Result<()> {
+            use rusqlite::OptionalExtension;
+            if launch_working_dir.is_empty()
+                || launch_working_dir.len() > 4096
+                || launch_working_dir.contains('\0')
+            {
+                return Err(DaemonError::InvalidParam(
+                    "launch_working_dir must be non-empty, NUL-free, and <= 4096 bytes".into(),
+                ));
+            }
+            let tx = rusqlite::Transaction::new_unchecked(
+                &store.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let caller_state: Option<(Option<String>, String)> = tx
+                .query_row(
+                    "SELECT project_id, status FROM sessions WHERE id = ?1",
+                    rusqlite::params![caller_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((current_project_id_str, caller_status)) = caller_state else {
+                return Err(crate::agent_reads::session_not_found());
+            };
+            if caller_status.eq_ignore_ascii_case("deleted") {
+                return Err(crate::agent_reads::session_not_found());
+            }
+            let current_project_id = current_project_id_str
+                .as_deref()
+                .and_then(crate::agent_reads::parse_canonical_uuid);
+            if current_project_id != expected_project_id {
+                return Err(refusal(
+                    "agent_spawn_project_changed",
+                    "caller project changed during child launch",
+                ));
+            }
+            let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
+            tx.execute(
+                "INSERT INTO seed_session_launch_provenance \
+                 (session_id, launch_working_dir, launch_project_id, recorded_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    child_session_id.to_string(),
+                    &launch_working_dir,
+                    spec.project_id.map(|id| id.to_string()),
+                    &now,
+                ],
+            )?;
+            if let (Some(pid), Some((issue_id, _))) = (spec.project_id, spec.bound_issue) {
+                if crate::agent_issues::resolve_unarchived_issue_in_project(
+                    &tx,
+                    pid,
+                    SeedIssueRef::Id(issue_id),
+                )?
+                .is_none()
+                    || !crate::agent_issues::caller_reaches_issue(
+                        &tx,
+                        spec.caller_session_id,
+                        pid,
+                        issue_id,
+                    )?
+                {
+                    return Err(refusal("issue_not_found", "issue not found"));
+                }
+                let binding_key = crate::agent_issues::issue_binding_key(child_session_id);
+                tx.execute(
+                    "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    rusqlite::params![binding_key, issue_id.to_string(), &now],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![pending_receipt_key, pending_receipt_json, &now],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    };
+    drop(registration);
+    if let Err(error) = provenance_recorded {
+        permit.release_dispatch_hold();
+        let root = session.sandbox_root.clone();
+        let stop = format!("launch_provenance_failed: {error}");
+        let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
+        let failed = FailedStart(
+            child_session_id,
+            root,
+            permit,
+            row,
+            true,
+            Some(spec.receipt_key),
+        );
+        fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
+        return Err(error);
+    }
+
+    if let Some(evaluated) = policy_eval.as_ref() {
+        match policy::compose_provider_query(daemon, child_session_id, &original_query, evaluated)
+            .await
+        {
+            Ok(composed) => {
+                config.query = composed;
+            }
+            Err(error) => {
+                permit.release_dispatch_hold();
+                let root = session.sandbox_root.clone();
+                let stop = format!("policy_tail_failed: {error}");
+                let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
+                let failed = FailedStart(
+                    child_session_id,
+                    root,
+                    permit,
+                    row,
+                    true,
+                    Some(spec.receipt_key),
+                );
+                fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
+                return Err(error);
+            }
+        }
+    }
+
+    let mut res = Some(reservation);
+    let mut minted_guards: Option<(
+        crate::tokens::TurnTokenGuard,
+        crate::tokens::RedactionVerifierGuard,
+    )> = None;
+    let started = match daemon
+        .sandboxes
+        .open(
+            &daemon.store,
+            &session,
+            SandboxCustodyTransitionV1::FreshLaunch,
+        )
+        .await
+    {
+        Ok(workspace) => {
+            config.working_dir = Some(workspace.cwd);
+            config.execution_scratch = workspace.scratch;
+            config.seed_agent_tools = true;
+            match daemon.sandboxes.spawn_gate().await {
+                Ok(g) => match daemon.tokens.mint(child_session_id, permit.invocation_id()) {
+                    Ok((bearer, token_guard, redaction_guard)) => {
+                        config.rsi_session_token = Some(bearer);
+                        let started = spawn_checked(
+                            daemon,
+                            g,
+                            spec.provider,
+                            &config,
+                            &permit,
+                            &mut res,
+                            None,
+                            &token_guard,
+                        )
+                        .await;
+                        minted_guards = Some((token_guard, redaction_guard));
+                        started
+                    }
+                    Err(error) => {
+                        drop(g);
+                        permit.release_dispatch_hold();
+                        Err(error.into())
+                    }
+                },
+                Err(error) => {
+                    permit.release_dispatch_hold();
+                    Err(error.into())
+                }
+            }
+        }
+        Err(error) => {
+            permit.release_dispatch_hold();
+            Err(error.into())
+        }
+    };
+    match started {
+        Ok((spawned, events, _)) => {
+            let (token_guard, redaction_guard) =
+                minted_guards.expect("session token minted before spawn");
+            let reservation = res.expect("unquarantined launch holds reservation");
+            let process = ProviderProcess::from(spawned);
+            let kill_guard = process.terminate_on_drop();
+            let token_guard = token_guard;
+            // #9646: Atomically record `seed_child_provider_started:<child_session_id> = "1"`
+            // #9646: and promote `seed_agent_spawn:<caller_id>:<key_hash>` to `"state": "started"`
+            // #9646: in one IMMEDIATE tx BEFORE `start_monitor` can observe a fast silent exit;
+            // #9646: even if this write fails, durable `"state": "pending"` prevents duplicates.
+            let started_marker_key =
+                crate::agent_lifecycle::child_provider_started_key(child_session_id);
+            let receipt_key = spec.receipt_key;
+            let receipt_json = json!({
+                "state": "started",
+                "fingerprint": spec.receipt_fingerprint,
+                "child_session_id": child_session_id,
+            })
+            .to_string();
+            if let Err(error) = daemon
+                .write(move |store| {
+                    let tx = rusqlite::Transaction::new_unchecked(
+                        &store.conn,
+                        rusqlite::TransactionBehavior::Immediate,
+                    )?;
+                    let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
+                    tx.execute(
+                        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, '1', ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        rusqlite::params![started_marker_key, &now],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        rusqlite::params![receipt_key, receipt_json, &now],
+                    )?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+            {
+                tracing::error!(
+                    %child_session_id,
+                    %error,
+                    "could not promote durable AgentSpawnChild receipt after provider start"
+                );
+            }
+            if let Err(error) = daemon.persistence.mark_running(child_session_id).await {
+                tracing::warn!(%child_session_id, %error, "could not mark the child session running");
+            }
+            start_monitor(
+                daemon,
+                Turn {
+                    session,
+                    permit,
+                    token_guard,
+                    redaction_guard,
+                    kill_guard,
+                    process,
+                    events,
+                    sequence: 0,
+                    prior_turn_number: 0,
+                    prior_meaningful_output: false,
+                    prior_cost_usd: None,
+                    prior_num_turns: None,
+                    prior_duration_ms: None,
+                    prior_work_time_ms: None,
+                    expected_native_session_id: None,
+                    queued_message_id: None,
+                    is_answer_turn: false,
+                },
+                cancel,
+                reservation,
+            );
+            Ok(child_session_id)
+        }
+        Err(f) => {
+            let redaction_guard = minted_guards.map(|(token_guard, redaction_guard)| {
+                token_guard.revoke();
+                redaction_guard
+            });
+            let root = session.sandbox_root.clone();
+            let stop = format!("provider_spawn_failed: {}", f.error);
+            let row = FailedRow::Settle(session, SessionStatus::Failed, stop, f.spawned);
+            // #9646: Clear pre-provider `"pending"` receipt when `spawned == false` inside `fail_start`.
+            let clear_receipt = (!f.spawned).then_some(spec.receipt_key);
+            let failed = FailedStart(child_session_id, root, permit, row, true, clear_receipt);
+            if let Some(rx) = f.quarantined {
+                spawn_quarantine(daemon, rx, failed, f.error.to_string(), redaction_guard);
+                return Err(f.error);
+            }
+            let res = res.expect("child launch reservation");
             let result = fail_start(daemon, failed, &res.slot, Ok(f.possible_start)).await;
             let _ = daemon.persistence.barrier().await;
             if let Some(guard) = redaction_guard {
@@ -2346,10 +2910,10 @@ pub(crate) struct Resume {
     prior_meaningful_output: bool,
     prior_turn_number: i32,
     prior_invocation_id: Option<Uuid>,
-    pause: OperatorPause,
+    pub(crate) pause: OperatorPause,
 }
 
-fn resumable(status: SessionStatus) -> bool {
+pub(crate) fn resumable(status: SessionStatus) -> bool {
     matches!(
         status,
         SessionStatus::Completed | SessionStatus::Interrupted | SessionStatus::Failed
@@ -2654,6 +3218,24 @@ pub(crate) async fn start_queued_operator_message_turn(
     }
 }
 
+// #9646: Start one continued turn on a controlled child via `AgentContinueChild`
+// #9646: without ever clearing or overriding `OperatorPause`.
+pub(crate) async fn start_agent_continued_turn(
+    daemon: &Arc<Daemon>,
+    resume: Resume,
+    native_session: String,
+    query: String,
+) -> Result<Uuid> {
+    start_continued_turn(
+        daemon,
+        resume,
+        native_session,
+        ContinueInput::AgentChild { query },
+    )
+    .await
+    .map_err(ContinueStartError::into_daemon_error)
+}
+
 pub(crate) enum ContinueInput {
     Operator {
         query: String,
@@ -2665,6 +3247,10 @@ pub(crate) enum ContinueInput {
         target: AnswerTarget,
         encoded: String,
         fp: String,
+    },
+    // #9646: Agent child continuation (`AgentContinueChild`) preserving `OperatorPause`.
+    AgentChild {
+        query: String,
     },
 }
 
@@ -2716,7 +3302,7 @@ async fn fail_op_spawn(
     } else {
         FailedRow::Keep(false)
     };
-    let failed = FailedStart(sid, root, p, row, false);
+    let failed = FailedStart(sid, root, p, row, false, None);
     if let Some(rx) = f.quarantined {
         spawn_quarantine(d, rx, failed, f.error.to_string(), redaction_guard);
         return if committed || !op {
@@ -2757,6 +3343,8 @@ async fn start_continued_turn(
     let expected_native_session_id = Some(native_session.clone());
     let purpose = ModelInvocationPurpose::SessionContinueResume;
     let is_answer_turn = matches!(input, ContinueInput::Answer { .. });
+    // #9646: Track agent child continuations so `run_continue_tx` never clears `OperatorPause`.
+    let is_agent_continue = matches!(input, ContinueInput::AgentChild { .. });
     let mut answer_target = None;
     let (provider_prompt, dedup_suffix, op_key_for_durable, queued_message_id) = match input {
         ContinueInput::Operator {
@@ -2785,6 +3373,7 @@ async fn start_continued_turn(
             answer_target = Some(target);
             (encoded, k.clone(), Some((k, fp)), None)
         }
+        ContinueInput::AgentChild { query } => (query, Uuid::new_v4().to_string(), None, None),
     };
     let dedup_key = match &answer_target {
         Some(a) => format!("{purpose}:answer:{session_id}:{}", a.publication_id),
@@ -2825,6 +3414,8 @@ async fn start_continued_turn(
         effort: session.effort.clone(),
         resume_session_id: Some(native_session),
         project_id: session.project_id,
+        // #9646: Preserve `parent_id` on resumed LaunchConfig so launch dispatch classifies child turns accurately.
+        parent_id: session.parent_id,
         rsi_session_id: Some(session_id),
         rsi_socket: Some(daemon.listen_path.clone()),
         model_invocation_purpose: purpose,
@@ -2896,6 +3487,8 @@ async fn start_continued_turn(
     }
     let trigger = if is_answer_turn {
         "answer_question"
+    } else if is_agent_continue {
+        "agent_continue_child"
     } else {
         "continue_session"
     };
@@ -3010,7 +3603,7 @@ async fn start_continued_turn(
         &config,
         &permit,
         &mut res,
-        Some(tx),
+        Some((tx, is_agent_continue)),
         &token_guard,
     )
     .await
@@ -3071,7 +3664,7 @@ async fn start_continued_turn(
             let root = session.sandbox_root.clone();
             let stop = format!("turn_cut_off: {error}");
             let row = FailedRow::Settle(session, SessionStatus::Interrupted, stop, true);
-            let failed = FailedStart(session_id, root, permit, row, false);
+            let failed = FailedStart(session_id, root, permit, row, false, None);
             if !escalate_kill(&mut process, false).await.is_settled() {
                 let (d, slot) = (Arc::clone(daemon), reservation.slot.clone());
                 let (tx, rx) = oneshot::channel();

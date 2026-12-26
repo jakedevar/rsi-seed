@@ -30,6 +30,8 @@ const PROCARGS_ATTEMPTS: usize = 2;
 // #1636: bound full-table rescans when coalition tasks spawn or exit mid-scan.
 const COALITION_SCAN_ATTEMPTS: usize = 5;
 const COALITION_SCAN_BACKOFF: Duration = Duration::from_millis(2);
+// #1652: cap progressive backoff on the first churned scan so JOBS lock wait stays bounded.
+const COALITION_SCAN_MAX_BACKOFF: Duration = Duration::from_millis(16);
 const LAUNCHD: i32 = 1;
 const LAUNCHD_UNIQUE_ID: u64 = 1;
 const MAX_ANCESTRY_DEPTH: usize = 64;
@@ -164,7 +166,7 @@ pub fn classify(
     let class = if peer.pid == own.pid {
         PeerClass::Scope(PeerScope::Unrestricted)
     } else if coalition == own.id {
-        if own.owned || !outside_daemon_tree(view, coalition, peer.pid, own.pid) {
+        if own.owned || !outside_daemon_tree(view, coalition, peer.pid, own.pid, jobs) {
             worker
         } else {
             PeerClass::Scope(PeerScope::Unrestricted)
@@ -181,7 +183,13 @@ pub fn classify(
     class
 }
 
-fn outside_daemon_tree(view: &impl CoalitionView, coalition: u64, pid: i32, daemon: i32) -> bool {
+fn outside_daemon_tree(
+    view: &impl CoalitionView,
+    coalition: u64,
+    pid: i32,
+    daemon: i32,
+    jobs: &mut JobCoalitions,
+) -> bool {
     let mut current = pid;
     for _ in 0..MAX_ANCESTRY_DEPTH {
         if current == daemon {
@@ -191,7 +199,11 @@ fn outside_daemon_tree(view: &impl CoalitionView, coalition: u64, pid: i32, daem
             return false;
         };
         if member.parent == LAUNCHD {
-            return founder(view, coalition, pid).is_some_and(|(founder, _)| founder == current);
+            return jobs.founder(view, coalition, pid).is_some_and(
+                |(founder_pid, founder_member)| {
+                    founder_pid == current && founder_member.unique_id == member.unique_id
+                },
+            );
         }
         if member.parent < LAUNCHD {
             return false;
@@ -208,14 +220,100 @@ enum Founder {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedFounder {
+    pid: i32,
+    unique_id: u64,
+    uid: u32,
+    parent: i32,
+}
+
+// #1652: XNU pbi_uniqueid is strictly monotonic since boot, so a live verified launchd founder stays the coalition's minimum.
+fn verify_cached_founder(
+    view: &impl CoalitionView,
+    coalition: u64,
+    cached: VerifiedFounder,
+) -> Option<(i32, Member)> {
+    if view.coalition(cached.pid) != Some(coalition) {
+        return None;
+    }
+    let member = view.member(cached.pid)?;
+    (member.unique_id == cached.unique_id
+        && member.uid == cached.uid
+        && member.parent == cached.parent
+        && member.spawned_by_launchd())
+    .then_some((cached.pid, member))
+}
+
 #[derive(Debug, Default)]
 pub struct JobCoalitions {
     launched: HashMap<u64, Option<Uuid>>,
     scanned: HashMap<u64, Option<Option<Uuid>>>,
+    founders: HashMap<u64, VerifiedFounder>,
     held: HashMap<String, Instant>,
 }
 
 impl JobCoalitions {
+    fn record_founder(
+        &mut self,
+        view: &impl CoalitionView,
+        coalition: u64,
+        pid: i32,
+        member: Member,
+    ) {
+        if !member.spawned_by_launchd() {
+            return;
+        }
+        if self.founders.len() >= JOB_CACHE_LIMIT && !self.founders.contains_key(&coalition) {
+            self.founders
+                .retain(|&id, cached| verify_cached_founder(view, id, *cached).is_some());
+            if self.founders.len() >= JOB_CACHE_LIMIT {
+                self.founders.clear();
+            }
+        }
+        self.founders.insert(
+            coalition,
+            VerifiedFounder {
+                pid,
+                unique_id: member.unique_id,
+                uid: member.uid,
+                parent: member.parent,
+            },
+        );
+    }
+
+    fn cached_founder(
+        &mut self,
+        view: &impl CoalitionView,
+        coalition: u64,
+    ) -> Option<(i32, Member)> {
+        let cached = *self.founders.get(&coalition)?;
+        if let Some(verified) = verify_cached_founder(view, coalition, cached) {
+            return Some(verified);
+        }
+        self.founders.remove(&coalition);
+        None
+    }
+
+    fn founder(
+        &mut self,
+        view: &impl CoalitionView,
+        coalition: u64,
+        peer: i32,
+    ) -> Option<(i32, Member)> {
+        if let Some(verified) = self.cached_founder(view, coalition) {
+            return Some(verified);
+        }
+        let founded = coalition_members(view, coalition, peer)?;
+        self.record_founder(view, coalition, founded.pid, founded.member);
+        Some((founded.pid, founded.member))
+    }
+
+    fn has_active_hold(&self) -> bool {
+        let now = Instant::now();
+        self.held.values().any(|until| *until > now)
+    }
+
     pub fn of(
         &mut self,
         coalition: u64,
@@ -229,18 +327,32 @@ impl JobCoalitions {
         if let Some(known) = self.scanned.get(&coalition) {
             return *known;
         }
-        let Some(founded) = coalition_members(view, coalition, peer) else {
-            return Some(None);
-        };
-        let known = match founder_of(&founded, uid, view) {
-            Founder::NotJob(procargs)
-                if self.may_be_held(coalition, uid, view, &founded, procargs.as_ref()) =>
-            {
-                return Some(None);
+        // #1652: never bypass full member scanning while a job recovery hold is active.
+        let cached = (!self.has_active_hold())
+            .then(|| self.cached_founder(view, coalition))
+            .flatten();
+        let known = if let Some((founder_pid, founder_member)) = cached {
+            match founder_of(founder_pid, founder_member, uid, view) {
+                Founder::NotJob(_) => None,
+                Founder::Job(job) => Some(job),
+                Founder::Unknown => return Some(None),
             }
-            Founder::NotJob(_) => None,
-            Founder::Job(job) => Some(job),
-            Founder::Unknown => return Some(None),
+        } else {
+            let Some(founded) = coalition_members(view, coalition, peer) else {
+                return Some(None);
+            };
+            let known = match founder_of(founded.pid, founded.member, uid, view) {
+                Founder::NotJob(procargs)
+                    if self.may_be_held(coalition, uid, view, &founded, procargs.as_ref()) =>
+                {
+                    return Some(None);
+                }
+                Founder::NotJob(_) => None,
+                Founder::Job(job) => Some(job),
+                Founder::Unknown => return Some(None),
+            };
+            self.record_founder(view, coalition, founded.pid, founded.member);
+            known
         };
         if self.scanned.len() >= JOB_CACHE_LIMIT {
             self.scanned.retain(|_, job| job.is_some());
@@ -263,6 +375,7 @@ impl JobCoalitions {
         let job = job_of_target(target).ok_or_else(|| format!("{target} is not a job service"))?;
         self.prune(view);
         self.scanned.remove(&coalition);
+        self.founders.remove(&coalition);
         self.launched.insert(coalition, job);
         self.held.remove(target);
         Ok(())
@@ -444,10 +557,6 @@ fn job_of_target(target: &str) -> Option<Option<Uuid>> {
         .map(|id| Uuid::parse_str(id).ok())
 }
 
-fn founder(view: &impl CoalitionView, coalition: u64, peer: i32) -> Option<(i32, Member)> {
-    coalition_members(view, coalition, peer).map(|founded| (founded.pid, founded.member))
-}
-
 struct Founded {
     pid: i32,
     member: Member,
@@ -464,8 +573,10 @@ enum ScanAttempt {
 
 // #1636: retry bounded full rescans on transient coalition task-count churn before failing closed.
 fn coalition_members(view: &impl CoalitionView, coalition: u64, peer: i32) -> Option<Founded> {
+    let mut backoff = COALITION_SCAN_BACKOFF;
     coalition_members_with_retry(view, coalition, peer, COALITION_SCAN_ATTEMPTS, || {
-        std::thread::sleep(COALITION_SCAN_BACKOFF);
+        std::thread::sleep(backoff);
+        backoff = backoff.saturating_mul(2).min(COALITION_SCAN_MAX_BACKOFF);
     })
 }
 
@@ -535,15 +646,14 @@ fn scan_coalition_members(view: &impl CoalitionView, coalition: u64, peer: i32) 
     }
 }
 
-fn founder_of(founded: &Founded, uid: u32, view: &impl CoalitionView) -> Founder {
-    if founded.member.uid != uid {
+fn founder_of(pid: i32, member: Member, uid: u32, view: &impl CoalitionView) -> Founder {
+    if member.uid != uid {
         return Founder::NotJob(None);
     }
-    view.procargs(founded.pid)
-        .map_or(Founder::Unknown, |procargs| {
-            launchd_job_of_argv(&procargs.argv)
-                .map_or_else(|| Founder::NotJob(Some(procargs)), Founder::Job)
-        })
+    view.procargs(pid).map_or(Founder::Unknown, |procargs| {
+        launchd_job_of_argv(&procargs.argv)
+            .map_or_else(|| Founder::NotJob(Some(procargs)), Founder::Job)
+    })
 }
 
 fn launchd_target_of_argv(argv: &[String]) -> Option<&str> {
