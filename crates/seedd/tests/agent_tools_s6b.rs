@@ -407,11 +407,11 @@ fn token_is_revoked_in_registry(instance: &Instance, worker: &LiveWorker) -> boo
     }
 }
 
-// #9655: Verify 21-verb / 17-tool `SEED_VERBS` / `seed-agent-mcp --seed` / `seed-rpc --seed`
+// #9661: Verify 24-verb / 20-tool `SEED_VERBS` / `seed-agent-mcp --seed` / `seed-rpc --seed`
 // #9652: parity AND Kaizen #9645 pre-L28 17-verb / Round-1 65536-cap stale binary detection (all OSes).
 #[test]
 fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
-    assert_eq!(SEED_VERBS.len(), 21);
+    assert_eq!(SEED_VERBS.len(), 24);
     assert_eq!(SEED_AGENT_MESSAGE_MAX_BYTES, 32_768);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
@@ -434,6 +434,9 @@ fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
             "rsi_control_restore_issue",
             "rsi_control_send_message",
             "rsi_control_archive_child",
+            "rsi_control_schedule_wake",
+            "rsi_control_list_wakes",
+            "rsi_control_cancel_wake",
         ]
     );
 
@@ -456,7 +459,7 @@ fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
         .expect("chmod fake 15-tool mcp");
     assert!(matches!(
         sibling_bins::probe_sibling_mcp(&pre_l28_mcp, &expected),
-        sibling_bins::SiblingMcpProbe::Stale { reason, .. } if reason.contains("15") && reason.contains("17")
+        sibling_bins::SiblingMcpProbe::Stale { reason, .. } if reason.contains("15") && reason.contains("20")
     ));
 
     let pre_l28_methods = SEED_VERBS
@@ -495,7 +498,8 @@ fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
         .rev()
         .find(|v| v.kind == SeedVerbKind::AgentControl)
         .expect("AgentControl verb");
-    assert_eq!(newest_verb.method, "AgentArchiveChild");
+    // #9661: S4b expanded `AgentControl` tail to `AgentCancelWake`.
+    assert_eq!(newest_verb.method, "AgentCancelWake");
     let newest_schema = tmp.path().join("newest-s6b-schema.json");
     fs::write(&newest_schema, newest_verb.envelope_json()).expect("write newest schema");
     let send_verb = SEED_VERBS
@@ -552,7 +556,7 @@ fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
         fs::write(
             &stale_cap_rpc,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"agent\" ]; then\n  printf '{all_methods}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentArchiveChild\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentSendMessage\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$4\" = \"AgentSetIssueDependency\" ]; then\n  printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_issue_invalid_request\"}}}}\\n'\n  exit 1\nfi\necho 'socket connect failed' >&2\nexit 2\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"agent\" ]; then\n  printf '{all_methods}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentCancelWake\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentSendMessage\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$4\" = \"AgentSetIssueDependency\" ]; then\n  printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_issue_invalid_request\"}}}}\\n'\n  exit 1\nfi\necho 'socket connect failed' >&2\nexit 2\n",
                 newest_schema.display(),
                 stale_send_file.display()
             ),
@@ -570,7 +574,7 @@ fn seed_agent_mcp_and_rpc_s6b_parity_and_9645_stale_17_verb_probe() {
     fs::write(
         &s6b_bad_rpc,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"agent\" ]; then\n  printf '{all_methods}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentArchiveChild\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentSendMessage\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$4\" = \"AgentSetIssueDependency\" ]; then\n  printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_issue_invalid_request\"}}}}\\n'\n  exit 1\nfi\nif [ \"$4\" = \"AgentSendMessage\" ] && printf '%s' \"$6\" | grep -q 'probe_unknown_secret_key_9652'; then\n  printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_send_invalid_request\",\"message\":\"invalid params\"}}}}\\n'\n  exit 1\nfi\necho 'socket connect failed' >&2\nexit 2\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"agent\" ]; then\n  printf '{all_methods}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentCancelWake\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentSendMessage\" ] && [ \"$3\" = \"--schema\" ]; then\n  cat '{}'\n  exit 0\nfi\nif [ \"$4\" = \"AgentSetIssueDependency\" ]; then\n  printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_issue_invalid_request\"}}}}\\n'\n  exit 1\nfi\nif [ \"$4\" = \"AgentSendMessage\" ] && printf '%s' \"$6\" | grep -q 'probe_unknown_secret_key_9652'; then\n  printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_send_invalid_request\",\"message\":\"invalid params\"}}}}\\n'\n  exit 1\nfi\necho 'socket connect failed' >&2\nexit 2\n",
             newest_schema.display(),
             send_schema_file.display()
         ),

@@ -283,21 +283,8 @@ async fn delete_highlighted_project(
         return;
     }
 
-    // Remove locally
-    let name = app
-        .projects
-        .iter()
-        .find(|p| p.id == project_id)
-        .map(|p| p.name.clone())
-        .unwrap_or_default();
-    app.projects.retain(|p| p.id != project_id);
-
-    // Clear filter if we deleted the active project
-    if app.current_project_id == Some(project_id) {
-        app.set_project_filter(None);
-    }
-
-    app.notify_success(format!("Deleted project: {}", name));
+    // #1380: The project leaves the list, its tabs are swept and the operator is told, by the one method both delete routes call.
+    app.forget_deleted_project(project_id);
 
     // Reset selection in picker
     if let OverlayState::ProjectPicker { selected_index, .. } = &mut app.overlay {

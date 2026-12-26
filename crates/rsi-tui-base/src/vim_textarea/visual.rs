@@ -42,13 +42,16 @@ pub(super) fn handle_visual_mode(
         state.pending_register = None;
         return run_visual_motion(textarea, state, motion, raw_count, wrap_width);
     }
+    if !ctrl && key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char(_)) {
+        return VimAction::Consumed;
+    }
     // The blockwise operators, `I` `A` `p` `P` and `O` (#6585 S12).
     if let Some(action) = super::visual_block::handle_key(textarea, state, key, raw_count) {
         return action;
     }
     match key.code {
-        // CTRL-A / CTRL-X, J, u U ~, > < (#6585 S6). The control keys come
-        // first: the plain-letter arms below ignore modifiers.
+        // #1380: CTRL-A / CTRL-X, J, u U ~, > < (#6585 S6). A Control chord never reaches the letter arms: CTRL-A, CTRL-X, CTRL-C and CTRL-Q have an arm here and `_ if ctrl` swallows every other one.
+        // #1380: An Alt chord of a character is consumed above, ahead of the blockwise keys, so the letter arms see a plain or a shifted key only.
         KeyCode::Char(c @ ('a' | 'x')) if ctrl => {
             if c == 'a' && !caps.has(VimCap::Increment) {
                 return VimAction::Unhandled;

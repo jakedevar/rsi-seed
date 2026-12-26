@@ -5385,9 +5385,25 @@ mod tests {
         );
         assert_eq!(run.evidence.nonprogress_count, 1);
     }
-    use tempfile::tempdir;
+    // #1658: macOS TMPDIR (/var/folders, /tmp) traverses symlinks into /private, so fixtures canonicalize the tempdir root.
+    struct CanonicalTempDir {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
 
-    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Uuid) {
+    impl CanonicalTempDir {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn tempdir() -> std::io::Result<CanonicalTempDir> {
+        let dir = tempfile::tempdir()?;
+        let path = std::fs::canonicalize(dir.path())?;
+        Ok(CanonicalTempDir { _dir: dir, path })
+    }
+
+    fn fixture() -> (CanonicalTempDir, PathBuf, PathBuf, Uuid) {
         let temp = tempdir().unwrap();
         let base = temp.path().join("base");
         std::fs::create_dir(&base).unwrap();
@@ -5410,7 +5426,7 @@ mod tests {
     }
 
     struct StagedDepthFixture {
-        _temp: tempfile::TempDir,
+        _temp: CanonicalTempDir,
         base: PathBuf,
         queue: PathBuf,
         stage: PathBuf,
@@ -6873,7 +6889,7 @@ mod tests {
         proc_root.set_own_cgroup(SWEEP_UNIT);
         proc_root.add_unreadable_process(4242, SWEEP_UNIT);
         proc_root.add_unreadable_process(4243, &format!("{SWEEP_UNIT}/child.scope"));
-        let sandbox = tempfile::tempdir().unwrap();
+        let sandbox = tempdir().unwrap();
         let target = sandbox.path().join("target");
         assert!(ensure_no_target_process(sandbox.path(), &target).is_ok());
     }
@@ -6888,7 +6904,7 @@ mod tests {
             return;
         }
         let _isolation = reclaim_test_isolation_for_test();
-        let sandbox = tempfile::tempdir().unwrap();
+        let sandbox = tempdir().unwrap();
         let target = sandbox.path().join("target");
         for (pid, other) in [
             (4300, "/system.slice/seed-job-7.service"),
@@ -6917,7 +6933,7 @@ mod tests {
         let _isolation = reclaim_test_isolation_for_test();
         let proc_root = install_proc_root_for_test();
         proc_root.set_own_cgroup(SWEEP_UNIT);
-        let sandbox = tempfile::tempdir().unwrap();
+        let sandbox = tempdir().unwrap();
         let target = sandbox.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
         proc_root.add_process(4400, SWEEP_UNIT, &target);
@@ -6933,7 +6949,7 @@ mod tests {
     fn an_empty_private_proc_root_scans_clean_regardless_of_the_host() {
         let _isolation = reclaim_test_isolation_for_test();
         let _proc_root = install_proc_root_for_test();
-        let sandbox = tempfile::tempdir().unwrap();
+        let sandbox = tempdir().unwrap();
         assert!(ensure_no_target_process(sandbox.path(), &sandbox.path().join("target")).is_ok());
     }
 
@@ -7338,6 +7354,33 @@ mod tests {
         assert_eq!(check.name(), "sandbox_root_path_mismatch");
         assert_eq!(
             PinnedSandboxRoot::open(&base, &alias, id).err(),
+            Some(SkipReason::GitOrRootIdentityRefusal)
+        );
+    }
+
+    #[test]
+    fn open_reclaim_base_still_refuses_symlinked_base_and_ancestor_1658() {
+        let (temp, base, _root, id) = fixture();
+        assert_eq!(std::fs::canonicalize(temp.path()).unwrap(), temp.path());
+        assert!(open_reclaim_base(&base).is_ok());
+
+        let link_base = temp.path().join("base-link");
+        symlink(&base, &link_base).unwrap();
+        assert_eq!(
+            open_reclaim_base(&link_base).err(),
+            Some(SkipReason::GitOrRootIdentityRefusal)
+        );
+
+        let link_parent = temp.path().join("parent-link");
+        symlink(temp.path(), &link_parent).unwrap();
+        let via_symlink_ancestor = link_parent.join("base");
+        assert_eq!(
+            open_reclaim_base(&via_symlink_ancestor).err(),
+            Some(SkipReason::GitOrRootIdentityRefusal)
+        );
+        let noncanonical_root = via_symlink_ancestor.join(id.to_string());
+        assert_eq!(
+            PinnedSandboxRoot::open(&via_symlink_ancestor, &noncanonical_root, id).err(),
             Some(SkipReason::GitOrRootIdentityRefusal)
         );
     }

@@ -18,10 +18,19 @@ const DIRECTORY_MARK: &str = "rsi-directory-hook";
 
 const CONFIGURED_MARK: &str = "rsi-configured-hook";
 
+const PROBE_HOOK_NAME: &str = "hook-switch-probe";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookSwitch {
     ConfiguredOnly,
     Every,
+}
+
+// #1657: distinguish git with event-wide hook.<event>.enabled=false from git 2.54-style per-name-only hook.<name>.enabled=false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HookIsolationMode {
+    EventSwitch(HookSwitch),
+    PerNameOnly,
 }
 
 impl HookSwitch {
@@ -44,16 +53,28 @@ struct GitIdentity {
     exec_path: Option<OsString>,
 }
 
-static SWITCHES: Mutex<Option<HashMap<GitIdentity, HookSwitch>>> = Mutex::new(None);
+static SWITCHES: Mutex<Option<HashMap<GitIdentity, HookIsolationMode>>> = Mutex::new(None);
 
 #[cfg(any(test, feature = "test-seam"))]
 thread_local! {
-    static FORCED: std::cell::Cell<Option<HookSwitch>> = const { std::cell::Cell::new(None) };
+    static FORCED: std::cell::Cell<Option<HookIsolationMode>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(any(test, feature = "test-seam"))]
 pub fn with_hook_switch_for_test<T>(switch: HookSwitch, f: impl FnOnce() -> T) -> T {
-    let previous = FORCED.with(|cell| cell.replace(Some(switch)));
+    let previous = FORCED.with(|cell| cell.replace(Some(HookIsolationMode::EventSwitch(switch))));
+    let result = f();
+    FORCED.with(|cell| cell.set(previous));
+    result
+}
+
+// #1657: test seam to exercise per-name-only hook isolation on non-Linux Unix.
+#[cfg(all(test, unix, not(target_os = "linux")))]
+pub(super) fn with_hook_isolation_mode_for_test<T>(
+    mode: HookIsolationMode,
+    f: impl FnOnce() -> T,
+) -> T {
+    let previous = FORCED.with(|cell| cell.replace(Some(mode)));
     let result = f();
     FORCED.with(|cell| cell.set(previous));
     result
@@ -123,20 +144,59 @@ fn identity(git: &Path, exec_path: Option<OsString>) -> Result<GitIdentity, Stri
 /// # Errors
 /// The command carries a malformed `sandbox-exec` wrapper, its git cannot be found, or the probe cannot prove its switch in time.
 pub fn hook_switch_of(command: &Command) -> Result<HookSwitch, String> {
+    match hook_isolation_mode_within(command, None)? {
+        HookIsolationMode::EventSwitch(switch) => Ok(switch),
+        HookIsolationMode::PerNameOnly => Err(
+            "git ran a configured hook that hook.reference-transaction.enabled=false names".into(),
+        ),
+    }
+}
+
+// #1657: prove and cache host git's hook isolation mode before installing a daemon probe hook.
+pub(super) fn warm_host_git_hook_isolation_mode() {
+    let path = rsi_common::identity::env_var_os("PATH");
+    let exec_path = rsi_common::identity::env_var_os("GIT_EXEC_PATH");
+    let _ = hook_isolation_mode_for_program(
+        OsStr::new("git"),
+        path.as_deref(),
+        exec_path.as_deref(),
+        None,
+    );
+}
+
+// #1657: prove and cache whether git supports event-wide or only per-name hook disabling within the caller's deadline.
+pub(super) fn hook_isolation_mode_within(
+    command: &Command,
+    caller_deadline: Option<Instant>,
+) -> Result<HookIsolationMode, String> {
     let (program, _) = super::unwrap_command(command)?;
     #[cfg(any(test, feature = "test-seam"))]
     if let Some(forced) = FORCED.with(std::cell::Cell::get) {
         return Ok(forced);
     }
     let path = command_env(command, "PATH");
-    let git = resolve_program(program, path.as_deref()).ok_or_else(|| {
+    let exec_path = command_env(command, "GIT_EXEC_PATH");
+    hook_isolation_mode_for_program(
+        program,
+        path.as_deref(),
+        exec_path.as_deref(),
+        caller_deadline,
+    )
+}
+
+fn hook_isolation_mode_for_program(
+    program: &OsStr,
+    path: Option<&OsStr>,
+    exec_path: Option<&OsStr>,
+    caller_deadline: Option<Instant>,
+) -> Result<HookIsolationMode, String> {
+    let git = resolve_program(program, path).ok_or_else(|| {
         format!(
             "{} is not an executable on the command's PATH",
             program.to_string_lossy()
         )
     })?;
-    let exec_path = command_env(command, "GIT_EXEC_PATH");
-    let key = identity(&git, exec_path.clone())?;
+    let key = identity(&git, exec_path.map(OsStr::to_owned))?;
     if let Some(known) = SWITCHES
         .lock()
         .ok()
@@ -144,11 +204,11 @@ pub fn hook_switch_of(command: &Command) -> Result<HookSwitch, String> {
     {
         return Ok(known);
     }
-    let switch = probe(&git, path.as_deref(), exec_path.as_deref())?;
+    let mode = probe(&git, path, exec_path, caller_deadline)?;
     if let Ok(mut cache) = SWITCHES.lock() {
-        cache.get_or_insert_with(HashMap::new).insert(key, switch);
+        cache.get_or_insert_with(HashMap::new).insert(key, mode);
     }
-    Ok(switch)
+    Ok(mode)
 }
 
 struct ProbeDir(PathBuf);
@@ -217,7 +277,8 @@ impl Probe<'_> {
     }
 
     fn run(&self, command: Command) -> Result<Vec<u8>, String> {
-        super::worker_exec::run_probe(command, Some(self.deadline))
+        // #1657: run the self-contained hook-switch probe without applying the worker-repo daemon probe hook.
+        super::worker_exec::run_probe_unhooked(command, Some(self.deadline))
     }
 }
 
@@ -232,14 +293,21 @@ fn probe(
     git: &Path,
     path: Option<&OsStr>,
     exec_path: Option<&OsStr>,
-) -> Result<HookSwitch, String> {
+    caller_deadline: Option<Instant>,
+) -> Result<HookIsolationMode, String> {
+    let now = Instant::now();
+    let own = now + PROBE_BOUND;
+    let deadline = caller_deadline.map_or(own, |caller| caller.min(own));
+    if now >= deadline {
+        return Err("the hook switch probe has no time left before its caller's deadline".into());
+    }
     let dir = ProbeDir::create()?;
     let probe = Probe {
         git,
         home: &dir.0,
         path,
         exec_path,
-        deadline: Instant::now() + PROBE_BOUND,
+        deadline,
     };
     let repo = dir.0.join("repo");
     let hooks = dir.0.join("hooks");
@@ -255,9 +323,11 @@ fn probe(
         &[os("init"), os("-q"), os("--template="), repo.as_os_str()],
     ))?;
     let configured = format!(": > {CONFIGURED_MARK}");
+    let command_key = format!("hook.{PROBE_HOOK_NAME}.command");
+    let event_key = format!("hook.{PROBE_HOOK_NAME}.event");
     for (key, value) in [
-        ("hook.rsi-probe.command", configured.as_str()),
-        ("hook.rsi-probe.event", "reference-transaction"),
+        (command_key.as_str(), configured.as_str()),
+        (event_key.as_str(), "reference-transaction"),
     ] {
         probe.run(probe.command(&repo, &[os("config"), os(key), os(value)]))?;
     }
@@ -266,7 +336,7 @@ fn probe(
         String::from_utf8(object).map_err(|_| "the probe object id is not UTF-8".to_owned())?;
     let mut hooks_config = OsString::from("core.hooksPath=");
     hooks_config.push(&hooks);
-    let update = |name: &str, switched: bool| -> Result<(bool, bool), String> {
+    let update = |name: &str, disable_key: Option<&str>| -> Result<(bool, bool), String> {
         let reference = format!("refs/seed/hook-switch/{name}");
         let mut command = probe.command(
             &repo,
@@ -278,27 +348,34 @@ fn probe(
                 os(object.trim()),
             ],
         );
-        if switched {
+        if let Some(key) = disable_key {
             command
                 .env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "hook.reference-transaction.enabled")
+                .env("GIT_CONFIG_KEY_0", key)
                 .env("GIT_CONFIG_VALUE_0", "false");
         }
         probe.run(command)?;
         Ok((took(&repo, DIRECTORY_MARK), took(&repo, CONFIGURED_MARK)))
     };
-    let (directory_ran, _configured_hooks_exist) = update("control", false)?;
+    let (directory_ran, _configured_hooks_exist) = update("control", None)?;
     if !directory_ran {
         return Err(
             "the probe's hooks-directory hook did not run, so the switch cannot be judged".into(),
         );
     }
-    match update("switched", true)? {
-        (_, true) => Err(
-            "git ran a configured hook that hook.reference-transaction.enabled=false names".into(),
-        ),
-        (true, false) => Ok(HookSwitch::ConfiguredOnly),
-        (false, false) => Ok(HookSwitch::Every),
+    match update("switched", Some("hook.reference-transaction.enabled"))? {
+        (_, true) => {
+            // #1657: prove per-name hook.<name>.enabled=false works before admitting git 2.54-style per-name isolation.
+            let per_name_key = format!("hook.{PROBE_HOOK_NAME}.enabled");
+            match update("per-name", Some(&per_name_key))? {
+                (_, false) => Ok(HookIsolationMode::PerNameOnly),
+                (_, true) => Err(
+                    "git ran a configured hook that hook.reference-transaction.enabled=false and per-name disable both name".into(),
+                ),
+            }
+        }
+        (true, false) => Ok(HookIsolationMode::EventSwitch(HookSwitch::ConfiguredOnly)),
+        (false, false) => Ok(HookIsolationMode::EventSwitch(HookSwitch::Every)),
     }
 }
 

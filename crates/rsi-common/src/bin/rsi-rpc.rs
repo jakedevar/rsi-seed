@@ -1125,7 +1125,7 @@ mod tests {
         // #9655: Hook-only verbs stay out of `seed-rpc --seed agent` discovery.
         assert!(!stdout.contains("ClaimBoundaryMail"), "{stdout}");
         assert!(!stdout.contains("ConfirmBoundaryMail"), "{stdout}");
-        // #9652: S6b added `AgentSendMessage` and `AgentArchiveChild`; `AgentScheduleWake` stays excluded.
+        // #9661: S4b adds `AgentScheduleWake`, `AgentListWakes`, and `AgentCancelWake`; job verbs stay excluded.
         assert!(stdout.contains("AgentGetStatus"), "{stdout}");
         assert!(stdout.contains("AgentReadSessionEvents"), "{stdout}");
         assert!(stdout.contains("AgentSpawnChild"), "{stdout}");
@@ -1137,7 +1137,10 @@ mod tests {
         assert!(stdout.contains("AgentRestoreIssue"), "{stdout}");
         assert!(stdout.contains("AgentSendMessage"), "{stdout}");
         assert!(stdout.contains("AgentArchiveChild"), "{stdout}");
-        assert!(!stdout.contains("AgentScheduleWake"), "{stdout}");
+        assert!(stdout.contains("AgentScheduleWake"), "{stdout}");
+        assert!(stdout.contains("AgentListWakes"), "{stdout}");
+        assert!(stdout.contains("AgentCancelWake"), "{stdout}");
+        assert!(!stdout.contains("AgentSubmitJob"), "{stdout}");
 
         for verb in rsi_common::seed_verbs::SEED_VERBS {
             let (code, stdout, stderr, dispatched) =
@@ -1365,6 +1368,57 @@ mod tests {
             let err: Value = serde_json::from_str(&stdout).unwrap();
             assert_eq!(err["error"]["code"], "invalid_input", "{method} bad code");
             assert_eq!(err["error"]["reason"], want_reason, "{method} bad reason");
+        }
+
+        // #9661: Validate S4b wake verbs offline via `seed-rpc --seed <Verb> --validate` with non-echoing unknown-field refusals.
+        for (method, ok_params, bad_params) in [
+            (
+                "AgentScheduleWake",
+                r#"{"mode":"resume","in_seconds":60,"name":"w1","message":"wake me"}"#,
+                r#"{"mode":"resume","in_seconds":60,"message":"wake me","idempotency_key":"drop","sentinel_unknown_key_9661":true}"#,
+            ),
+            (
+                "AgentScheduleWake",
+                r#"{"mode":"on_terminal","watch_session_id":"01234567","message":"child done"}"#,
+                r#"["resume",60,null,null,null,"wake me"]"#,
+            ),
+            (
+                "AgentListWakes",
+                r#"{"include_disabled":true,"limit":20}"#,
+                r#"{"limit":101,"sentinel_unknown_key_9661":true}"#,
+            ),
+            (
+                "AgentCancelWake",
+                r#"{"name":"w1"}"#,
+                r#"{"job_id":"12345678-1234-4123-8123-123456789abc","name":"w1"}"#,
+            ),
+            (
+                "AgentCancelWake",
+                r#"{"job_id":"12345678-1234-4123-8123-123456789abc"}"#,
+                r#"{"name":"background-process-1","sentinel_unknown_key_9661":true}"#,
+            ),
+        ] {
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", ok_params, "--validate"]);
+            assert_eq!(code, 0, "{method} ok");
+            assert!(stdout.is_empty(), "{method} ok stdout");
+            assert!(!dispatched, "{method} ok dispatched");
+
+            let (code, stdout, _, dispatched) =
+                run_offline(&["--seed", method, "--params", bad_params, "--validate"]);
+            assert_eq!(code, 1, "{method} bad");
+            assert!(!dispatched, "{method} bad dispatched");
+            let err: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(err["error"]["code"], "invalid_input", "{method} bad code");
+            assert_eq!(
+                err["error"]["reason"],
+                rsi_common::seed_verbs::AGENT_WAKE_INVALID_REQUEST,
+                "{method} bad reason"
+            );
+            assert!(
+                !stdout.contains("sentinel_unknown_key_9661"),
+                "{method} must not echo unknown key"
+            );
         }
 
         // #9655: Validate S6c hook-only `ClaimBoundaryMail` and `ConfirmBoundaryMail` offline

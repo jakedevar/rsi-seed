@@ -151,6 +151,18 @@ async fn handle_inner(
             )
             .await
         }
+        // #9661: S4b Seed agent wakes scheduling, listing, and cancellation under R2 `seed_controls`.
+        "AgentScheduleWake" => {
+            crate::agent_wakes::schedule_wake(daemon, session_id, invocation_id, &request.params)
+                .await
+        }
+        "AgentListWakes" => {
+            crate::agent_wakes::list_wakes(daemon, session_id, &request.params).await
+        }
+        "AgentCancelWake" => {
+            crate::agent_wakes::cancel_wake(daemon, session_id, invocation_id, &request.params)
+                .await
+        }
         // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
         "GetHealthStatus" => crate::startup_calls::health(daemon).await,
         "GetDaemonCapabilities" => crate::startup_calls::capabilities(),

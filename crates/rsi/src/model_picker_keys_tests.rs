@@ -258,6 +258,40 @@ async fn plain_q_ctrl_q_and_esc_each_dismiss_the_settings_picker_and_leave_setti
     }
 }
 
+#[tokio::test]
+async fn with_the_settings_picker_open_ctrl_m_closes_that_picker_and_opens_no_global_picker_and_ctrl_m_again_opens_the_global_picker()
+ {
+    let mut app = settings_with_one_edit_staged_and_its_picker_open();
+    let before = behind_the_settings_picker(&app);
+    assert!(before.settings_focused && before.staged_edits == 1 && !before.global_picker_open);
+
+    press(&mut app, (KeyCode::Char('m'), CTRL)).await;
+    assert!(
+        !app.settings_state.model_dropdown.open,
+        "Ctrl-M closes Settings' own picker"
+    );
+    assert_eq!(app.settings_state.active_dropdown_item, None);
+    assert_eq!(
+        behind_the_settings_picker(&app),
+        before,
+        "Ctrl-M at Settings' open picker goes no further: no global picker opens, Settings stays focused on its row with its edit staged"
+    );
+
+    press(&mut app, (KeyCode::Char('m'), CTRL)).await;
+    assert!(
+        !app.settings_state.model_dropdown.open,
+        "with no picker open Ctrl-M does not open Settings' picker"
+    );
+    assert_eq!(
+        behind_the_settings_picker(&app),
+        BehindTheSettingsPicker {
+            global_picker_open: true,
+            ..before
+        },
+        "with no picker open Ctrl-M goes on from Settings to the keymap's toggle, which opens the global picker and changes nothing else"
+    );
+}
+
 fn open_the_global_picker(app: &mut App) {
     app.model_dropdown = ModelDropdownState::new(app.selected_provider, two_models(), None);
     assert!(app.model_dropdown.open, "the global picker is open");

@@ -18,6 +18,8 @@ mod no_self_start_tests;
 #[cfg(test)]
 mod seed_names_scan_tests;
 #[cfg(test)]
+mod settings_chord_keys_tests;
+#[cfg(test)]
 mod vim_cmdline_tests;
 #[cfg(test)]
 mod vim_conflict_tests;

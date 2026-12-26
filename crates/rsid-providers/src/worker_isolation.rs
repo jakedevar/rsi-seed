@@ -653,7 +653,8 @@ pub(crate) fn current_effective_uid() -> u32 {
 
 // #9658: Pure Unix UID/mode check for a Seed helper executable, testable deterministically
 // #9658: even when tests run as root (`uid == 0`).
-#[cfg(unix)]
+// #1661: gate to unix-or-test so pure assertions run unconditionally on every platform without non-Unix dead_code.
+#[cfg(any(unix, test))]
 pub(crate) fn is_trusted_seed_helper_uid_mode(file_uid: u32, file_mode: u32, euid: u32) -> bool {
     if file_uid != euid && file_uid != 0 {
         return false;
@@ -4109,19 +4110,24 @@ mod tests {
             None
         );
 
+        // #1661: run pure helper UID/mode predicate assertions unconditionally outside cfg(unix).
+        assert!(is_trusted_seed_helper_uid_mode(1000, 0o100755, 1000));
+        assert!(is_trusted_seed_helper_uid_mode(0, 0o100755, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(2000, 0o100755, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o100644, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o0644, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o100775, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o0777, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o104755, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o102755, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o4755, 1000));
+        assert!(!is_trusted_seed_helper_uid_mode(1000, 0o2755, 1000));
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
 
             // #9658: Pure UID/mode checks hold deterministically regardless of runner UID (even root).
-            assert!(is_trusted_seed_helper_uid_mode(1000, 0o100755, 1000));
-            assert!(is_trusted_seed_helper_uid_mode(0, 0o100755, 1000));
-            assert!(!is_trusted_seed_helper_uid_mode(2000, 0o100755, 1000));
-            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o100644, 1000));
-            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o100775, 1000));
-            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o104755, 1000));
-            assert!(!is_trusted_seed_helper_uid_mode(1000, 0o102755, 1000));
-
             assert!(is_trusted_immediate_dir_uid_mode(1000, 0o040700, 1000));
             assert!(is_trusted_immediate_dir_uid_mode(0, 0o040755, 1000));
             assert!(!is_trusted_immediate_dir_uid_mode(0, 0o041777, 1000));
@@ -4264,7 +4270,42 @@ mod tests {
                 let d = root.join(format!("bin-bad-rpc-{label}"));
                 make_dir(&d, 0o700);
                 write_exec(&d.join(rsi_common::identity::HELPER_AGENT_MCP), 0o755);
-                write_exec(&d.join(rsi_common::identity::HELPER_RPC), mode);
+                let rpc = d.join(rsi_common::identity::HELPER_RPC);
+                let special = mode & 0o6000;
+                if special != 0 {
+                    // #1661: give setgid fixtures the caller's effective group so the bit can stick unconfined on macOS.
+                    std::fs::write(&rpc, "#!/bin/sh\n").unwrap();
+                    if (special & 0o2000) != 0 {
+                        let _ = std::os::unix::fs::chown(
+                            &rpc,
+                            None,
+                            Some(nix::unistd::Gid::effective().as_raw()),
+                        );
+                    }
+                    if let Err(err) =
+                        std::fs::set_permissions(&rpc, std::fs::Permissions::from_mode(mode))
+                    {
+                        assert_eq!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied,
+                            "set_permissions({label}) failed unexpectedly: {err}"
+                        );
+                    }
+                    let actual_special = std::fs::symlink_metadata(&rpc)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o6000;
+                    if (actual_special & special) != special {
+                        // #1661: skip on-disk assertion when macOS or Seatbelt strips the requested setuid/setgid bit.
+                        eprintln!(
+                            "seatbelt-skip: trusted_seed_helper_dir_enforces_seed_rpc_and_symlink_parity_9658 {label} special bit stripped on disk"
+                        );
+                        continue;
+                    }
+                } else {
+                    write_exec(&rpc, mode);
+                }
                 bad_mode_dirs.push(d);
             }
 

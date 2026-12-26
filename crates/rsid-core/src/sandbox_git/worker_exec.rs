@@ -26,6 +26,10 @@ const CONFIG_LIST_ARGS: &[&str] = &["config", "--list", "--show-scope", "--show-
 
 const GITLINK_LIST_ARGS: &[&str] = &["ls-files", "--stage", "-z", "--full-name", "--", ":/"];
 
+// #1657: built-in plumbing subcommands that never invoke git hooks, so late hook.<name>.* cannot fire on them.
+#[cfg(all(unix, not(target_os = "linux")))]
+const NO_HOOK_SUBCOMMANDS: &[&str] = &["credential"];
+
 // #8570: fixed-name exec keys pinned whether or not the listing saw them, so a write after the probe cannot reach git.
 const ALWAYS_PINNED: &[&str] = &[
     "core.askpass",
@@ -162,11 +166,39 @@ fn neutral_for(name: &str) -> Option<Neutral> {
     Some(neutral)
 }
 
+// #1657: include directive observed during config listing so per-name hook mode pins its target against late creation or edit.
+#[cfg(all(unix, not(target_os = "linux")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncludeDirective {
+    origin: String,
+    value: String,
+    conditional: bool,
+    from_untrusted_scope: bool,
+}
+
 #[derive(Debug, Default)]
 struct Listing {
     trusted: Vec<(String, String)>,
     worker_exec: BTreeSet<String>,
     system_config: Option<PathBuf>,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    untrusted_origins: BTreeSet<String>,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    include_directives: Vec<IncludeDirective>,
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_worker_config_origin(scope: &str, origin: &str) -> bool {
+    matches!(scope, "local" | "worktree") || !trusted_origin(scope, origin)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn classify_include_directive(name: &str) -> Option<bool> {
+    if name.eq_ignore_ascii_case("include.path") {
+        return Some(false);
+    }
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with("includeif.") && lower.ends_with(".path")).then_some(true)
 }
 
 // #7823: trust follows the file a value was read from, so an include into a worker-writable root is untrusted in any scope.
@@ -198,6 +230,21 @@ fn parse_listing(bytes: &[u8]) -> Result<Listing, String> {
             return Err("config listing ends inside an entry".into());
         };
         let (name, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let worker_origin = is_worker_config_origin(scope, origin);
+            if worker_origin {
+                listing.untrusted_origins.insert(origin.to_owned());
+            }
+            if let Some(conditional) = classify_include_directive(name) {
+                listing.include_directives.push(IncludeDirective {
+                    origin: origin.to_owned(),
+                    value: value.to_owned(),
+                    conditional,
+                    from_untrusted_scope: worker_origin,
+                });
+            }
+        }
         if TRUSTED_SCOPES.contains(&scope) && trusted_origin(scope, origin) {
             if scope == "system" && listing.system_config.is_none() {
                 listing.system_config = origin.strip_prefix("file:").map(PathBuf::from);
@@ -347,6 +394,16 @@ fn walks_submodules(command: &Command) -> Result<bool, String> {
         .is_none_or(|subcommand| !NO_SUBMODULE_WALK.contains(&subcommand)))
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
+fn runs_without_hooks(command: &Command) -> Result<bool, String> {
+    let (_, mut args) = super::unwrap_command(command)?;
+    let prefix_len = global_options(command)?.len();
+    Ok(args
+        .nth(prefix_len)
+        .and_then(OsStr::to_str)
+        .is_some_and(|subcommand| NO_HOOK_SUBCOMMANDS.contains(&subcommand)))
+}
+
 fn read_gitlinks(stdout: ChildStdout) -> Result<BTreeSet<String>, String> {
     let mut gitlinks = BTreeSet::new();
     let mut refusal = None;
@@ -375,12 +432,383 @@ fn read_gitlinks(stdout: ChildStdout) -> Result<BTreeSet<String>, String> {
     refusal.map_or(Ok(gitlinks), Err)
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
+struct RepoDirs {
+    common_dir: PathBuf,
+    git_dir: PathBuf,
+    base_dir: PathBuf,
+    git_file: Option<PathBuf>,
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn probe_repo_dirs(
+    probe: &impl Fn(Option<&Path>, &[&str]) -> Result<Command, String>,
+    repo: Option<&Path>,
+    deadline: Instant,
+) -> Result<RepoDirs, String> {
+    let parse = |bytes: Vec<u8>, expect_toplevel: bool| -> Result<RepoDirs, String> {
+        let text = String::from_utf8(bytes)
+            .map_err(|_| "repository directory probe output is not UTF-8".to_owned())?;
+        let mut lines = text.lines();
+        let common_dir = lines
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "repository common dir probe returned no path".to_owned())?;
+        let git_dir = lines
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "repository git dir probe returned no path".to_owned())?;
+        let toplevel = if expect_toplevel {
+            Some(
+                lines
+                    .next()
+                    .filter(|line| !line.is_empty())
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "repository toplevel probe returned no path".to_owned())?,
+            )
+        } else {
+            None
+        };
+        if lines.next().is_some() {
+            return Err("repository directory probe returned unexpected extra lines".into());
+        }
+        let git_file = toplevel.as_ref().and_then(|top| {
+            let candidate = top.join(".git");
+            std::fs::symlink_metadata(&candidate)
+                .ok()
+                .filter(|meta| meta.file_type().is_file())
+                .map(|_| candidate)
+        });
+        let base_dir = toplevel.unwrap_or_else(|| git_dir.clone());
+        Ok(RepoDirs {
+            common_dir,
+            git_dir,
+            base_dir,
+            git_file,
+        })
+    };
+    let with_toplevel = probe(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+            "--show-toplevel",
+        ],
+    )?;
+    if let Ok(bytes) = run_probe(with_toplevel, Some(deadline)) {
+        return parse(bytes, true);
+    }
+    let bare = probe(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+        ],
+    )?;
+    parse(run_probe(bare, Some(deadline))?, false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn resolve_origin_file(origin: &str, base_dir: &Path) -> Result<PathBuf, String> {
+    let Some(raw) = origin.strip_prefix("file:") else {
+        return Err(format!("untrusted config origin is not a file: {origin}"));
+    };
+    let path = Path::new(raw);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn resolve_include_target(
+    directive: &IncludeDirective,
+    base_dir: &Path,
+    home: Option<&OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    if directive.value.is_empty() {
+        return Ok(None);
+    }
+    let resolved = if let Some(rest) = directive.value.strip_prefix("~/") {
+        let Some(home) = home.map(Path::new).filter(|path| path.is_absolute()) else {
+            return if directive.from_untrusted_scope {
+                Err("worker config include uses ~/ without an absolute HOME".into())
+            } else {
+                Ok(None)
+            };
+        };
+        home.join(rest)
+    } else if directive.value.starts_with('~') {
+        return if directive.from_untrusted_scope {
+            Err("worker config include uses an unresolvable user home prefix".into())
+        } else {
+            Ok(None)
+        };
+    } else if Path::new(&directive.value).is_absolute() {
+        PathBuf::from(&directive.value)
+    } else if directive.origin == "command line:" {
+        base_dir.join(&directive.value)
+    } else {
+        let origin_file = resolve_origin_file(&directive.origin, base_dir)?;
+        let parent = origin_file.parent().ok_or_else(|| {
+            format!(
+                "config include origin has no parent directory: {}",
+                origin_file.display()
+            )
+        })?;
+        parent.join(&directive.value)
+    };
+    let track = directive.from_untrusted_scope
+        || super::is_sandbox_path(&resolved)
+        || std::fs::canonicalize(&resolved).is_ok_and(|real| super::is_sandbox_path(&real));
+    Ok(track.then_some(resolved))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[derive(Default)]
+struct SnapshotBuilder {
+    seen_dirs: BTreeSet<PathBuf>,
+    seen_files: BTreeMap<PathBuf, usize>,
+    dirs: Vec<exec_fence::PinnedDir>,
+    files: Vec<exec_fence::PinnedFile>,
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl SnapshotBuilder {
+    fn push_dir(&mut self, path: &Path) -> Result<(), String> {
+        if !self.seen_dirs.insert(path.to_path_buf()) {
+            return Ok(());
+        }
+        if self.dirs.len() >= exec_fence::MAX_SNAPSHOT_FILES {
+            return Err("repository config snapshot exceeds directory cap".into());
+        }
+        self.dirs.push(exec_fence::snapshot_dir(path)?);
+        Ok(())
+    }
+
+    fn pinned_file(&self, path: &Path) -> Option<&exec_fence::PinnedFile> {
+        self.seen_files
+            .get(path)
+            .and_then(|idx| self.files.get(*idx))
+    }
+
+    fn push_file(&mut self, path: &Path, pinned: exec_fence::PinnedFile) -> Result<(), String> {
+        if self.seen_files.contains_key(path) {
+            return Ok(());
+        }
+        if self.files.len() >= exec_fence::MAX_SNAPSHOT_FILES {
+            return Err("repository config snapshot exceeds file cap".into());
+        }
+        let idx = self.files.len();
+        self.files.push(pinned);
+        self.seen_files.insert(path.to_path_buf(), idx);
+        Ok(())
+    }
+
+    fn finish(self) -> exec_fence::ConfigSnapshot {
+        exec_fence::ConfigSnapshot {
+            dirs: self.dirs,
+            files: self.files,
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn collect_extra_snapshot_paths(
+    listing: &Listing,
+    base_dir: &Path,
+    home: Option<&OsStr>,
+    core_paths: &[PathBuf],
+    core_canonical: &BTreeSet<PathBuf>,
+    seen_files: &BTreeMap<PathBuf, usize>,
+    remaining_budget: usize,
+) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), String> {
+    let mut observed_canonical = BTreeSet::new();
+    let mut extra = BTreeSet::new();
+    let mut conditional_targets = BTreeSet::new();
+    {
+        let mut record_extra = |path: PathBuf| -> Result<(), String> {
+            if seen_files.contains_key(&path) {
+                return Ok(());
+            }
+            // #1657: enforce MAX_SNAPSHOT_FILES incrementally before reading any further included config files.
+            if extra.insert(path) && extra.len() > remaining_budget {
+                return Err("repository config snapshot exceeds file cap".into());
+            }
+            Ok(())
+        };
+        for origin in &listing.untrusted_origins {
+            let resolved = resolve_origin_file(origin, base_dir)?;
+            if let Ok(real) = std::fs::canonicalize(&resolved) {
+                observed_canonical.insert(real.clone());
+                if core_canonical.contains(&real) {
+                    continue;
+                }
+            }
+            if !core_paths.contains(&resolved) {
+                record_extra(resolved)?;
+            }
+        }
+        for directive in &listing.include_directives {
+            let Some(resolved) = resolve_include_target(directive, base_dir, home)? else {
+                continue;
+            };
+            if directive.conditional {
+                let already_observed = std::fs::canonicalize(&resolved)
+                    .ok()
+                    .is_some_and(|real| observed_canonical.contains(&real));
+                if !already_observed {
+                    conditional_targets.insert(resolved.clone());
+                }
+            }
+            let is_core = core_paths.contains(&resolved)
+                || std::fs::canonicalize(&resolved)
+                    .ok()
+                    .is_some_and(|real| core_canonical.contains(&real));
+            if !is_core {
+                record_extra(resolved)?;
+            }
+        }
+    }
+    Ok((extra.into_iter().collect(), conditional_targets))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn list_repo_with_snapshot(
+    probe: &impl Fn(Option<&Path>, &[&str]) -> Result<Command, String>,
+    repo: Option<&Path>,
+    home: Option<&OsStr>,
+    deadline: Instant,
+    builder: &mut SnapshotBuilder,
+) -> Result<Listing, String> {
+    let dirs = probe_repo_dirs(probe, repo, deadline)?;
+    builder.push_dir(&dirs.common_dir)?;
+    builder.push_dir(&dirs.git_dir)?;
+    let mut core_paths = vec![
+        dirs.common_dir.join("config"),
+        dirs.git_dir.join("config.worktree"),
+    ];
+    if let Some(git_file) = &dirs.git_file {
+        core_paths.push(git_file.clone());
+    }
+    let new_core = core_paths
+        .iter()
+        .filter(|path| !builder.seen_files.contains_key(*path))
+        .count();
+    let remaining_budget = exec_fence::MAX_SNAPSHOT_FILES
+        .checked_sub(builder.files.len().saturating_add(new_core))
+        .ok_or_else(|| "repository config snapshot exceeds file cap".to_owned())?;
+    let before_core: Vec<exec_fence::PinnedFile> = core_paths
+        .iter()
+        .map(|path| exec_fence::snapshot_file(path))
+        .collect::<Result<_, _>>()?;
+    let mut listing = parse_listing(&run_probe(probe(repo, CONFIG_LIST_ARGS)?, Some(deadline))?)?;
+    let after_core: Vec<exec_fence::PinnedFile> = core_paths
+        .iter()
+        .map(|path| exec_fence::snapshot_file(path))
+        .collect::<Result<_, _>>()?;
+    if before_core != after_core {
+        return Err("repository config changed during the hardening probe".into());
+    }
+    let core_canonical: BTreeSet<PathBuf> = core_paths
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    let (extra_paths, conditional_targets) = collect_extra_snapshot_paths(
+        &listing,
+        &dirs.base_dir,
+        home,
+        &core_paths,
+        &core_canonical,
+        &builder.seen_files,
+        remaining_budget,
+    )?;
+    let extra_snaps: Vec<exec_fence::PinnedFile> = if extra_paths.is_empty() {
+        Vec::new()
+    } else {
+        // #1657: re-list once after snapshotting included files so an edit during the first listing cannot slip past the pin.
+        let first_extra: Vec<exec_fence::PinnedFile> = extra_paths
+            .iter()
+            .map(|path| exec_fence::snapshot_file(path))
+            .collect::<Result<_, _>>()?;
+        listing = parse_listing(&run_probe(probe(repo, CONFIG_LIST_ARGS)?, Some(deadline))?)?;
+        let recheck_core: Vec<exec_fence::PinnedFile> = core_paths
+            .iter()
+            .map(|path| exec_fence::snapshot_file(path))
+            .collect::<Result<_, _>>()?;
+        let (recheck_paths, _) = collect_extra_snapshot_paths(
+            &listing,
+            &dirs.base_dir,
+            home,
+            &core_paths,
+            &core_canonical,
+            &builder.seen_files,
+            remaining_budget,
+        )?;
+        let recheck_extra: Vec<exec_fence::PinnedFile> = extra_paths
+            .iter()
+            .map(|path| exec_fence::snapshot_file(path))
+            .collect::<Result<_, _>>()?;
+        if recheck_core != before_core
+            || recheck_paths != extra_paths
+            || recheck_extra != first_extra
+        {
+            return Err("included repository config changed during the hardening probe".into());
+        }
+        first_extra
+    };
+    // #1657: validate every uninspected conditional include target, including paths already pinned by an outer repo.
+    for cond_path in &conditional_targets {
+        let recorded = core_paths
+            .iter()
+            .zip(&before_core)
+            .chain(extra_paths.iter().zip(&extra_snaps))
+            .find_map(|(path, snap)| (path == cond_path).then_some(snap))
+            .or_else(|| builder.pinned_file(cond_path));
+        let fresh;
+        let snap = match recorded {
+            Some(snap) => snap,
+            None => {
+                fresh = exec_fence::snapshot_file(cond_path)?;
+                &fresh
+            }
+        };
+        if !snap.is_missing() && !snap.is_empty_present() {
+            return Err(format!(
+                "uninspected conditional config include exists: {}",
+                cond_path.display()
+            ));
+        }
+    }
+    for (path, snap) in core_paths.into_iter().zip(before_core) {
+        builder.push_file(&path, snap)?;
+    }
+    for (path, snap) in extra_paths.into_iter().zip(extra_snaps) {
+        builder.push_file(&path, snap)?;
+    }
+    Ok(listing)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+type ListingOutput = (Listing, Option<exec_fence::ConfigSnapshot>);
+#[cfg(not(all(unix, not(target_os = "linux"))))]
+type ListingOutput = Listing;
+
 fn exec_listing(
     command: &Command,
     base: BaseEnv,
     enter_same_tree: &impl Fn(&mut Command),
     deadline: Instant,
-) -> Result<Listing, String> {
+    #[cfg(all(unix, not(target_os = "linux")))] home: Option<&OsStr>,
+    #[cfg(all(unix, not(target_os = "linux")))] capture_snapshot: bool,
+) -> Result<ListingOutput, String> {
     let probe = |submodule: Option<&Path>, args: &[&str]| -> Result<Command, String> {
         let mut probe = repo_probe(command, base, submodule, args)?;
         if submodule.is_none() {
@@ -388,8 +816,19 @@ fn exec_listing(
         }
         Ok(probe)
     };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let mut snapshot_builder = capture_snapshot.then(SnapshotBuilder::default);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let mut listing = match snapshot_builder.as_mut() {
+        Some(builder) => list_repo_with_snapshot(&probe, None, home, deadline, builder)?,
+        None => parse_listing(&run_probe(probe(None, CONFIG_LIST_ARGS)?, Some(deadline))?)?,
+    };
+    #[cfg(not(all(unix, not(target_os = "linux"))))]
     let mut listing = parse_listing(&run_probe(probe(None, CONFIG_LIST_ARGS)?, Some(deadline))?)?;
     if !walks_submodules(command)? {
+        #[cfg(all(unix, not(target_os = "linux")))]
+        return Ok((listing, snapshot_builder.map(SnapshotBuilder::finish)));
+        #[cfg(not(all(unix, not(target_os = "linux"))))]
         return Ok(listing);
     }
     let mut pending: Vec<Option<PathBuf>> = vec![None];
@@ -402,6 +841,17 @@ fn exec_listing(
                     "the tree holds over {MAX_SUBMODULE_REPOS} submodules"
                 ));
             }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            let own = match snapshot_builder.as_mut() {
+                Some(builder) => {
+                    list_repo_with_snapshot(&probe, Some(dir), home, deadline, builder)?
+                }
+                None => parse_listing(&run_probe(
+                    probe(Some(dir), CONFIG_LIST_ARGS)?,
+                    Some(deadline),
+                )?)?,
+            };
+            #[cfg(not(all(unix, not(target_os = "linux"))))]
             let own = parse_listing(&run_probe(
                 probe(Some(dir), CONFIG_LIST_ARGS)?,
                 Some(deadline),
@@ -411,6 +861,7 @@ fn exec_listing(
         let gitlinks = run_probe_reading(
             probe(repo.as_deref(), GITLINK_LIST_ARGS)?,
             Some(deadline),
+            true,
             read_gitlinks,
         )?;
         if gitlinks.is_empty() {
@@ -430,6 +881,9 @@ fn exec_listing(
             }
         }
     }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    return Ok((listing, snapshot_builder.map(SnapshotBuilder::finish)));
+    #[cfg(not(all(unix, not(target_os = "linux"))))]
     Ok(listing)
 }
 
@@ -440,7 +894,23 @@ fn probe_deadline(now: Instant, caller: Option<Instant>) -> Option<Instant> {
 }
 
 pub(super) fn run_probe(probe: Command, caller: Option<Instant>) -> Result<Vec<u8>, String> {
-    let bytes = run_probe_reading(probe, caller, |stdout| {
+    run_probe_with_hook(probe, caller, true)
+}
+
+// #1657: bounded probe execution without the worker-repo daemon probe hook for self-contained hook_isolation probes.
+pub(super) fn run_probe_unhooked(
+    probe: Command,
+    caller: Option<Instant>,
+) -> Result<Vec<u8>, String> {
+    run_probe_with_hook(probe, caller, false)
+}
+
+fn run_probe_with_hook(
+    probe: Command,
+    caller: Option<Instant>,
+    apply_daemon_hook: bool,
+) -> Result<Vec<u8>, String> {
+    let bytes = run_probe_reading(probe, caller, apply_daemon_hook, |stdout| {
         let mut bytes = Vec::new();
         stdout
             .take(PROBE_OUTPUT_CAP as u64 + 1)
@@ -454,23 +924,24 @@ pub(super) fn run_probe(probe: Command, caller: Option<Instant>) -> Result<Vec<u
     Ok(bytes)
 }
 
-// #9533: these commands are built independently of the command being
-// hardened. Run the daemon's final environment and child restrictions on
-// every probe, including the exec-path and hook-isolation queries.
+// #1657: untrusted repository probes run under DAEMON_PROBE; hook_isolation::Probe intentionally runs unhooked in its own self-created 0700 ProbeDir.
 static DAEMON_PROBE: std::sync::OnceLock<fn(&mut Command)> = std::sync::OnceLock::new();
 
 pub fn install_daemon_probe_hook(hook: fn(&mut Command)) -> bool {
+    // #1657: prove and cache host git's hook isolation mode before installing the worker-repo probe hook.
+    super::hook_isolation::warm_host_git_hook_isolation_mode();
     DAEMON_PROBE.set(hook).is_ok()
 }
 
 fn run_probe_reading<T: Send + 'static>(
     mut probe: Command,
     caller: Option<Instant>,
+    apply_daemon_hook: bool,
     read: impl FnOnce(ChildStdout) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let deadline = probe_deadline(Instant::now(), caller)
         .ok_or_else(|| "config probe has no time left before its caller's deadline".to_owned())?;
-    if let Some(hook) = DAEMON_PROBE.get() {
+    if apply_daemon_hook && let Some(hook) = DAEMON_PROBE.get() {
         hook(&mut probe);
     }
     let mut child = probe
@@ -573,7 +1044,31 @@ pub fn plan_worker_exec_disarm(
     let outcome = probe_deadline(Instant::now(), bounds.deadline)
         .ok_or_else(|| "config probe has no time left before its caller's deadline".to_owned())
         .and_then(|deadline| {
-            let listing = exec_listing(command, bounds.base, &enter_same_tree, deadline)?;
+            let env = effective_env(command, bounds.base, rsi_common::identity::env_for_child());
+            // #1657: prove git's hook isolation mode bounded and fail-closed; pin config snapshots off Linux when event-wide disabling is absent.
+            #[cfg(all(unix, not(target_os = "linux")))]
+            let (listing, config_snapshot) = {
+                let hook_mode =
+                    super::hook_isolation::hook_isolation_mode_within(command, Some(deadline))?;
+                let capture_snapshot = matches!(
+                    hook_mode,
+                    super::hook_isolation::HookIsolationMode::PerNameOnly
+                ) && !runs_without_hooks(command)?;
+                exec_listing(
+                    command,
+                    bounds.base,
+                    &enter_same_tree,
+                    deadline,
+                    env.get(OsStr::new("HOME")).map(OsString::as_os_str),
+                    capture_snapshot,
+                )?
+            };
+            #[cfg(not(all(unix, not(target_os = "linux"))))]
+            let listing = {
+                let _hook_mode =
+                    super::hook_isolation::hook_isolation_mode_within(command, Some(deadline))?;
+                exec_listing(command, bounds.base, &enter_same_tree, deadline)?
+            };
             if listing.worker_exec.len() > MAX_NEUTRALISED_ENTRIES {
                 return Err(format!(
                     "the repository config names {} exec keys",
@@ -585,11 +1080,19 @@ pub fn plan_worker_exec_disarm(
             let guard = exec_fence::plan(&exec_fence::Operation {
                 program,
                 args: args.skip(prefix_len).collect(),
-                env: effective_env(command, bounds.base, rsi_common::identity::env_for_child()),
+                env,
                 trusted: &listing.trusted,
                 system_config: listing.system_config.as_deref(),
                 deadline,
             })?;
+            #[cfg(all(unix, not(target_os = "linux")))]
+            let guard = {
+                let mut guard = guard;
+                if let Some(snapshot) = config_snapshot {
+                    guard.set_config_snapshot(snapshot);
+                }
+                guard
+            };
             Ok((neutralising_entries(&listing), guard))
         });
     match outcome {

@@ -614,6 +614,373 @@ mod tests {
         );
     }
 
+    const A: usize = 0;
+    const B: usize = 1;
+    const C: usize = 2;
+    const D: usize = 3;
+
+    fn four_project_tabs_of_two_sessions_each() -> (App, Vec<rsi_common::types::Project>) {
+        let mut app = crate::app::app_test_helpers::with_session_list(8);
+        let projects: Vec<_> = ["a", "b", "c", "d"].into_iter().map(project).collect();
+        app.session_order = app.filtered_session_order.clone();
+        for (idx, id) in app.session_order.clone().into_iter().enumerate() {
+            app.sessions
+                .get_mut(&id)
+                .expect("a fixture session")
+                .session
+                .project_id = Some(projects[idx / 2].id);
+        }
+        assert!(
+            app.update_projects(projects.clone()),
+            "the projects list holds the four projects"
+        );
+        app.tabs[0].project_id = Some(projects[A].id);
+        for project in &projects[1..] {
+            app.open_project_workspace(project.id);
+        }
+        assert_eq!(
+            app.tabs
+                .iter()
+                .map(|tab| tab.project_id)
+                .collect::<Vec<_>>(),
+            projects
+                .iter()
+                .map(|project| Some(project.id))
+                .collect::<Vec<_>>(),
+            "four project tabs in the order A B C D"
+        );
+        (app, projects)
+    }
+
+    type ListCursor = (usize, Option<Uuid>, usize);
+
+    fn list_cursor(pane: &Pane) -> ListCursor {
+        let Pane::SessionList {
+            selected_index,
+            selected_session,
+            scroll_offset,
+            ..
+        } = pane
+        else {
+            panic!("a session list pane, found {pane:?}");
+        };
+        (*selected_index, *selected_session, *scroll_offset)
+    }
+
+    fn put_the_cursor_on_the_second_session(pane: &mut Pane, second: Uuid) {
+        let Pane::SessionList {
+            selected_index,
+            selected_session,
+            scroll_offset,
+            ..
+        } = pane
+        else {
+            panic!("a session list pane, found {pane:?}");
+        };
+        *selected_index = 1;
+        *selected_session = Some(second);
+        *scroll_offset = 1;
+    }
+
+    fn cursors_of_the_active_tab(app: &App) -> (ListCursor, ListCursor) {
+        let tab = app.active_tab();
+        (
+            list_cursor(
+                tab.layout
+                    .find_pane(tab.focused_pane)
+                    .expect("the focused pane"),
+            ),
+            list_cursor(&tab.session_list_state),
+        )
+    }
+
+    struct OperatorsTab {
+        leaf: PaneId,
+        project: Uuid,
+        second_session: Uuid,
+    }
+
+    fn stand_on_the_second_session_of_tab(app: &mut App, index: usize) -> OperatorsTab {
+        app.active_tab = index;
+        app.sync_project_filter();
+        assert_eq!(
+            app.filtered_session_order.len(),
+            2,
+            "the tab's project has two sessions"
+        );
+        let second_session = app.session_id_at(1).expect("the second session");
+        let tab = &mut app.tabs[index];
+        let leaf = tab.focused_pane;
+        put_the_cursor_on_the_second_session(
+            tab.layout.find_pane_mut(leaf).expect("the focused pane"),
+            second_session,
+        );
+        put_the_cursor_on_the_second_session(&mut tab.session_list_state, second_session);
+        OperatorsTab {
+            leaf,
+            project: tab.project_id.expect("a project tab"),
+            second_session,
+        }
+    }
+
+    fn without(
+        projects: &[rsi_common::types::Project],
+        gone: &[usize],
+    ) -> Vec<rsi_common::types::Project> {
+        projects
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !gone.contains(index))
+            .map(|(_, project)| project.clone())
+            .collect()
+    }
+
+    fn assert_the_operator_is_still_on_their_tab_with_the_cursor_where_it_was(
+        app: &App,
+        operators: &OperatorsTab,
+        index_after: usize,
+    ) {
+        assert_eq!(
+            app.active_tab, index_after,
+            "the active index follows the operator's tab"
+        );
+        assert_eq!(
+            app.active_tab().focused_pane,
+            operators.leaf,
+            "the active tab is the tab the operator was on"
+        );
+        assert_eq!(app.active_tab().project_id, Some(operators.project));
+        assert_eq!(
+            app.current_project_id,
+            Some(operators.project),
+            "the filter is the operator's project"
+        );
+        let stands = (1, Some(operators.second_session), 1);
+        assert_eq!(
+            cursors_of_the_active_tab(app),
+            (stands, stands),
+            "the list cursor and scroll stand on the second session, in the pane and in the tab's kept list state"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_the_third_tab_when_the_second_tabs_project_goes_the_operator_stays_on_their_tab_with_the_cursor_where_it_was_and_the_list_is_recalculated_and_saved()
+     {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        let operators = stand_on_the_second_session_of_tab(&mut app, C);
+        let arrived = Uuid::new_v4();
+        let mut session = crate::app::app_test_helpers::baseline_session(
+            arrived,
+            rsi_common::types::SessionKind::Standard,
+        );
+        session.project_id = Some(operators.project);
+        app.sessions
+            .insert(arrived, crate::types::SessionState::new(session));
+        app.session_order.push(arrived);
+        assert_eq!(
+            crate::state::PersistedState::load().state.active_tab,
+            C,
+            "the saved state names the third tab before the list comes"
+        );
+
+        assert!(
+            app.update_projects(without(&projects, &[B])),
+            "a tab was removed"
+        );
+        assert_eq!(app.tabs.len(), 3, "the second tab is removed");
+        assert_the_operator_is_still_on_their_tab_with_the_cursor_where_it_was(&app, &operators, 1);
+        assert_eq!(
+            app.filtered_session_order.len(),
+            3,
+            "the filtered order is recalculated: it holds the session that arrived for this project"
+        );
+        assert!(app.filtered_session_order.contains(&arrived));
+        let saved = crate::state::PersistedState::load().state;
+        assert_eq!(
+            (saved.active_tab, saved.current_project_id),
+            (1, Some(operators.project)),
+            "the state is saved with the operator's tab at its new index"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_the_first_tab_when_a_later_tabs_project_goes_the_operator_stays_on_the_first_tab_with_the_cursor_where_it_was()
+     {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        let operators = stand_on_the_second_session_of_tab(&mut app, A);
+        assert!(
+            app.update_projects(without(&projects, &[C])),
+            "a tab was removed"
+        );
+        assert_eq!(app.tabs.len(), 3, "the third tab is removed");
+        assert_the_operator_is_still_on_their_tab_with_the_cursor_where_it_was(&app, &operators, 0);
+    }
+
+    #[tokio::test]
+    async fn on_the_second_tab_when_the_first_and_third_tabs_projects_go_in_one_list_the_operator_stays_on_their_tab_at_index_zero()
+     {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        let operators = stand_on_the_second_session_of_tab(&mut app, B);
+        assert!(
+            app.update_projects(without(&projects, &[A, C])),
+            "two tabs were removed"
+        );
+        assert_eq!(
+            app.tabs
+                .iter()
+                .map(|tab| tab.project_id)
+                .collect::<Vec<_>>(),
+            vec![Some(projects[B].id), Some(projects[D].id)],
+            "the first and the third tab are removed"
+        );
+        assert_the_operator_is_still_on_their_tab_with_the_cursor_where_it_was(&app, &operators, 0);
+    }
+
+    fn assert_the_operator_is_on_the_tab_of(
+        app: &App,
+        project: &rsi_common::types::Project,
+        index_after: usize,
+    ) {
+        assert_eq!(app.active_tab, index_after);
+        assert_eq!(
+            app.active_tab().project_id,
+            Some(project.id),
+            "the active tab is the tab of project {}",
+            project.name
+        );
+        assert_eq!(
+            app.current_project_id,
+            Some(project.id),
+            "the filter is that tab's project"
+        );
+        assert_eq!(
+            app.filtered_session_order.len(),
+            2,
+            "the list shows that project's two sessions"
+        );
+        let first = (0, app.session_id_at(0), 0);
+        assert_eq!(
+            cursors_of_the_active_tab(app),
+            (first, first),
+            "that tab's cursor is synced to its first session, as a tab switch does"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_the_second_tab_when_its_own_project_goes_the_operator_is_on_the_tab_that_takes_its_place_with_that_tabs_filter()
+     {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        stand_on_the_second_session_of_tab(&mut app, B);
+        assert!(
+            app.update_projects(without(&projects, &[B])),
+            "a tab was removed"
+        );
+        assert_eq!(app.tabs.len(), 3, "the operator's tab is removed");
+        assert_the_operator_is_on_the_tab_of(&app, &projects[C], 1);
+    }
+
+    #[tokio::test]
+    async fn on_the_last_tab_when_its_own_project_goes_the_operator_is_on_the_tab_that_is_last_now()
+    {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        stand_on_the_second_session_of_tab(&mut app, D);
+        assert!(
+            app.update_projects(without(&projects, &[D])),
+            "a tab was removed"
+        );
+        assert_eq!(app.tabs.len(), 3, "the operator's tab is removed");
+        assert_the_operator_is_on_the_tab_of(&app, &projects[C], 2);
+    }
+
+    #[tokio::test]
+    async fn on_the_third_tab_when_the_first_three_tabs_projects_go_in_one_list_the_operator_is_on_the_one_tab_that_is_left()
+     {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        stand_on_the_second_session_of_tab(&mut app, C);
+        assert!(
+            app.update_projects(without(&projects, &[A, B, C])),
+            "three tabs were removed"
+        );
+        assert_eq!(app.tabs.len(), 1, "only the fourth tab is left");
+        assert_the_operator_is_on_the_tab_of(&app, &projects[D], 0);
+    }
+
+    fn assert_the_deleted_project_is_gone_and_named(
+        app: &App,
+        deleted: &rsi_common::types::Project,
+        projects_left: usize,
+    ) {
+        assert!(
+            app.projects.iter().all(|project| project.id != deleted.id),
+            "the deleted project is not in the projects list"
+        );
+        assert_eq!(app.projects.len(), projects_left, "the other projects stay");
+        assert!(
+            app.tabs
+                .iter()
+                .all(|tab| tab.project_id != Some(deleted.id)),
+            "no tab names the deleted project"
+        );
+        assert_eq!(
+            app.notifications
+                .back()
+                .map(|notice| notice.message.clone()),
+            Some(format!("Deleted project: {}", deleted.name)),
+            "the operator is told which project was deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_the_daemon_deleted_another_tabs_project_that_tab_is_gone_at_once_and_the_operator_stays_on_their_tab_with_the_cursor_where_it_was()
+     {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        let operators = stand_on_the_second_session_of_tab(&mut app, C);
+        app.forget_deleted_project(projects[B].id);
+        assert_eq!(app.tabs.len(), 3, "the deleted project's tab is removed");
+        assert_the_deleted_project_is_gone_and_named(&app, &projects[B], 3);
+        assert_the_operator_is_still_on_their_tab_with_the_cursor_where_it_was(&app, &operators, 1);
+    }
+
+    #[tokio::test]
+    async fn after_the_daemon_deleted_the_project_of_the_operators_own_tab_that_tab_is_gone_and_the_operator_is_on_the_tab_that_takes_its_place()
+     {
+        let (mut app, projects) = four_project_tabs_of_two_sessions_each();
+        stand_on_the_second_session_of_tab(&mut app, B);
+        app.forget_deleted_project(projects[B].id);
+        assert_eq!(app.tabs.len(), 3, "the deleted project's tab is removed");
+        assert_the_deleted_project_is_gone_and_named(&app, &projects[B], 3);
+        assert_the_operator_is_on_the_tab_of(&app, &projects[C], 1);
+    }
+
+    #[tokio::test]
+    async fn after_the_daemon_deleted_the_project_of_the_only_tab_the_tab_stays_and_shows_every_project()
+     {
+        let mut app = crate::app::app_test_helpers::with_session_list(2);
+        let only = project("only");
+        let other = project("other");
+        assert!(
+            app.update_projects(vec![only.clone(), other.clone()]),
+            "the projects list holds both projects"
+        );
+        app.tabs[0].project_id = Some(only.id);
+        app.sync_project_filter();
+        assert_eq!(
+            app.current_project_id,
+            Some(only.id),
+            "the one tab shows the project that is about to be deleted"
+        );
+
+        app.forget_deleted_project(only.id);
+        assert_eq!(app.tabs.len(), 1, "the only tab is not removed");
+        assert_the_deleted_project_is_gone_and_named(&app, &only, 1);
+        assert_eq!(
+            (app.tabs[0].project_id, app.current_project_id),
+            (None, None),
+            "the tab and the filter name no project: the tab shows every project"
+        );
+        assert_eq!(app.tab_display_name(0), "all");
+    }
+
     async fn settings_over_an_issues_workspace() -> (App, PaneId, Pane) {
         let mut app = crate::app::app_test_helpers::with_session_list(1);
         app.tabs[app.active_tab].project_id = Some(Uuid::new_v4());

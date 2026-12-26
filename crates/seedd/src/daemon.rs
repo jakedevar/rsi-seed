@@ -89,6 +89,9 @@ pub struct Daemon {
     // #9655: `uncertain` settlement failed in SQLite, retained past `TurnSlot` release so
     // #9655: `dispatch_operator_messages_once` and `claim_boundary_mail` retry them.
     pub deferred_uncertain_mail: std::sync::Mutex<HashSet<Uuid>>,
+    // #9661: Rotating `(created_at, id)` keyset cursor for fair Seed wake scanning across
+    // #9661: passes so held wakes can never starve later due wakes.
+    pub wake_runner_cursor: std::sync::Mutex<Option<(String, String)>>,
     /// #9522 outcome 1: wakes the queued operator-message dispatcher.
     pub operator_messages_notify: Arc<tokio::sync::Notify>,
     pub started: Instant,
@@ -302,6 +305,7 @@ impl Daemon {
             config_watch,
             startup_preserved: std::sync::Mutex::new(HashMap::new()),
             deferred_uncertain_mail: std::sync::Mutex::new(HashSet::new()),
+            wake_runner_cursor: std::sync::Mutex::new(None),
             operator_messages_notify: Arc::new(tokio::sync::Notify::new()),
             started: Instant::now(),
             started_at: chrono::Utc::now(),

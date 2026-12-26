@@ -1024,6 +1024,7 @@ pub fn handle_settings_key(app: &mut App, key: KeyEvent) -> bool {
             &app.settings.custom_providers,
             standard_editing,
         );
+        let action = crate::overlay::dismissed_by_the_toggle_key(action, key);
         let space_closes_picker = app.settings_state.focus == SettingsFocus::Items
             && app.settings_state.section == SettingsSection::ModelRoles;
         let consumed = !matches!(action, ModelDropdownAction::Ignored)
@@ -1085,6 +1086,7 @@ pub fn handle_settings_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         return match key.code {
+            KeyCode::Char(_) if crate::overlay::is_chord_of_a_character(key) => true,
             KeyCode::Char(c) => {
                 app.settings_state.query.push(c);
                 true
@@ -1118,6 +1120,14 @@ pub fn handle_settings_key(app: &mut App, key: KeyEvent) -> bool {
             }
             _ => true,
         };
+    }
+
+    if key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::CONTROL {
+        close_settings(app);
+        return true;
+    }
+    if crate::overlay::is_chord_of_a_character(key) {
+        return false;
     }
 
     match key.code {

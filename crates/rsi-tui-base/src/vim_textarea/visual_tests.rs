@@ -385,3 +385,99 @@ fn ctrl_v_in_characterwise_linewise_and_blockwise_visual_mode_changes_nothing_an
         );
     }
 }
+
+#[test]
+fn in_characterwise_and_blockwise_visual_mode_an_alt_chord_of_a_command_letter_changes_nothing_and_the_plain_letter_then_acts()
+ {
+    use super::registers::{clear_registers, read_register};
+    use super::search::reset_search_state;
+    use super::search_tests::parse_keys;
+    use super::tests::make_textarea;
+    use super::{VimCaps, VisualMode, move_cursor_to};
+    use crate::input_surface::{InputSurface, InputSurfaceConfig, handle_key};
+    use crate::textarea_cursor::CursorPos;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    const LETTERS: &str = "JuU~><rdxcsyDXCSRYpP\"IA:m'`q@vVoOiagftFT";
+    let config = InputSurfaceConfig {
+        pass_through_unhandled: false,
+        available_commands: &[],
+        working_dir: None,
+        submit_on_enter: false,
+        standard_editing: false,
+        vim_caps: VimCaps::ALL,
+    };
+    let what_a_command_could_change = |surface: &InputSurface| {
+        let state = &surface.vim_state;
+        format!(
+            "text {:?} mode {:?} cursor {:?} visual {:?} anchor {:?} operator {:?} counts {:?} {:?} g {} r {} object {:?} target {:?} last target {:?} register {:?} register prefix {} command line {} message {:?} mark {:?} macro {:?} recording {:?} insert {} block insert {} unnamed {:?}",
+            surface.textarea.lines().join("\n"),
+            surface.mode,
+            surface.textarea.cursor_pos(),
+            state.visual,
+            state.visual_anchor,
+            state.pending_operator,
+            state.pending_count,
+            state.pending_op_count,
+            state.pending_g,
+            state.pending_replace,
+            state.pending_textobj_prefix,
+            state.pending_char_search_dir,
+            state.last_char_search,
+            state.pending_register,
+            state.pending_register_prefix,
+            state.cmdline.is_some(),
+            state.message,
+            state.pending_mark,
+            state.pending_macro,
+            state.macros.recording(),
+            state.insert.is_some(),
+            state.block_insert.is_some(),
+            read_register('"').map(|register| register.text()),
+        )
+    };
+
+    for (select, mode) in [("vjl", VisualMode::Char), ("<C-q>jl", VisualMode::Block)] {
+        for letter in LETTERS.chars() {
+            reset_search_state();
+            clear_registers();
+            let mut surface = InputSurface::default();
+            *surface.textarea = make_textarea("abcd\nefgh\nijkl");
+            move_cursor_to(&mut surface.textarea, 0, 1);
+            for key in parse_keys("yl").into_iter().chain(parse_keys(select)) {
+                handle_key(&mut surface, key, &config);
+            }
+            assert_eq!(
+                (
+                    surface.vim_state.visual,
+                    surface.vim_state.visual_anchor,
+                    surface.textarea.cursor_pos(),
+                    read_register('"').map(|register| register.text()),
+                ),
+                (Some(mode), Some((0, 1)), (1, 2), Some("b".to_string())),
+                "{select:?} after a yank selects from (0, 1) to (1, 2) in {mode:?} mode with b in the unnamed register"
+            );
+            let before = what_a_command_could_change(&surface);
+
+            for modifiers in [KeyModifiers::ALT, KeyModifiers::ALT | KeyModifiers::SHIFT] {
+                handle_key(
+                    &mut surface,
+                    KeyEvent::new(KeyCode::Char(letter), modifiers),
+                    &config,
+                );
+                assert_eq!(
+                    what_a_command_could_change(&surface),
+                    before,
+                    "{letter:?} with {modifiers:?} in {mode:?} mode is not the letter's command: the text, the selection, the mode, the registers and every pending state stand"
+                );
+            }
+
+            handle_key(&mut surface, KeyEvent::from(KeyCode::Char(letter)), &config);
+            assert_ne!(
+                what_a_command_could_change(&surface),
+                before,
+                "plain {letter:?} in {mode:?} mode still acts"
+            );
+        }
+    }
+}

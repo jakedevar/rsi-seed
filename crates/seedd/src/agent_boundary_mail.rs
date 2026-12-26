@@ -458,10 +458,42 @@ fn extract_envelope_sender_session_id(content: &str) -> Option<Uuid> {
 struct BoundaryRow {
     id: Uuid,
     origin: OperatorMessageOrigin,
+    // #9661: Preserve `idempotency_key` and unforgeable `seed_wake_msg:<id>` provenance.
+    idempotency_key: String,
+    proven_seed_wake: bool,
     content: String,
     original_content: String,
     created_at: String,
     receiver_created_at: Option<String>,
+}
+
+// #9661: Return the daemon notice source (`"scheduled-wake"` | `"terminal-watch"`) when a row
+// #9661: carries unforgeable `seed_wake_msg:<id>` provenance + `seed_wake_fire:*` + intact envelope.
+fn seed_wake_notice_source(
+    proven_seed_wake: bool,
+    idempotency_key: &str,
+    content: &str,
+    original_content: &str,
+) -> Option<&'static str> {
+    if !proven_seed_wake
+        || !idempotency_key.starts_with(crate::agent_wakes::SEED_WAKE_FIRE_KEY_PREFIX)
+    {
+        return None;
+    }
+    match (
+        daemon_message_source(original_content),
+        daemon_message_source(content),
+    ) {
+        (
+            Some(crate::agent_wakes::SEED_WAKE_SOURCE_RESUME),
+            Some(crate::agent_wakes::SEED_WAKE_SOURCE_RESUME),
+        ) => Some(crate::agent_wakes::SEED_WAKE_SOURCE_RESUME),
+        (
+            Some(crate::agent_wakes::SEED_WAKE_SOURCE_TERMINAL),
+            Some(crate::agent_wakes::SEED_WAKE_SOURCE_TERMINAL),
+        ) => Some(crate::agent_wakes::SEED_WAKE_SOURCE_TERMINAL),
+        _ => None,
+    }
 }
 
 // #9655: Load one `operator_messages` row owned by `session_id` in `expected_state`, computing
@@ -480,6 +512,7 @@ fn load_boundary_row_tx(
         Option<String>,
         Option<String>,
         Option<String>,
+        bool,
     );
     let raw: Option<RawRow> = tx
         .query_row(
@@ -490,7 +523,11 @@ fn load_boundary_row_tx(
                  operator_messages.idempotency_key, \
                  relay.sender_session_id, \
                  relay.hub_installation_id, \
-                 (SELECT s.created_at FROM sessions s WHERE s.id = operator_messages.session_id) \
+                 (SELECT s.created_at FROM sessions s WHERE s.id = operator_messages.session_id), \
+                 EXISTS ( \
+                     SELECT 1 FROM main.daemon_settings ds \
+                     WHERE ds.key = 'seed_wake_msg:' || operator_messages.id \
+                 ) \
              FROM operator_messages \
              LEFT JOIN satellite_inbound_attempts relay \
                ON relay.message_id = CASE \
@@ -511,6 +548,7 @@ fn load_boundary_row_tx(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
@@ -523,6 +561,7 @@ fn load_boundary_row_tx(
         relay_sender,
         relay_hub,
         receiver_created_at,
+        proven_seed_wake,
     )) = raw
     else {
         return Ok(None);
@@ -548,6 +587,8 @@ fn load_boundary_row_tx(
     Ok(Some(BoundaryRow {
         id: message_id,
         origin,
+        idempotency_key,
+        proven_seed_wake,
         content,
         original_content,
         created_at,
@@ -560,6 +601,24 @@ fn load_boundary_row_tx(
 fn classify_boundary_mail(row: BoundaryRow) -> BoundaryMail {
     let message_id = row.id;
     let now = Utc::now();
+    // #9661: Deliver proven daemon-fired Seed wakes (`terminal-watch` / `scheduled-wake`) at tool
+    // #9661: boundaries with `sender_role: "daemon"` and intact `<rsid-daemon-message>` framing.
+    if seed_wake_notice_source(
+        row.proven_seed_wake,
+        &row.idempotency_key,
+        &row.content,
+        &row.original_content,
+    )
+    .is_some()
+    {
+        return BoundaryMail {
+            message_id,
+            sender_role: "daemon",
+            sender_session_id: None,
+            queued_relay: true,
+            text: redact_session_tokens_exhaustive(&row.content).into_owned(),
+        };
+    }
     let (sender_role, sender_session_id, queued_relay, raw_text) = match row.origin {
         OperatorMessageOrigin::Operator => {
             let header = delivery_header(&row.created_at, row.receiver_created_at.as_deref(), now);
@@ -623,9 +682,26 @@ fn classify_boundary_mail(row: BoundaryRow) -> BoundaryMail {
 fn build_transcript_event_payload(
     message_id: Uuid,
     origin: OperatorMessageOrigin,
+    proven_seed_wake: bool,
+    idempotency_key: &str,
     content: &str,
     original_content: &str,
 ) -> (String, Value) {
+    // #9661: Preserve intact `<rsid-daemon-message source="terminal-watch|scheduled-wake">`
+    // #9661: envelopes with matching daemon-notice metadata for proven Seed wake rows so
+    // #9661: `is_daemon_notice() == true` and `is_operator_message() == false`.
+    if let Some(source) =
+        seed_wake_notice_source(proven_seed_wake, idempotency_key, content, original_content)
+    {
+        return (
+            content.to_string(),
+            json!({
+                "source": source,
+                "operator_message_id": message_id,
+                "delivery": "tool_boundary",
+            }),
+        );
+    }
     match origin {
         OperatorMessageOrigin::Operator => (
             content.to_string(),
@@ -988,6 +1064,8 @@ fn deliver_confirmed_boundary_message_tx(
     let (raw_transcript_content, raw_metadata) = build_transcript_event_payload(
         message_id,
         row.origin,
+        row.proven_seed_wake,
+        &row.idempotency_key,
         content.as_ref(),
         original_content.as_ref(),
     );

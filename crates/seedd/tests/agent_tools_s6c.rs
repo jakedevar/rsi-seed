@@ -450,25 +450,25 @@ fn run_real_boundary_mail_hook(
     String::from_utf8(output.stdout).expect("utf8 hook stdout")
 }
 
-// #9655: Verify 21-verb / 17-MCP-tool / 19-catalog-verb parity, strict hook-only exclusion from
-// #9655: `AgentGetAuthorityCatalog` and `seed-agent-mcp --seed`, and #9645 stale pre-S6c `seed-rpc`
+// #9661: Verify 24-verb / 20-MCP-tool / 22-catalog-verb parity, strict hook-only exclusion from
+// #9661: `AgentGetAuthorityCatalog` and `seed-agent-mcp --seed`, and #9645 stale pre-S6c `seed-rpc`
 // #9655: detection (runs on all OSes).
 #[test]
 fn seed_verbs_s6c_hook_only_parity_and_9645_stale_pre_s6c_probe() {
-    assert_eq!(SEED_VERBS.len(), 21);
+    assert_eq!(SEED_VERBS.len(), 24);
     let catalog: Vec<&str> = catalog_verbs().map(|v| v.method).collect();
-    assert_eq!(catalog.len(), 19);
+    assert_eq!(catalog.len(), 22);
     assert!(!catalog.contains(&"ClaimBoundaryMail"));
     assert!(!catalog.contains(&"ConfirmBoundaryMail"));
 
     let expected_mcp: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
-    assert_eq!(expected_mcp.len(), 17);
+    assert_eq!(expected_mcp.len(), 20);
     assert!(!expected_mcp.contains(&"ClaimBoundaryMail"));
     assert!(!expected_mcp.contains(&"ConfirmBoundaryMail"));
 
     let sid = Uuid::new_v4();
     let summary = seed_authority_catalog_response(sid, &json!({})).expect("summary");
-    assert_eq!(summary["controls"].as_array().unwrap().len(), 19);
+    assert_eq!(summary["controls"].as_array().unwrap().len(), 22);
     for hook in ["ClaimBoundaryMail", "ConfirmBoundaryMail"] {
         assert_eq!(
             seed_authority_catalog_response(sid, &json!({"verb": hook}))
@@ -518,7 +518,7 @@ fn seed_verbs_s6c_hook_only_parity_and_9645_stale_pre_s6c_probe() {
         format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"agent\" ]; then printf '{catalog_methods}\\n'; exit 0; fi\n\
-             if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentArchiveChild\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
+             if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentCancelWake\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
              if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentSendMessage\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
              if [ \"$4\" = \"AgentSetIssueDependency\" ]; then printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_issue_invalid_request\"}}}}\\n'; exit 1; fi\n\
              if [ \"$4\" = \"AgentSendMessage\" ]; then printf '{{\"error\":{{\"code\":\"invalid_input\",\"reason\":\"agent_send_invalid_request\",\"message\":\"invalid\"}}}}\\n'; exit 1; fi\n\
@@ -562,7 +562,7 @@ fn seed_verbs_s6c_hook_only_parity_and_9645_stale_pre_s6c_probe() {
         format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"agent\" ]; then printf '{catalog_methods}\\n'; exit 0; fi\n\
-             if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentArchiveChild\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
+             if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentCancelWake\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
              if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"AgentSendMessage\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
              if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"ClaimBoundaryMail\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
              if [ \"$1\" = \"--seed\" ] && [ \"$2\" = \"ConfirmBoundaryMail\" ] && [ \"$3\" = \"--schema\" ]; then cat '{}'; exit 0; fi\n\
@@ -1662,7 +1662,7 @@ fn authority_isolation_redaction_and_param_refusals() {
         .iter()
         .map(|c| c["method"].as_str().unwrap())
         .collect();
-    assert_eq!(listed.len(), 19);
+    assert_eq!(listed.len(), 22);
     assert!(!listed.contains(&"ClaimBoundaryMail"));
     assert!(!listed.contains(&"ConfirmBoundaryMail"));
     for hook in ["ClaimBoundaryMail", "ConfirmBoundaryMail"] {

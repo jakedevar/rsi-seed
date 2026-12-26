@@ -1870,6 +1870,82 @@ impl ProbationRpcClient {
     }
 }
 
+// #9661: Pause pre-existing settled sessions strictly inside the isolated scratch
+// #9661: `probation_db` copy so `candidate-seedd` holds any pre-existing due wakes or
+// #9661: queued mail without mutating pre-existing settled `sessions` rows (`source_db` untouched).
+fn pause_preexisting_settled_sessions_in_probation_db(
+    probation_db: &Path,
+) -> Result<(), GateFailure> {
+    let conn = rusqlite::Connection::open(probation_db).map_err(|error| {
+        GateFailure::new(
+            "probation_snapshot_failed",
+            format!(
+                "cannot open copied probation DB {} to pause pre-existing settled sessions: {error}",
+                probation_db.display()
+            ),
+        )
+    })?;
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| {
+            GateFailure::new(
+                "probation_snapshot_failed",
+                format!("cannot begin IMMEDIATE tx on probation DB: {error}"),
+            )
+        })?;
+    let settled_ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id FROM main.sessions WHERE LOWER(status) NOT IN ('starting', 'running')",
+            )
+            .map_err(|error| {
+                GateFailure::new(
+                    "probation_snapshot_failed",
+                    format!("cannot query settled sessions in probation DB: {error}"),
+                )
+            })?;
+        let mapped = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| {
+                GateFailure::new(
+                    "probation_snapshot_failed",
+                    format!("cannot read settled sessions in probation DB: {error}"),
+                )
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| {
+                GateFailure::new(
+                    "probation_snapshot_failed",
+                    format!("cannot collect settled sessions in probation DB: {error}"),
+                )
+            })?;
+        mapped
+    };
+    let now = rsid_store::store::canonical_timestamp(Utc::now());
+    for sid in settled_ids {
+        let key = format!("manager_operator_pause:{sid}");
+        tx.execute(
+            "INSERT INTO main.daemon_settings (key, value, updated_at) VALUES (?1, 'soft', ?2) \
+             ON CONFLICT(key) DO UPDATE SET \
+                 value = CASE WHEN value = 'false' THEN 'soft' ELSE value END, \
+                 updated_at = CASE WHEN value = 'false' THEN excluded.updated_at ELSE updated_at END",
+            rusqlite::params![&key, &now],
+        )
+        .map_err(|error| {
+            GateFailure::new(
+                "probation_snapshot_failed",
+                format!("cannot pause settled session {sid} in probation DB: {error}"),
+            )
+        })?;
+    }
+    tx.commit().map_err(|error| {
+        GateFailure::new(
+            "probation_snapshot_failed",
+            format!("cannot commit probation DB pause transaction: {error}"),
+        )
+    })?;
+    Ok(())
+}
+
 fn prepare_probation_database(
     bound_home: &Path,
     scratch_root: &Path,
@@ -1897,6 +1973,7 @@ fn prepare_probation_database(
                 "source seed.db or -wal/-shm changed during probation snapshot",
             ));
         }
+        pause_preexisting_settled_sessions_in_probation_db(probation_db)?;
         return Ok(("copied_from_home".to_string(), snapshot));
     }
 

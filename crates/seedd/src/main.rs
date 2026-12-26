@@ -17,6 +17,7 @@ mod agent_controls; // #9635: R2 sessions.parent_id ancestry walk.
 mod agent_issues; // #9639: S2 Seed agent Issue binding, Reach/Creator authority, and handlers.
 mod agent_lifecycle; // #9646: S6/S4c Seed agent child lifecycle controls (Agent{SpawnChild,ContinueChild,Halt}).
 mod agent_reads; // #9642: S3/S5 Seed agent session status & event reads under R2 seed_controls.
+mod agent_wakes; // #9661: S4b Seed wakes runner & Agent{ScheduleWake,ListWakes,CancelWake}.
 mod authority;
 mod daemon;
 mod daemon_git;

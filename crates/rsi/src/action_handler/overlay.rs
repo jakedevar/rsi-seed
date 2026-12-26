@@ -362,17 +362,13 @@ pub(super) async fn dispatch(app: &mut App, action: LcAction) {
                 .projects
                 .iter()
                 .find(|p| p.name.to_lowercase().contains(&name_lower))
-                .map(|p| (p.id, p.name.clone()));
+                .map(|p| p.id);
             match matched {
-                Some((id, pname)) => {
+                Some(id) => {
                     if let Err(e) = app.client.delete_project(id).await {
                         app.notify_error(format!("Delete project failed: {}", e));
                     } else {
-                        app.projects.retain(|p| p.id != id);
-                        if app.current_project_id == Some(id) {
-                            app.set_project_filter(None);
-                        }
-                        app.notify_success(format!("Deleted project: {}", pname));
+                        app.forget_deleted_project(id);
                     }
                 }
                 None => {

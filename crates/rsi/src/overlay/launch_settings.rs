@@ -148,6 +148,10 @@ pub(crate) fn handle_prompt_launch_keys(app: &mut App, slot: PromptSlot, key: Ke
     if passes_through_settings_side(key) {
         return false;
     }
+    if super::is_chord_of_a_character(key) {
+        app.mark_dirty();
+        return true;
+    }
     match key.code {
         KeyCode::Esc => set_settings_side(app, slot, false),
         KeyCode::Char('j') | KeyCode::Down => move_selection(app, slot, Move::Next),

@@ -637,6 +637,11 @@ async fn run_continue_tx(
     use ContinueCommit::*;
     let ((sid, inv, _), key) = (tx.ids, tx.key.clone());
     let ans = tx.answer.as_ref().map(|a| a.publication_id);
+    // #9661: Round-3 EC2 — Snapshot turn cancellation state before acquiring `daemon.store.lock()`
+    // #9661: so an in-flight `dispatching` wake halted concurrently is withdrawn instead of committed.
+    let turn_cancelled = !lock(&d.turns.live)
+        .get(&sid)
+        .is_some_and(|turn| !turn.cancel.is_cancelled());
     let r = d
         .write(move |s| {
             // #9646: Re-check `OperatorPause` under `daemon.store.lock()` right before
@@ -656,6 +661,72 @@ async fn run_continue_tx(
                     }
                     Err(error) => return Ok(RolledBack(error)),
                 }
+            }
+            // #9661: Round-3 EC2 — Withdraw a proven Seed wake if `AgentHalt` / `InterruptSession`
+            // #9661: marked `seed_wake_withdraw_pending:<mid>` or cancelled this turn before commit.
+            if let Some(mid) = tx.message_id {
+                match crate::agent_wakes::withdraw_pending_wake_before_commit(
+                    s,
+                    mid,
+                    turn_cancelled,
+                ) {
+                    Ok(true) => {
+                        return Ok(RolledBack(refusal(
+                            "model_invocation_cancelled",
+                            "wake withdrawn by halt",
+                        )));
+                    }
+                    Ok(false) => {}
+                    Err(error) => return Ok(RolledBack(error)),
+                }
+            }
+            // #9661: Blocker 5 + Round-3 EC1 — Install a connection-local TEMP TRIGGER (never
+            // #9661: touching `main.sqlite_master` or `rsid-store`) BEFORE `commit_continue_attempt`
+            // #9661: requiring unforgeable `seed_wake_msg:<id>` provenance so idle wake turns
+            // #9661: re-attribute atomically while legacy L30 operator mail stays `source: "operator"`.
+            if tx.message_id.is_some()
+                && let Err(error) = s.conn.execute_batch(
+                    "CREATE TEMP TRIGGER IF NOT EXISTS seed_wake_idle_event_attribution \
+                     AFTER INSERT ON main.conversation_events \
+                     WHEN LOWER(NEW.role) = 'user' \
+                       AND NEW.metadata IS NOT NULL \
+                       AND json_valid(NEW.metadata) \
+                       AND json_extract(NEW.metadata, '$.source') = 'operator' \
+                       AND json_extract(NEW.metadata, '$.operator_message_id') IS NOT NULL \
+                       AND ( \
+                           NEW.content LIKE '<rsid-daemon-message source=\"scheduled-wake\">%' \
+                           OR NEW.content LIKE '<rsid-daemon-message source=\"terminal-watch\">%' \
+                       ) \
+                       AND EXISTS ( \
+                           SELECT 1 FROM main.operator_messages m \
+                           WHERE m.id = json_extract(NEW.metadata, '$.operator_message_id') \
+                             AND m.idempotency_key GLOB 'seed_wake_fire:*' \
+                       ) \
+                       AND EXISTS ( \
+                           SELECT 1 FROM main.daemon_settings ds \
+                           WHERE ds.key = 'seed_wake_msg:' || json_extract(NEW.metadata, '$.operator_message_id') \
+                       ) \
+                     BEGIN \
+                         UPDATE main.conversation_events \
+                         SET metadata = json_object( \
+                             'source', \
+                             CASE \
+                                 WHEN NEW.content LIKE '<rsid-daemon-message source=\"terminal-watch\">%' \
+                                     THEN 'terminal-watch' \
+                                 ELSE 'scheduled-wake' \
+                             END, \
+                             'operator_message_id', \
+                             json_extract(NEW.metadata, '$.operator_message_id'), \
+                             'delivery', \
+                             'scheduled_wake' \
+                         ) \
+                         WHERE id = NEW.id; \
+                     END;",
+                )
+            {
+                return Ok(RolledBack(rsid_core::error::DaemonError::Store(format!(
+                    "failed to install seed wake attribution trigger: {error}"
+                ))));
             }
             Ok(s.commit_continue_attempt(&tx))
         })
@@ -3186,7 +3257,12 @@ pub(crate) async fn start_queued_operator_message_turn(
             let reason = short_hold_reason(&error);
             let _ = daemon
                 .write(move |store| {
-                    store.requeue_operator_message_pre_spawn(message_id, Some(&reason))
+                    crate::agent_wakes::withdraw_or_requeue_pre_spawn(
+                        store,
+                        message_id,
+                        Some(&reason),
+                        false,
+                    )
                 })
                 .await;
             return QueuedMessageDispatchOutcome::PreSpawnDeferred(short_hold_reason(&error));
@@ -3202,7 +3278,11 @@ pub(crate) async fn start_queued_operator_message_turn(
         }
         other => {
             let _ = daemon
-                .write(move |store| store.requeue_operator_message_pre_spawn(message_id, None))
+                .write(move |store| {
+                    crate::agent_wakes::withdraw_or_requeue_pre_spawn(
+                        store, message_id, None, false,
+                    )
+                })
                 .await;
             return QueuedMessageDispatchOutcome::PreSpawnDeferred(format!(
                 "session_turn_active:{other:?}"
@@ -3211,7 +3291,9 @@ pub(crate) async fn start_queued_operator_message_turn(
     }
     if resume.pause != OperatorPause::None {
         let _ = daemon
-            .write(move |store| store.requeue_operator_message_pre_spawn(message_id, None))
+            .write(move |store| {
+                crate::agent_wakes::withdraw_or_requeue_pre_spawn(store, message_id, None, false)
+            })
             .await;
         return QueuedMessageDispatchOutcome::PreSpawnDeferred("operator_paused".to_string());
     }
@@ -3300,6 +3382,7 @@ async fn fail_op_spawn(
     res: Option<Res>,
     fm: (SpawnFailure, Option<Uuid>),
     redaction_guard: Option<crate::tokens::RedactionVerifierGuard>,
+    cancelled: bool,
 ) -> ContinueStartError {
     let (f, msg) = fm;
     let (sid, inv, op) = (s.id, p.invocation_id(), msg.is_none());
@@ -3322,7 +3405,9 @@ async fn fail_op_spawn(
         } else {
             let r = short_hold_reason(&f.error);
             let _ = d
-                .write(move |db| db.requeue_operator_message_pre_spawn(mid, Some(&r)))
+                .write(move |db| {
+                    crate::agent_wakes::withdraw_or_requeue_pre_spawn(db, mid, Some(&r), cancelled)
+                })
                 .await;
         }
     }
@@ -3427,9 +3512,15 @@ async fn start_continued_turn(
         Err(error) => {
             if let Some(message_id) = queued_message_id {
                 let reason = short_hold_reason(&error);
+                let cancelled = cancel.is_cancelled();
                 let _ = daemon
                     .write(move |store| {
-                        store.requeue_operator_message_pre_spawn(message_id, Some(&reason))
+                        crate::agent_wakes::withdraw_or_requeue_pre_spawn(
+                            store,
+                            message_id,
+                            Some(&reason),
+                            cancelled,
+                        )
                     })
                     .await;
             }
@@ -3496,9 +3587,15 @@ async fn start_continued_turn(
     if let Err(error) = policy_applied {
         if let Some(message_id) = queued_message_id {
             let reason = short_hold_reason(&error);
+            let cancelled = cancel.is_cancelled();
             let _ = daemon
                 .write(move |store| {
-                    store.requeue_operator_message_pre_spawn(message_id, Some(&reason))
+                    crate::agent_wakes::withdraw_or_requeue_pre_spawn(
+                        store,
+                        message_id,
+                        Some(&reason),
+                        cancelled,
+                    )
                 })
                 .await;
         }
@@ -3507,9 +3604,15 @@ async fn start_continued_turn(
     if let Err(error) = ensure_worker_slice(daemon).await {
         if let Some(message_id) = queued_message_id {
             let reason = short_hold_reason(&error);
+            let cancelled = cancel.is_cancelled();
             let _ = daemon
                 .write(move |store| {
-                    store.requeue_operator_message_pre_spawn(message_id, Some(&reason))
+                    crate::agent_wakes::withdraw_or_requeue_pre_spawn(
+                        store,
+                        message_id,
+                        Some(&reason),
+                        cancelled,
+                    )
                 })
                 .await;
         }
@@ -3550,9 +3653,15 @@ async fn start_continued_turn(
         Err(error) => {
             if let Some(message_id) = queued_message_id {
                 let reason = short_hold_reason(&error);
+                let cancelled = cancel.is_cancelled();
                 let _ = daemon
                     .write(move |store| {
-                        store.requeue_operator_message_pre_spawn(message_id, Some(&reason))
+                        crate::agent_wakes::withdraw_or_requeue_pre_spawn(
+                            store,
+                            message_id,
+                            Some(&reason),
+                            cancelled,
+                        )
                     })
                     .await;
             }
@@ -3609,6 +3718,7 @@ async fn start_continued_turn(
                     Some(reservation),
                     (SpawnFailure::from(error), queued_message_id),
                     None,
+                    cancel.is_cancelled(),
                 )
                 .await;
                 return Err(err);
@@ -3649,6 +3759,7 @@ async fn start_continued_turn(
                 res,
                 (f, queued_message_id),
                 Some(redaction_guard),
+                cancel.is_cancelled(),
             )
             .await;
             return Err(err);

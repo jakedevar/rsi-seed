@@ -223,7 +223,7 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         .filter_map(|verb| verb.tool_name)
         .collect();
     assert_eq!(tool_names, expected);
-    // #9652: S6b expands Seed MCP tools to 17 (adding child messaging and terminal child archiving).
+    // #9661: S4b expands Seed MCP tools to 20 (adding wake scheduling, listing, and cancellation).
     assert_eq!(
         tool_names,
         vec![
@@ -244,6 +244,9 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
             "rsi_control_restore_issue",
             "rsi_control_send_message",
             "rsi_control_archive_child",
+            "rsi_control_schedule_wake",
+            "rsi_control_list_wakes",
+            "rsi_control_cancel_wake",
         ]
     );
 
@@ -356,6 +359,42 @@ fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
         let err_json: serde_json::Value =
             serde_json::from_slice(&out.stdout).expect("parse s6b validate error");
         assert_eq!(err_json["error"]["reason"], want_reason, "{method}");
+    }
+
+    // #9661: Verify S4b `rsi_control_{schedule,list,cancel}_wake` reject arrays/unknown keys locally without echoing.
+    for (id, name, args) in [
+        (
+            34,
+            "rsi_control_schedule_wake",
+            serde_json::json!(["resume", 10, null, null, null, "hi"]),
+        ),
+        (
+            35,
+            "rsi_control_schedule_wake",
+            serde_json::json!({"in_seconds": 10, "message": "hi", "idempotency_key": "k1", "sentinel_key_9661": true}),
+        ),
+        (36, "rsi_control_cancel_wake", serde_json::json!({})),
+    ] {
+        let bad_s4b = exchange(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }));
+        assert_eq!(bad_s4b["result"]["isError"], true, "{name}");
+        let raw_text = bad_s4b["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool error text");
+        assert!(
+            !raw_text.contains("sentinel_key_9661"),
+            "{name} must not echo unknown key"
+        );
+        let body: serde_json::Value = serde_json::from_str(raw_text).expect("parse tool error");
+        assert_eq!(
+            body["detail"]["code"],
+            rsi_common::seed_verbs::AGENT_WAKE_INVALID_REQUEST,
+            "{name}"
+        );
     }
 
     let called = exchange(serde_json::json!({

@@ -38,6 +38,9 @@ pub(super) struct Operation<'a> {
 #[derive(Debug, Default)]
 pub struct WorkerExecGuard {
     protocols: Option<String>,
+    // #1657: config snapshot verified in pre_exec off Linux when the running git lacks an event-wide hook disable switch.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    config_snapshot: Option<ConfigSnapshot>,
     #[cfg(target_os = "linux")]
     pins: Option<String>,
     #[cfg(target_os = "linux")]
@@ -45,11 +48,21 @@ pub struct WorkerExecGuard {
 }
 
 impl WorkerExecGuard {
+    // #1657: attach a probe-time config snapshot so pre_exec refuses git if untrusted config drifted after the probe.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub(super) fn set_config_snapshot(&mut self, snapshot: ConfigSnapshot) {
+        self.config_snapshot = Some(snapshot);
+    }
+
     /// # Errors
     /// The guard cannot be installed on a kernel that supports it; `command` must then not run.
     pub fn confine(&self, command: &mut Command) -> Result<(), String> {
         if let Some(protocols) = &self.protocols {
             command.env("GIT_ALLOW_PROTOCOL", protocols);
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        if let Some(snapshot) = &self.config_snapshot {
+            config_snapshot::confine_config_snapshot(command, snapshot);
         }
         #[cfg(target_os = "linux")]
         {
@@ -61,6 +74,13 @@ impl WorkerExecGuard {
         Ok(())
     }
 }
+
+#[cfg(all(unix, test))]
+pub(super) use config_snapshot::confine_config_snapshot;
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+pub(super) use config_snapshot::{ConfigSnapshot, snapshot_dir, snapshot_file};
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) use config_snapshot::{MAX_SNAPSHOT_FILES, PinnedDir, PinnedFile};
 
 fn last_trusted<'a>(trusted: &'a [(String, String)], name: &str) -> Option<&'a str> {
     trusted
@@ -122,6 +142,291 @@ pub(super) fn drop_stale_pins(command: &mut Command) {
     });
     if stale {
         command.env_remove("GIT_CONFIG_SYSTEM");
+    }
+}
+
+// #1657: snapshot untrusted git config files at probe time and fail closed in pre_exec if any file changed before exec.
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+mod config_snapshot {
+    use nix::libc;
+    use nix::sys::stat::{fstat, lstat};
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::Command;
+
+    #[cfg(not(target_os = "linux"))]
+    pub(in super::super) const MAX_SNAPSHOT_FILES: usize = 64;
+    const MAX_SNAPSHOT_FILE_BYTES: usize = 1024 * 1024;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(in super::super) struct ConfigSnapshot {
+        pub dirs: Vec<PinnedDir>,
+        pub files: Vec<PinnedFile>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(in super::super) struct PinnedDir {
+        path: CString,
+        dev: libc::dev_t,
+        ino: libc::ino_t,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(in super::super) struct PinnedFile {
+        path: CString,
+        state: PinnedFileState,
+    }
+
+    impl PinnedFile {
+        pub(in super::super) const fn is_missing(&self) -> bool {
+            matches!(self.state, PinnedFileState::Missing)
+        }
+
+        pub(in super::super) fn is_empty_present(&self) -> bool {
+            matches!(&self.state, PinnedFileState::Present { bytes, .. } if bytes.is_empty())
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PinnedFileState {
+        Missing,
+        Present {
+            dev: libc::dev_t,
+            ino: libc::ino_t,
+            len: u64,
+            bytes: Vec<u8>,
+        },
+    }
+
+    fn path_cstring(path: &Path) -> Result<CString, String> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("config snapshot path contains NUL: {}", path.display()))
+    }
+
+    pub(in super::super) fn snapshot_dir(path: &Path) -> Result<PinnedDir, String> {
+        let cpath = path_cstring(path)?;
+        let st = lstat(path).map_err(|error| {
+            format!(
+                "config snapshot directory unreadable ({}): {error}",
+                path.display()
+            )
+        })?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(format!(
+                "config snapshot directory is not a real directory: {}",
+                path.display()
+            ));
+        }
+        Ok(PinnedDir {
+            path: cpath,
+            dev: st.st_dev,
+            ino: st.st_ino,
+        })
+    }
+
+    pub(in super::super) fn snapshot_file(path: &Path) -> Result<PinnedFile, String> {
+        let cpath = path_cstring(path)?;
+        let lst = match lstat(path) {
+            Ok(st) => st,
+            Err(nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR) => {
+                return Ok(PinnedFile {
+                    path: cpath,
+                    state: PinnedFileState::Missing,
+                });
+            }
+            Err(error) => {
+                return Err(format!(
+                    "config snapshot file unreadable ({}): {error}",
+                    path.display()
+                ));
+            }
+        };
+        if (lst.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(format!(
+                "config snapshot path is not a regular file: {}",
+                path.display()
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| {
+                format!(
+                    "config snapshot file open failed ({}): {error}",
+                    path.display()
+                )
+            })?;
+        let st = fstat(file.as_fd()).map_err(|error| {
+            format!(
+                "config snapshot file stat failed ({}): {error}",
+                path.display()
+            )
+        })?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || st.st_dev != lst.st_dev
+            || st.st_ino != lst.st_ino
+        {
+            return Err(format!(
+                "config snapshot file identity changed during capture: {}",
+                path.display()
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_SNAPSHOT_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                format!(
+                    "config snapshot file read failed ({}): {error}",
+                    path.display()
+                )
+            })?;
+        if bytes.len() > MAX_SNAPSHOT_FILE_BYTES {
+            return Err(format!(
+                "config snapshot file exceeds its size cap: {}",
+                path.display()
+            ));
+        }
+        let len = u64::try_from(bytes.len())
+            .map_err(|_| "config snapshot file length out of range".to_owned())?;
+        Ok(PinnedFile {
+            path: cpath,
+            state: PinnedFileState::Present {
+                dev: st.st_dev,
+                ino: st.st_ino,
+                len,
+                bytes,
+            },
+        })
+    }
+
+    pub(in super::super) fn confine_config_snapshot(
+        command: &mut Command,
+        snapshot: &ConfigSnapshot,
+    ) {
+        let snapshot = snapshot.clone();
+        // #1657: SAFETY: verify_config_snapshot uses only async-signal-safe syscalls and stack memory, and _exit(128) aborts exec on drift.
+        unsafe {
+            command.pre_exec(move || {
+                if !verify_config_snapshot(&snapshot) {
+                    libc::_exit(128);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn verify_config_snapshot(snapshot: &ConfigSnapshot) -> bool {
+        for dir in &snapshot.dirs {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // #1657: SAFETY: `dir.path` is NUL-terminated and `st` is valid writable storage.
+            if unsafe { libc::lstat(dir.path.as_ptr(), st.as_mut_ptr()) } != 0 {
+                return false;
+            }
+            // #1657: SAFETY: `lstat` succeeded and initialized `st`.
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || st.st_dev != dir.dev
+                || st.st_ino != dir.ino
+            {
+                return false;
+            }
+        }
+        let mut buf = [0_u8; 4096];
+        for file in &snapshot.files {
+            match &file.state {
+                PinnedFileState::Missing => {
+                    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    // #1657: SAFETY: `file.path` is NUL-terminated and `st` is valid writable storage.
+                    if unsafe { libc::lstat(file.path.as_ptr(), st.as_mut_ptr()) } == 0 {
+                        return false;
+                    }
+                    let errno = std::io::Error::last_os_error().raw_os_error();
+                    if errno != Some(libc::ENOENT) && errno != Some(libc::ENOTDIR) {
+                        return false;
+                    }
+                }
+                PinnedFileState::Present {
+                    dev,
+                    ino,
+                    len,
+                    bytes,
+                } => {
+                    // #1657: SAFETY: `file.path` is NUL-terminated; O_NOFOLLOW refuses symlinks and O_NONBLOCK avoids blocking on FIFOs.
+                    let fd = unsafe {
+                        libc::open(
+                            file.path.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return false;
+                    }
+                    let ok = verify_open_file(fd, *dev, *ino, *len, bytes, &mut buf);
+                    // #1657: SAFETY: `fd` was opened above in this child process.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn verify_open_file(
+        fd: libc::c_int,
+        expected_dev: libc::dev_t,
+        expected_ino: libc::ino_t,
+        expected_len: u64,
+        expected_bytes: &[u8],
+        buf: &mut [u8; 4096],
+    ) -> bool {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // #1657: SAFETY: `fd` is open and `st` is valid writable storage.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // #1657: SAFETY: `fstat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || st.st_dev != expected_dev
+            || st.st_ino != expected_ino
+            || u64::try_from(st.st_size).ok() != Some(expected_len)
+        {
+            return false;
+        }
+        let mut offset = 0_usize;
+        loop {
+            // #1657: SAFETY: `fd` is open and `buf` is valid writable stack storage.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if n == 0 {
+                return offset == expected_bytes.len();
+            }
+            let Ok(count) = usize::try_from(n) else {
+                return false;
+            };
+            let Some(end) = offset.checked_add(count) else {
+                return false;
+            };
+            if end > expected_bytes.len() || buf[..count] != expected_bytes[offset..end] {
+                return false;
+            }
+            offset = end;
+        }
     }
 }
 

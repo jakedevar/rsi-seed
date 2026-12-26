@@ -335,12 +335,12 @@ fn launch_root_worker(
     wait_for_worker_turn(instance, sid, 1)
 }
 
-// #9655: Verify `seed-agent-mcp --seed` advertises all 17 MCP tools matching 21-verb `SEED_VERBS`
-// #9655: and locally refuses container kinds, dropped fields, and targetless `AgentHalt`
-// #9655: (skipping stale recycled target-pool binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
+// #9661: Verify `seed-agent-mcp --seed` advertises all 20 MCP tools matching 24-verb `SEED_VERBS`
+// #9661: and locally refuses container kinds, dropped fields, and targetless `AgentHalt`
+// #9661: (skipping stale recycled target-pool binaries cleanly unless `SEED_REQUIRE_SIBLING_BINS=1`).
 #[test]
 fn seed_agent_mcp_advertises_all_eleven_s6_tools_and_validates_narrowed_schemas() {
-    assert_eq!(SEED_VERBS.len(), 21);
+    assert_eq!(SEED_VERBS.len(), 24);
     let expected: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
     assert_eq!(
         expected,
@@ -362,6 +362,9 @@ fn seed_agent_mcp_advertises_all_eleven_s6_tools_and_validates_narrowed_schemas(
             "rsi_control_restore_issue",
             "rsi_control_send_message",
             "rsi_control_archive_child",
+            "rsi_control_schedule_wake",
+            "rsi_control_list_wakes",
+            "rsi_control_cancel_wake",
         ]
     );
 
@@ -1248,13 +1251,17 @@ fn halt_enforces_token_revocation_wake_withdrawal_operator_pause_and_non_deadloc
             )
             .expect("create scheduled_jobs table");
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        // #9661: Arm fixture wakes in the future (and watch live `parent.session_id`) so the
+        // #9661: S4b wakes runner keeps them armed until `AgentHalt` explicitly withdraws them.
+        let future =
+            (Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Nanos, true);
         for (id, name, mode, owner, protected) in [
             (wake_resume, "w-resume", "resume", c_run_id, 0_i64),
             (wake_when, "w-when", "when", c_run_id, 0_i64),
             (
                 wake_on_terminal,
                 "w-term",
-                &format!("on_terminal:{}", Uuid::new_v4()),
+                &format!("on_terminal:{}", parent.session_id),
                 c_run_id,
                 0_i64,
             ),
@@ -1267,14 +1274,15 @@ fn halt_enforces_token_revocation_wake_withdrawal_operator_pause_and_non_deadloc
                 .execute(
                     "INSERT INTO main.scheduled_jobs \
                      (id, name, message, schedule_json, next_fire_at, enabled, protected, wake_mode, wake_session_id, created_at, updated_at) \
-                     VALUES (?1, ?2, 'wake', '{}', ?3, 1, ?4, ?5, ?6, ?3, ?3)",
+                     VALUES (?1, ?2, 'wake', '{}', ?3, 1, ?4, ?5, ?6, ?7, ?7)",
                     params![
                         id.to_string(),
                         name,
-                        &now,
+                        &future,
                         protected,
                         mode,
                         owner.to_string(),
+                        &now,
                     ],
                 )
                 .expect("insert scheduled_job");

@@ -3,6 +3,7 @@
 // #9635: `protocol-rsi-seed` stays self-contained and `seedd`, `seed-agent-mcp`, and `seed-rpc`
 // #9635: derive their S1 surfaces from one table (`catalog = dispatch`).
 
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -72,6 +73,21 @@ pub const BOUNDARY_MAIL_INVALID_REQUEST: &str = "boundary_mail_invalid_request";
 pub const BOUNDARY_MAIL_MAX_CONFIRM_IDS: usize = 16;
 pub const BOUNDARY_MAIL_MAX_PROVIDER_SESSION_ID_BYTES: usize = 512;
 pub const BOUNDARY_MAIL_MAX_TRANSCRIPT_PATH_BYTES: usize = 4096;
+
+// #9661: Structured refusal codes and parameter bounds for S4b Seed wake verbs.
+pub const AGENT_WAKE_INVALID_REQUEST: &str = "agent_wake_invalid_request";
+pub const AGENT_WAKE_SELF_WATCH_FORBIDDEN: &str = "agent_wake_self_watch_forbidden";
+pub const AGENT_WAKE_LIMIT_EXCEEDED: &str = "agent_wake_limit_exceeded";
+pub const WAKE_NOT_FOUND: &str = "wake_not_found";
+pub const SEED_WAKE_MIN_IN_SECONDS: u64 = 1;
+pub const SEED_WAKE_MAX_IN_SECONDS: u64 = 86_400;
+pub const SEED_WAKE_AT_PAST_TOLERANCE_SECS: i64 = 5;
+pub const SEED_WAKE_NAME_MAX_BYTES: usize = 256;
+pub const SEED_WAKE_MESSAGE_MAX_BYTES: usize = 16_384;
+pub const SEED_WAKE_MAX_ACTIVE_PER_SESSION: usize = 16;
+pub const SEED_WAKE_LIST_DEFAULT_LIMIT: usize = 50;
+pub const SEED_WAKE_LIST_MAX_LIMIT: usize = 100;
+pub const SEED_WAKE_RESERVED_NAME_PREFIX: &str = "background-process-";
 
 // #9646: Maximum UTF-8 byte length of agent child `query` prompts (`256 KiB`).
 pub const SEED_AGENT_QUERY_MAX_BYTES: usize = 262_144;
@@ -201,6 +217,10 @@ impl SeedVerb {
             // #9652: Validate S6b child messaging and terminal child archiving verbs identically across CLI, MCP, and `seedd`.
             "AgentSendMessage" => parse_send_message_request(params).map(|_| ()),
             "AgentArchiveChild" => parse_archive_child_request(params).map(|_| ()),
+            // #9661: Validate S4b wake scheduling, listing, and cancellation verbs identically across CLI, MCP, and `seedd`.
+            "AgentScheduleWake" => parse_schedule_wake_request(params).map(|_| ()),
+            "AgentListWakes" => parse_list_wakes_request(params).map(|_| ()),
+            "AgentCancelWake" => parse_cancel_wake_request(params).map(|_| ()),
             // #9655: Validate S6c hook-only boundary mail verbs identically across CLI and `seedd`.
             "ClaimBoundaryMail" => parse_claim_boundary_mail_request(params),
             "ConfirmBoundaryMail" => parse_confirm_boundary_mail_request(params).map(|_| ()),
@@ -231,9 +251,10 @@ impl SeedVerb {
 // #9649: 5 Issue verbs, for S3/S5 with `AgentGetStatus` and `AgentReadSessionEvents`, for
 // #9652: S6/S4c with `AgentSpawnChild`, `AgentContinueChild`, and `AgentHalt`, for S2b
 // #9649: with `AgentSetIssueDependency`, `AgentListIssueEvents`, `AgentArchiveIssue`, and
-// #9655: `AgentRestoreIssue`, for S6b with `AgentSendMessage` and `AgentArchiveChild`, and
-// #9655: for S6c with hook-only `ClaimBoundaryMail` and `ConfirmBoundaryMail`
-// #9655: (21 entries total: 17 MCP tools + 2 RpcRead + 2 Hook).
+// #9661: `AgentRestoreIssue`, for S6b with `AgentSendMessage` and `AgentArchiveChild`, for
+// #9661: S4b with `AgentScheduleWake`, `AgentListWakes`, and `AgentCancelWake`, and for
+// #9661: S6c with hook-only `ClaimBoundaryMail` and `ConfirmBoundaryMail`
+// #9661: (24 entries total: 20 MCP tools + 2 RpcRead + 2 Hook; 22 cataloged).
 pub const SEED_VERBS: &[SeedVerb] = &[
     SeedVerb {
         method: "AgentGetAuthorityCatalog",
@@ -400,6 +421,36 @@ pub const SEED_VERBS: &[SeedVerb] = &[
         description: "Idempotently archive a settled terminal controlled descendant session (Completed, Failed, or Interrupted) by canonical UUID or unique >=8-hex prefix once it has no operator pause, no pending queued or uncertain mail, and no active unarchived descendants.",
         parameters_json: r#"{"type":"object","additionalProperties":false,"required":["session_id","idempotency_key"],"properties":{"session_id":{"type":"string","pattern":"^[0-9a-fA-F-]{8,36}$","description":"Target controlled descendant session canonical UUID or unique prefix containing at least 8 ASCII hex digits."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"description":"Caller-scoped durable idempotency key (1..=128 UTF-8 bytes, non-empty after trim, NUL-free)."}}}"#,
         example_json: r#"{"session_id":"12345678-1234-4123-8123-123456789abc","idempotency_key":"archive-child-1"}"#,
+    },
+    // #9661: S4b one-shot self-wake (`resume`) or controlled child terminal watch (`on_terminal`).
+    SeedVerb {
+        method: "AgentScheduleWake",
+        tool_name: Some("rsi_control_schedule_wake"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Schedule a one-shot delayed self-wake or controlled child terminal watch.",
+        description: "Schedule one wake for this session: mode resume (default) fires once after in_seconds (1..=86400) or at (RFC3339 within now-5s..=now+86400s) once this session settles; mode on_terminal watches a controlled descendant until it settles with zero enabled wakes. Optional name replaces an existing enabled unprotected wake of the same name within the 16-wake cap.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"required":["message"],"properties":{"mode":{"type":["string","null"],"enum":["resume","on_terminal",null],"default":"resume","description":"One-shot wake mode: resume (default delayed self-wake) or on_terminal (watch a controlled child session)."},"in_seconds":{"type":["integer","null"],"minimum":1,"maximum":86400,"default":null,"description":"Delay in seconds (1..=86400) for mode resume; mutually exclusive with at and forbidden for on_terminal."},"at":{"type":["string","null"],"format":"date-time","default":null,"description":"RFC3339 fire timestamp within (now - 5s)..=(now + 86400s) for mode resume; mutually exclusive with in_seconds and forbidden for on_terminal."},"watch_session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Controlled descendant canonical UUID or unique >=8-hex prefix required for mode on_terminal and forbidden for resume."},"name":{"type":["string","null"],"minLength":1,"maxLength":256,"default":null,"description":"Optional wake name (1..=256 bytes, trimmed non-empty, no control chars, refusing background-process- prefix); replaces an existing enabled unprotected wake of the same name."},"message":{"type":"string","minLength":1,"maxLength":16384,"description":"Required wake message (1..=16384 UTF-8 bytes, non-empty after trim, NUL-free)."}}}"#,
+        example_json: r#"{"mode":"resume","in_seconds":60,"name":"check-progress","message":"Check on progress and continue."}"#,
+    },
+    // #9661: S4b bounded wake listing scoped strictly to caller's non-deleted `seed_controls` cohort.
+    SeedVerb {
+        method: "AgentListWakes",
+        tool_name: Some("rsi_control_list_wakes"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "List scheduled wakes for this session or a controlled descendant.",
+        description: "List unprotected scheduled wakes owned by this session (default) or a controlled non-deleted descendant by canonical UUID or unique >=8-hex prefix, with optional include_disabled history and bounded limit (1..=100, default 50).",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"session_id":{"type":["string","null"],"pattern":"^[0-9a-fA-F-]{8,36}$","default":null,"description":"Target session canonical UUID or unique >=8-hex prefix inside your controlled cohort; omit or pass null for your own session."},"include_disabled":{"type":["boolean","null"],"default":false,"description":"Include disabled wakes in the listing (default false)."},"limit":{"type":["integer","null"],"minimum":1,"maximum":100,"default":50,"description":"Maximum wake rows to return (1..=100, default 50)."}}}"#,
+        example_json: r#"{}"#,
+    },
+    // #9661: S4b self-owned wake cancellation by canonical `job_id` or `name` (zero foreign probing).
+    SeedVerb {
+        method: "AgentCancelWake",
+        tool_name: Some("rsi_control_cancel_wake"),
+        kind: SeedVerbKind::AgentControl,
+        summary: "Disable your own scheduled wake(s) by job_id or name.",
+        description: "Disable your own enabled unprotected scheduled wake by canonical job_id (idempotent cancelled_count: 0 if already disabled) or all enabled unprotected wakes matching name. Foreign or protected job_ids return uniform wake_not_found.",
+        parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"job_id":{"type":["string","null"],"format":"uuid","default":null,"description":"Canonical lowercase UUID of your own wake to disable; supply exactly one of job_id or name."},"name":{"type":["string","null"],"minLength":1,"maxLength":256,"default":null,"description":"Exact wake name to disable among your own enabled unprotected wakes (1..=256 bytes, trimmed non-empty, no control chars, refusing background-process- prefix); supply exactly one of job_id or name."}}}"#,
+        example_json: r#"{"name":"check-progress"}"#,
     },
     SeedVerb {
         method: "GetHealthStatus",
@@ -1956,6 +2007,345 @@ pub fn parse_archive_child_request(
     })
 }
 
+// #9661: Validate a Seed wake name (1..=256 UTF-8 bytes, trimmed non-empty, zero ASCII
+// #9661: control characters including NUL, and refusing `background-process-` prefix).
+fn validate_seed_wake_name(name: &str) -> Result<(), (&'static str, String)> {
+    if name.is_empty()
+        || name.len() > SEED_WAKE_NAME_MAX_BYTES
+        || name.trim().is_empty()
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            format!(
+                "`name` must be non-empty after trim, free of ASCII control characters, and 1..={SEED_WAKE_NAME_MAX_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    if name
+        .to_ascii_lowercase()
+        .starts_with(SEED_WAKE_RESERVED_NAME_PREFIX)
+        || name
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with(SEED_WAKE_RESERVED_NAME_PREFIX)
+    {
+        return Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            format!(
+                "`name` must not start with reserved prefix `{SEED_WAKE_RESERVED_NAME_PREFIX}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// #9661: Parse a canonical lowercase hyphenated non-nil UUID string for S4b `AgentCancelWake.job_id`.
+fn parse_canonical_non_nil_wake_uuid(raw: &str) -> Result<Uuid, (&'static str, String)> {
+    let id = Uuid::parse_str(raw).map_err(|_| {
+        (
+            AGENT_WAKE_INVALID_REQUEST,
+            "`job_id` must be a canonical non-nil lowercase UUID".to_string(),
+        )
+    })?;
+    if id.is_nil() || raw.len() != 36 || raw != id.hyphenated().to_string() {
+        return Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            "`job_id` must be a canonical non-nil lowercase UUID".to_string(),
+        ));
+    }
+    Ok(id)
+}
+
+// #9661: Raw wire request for S4b `AgentScheduleWake` (rejects `idempotency_key`, `every_seconds`,
+// #9661: `fresh`, `program_guard`, `when`, `timeout_seconds`, and all other unknown fields).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentScheduleWakeRequest {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    in_seconds: Option<u64>,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    watch_session_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    message: String,
+}
+
+// #9661: Parsed one-shot schedule or child-terminal trigger for S4b `AgentScheduleWake`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedWakeSchedule {
+    // #9661: Delayed self-wake (`mode: "resume"`) scheduled relative to commit time (`1..=86_400s`).
+    ResumeInSeconds(u64),
+    // #9661: Delayed self-wake (`mode: "resume"`) scheduled at an explicit clamped UTC timestamp.
+    ResumeAt(DateTime<Utc>),
+    // #9661: Controlled descendant terminal watch (`mode: "on_terminal"`).
+    OnTerminal(SeedSessionSelector),
+}
+
+// #9661: Validated S4b `AgentScheduleWake` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentScheduleWakeRequest {
+    pub schedule: SeedWakeSchedule,
+    pub name: Option<String>,
+    pub message: String,
+}
+
+// #9661: Parse and validate S4b `AgentScheduleWake` parameters against an explicit `now` timestamp
+// #9661: with strictly non-echoing diagnostics across CLI, MCP, and `seedd`.
+pub fn parse_schedule_wake_request_at(
+    params: &Value,
+    now: DateTime<Utc>,
+) -> Result<ParsedSeedAgentScheduleWakeRequest, (&'static str, String)> {
+    // #9661: Reject positional JSON arrays and non-object values explicitly (serde tuple fallback).
+    if !params.is_object() {
+        return Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            "AgentScheduleWake params must be a JSON object".to_string(),
+        ));
+    }
+    // #9661: Fixed constant diagnostic so arbitrary caller-supplied unknown JSON keys/values
+    // #9661: (including leaked session bearers or dropped fields) are never echoed in error strings.
+    let raw: RawSeedAgentScheduleWakeRequest =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+                AGENT_WAKE_INVALID_REQUEST,
+                "invalid AgentScheduleWake params: unexpected or malformed fields; check verb schema"
+                    .to_string(),
+            )
+        })?;
+    if raw.message.is_empty()
+        || raw.message.trim().is_empty()
+        || raw.message.len() > SEED_WAKE_MESSAGE_MAX_BYTES
+        || raw.message.contains('\0')
+    {
+        return Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            format!(
+                "`message` must be non-empty after trim, NUL-free, and 1..={SEED_WAKE_MESSAGE_MAX_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
+    if let Some(ref name) = raw.name {
+        validate_seed_wake_name(name)?;
+    }
+
+    let schedule = match raw.mode.as_deref() {
+        None | Some("resume") => {
+            if raw.watch_session_id.is_some() {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "`watch_session_id` is forbidden when `mode` is \"resume\"".to_string(),
+                ));
+            }
+            match (raw.in_seconds, raw.at.as_deref()) {
+                (Some(secs), None) => {
+                    if !(SEED_WAKE_MIN_IN_SECONDS..=SEED_WAKE_MAX_IN_SECONDS).contains(&secs) {
+                        return Err((
+                            AGENT_WAKE_INVALID_REQUEST,
+                            format!(
+                                "`in_seconds` must be in {SEED_WAKE_MIN_IN_SECONDS}..={SEED_WAKE_MAX_IN_SECONDS}"
+                            ),
+                        ));
+                    }
+                    SeedWakeSchedule::ResumeInSeconds(secs)
+                }
+                (None, Some(at_raw)) => {
+                    if at_raw.is_empty()
+                        || at_raw.len() > 64
+                        || at_raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    {
+                        return Err((
+                            AGENT_WAKE_INVALID_REQUEST,
+                            "`at` must be a valid RFC3339 timestamp".to_string(),
+                        ));
+                    }
+                    let parsed = DateTime::parse_from_rfc3339(at_raw)
+                        .map_err(|_| {
+                            (
+                                AGENT_WAKE_INVALID_REQUEST,
+                                "`at` must be a valid RFC3339 timestamp".to_string(),
+                            )
+                        })?
+                        .with_timezone(&Utc);
+                    let min_at = now - Duration::seconds(SEED_WAKE_AT_PAST_TOLERANCE_SECS);
+                    let max_at = now + Duration::seconds(SEED_WAKE_MAX_IN_SECONDS as i64);
+                    if parsed < min_at || parsed > max_at {
+                        return Err((
+                            AGENT_WAKE_INVALID_REQUEST,
+                            format!(
+                                "`at` must fall within (now - {SEED_WAKE_AT_PAST_TOLERANCE_SECS}s)..=(now + {SEED_WAKE_MAX_IN_SECONDS}s)"
+                            ),
+                        ));
+                    }
+                    let clamped = if parsed <= now { now } else { parsed };
+                    SeedWakeSchedule::ResumeAt(clamped)
+                }
+                _ => {
+                    return Err((
+                        AGENT_WAKE_INVALID_REQUEST,
+                        "mode \"resume\" requires exactly one of `in_seconds` or `at`".to_string(),
+                    ));
+                }
+            }
+        }
+        Some("on_terminal") => {
+            if raw.in_seconds.is_some() || raw.at.is_some() {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "`in_seconds` and `at` are forbidden when `mode` is \"on_terminal\""
+                        .to_string(),
+                ));
+            }
+            let Some(ref raw_watch) = raw.watch_session_id else {
+                return Err((
+                    AGENT_WAKE_INVALID_REQUEST,
+                    "mode \"on_terminal\" requires `watch_session_id`".to_string(),
+                ));
+            };
+            let selector = parse_seed_session_selector(raw_watch, AGENT_WAKE_INVALID_REQUEST)?;
+            SeedWakeSchedule::OnTerminal(selector)
+        }
+        Some(_) => {
+            return Err((
+                AGENT_WAKE_INVALID_REQUEST,
+                "`mode` must be \"resume\" or \"on_terminal\"".to_string(),
+            ));
+        }
+    };
+
+    Ok(ParsedSeedAgentScheduleWakeRequest {
+        schedule,
+        name: raw.name,
+        message: raw.message,
+    })
+}
+
+// #9661: Parse and validate S4b `AgentScheduleWake` parameters using current UTC time.
+pub fn parse_schedule_wake_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentScheduleWakeRequest, (&'static str, String)> {
+    parse_schedule_wake_request_at(params, Utc::now())
+}
+
+// #9661: Raw wire request for S4b `AgentListWakes` (rejects unknown fields without echoing).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentListWakesRequest {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    include_disabled: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+// #9661: Validated S4b `AgentListWakes` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSeedAgentListWakesRequest {
+    pub session_id: Option<SeedSessionSelector>,
+    pub include_disabled: bool,
+    pub limit: usize,
+}
+
+// #9661: Parse and validate S4b `AgentListWakes` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_list_wakes_request(
+    params: &Value,
+) -> Result<ParsedSeedAgentListWakesRequest, (&'static str, String)> {
+    // #9661: Reject positional JSON arrays and non-object/non-null values explicitly.
+    if !params.is_null() && !params.is_object() {
+        return Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            "AgentListWakes params must be null or a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentListWakesRequest = if params.is_null() {
+        RawSeedAgentListWakesRequest::default()
+    } else {
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+                AGENT_WAKE_INVALID_REQUEST,
+                "invalid AgentListWakes params: unexpected or malformed fields; check verb schema"
+                    .to_string(),
+            )
+        })?
+    };
+    let session_id = raw
+        .session_id
+        .as_deref()
+        .map(|s| parse_seed_session_selector(s, AGENT_WAKE_INVALID_REQUEST))
+        .transpose()?;
+    let limit = match raw.limit {
+        Some(v) if (1..=SEED_WAKE_LIST_MAX_LIMIT as i64).contains(&v) => v as usize,
+        Some(_) => {
+            return Err((
+                AGENT_WAKE_INVALID_REQUEST,
+                format!("`limit` must be in 1..={SEED_WAKE_LIST_MAX_LIMIT}"),
+            ));
+        }
+        None => SEED_WAKE_LIST_DEFAULT_LIMIT,
+    };
+    Ok(ParsedSeedAgentListWakesRequest {
+        session_id,
+        include_disabled: raw.include_disabled.unwrap_or(false),
+        limit,
+    })
+}
+
+// #9661: Raw wire request for S4b `AgentCancelWake` (rejects unknown fields without echoing).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeedAgentCancelWakeRequest {
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+// #9661: Validated selector for S4b `AgentCancelWake`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedWakeCancelSelector {
+    JobId(Uuid),
+    Name(String),
+}
+
+// #9661: Parse and validate S4b `AgentCancelWake` parameters identically across CLI, MCP, and `seedd`.
+pub fn parse_cancel_wake_request(
+    params: &Value,
+) -> Result<SeedWakeCancelSelector, (&'static str, String)> {
+    // #9661: Reject positional JSON arrays and non-object values explicitly.
+    if !params.is_object() {
+        return Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            "AgentCancelWake params must be a JSON object".to_string(),
+        ));
+    }
+    let raw: RawSeedAgentCancelWakeRequest =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
+                AGENT_WAKE_INVALID_REQUEST,
+                "invalid AgentCancelWake params: unexpected or malformed fields; check verb schema"
+                    .to_string(),
+            )
+        })?;
+    match (raw.job_id, raw.name) {
+        (Some(raw_id), None) => Ok(SeedWakeCancelSelector::JobId(
+            parse_canonical_non_nil_wake_uuid(&raw_id)?,
+        )),
+        (None, Some(name)) => {
+            validate_seed_wake_name(&name)?;
+            Ok(SeedWakeCancelSelector::Name(name))
+        }
+        _ => Err((
+            AGENT_WAKE_INVALID_REQUEST,
+            "AgentCancelWake requires exactly one of `job_id` or `name`".to_string(),
+        )),
+    }
+}
+
 // #9655: Parse and validate S6c hook-only `ClaimBoundaryMail` params (`null` or `{}` only,
 // #9655: bearer-safe fixed diagnostic never echoing caller-supplied keys or values).
 pub fn parse_claim_boundary_mail_request(params: &Value) -> Result<(), (&'static str, String)> {
@@ -1990,16 +2380,14 @@ pub fn parse_confirm_boundary_mail_request(
             "ConfirmBoundaryMail params must be a JSON object".to_string(),
         ));
     }
-    let raw: crate::boundary_mail_hook::ConfirmBoundaryMailParams = serde_json::from_value(
-        params.clone(),
-    )
-    .map_err(|_| {
-        (
+    let raw: crate::boundary_mail_hook::ConfirmBoundaryMailParams =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            (
             BOUNDARY_MAIL_INVALID_REQUEST,
             "invalid ConfirmBoundaryMail params: unexpected or malformed fields; check verb schema"
                 .to_string(),
         )
-    })?;
+        })?;
     if raw.message_ids.len() > BOUNDARY_MAIL_MAX_CONFIRM_IDS {
         return Err((
             BOUNDARY_MAIL_INVALID_REQUEST,
@@ -2108,9 +2496,9 @@ pub fn seed_authority_catalog_response(
 mod tests {
     use super::*;
 
-    // #9655: Verify `SEED_VERBS` holds all 21 S6c entries (17 MCP tools + 2 RpcRead + 2 Hook).
+    // #9661: Verify `SEED_VERBS` holds all 24 S4b entries (20 MCP tools + 2 RpcRead + 2 Hook; 22 cataloged).
     #[test]
-    fn seed_verbs_s6c_table_contains_twenty_one_entries_and_seventeen_mcp_tools() {
+    fn seed_verbs_s4b_table_contains_twenty_four_entries_and_twenty_mcp_tools() {
         let methods: Vec<&str> = SEED_VERBS.iter().map(|v| v.method).collect();
         assert_eq!(
             methods,
@@ -2132,6 +2520,9 @@ mod tests {
                 "AgentRestoreIssue",
                 "AgentSendMessage",
                 "AgentArchiveChild",
+                "AgentScheduleWake",
+                "AgentListWakes",
+                "AgentCancelWake",
                 "GetHealthStatus",
                 "GetDaemonCapabilities",
                 "ClaimBoundaryMail",
@@ -2139,7 +2530,7 @@ mod tests {
             ]
         );
         let catalog_methods: Vec<&str> = catalog_verbs().map(|v| v.method).collect();
-        assert_eq!(catalog_methods.len(), 19);
+        assert_eq!(catalog_methods.len(), 22);
         assert!(!catalog_methods.contains(&"ClaimBoundaryMail"));
         assert!(!catalog_methods.contains(&"ConfirmBoundaryMail"));
         let tools: Vec<&str> = mcp_tools().filter_map(|v| v.tool_name).collect();
@@ -2163,6 +2554,9 @@ mod tests {
                 "rsi_control_restore_issue",
                 "rsi_control_send_message",
                 "rsi_control_archive_child",
+                "rsi_control_schedule_wake",
+                "rsi_control_list_wakes",
+                "rsi_control_cancel_wake",
             ]
         );
         for verb in SEED_VERBS {
@@ -2195,9 +2589,9 @@ mod tests {
         assert_eq!(summary["pending"], false);
         assert_eq!(summary["view"], "summary");
         let controls = summary["controls"].as_array().unwrap();
-        // #9655: Hook-only verbs (`ClaimBoundaryMail`, `ConfirmBoundaryMail`) stay out of catalog responses.
+        // #9661: Hook-only verbs (`ClaimBoundaryMail`, `ConfirmBoundaryMail`) stay out of catalog responses (22 cataloged).
         assert_eq!(controls.len(), catalog_verbs().count());
-        assert_eq!(controls.len(), 19);
+        assert_eq!(controls.len(), 22);
         assert!(controls.iter().all(|c| {
             !matches!(
                 c["method"].as_str(),
@@ -2235,15 +2629,22 @@ mod tests {
         assert_eq!(controls[13]["native_tool"], "rsi_control_archive_issue");
         assert_eq!(controls[14]["method"], "AgentRestoreIssue");
         assert_eq!(controls[14]["native_tool"], "rsi_control_restore_issue");
-        // #9652: Verify S6b child messaging & archive entries occupy slots 15..=16 before RPC-only reads.
+        // #9661: Verify S6b child messaging & archive entries occupy slots 15..=16.
         assert_eq!(controls[15]["method"], "AgentSendMessage");
         assert_eq!(controls[15]["native_tool"], "rsi_control_send_message");
         assert_eq!(controls[16]["method"], "AgentArchiveChild");
         assert_eq!(controls[16]["native_tool"], "rsi_control_archive_child");
-        assert_eq!(controls[17]["method"], "GetHealthStatus");
-        assert!(controls[17].get("native_tool").is_none());
-        assert_eq!(controls[18]["method"], "GetDaemonCapabilities");
-        assert!(controls[18].get("native_tool").is_none());
+        // #9661: Verify S4b wake scheduling/listing/cancelling entries occupy slots 17..=19 before RPC-only reads.
+        assert_eq!(controls[17]["method"], "AgentScheduleWake");
+        assert_eq!(controls[17]["native_tool"], "rsi_control_schedule_wake");
+        assert_eq!(controls[18]["method"], "AgentListWakes");
+        assert_eq!(controls[18]["native_tool"], "rsi_control_list_wakes");
+        assert_eq!(controls[19]["method"], "AgentCancelWake");
+        assert_eq!(controls[19]["native_tool"], "rsi_control_cancel_wake");
+        assert_eq!(controls[20]["method"], "GetHealthStatus");
+        assert!(controls[20].get("native_tool").is_none());
+        assert_eq!(controls[21]["method"], "GetDaemonCapabilities");
+        assert!(controls[21].get("native_tool").is_none());
 
         let full = seed_authority_catalog_response(sid, &json!({"fields": "full"})).unwrap();
         assert_eq!(full["view"], "full");
@@ -2391,6 +2792,33 @@ mod tests {
                 "AgentArchiveChild",
                 "rsi_control_archive_child",
             ),
+            // #9661: Verify single-verb catalog lookups for S4b wake verbs.
+            (
+                "AgentScheduleWake",
+                "AgentScheduleWake",
+                "rsi_control_schedule_wake",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_schedule_wake",
+                "AgentScheduleWake",
+                "rsi_control_schedule_wake",
+            ),
+            ("AgentListWakes", "AgentListWakes", "rsi_control_list_wakes"),
+            (
+                "mcp__seed-agent__rsi_control_list_wakes",
+                "AgentListWakes",
+                "rsi_control_list_wakes",
+            ),
+            (
+                "AgentCancelWake",
+                "AgentCancelWake",
+                "rsi_control_cancel_wake",
+            ),
+            (
+                "mcp__seed-agent__rsi_control_cancel_wake",
+                "AgentCancelWake",
+                "rsi_control_cancel_wake",
+            ),
         ] {
             let detail = seed_authority_catalog_response(sid, &json!({"verb": spelling})).unwrap();
             assert_eq!(detail["control"]["method"], method);
@@ -2416,9 +2844,12 @@ mod tests {
             assert_eq!(code, AUTHORITY_CATALOG_INVALID_REQUEST, "{bad}");
         }
 
+        // #9661: Job and manager verbs remain strictly outside `SEED_VERBS`.
         for excluded in [
             "AgentSubmitJob",
-            "AgentScheduleWake",
+            "AgentGetJob",
+            "AgentCancelJob",
+            "AgentListJobs",
             "rsi_control_submit_job",
             "mcp__seed-agent__rsi_control_status",
             "mcp__rsi-agent__rsi_control_submit_job",
@@ -3108,6 +3539,156 @@ mod tests {
         ] {
             let (code, msg) = confirm.validate_params(&bad).unwrap_err();
             assert_eq!(code, BOUNDARY_MAIL_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+    }
+
+    // #9661: Verify strict narrowed schemas, non-object/array rejection, time window bounds,
+    // #9661: reserved name prefix blocking, canonical UUID checks, and non-echoing unknown-field
+    // #9661: rejection across S4b `AgentScheduleWake`, `AgentListWakes`, and `AgentCancelWake`.
+    #[test]
+    fn s4b_wake_validators_enforce_narrowed_schemas_and_non_echoing_errors() {
+        let now = Utc::now();
+        let sid = Uuid::new_v4();
+        let job_id = Uuid::new_v4();
+        let sentinel = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let max_msg = "w".repeat(SEED_WAKE_MESSAGE_MAX_BYTES);
+        let over_msg = "w".repeat(SEED_WAKE_MESSAGE_MAX_BYTES + 1);
+        let max_name = "n".repeat(SEED_WAKE_NAME_MAX_BYTES);
+        let over_name = "n".repeat(SEED_WAKE_NAME_MAX_BYTES + 1);
+        let at_past_ok = (now - Duration::seconds(3)).to_rfc3339();
+        let at_past_bad = (now - Duration::seconds(6)).to_rfc3339();
+        let at_future_ok = (now + Duration::seconds(60)).to_rfc3339();
+        let at_future_bad =
+            (now + Duration::seconds(SEED_WAKE_MAX_IN_SECONDS as i64 + 10)).to_rfc3339();
+
+        let sched = by_method("AgentScheduleWake").unwrap();
+        assert_eq!(sched.tool_name, Some("rsi_control_schedule_wake"));
+        for ok in [
+            json!({"in_seconds": 1, "message": "wake me"}),
+            json!({"mode": null, "in_seconds": 86_400, "name": max_name, "message": max_msg}),
+            json!({"mode": "resume", "at": at_future_ok, "message": "wake at"}),
+            json!({"mode": "resume", "at": at_past_ok, "message": "clamp to now"}),
+            json!({"mode": "on_terminal", "watch_session_id": sid, "message": "child done"}),
+            json!({"mode": "on_terminal", "watch_session_id": "01234567", "name": "watch-c1", "message": "child done"}),
+        ] {
+            assert_eq!(
+                parse_schedule_wake_request_at(&ok, now).map(|_| ()),
+                Ok(()),
+                "{ok}"
+            );
+        }
+        // #9661: Verify `at <= now` within 5s tolerance clamps cleanly to `now`.
+        let clamped = parse_schedule_wake_request_at(
+            &json!({"mode": "resume", "at": at_past_ok, "message": "clamp"}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(clamped.schedule, SeedWakeSchedule::ResumeAt(now));
+
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!(["resume", 10, null, null, null, "hi"]),
+            json!("string"),
+            json!({}),
+            json!({"message": "missing timing"}),
+            json!({"in_seconds": 0, "message": "zero"}),
+            json!({"in_seconds": 86_401, "message": "too far"}),
+            json!({"in_seconds": -1, "message": "negative"}),
+            json!({"in_seconds": 10, "at": at_future_ok, "message": "both timing"}),
+            json!({"at": at_past_bad, "message": "too old"}),
+            json!({"at": at_future_bad, "message": "too far"}),
+            json!({"at": "not-rfc3339", "message": "bad ts"}),
+            json!({"mode": "resume", "in_seconds": 10, "watch_session_id": sid, "message": "forbidden watch"}),
+            json!({"mode": "on_terminal", "message": "missing watch"}),
+            json!({"mode": "on_terminal", "watch_session_id": sid, "in_seconds": 10, "message": "forbidden in_seconds"}),
+            json!({"mode": "on_terminal", "watch_session_id": sid, "at": at_future_ok, "message": "forbidden at"}),
+            json!({"mode": "on_terminal", "watch_session_id": "--------", "message": "bad prefix"}),
+            json!({"mode": "when", "in_seconds": 10, "message": "when rejected"}),
+            json!({"mode": "fresh", "in_seconds": 10, "message": "fresh rejected"}),
+            json!({"in_seconds": 10, "message": ""}),
+            json!({"in_seconds": 10, "message": "   "}),
+            json!({"in_seconds": 10, "message": "bad\0msg"}),
+            json!({"in_seconds": 10, "message": over_msg}),
+            json!({"in_seconds": 10, "name": "", "message": "ok"}),
+            json!({"in_seconds": 10, "name": "   ", "message": "ok"}),
+            json!({"in_seconds": 10, "name": "bad\nname", "message": "ok"}),
+            json!({"in_seconds": 10, "name": "bad\0name", "message": "ok"}),
+            json!({"in_seconds": 10, "name": over_name, "message": "ok"}),
+            json!({"in_seconds": 10, "name": "background-process-1", "message": "ok"}),
+            json!({"in_seconds": 10, "name": "BACKGROUND-PROCESS-1", "message": "ok"}),
+            json!({"in_seconds": 10, "name": " background-process-1", "message": "ok"}),
+            json!({"in_seconds": 10, "message": "ok", "idempotency_key": "k1"}),
+            json!({"in_seconds": 10, "message": "ok", "every_seconds": 60}),
+            json!({"in_seconds": 10, "message": "ok", "fresh": true}),
+            json!({"in_seconds": 10, "message": "ok", "program_guard": true}),
+            json!({"in_seconds": 10, "message": "ok", "when": {"jobs_terminal": []}}),
+            json!({"in_seconds": 10, "message": "ok", "timeout_seconds": 60}),
+            json!({"in_seconds": 10, "message": "ok", sentinel: true}),
+        ] {
+            let (code, msg) = parse_schedule_wake_request_at(&bad, now).unwrap_err();
+            assert_eq!(code, AGENT_WAKE_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+
+        let list = by_method("AgentListWakes").unwrap();
+        assert_eq!(list.tool_name, Some("rsi_control_list_wakes"));
+        for ok in [
+            Value::Null,
+            json!({}),
+            json!({"session_id": null, "include_disabled": null, "limit": null}),
+            json!({"session_id": sid, "include_disabled": true, "limit": 1}),
+            json!({"session_id": "01234567", "include_disabled": false, "limit": 100}),
+        ] {
+            assert_eq!(list.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            json!([]),
+            json!([sid, false, 50]),
+            json!("str"),
+            json!({"session_id": "--------"}),
+            json!({"session_id": "1234567"}),
+            json!({"limit": 0}),
+            json!({"limit": 101}),
+            json!({"include_disabled": "yes"}),
+            json!({sentinel: true}),
+        ] {
+            let (code, msg) = list.validate_params(&bad).unwrap_err();
+            assert_eq!(code, AGENT_WAKE_INVALID_REQUEST, "{bad}");
+            assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
+        }
+
+        let cancel = by_method("AgentCancelWake").unwrap();
+        assert_eq!(cancel.tool_name, Some("rsi_control_cancel_wake"));
+        for ok in [
+            json!({"job_id": job_id}),
+            json!({"job_id": job_id, "name": null}),
+            json!({"name": "my-wake"}),
+            json!({"job_id": null, "name": "my-wake"}),
+        ] {
+            assert_eq!(cancel.validate_params(&ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!([job_id, null]),
+            json!({}),
+            json!({"job_id": null, "name": null}),
+            json!({"job_id": job_id, "name": "both"}),
+            json!({"job_id": job_id.to_string().to_uppercase()}),
+            json!({"job_id": Uuid::nil()}),
+            json!({"job_id": "not-a-uuid"}),
+            json!({"name": ""}),
+            json!({"name": "   "}),
+            json!({"name": "bad\x07ctrl"}),
+            json!({"name": "background-process-abc"}),
+            json!({"name": "Background-Process-abc"}),
+            json!({"name": "my-wake", "idempotency_key": "k1"}),
+            json!({"name": "my-wake", sentinel: true}),
+        ] {
+            let (code, msg) = cancel.validate_params(&bad).unwrap_err();
+            assert_eq!(code, AGENT_WAKE_INVALID_REQUEST, "{bad}");
             assert!(!msg.contains(sentinel), "must not echo sentinel: {msg}");
         }
     }

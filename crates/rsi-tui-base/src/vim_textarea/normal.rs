@@ -244,8 +244,7 @@ fn dispatch_normal(
         return run_normal_motion(textarea, state, motion, raw_count, wrap_width);
     }
     let result = match key.code {
-        // `CTRL-Q`: blockwise visual mode (`CTRL-V` pastes the clipboard on
-        // every surface, #6585 S12).
+        // #1380: `CTRL-Q`: blockwise visual mode (`CTRL-V` is the paste key, #6585 S12).
         KeyCode::Char('q')
             if key.modifiers.contains(KeyModifiers::CONTROL) && caps.has(VimCap::VisualBlock) =>
         {

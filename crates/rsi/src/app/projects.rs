@@ -117,22 +117,77 @@ impl App {
         }
 
         if !orphaned_indices.is_empty() {
+            let mut operators_tab_changed = false;
             for idx in orphaned_indices.into_iter().rev() {
-                if self.tabs.len() > 1 {
-                    self.tabs.remove(idx);
-                    if self.active_tab >= self.tabs.len() {
-                        self.active_tab = self.tabs.len() - 1;
-                    }
-                } else {
-                    self.tabs[0].project_id = None;
-                }
+                operators_tab_changed |= self.remove_tab_of_a_project_that_is_gone(idx);
             }
-            self.sync_project_filter();
+            self.sync_project_filter_after_tabs_were_removed(operators_tab_changed);
             self.prune_pre_issues_panes_of_closed_leaves();
             return true;
         }
 
         changed
+    }
+
+    /// Remove the tab at `idx`, whose project is gone, and keep `active_tab`
+    /// on the tab the operator is on: a tab removed before it moves the index
+    /// down with it. The only tab is not removed; it shows every project.
+    /// Answers whether the operator's tab was removed or lost its project, so
+    /// that the active tab now shows another list (#1380).
+    fn remove_tab_of_a_project_that_is_gone(&mut self, idx: usize) -> bool {
+        if self.tabs.len() <= 1 {
+            self.tabs[0].project_id = None;
+            return true;
+        }
+        self.tabs.remove(idx);
+        let removed_the_operators_tab = idx == self.active_tab;
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        removed_the_operators_tab
+    }
+
+    /// Sync the project filter after `update_projects` removed tabs. When the
+    /// operator's tab is still the active one and the filter is already its
+    /// project, its list cursor and scroll stay where they were: the filtered
+    /// order is recalculated and the state saved, and the selection is not
+    /// reset (#1380).
+    fn sync_project_filter_after_tabs_were_removed(&mut self, operators_tab_changed: bool) {
+        if operators_tab_changed || self.current_project_id != self.active_project_id() {
+            self.sync_project_filter();
+            return;
+        }
+        self.recalculate_filtered_order();
+        PersistedState::capture(self).save();
+    }
+
+    /// What the terminal does after the daemon deleted project `project_id`
+    /// (#1380), from the project picker and from the delete command alike:
+    /// the project leaves the list through `update_projects`, so its tabs
+    /// are swept at once and the operator's tab is kept as a projects list
+    /// without that project keeps it. A filter that still names the project
+    /// is cleared, and the operator is told.
+    pub(crate) fn forget_deleted_project(&mut self, project_id: Uuid) {
+        let name = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let remaining: Vec<Project> = self
+            .projects
+            .iter()
+            .filter(|p| p.id != project_id)
+            .cloned()
+            .collect();
+        let _ = self.update_projects(remaining);
+        if self.current_project_id == Some(project_id) {
+            self.set_project_filter(None);
+        }
+        self.notify_success(format!("Deleted project: {}", name));
     }
 
     /// Open a new workspace tab for a project.

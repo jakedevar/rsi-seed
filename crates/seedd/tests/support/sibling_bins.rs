@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use rsi_common::seed_verbs::{
     AGENT_ARCHIVE_INVALID_REQUEST, AGENT_ISSUE_INVALID_REQUEST, AGENT_SEND_INVALID_REQUEST,
-    BOUNDARY_MAIL_INVALID_REQUEST, SEED_AGENT_MESSAGE_MAX_BYTES, SeedVerb, SeedVerbKind,
+    AGENT_WAKE_INVALID_REQUEST, BOUNDARY_MAIL_INVALID_REQUEST, SEED_AGENT_MESSAGE_MAX_BYTES,
+    SEED_WAKE_MESSAGE_MAX_BYTES, SeedVerb, SeedVerbKind,
 };
 
 // #9649: Environment toggle requiring fresh sibling binaries instead of skipping stale target-pool copies.
@@ -46,6 +47,14 @@ const S6C_CONFIRM_UNKNOWN_KEY_PROBE_JSON: &str =
     r#"{"message_ids":[],"probe_unknown_secret_key_9655":true}"#;
 const S6C_HOOK_OFFLINE_PROBE_STDIN: &str =
     r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion"}"#;
+
+// #9661: Offline S4b behavioral probes distinguishing fresh 24-verb / 20-MCP-tool S4b sibling
+// #9661: binaries (`AgentScheduleWake`, `AgentListWakes`, `AgentCancelWake`) from stale copies.
+const S4B_SCHEDULE_ARRAY_PROBE_JSON: &str = r#"["resume",60,null,null,null,"probe"]"#;
+const S4B_UNKNOWN_KEY_SENTINEL: &str = "probe_unknown_secret_key_9661";
+const S4B_SCHEDULE_UNKNOWN_KEY_PROBE_JSON: &str = r#"{"mode":"resume","in_seconds":60,"message":"probe","idempotency_key":"drop","probe_unknown_secret_key_9661":true}"#;
+const S4B_CANCEL_BOTH_PROBE_JSON: &str =
+    r#"{"job_id":"12345678-1234-4123-8123-123456789abc","name":"probe"}"#;
 
 // #9649: Nonexistent socket path ensuring offline behavioral probes never contact any live daemon.
 const NONEXISTENT_PROBE_SOCKET: &str = "/nonexistent-seed-9645-freshness-probe.sock";
@@ -175,6 +184,10 @@ pub fn probe_sibling_mcp_with_timeout(
     // #9652: Run S6b behavioral array-rejection probe when the expected tool list includes S6b tools.
     let check_s6b = expected_tools.contains(&"rsi_control_send_message")
         && expected_tools.contains(&"rsi_control_archive_child");
+    // #9661: Run S4b behavioral wake-validation probes when expected tools include S4b wake tools.
+    let check_s4b = expected_tools.contains(&"rsi_control_schedule_wake")
+        && expected_tools.contains(&"rsi_control_list_wakes")
+        && expected_tools.contains(&"rsi_control_cancel_wake");
     let mut child = match Command::new(mcp_bin)
         .arg("--seed")
         .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
@@ -307,6 +320,45 @@ pub fn probe_sibling_mcp_with_timeout(
             }
         });
         probe_payload.push_str(&format!("{send_req}\n{arch_req}\n{unk_req}\n"));
+    }
+    if check_s4b {
+        // #9661: Behavioral probe: fresh S4b binary must reject positional arrays, unknown keys
+        // #9661: (non-echoing), and dual-selector cancels client-side before touching socket.
+        let sched_arr_args: serde_json::Value =
+            serde_json::from_str(S4B_SCHEDULE_ARRAY_PROBE_JSON).expect("valid s4b array probe");
+        let sched_unk_args: serde_json::Value =
+            serde_json::from_str(S4B_SCHEDULE_UNKNOWN_KEY_PROBE_JSON)
+                .expect("valid s4b unknown-key probe");
+        let cancel_both_args: serde_json::Value =
+            serde_json::from_str(S4B_CANCEL_BOTH_PROBE_JSON).expect("valid s4b cancel probe");
+        let s4b_arr_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_schedule_wake",
+                "arguments": sched_arr_args,
+            }
+        });
+        let s4b_unk_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_schedule_wake",
+                "arguments": sched_unk_args,
+            }
+        });
+        let s4b_cancel_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "rsi_control_cancel_wake",
+                "arguments": cancel_both_args,
+            }
+        });
+        probe_payload.push_str(&format!("{s4b_arr_req}\n{s4b_unk_req}\n{s4b_cancel_req}\n"));
     }
     let write_res = stdin
         .write_all(probe_payload.as_bytes())
@@ -530,6 +582,74 @@ pub fn probe_sibling_mcp_with_timeout(
                     "behavioral probe: `rsi_control_send_message` echoed unknown key or skipped client validation (got {unk_reply})"
                 ),
             };
+        }
+    }
+
+    if check_s4b {
+        // #9661: Verify S4b `rsi_control_schedule_wake` advertises `message.maxLength == 16384`.
+        let wake_max_len = tools
+            .iter()
+            .find(|entry| entry["name"] == "rsi_control_schedule_wake")
+            .and_then(|entry| entry["inputSchema"]["properties"]["message"]["maxLength"].as_u64());
+        if wake_max_len != Some(SEED_WAKE_MESSAGE_MAX_BYTES as u64) {
+            return SiblingMcpProbe::Stale {
+                path: mcp_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `rsi_control_schedule_wake` message maxLength {wake_max_len:?} != expected {SEED_WAKE_MESSAGE_MAX_BYTES}"
+                ),
+            };
+        }
+        let s4b_base = 1 + usize::from(check_s2b_action) + (usize::from(check_s6b) * 3);
+        for (offset, expected_id, label, check_no_echo) in [
+            (0_usize, 6_i64, "rsi_control_schedule_wake array", false),
+            (
+                1_usize,
+                7_i64,
+                "rsi_control_schedule_wake unknown-key",
+                true,
+            ),
+            (
+                2_usize,
+                8_i64,
+                "rsi_control_cancel_wake dual-selector",
+                false,
+            ),
+        ] {
+            let Some(reply_line) = lines.get(s4b_base + offset) else {
+                return SiblingMcpProbe::Stale {
+                    path: mcp_bin.to_path_buf(),
+                    reason: format!("behavioral probe: missing tools/call reply for `{label}`"),
+                };
+            };
+            let call_reply: serde_json::Value = match serde_json::from_str(reply_line) {
+                Ok(value) => value,
+                Err(err) => {
+                    return SiblingMcpProbe::Stale {
+                        path: mcp_bin.to_path_buf(),
+                        reason: format!("behavioral probe: invalid `{label}` JSON: {err}"),
+                    };
+                }
+            };
+            let ok = call_reply["id"] == expected_id
+                && call_reply["result"]["isError"] == true
+                && call_reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| {
+                        (!check_no_echo || !text.contains(S4B_UNKNOWN_KEY_SENTINEL))
+                            && serde_json::from_str::<serde_json::Value>(text)
+                                .ok()
+                                .is_some_and(|body| {
+                                    body["detail"]["code"] == AGENT_WAKE_INVALID_REQUEST
+                                })
+                    });
+            if !ok {
+                return SiblingMcpProbe::Stale {
+                    path: mcp_bin.to_path_buf(),
+                    reason: format!(
+                        "behavioral probe: `{label}` failed client validation or echoed unknown key (got {call_reply})"
+                    ),
+                };
+            }
         }
     }
 
@@ -1080,6 +1200,108 @@ pub fn probe_sibling_rpc_with_timeout(
                     "behavioral probe: `--seed boundary-mail-hook` did not execute hook subcommand (status={status})"
                 ),
             };
+        }
+    }
+
+    // #9661: Offline S4b probes: verify `AgentScheduleWake`, `AgentListWakes`, and
+    // #9661: `AgentCancelWake` `--schema` parity plus client-side non-echoing unknown-key,
+    // #9661: positional-array, and dual-selector refusals before touching socket.
+    for wake_method in ["AgentScheduleWake", "AgentListWakes", "AgentCancelWake"] {
+        let Some(wake_verb) = verbs.iter().find(|v| v.method == wake_method) else {
+            continue;
+        };
+        let mut wake_schema_cmd = Command::new(rpc_bin);
+        wake_schema_cmd
+            .args(["--seed", wake_method, "--schema"])
+            .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+        let (schema_status, schema_stdout, _) =
+            match run_output_with_timeout(&mut wake_schema_cmd, timeout) {
+                Ok(out) => out,
+                Err(reason) => {
+                    return SiblingRpcProbe::Stale {
+                        path: rpc_bin.to_path_buf(),
+                        reason: format!("behavioral probe `{wake_method} --schema`: {reason}"),
+                    };
+                }
+            };
+        let schema_ok = schema_status.success()
+            && serde_json::from_slice::<serde_json::Value>(&schema_stdout)
+                .ok()
+                .is_some_and(|env| {
+                    env["method"] == wake_method && env["parameters"] == wake_verb.parameters()
+                });
+        if !schema_ok {
+            return SiblingRpcProbe::Stale {
+                path: rpc_bin.to_path_buf(),
+                reason: format!(
+                    "behavioral probe: `{wake_method} --schema` missing or mismatched (pre-S4b binary)"
+                ),
+            };
+        }
+    }
+
+    if verbs.iter().any(|v| v.method == "AgentScheduleWake") {
+        for (method, label, payload, check_no_echo) in [
+            (
+                "AgentScheduleWake",
+                "array",
+                S4B_SCHEDULE_ARRAY_PROBE_JSON,
+                false,
+            ),
+            (
+                "AgentScheduleWake",
+                "unknown-key",
+                S4B_SCHEDULE_UNKNOWN_KEY_PROBE_JSON,
+                true,
+            ),
+            (
+                "AgentCancelWake",
+                "dual-selector",
+                S4B_CANCEL_BOTH_PROBE_JSON,
+                false,
+            ),
+        ] {
+            let mut wake_cmd = Command::new(rpc_bin);
+            wake_cmd
+                .args([
+                    "--seed",
+                    "--socket",
+                    NONEXISTENT_PROBE_SOCKET,
+                    method,
+                    "--params",
+                    payload,
+                ])
+                .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1");
+            let (probe_status, probe_stdout, _) =
+                match run_output_with_timeout(&mut wake_cmd, timeout) {
+                    Ok(out) => out,
+                    Err(reason) => {
+                        return SiblingRpcProbe::Stale {
+                            path: rpc_bin.to_path_buf(),
+                            reason: format!("behavioral probe `{method}` ({label}): {reason}"),
+                        };
+                    }
+                };
+            let rejected = probe_status.code() == Some(1)
+                && serde_json::from_slice::<serde_json::Value>(&probe_stdout)
+                    .ok()
+                    .is_some_and(|body| {
+                        body["error"]["code"] == "invalid_input"
+                            && body["error"]["reason"] == AGENT_WAKE_INVALID_REQUEST
+                            && (!check_no_echo
+                                || !body["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .contains(S4B_UNKNOWN_KEY_SENTINEL))
+                    });
+            if !rejected {
+                return SiblingRpcProbe::Stale {
+                    path: rpc_bin.to_path_buf(),
+                    reason: format!(
+                        "behavioral probe: `{method}` ({label}) failed client validation or echoed unknown key (status={probe_status})"
+                    ),
+                };
+            }
         }
     }
 

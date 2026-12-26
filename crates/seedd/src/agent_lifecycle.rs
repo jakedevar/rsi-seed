@@ -1314,7 +1314,7 @@ async fn archive_child_inner(
     let spawns = daemon.sandboxes.hold_spawns().await;
     let response = {
         let store = daemon.store.lock().await;
-        tokio::task::block_in_place(|| -> Result<Value> {
+        tokio::task::block_in_place(|| -> Result<(Value, bool)> {
             let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
 
             // #9652: Re-verify live token + caller `Running` inside `IMMEDIATE` tx before any write.
@@ -1364,13 +1364,16 @@ async fn archive_child_inner(
                     ));
                 }
                 tx.commit()?;
-                return Ok(json!({
-                    "session_id": parsed.session_id,
-                    "status": "Archived",
-                    "prior_status": parsed.prior_status,
-                    "already_archived": parsed.already_archived,
-                    "deduplicated": true,
-                }));
+                return Ok((
+                    json!({
+                        "session_id": parsed.session_id,
+                        "status": "Archived",
+                        "prior_status": parsed.prior_status,
+                        "already_archived": parsed.already_archived,
+                        "deduplicated": true,
+                    }),
+                    false,
+                ));
             }
 
             let target_row: Option<(String, String)> = tx
@@ -1450,6 +1453,17 @@ async fn archive_child_inner(
                 ));
             }
 
+            // #9661: Safety gate 5 — refuse archiving a child that still holds ANY enabled
+            // #9661: unprotected wake (`resume` or `on_terminal`) until it is cancelled or fires.
+            if crate::agent_wakes::target_has_enabled_unprotected_wake_tx(&store, &tx, target_id)? {
+                return Err(structured_refusal(
+                    "child_has_active_wake",
+                    format!(
+                        "session {target_id} still has an enabled wake; cancel or wait for it to fire before archiving"
+                    ),
+                ));
+            }
+
             let now = canonical_timestamp(Utc::now());
             let (prior_status, already_archived) = if status == SessionStatus::Archived {
                 // #9652: Clean idempotent behavior on a fresh key when child is already `Archived`.
@@ -1504,15 +1518,22 @@ async fn archive_child_inner(
             )?;
 
             tx.commit()?;
-            Ok(json!({
-                "session_id": target_id,
-                "status": "Archived",
-                "prior_status": prior_status,
-                "already_archived": already_archived,
-                "deduplicated": false,
-            }))
+            Ok((
+                json!({
+                    "session_id": target_id,
+                    "status": "Archived",
+                    "prior_status": prior_status,
+                    "already_archived": already_archived,
+                    "deduplicated": false,
+                }),
+                !already_archived,
+            ))
         })?
     };
     drop(spawns);
-    Ok(scrub_response_json(response))
+    // #9661: I4 — Notify the Seed wakes runner after archiving a child so dependent watches evaluate promptly.
+    if response.1 {
+        daemon.notify_operator_messages();
+    }
+    Ok(scrub_response_json(response.0))
 }

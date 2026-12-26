@@ -221,6 +221,8 @@ mod tests {
 
     #[test]
     fn macos_scan_sees_an_open_descriptor_and_a_child_cwd_beneath_the_target() {
+        // #1658: serialize real macOS process scans against tests that install proc_root_override.
+        let _isolation = super::super::reclaim_test_isolation_for_test();
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let target = root.join("target");
@@ -244,6 +246,7 @@ mod tests {
 
     #[test]
     fn macos_scan_sees_a_child_holding_a_target_file_with_its_cwd_outside() {
+        let _isolation = super::super::reclaim_test_isolation_for_test();
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let target = root.join("target");

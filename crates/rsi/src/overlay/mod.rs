@@ -186,6 +186,17 @@ fn text_overlay_is_in_normal_mode(overlay: &OverlayState) -> bool {
     }
 }
 
+/// Whether `key` is a character with Control or Alt held (#1380). In a
+/// Settings pane and on a prompt's settings side such a chord is not the
+/// character's command. Shift alone is plain: `J` arrives with Shift or with
+/// no modifier.
+pub(crate) fn is_chord_of_a_character(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// Whether `key` is Ctrl-M, the chord that opens and closes a model picker.
 fn is_model_picker_toggle_key(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'))
@@ -198,9 +209,9 @@ fn is_model_picker_toggle_key(key: KeyEvent) -> bool {
 /// `?` goes on to the help and Ctrl-M to the handler that toggles the picker.
 /// Plain Space (no Control, no Alt) goes on only where the caller says it
 /// closes the picker (`space_closes_picker`): on a Settings Model Roles row
-/// and on the Model row of a prompt's settings side. The global picker's
-/// caller never asks about Ctrl-M: `dismissed_by_the_toggle_key` answers it
-/// first.
+/// and on the Model row of a prompt's settings side. Ctrl-M goes on from a
+/// prompt's picker only: the global picker's caller and Settings' caller
+/// never ask about it, `dismissed_by_the_toggle_key` answers it first.
 pub(crate) fn passes_open_model_picker(key: KeyEvent, space_closes_picker: bool) -> bool {
     if launch_settings::is_help_key(key) || is_model_picker_toggle_key(key) {
         return true;
@@ -212,11 +223,14 @@ pub(crate) fn passes_open_model_picker(key: KeyEvent, space_closes_picker: bool)
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
-/// The global picker's answer to `key` (#1380): a Ctrl-M the picker ignored
-/// dismisses it where the key stands, which is what the keymap's toggle does
-/// with the picker open. Passing the key on would not reach that toggle over
-/// a typing input bar, where Ctrl-M is a line break in the draft.
-fn dismissed_by_the_toggle_key(
+/// The answer of the global picker and of Settings' picker to `key` (#1380):
+/// a Ctrl-M the picker ignored dismisses it where the key stands. For the
+/// global picker that is what the keymap's toggle does with the picker open;
+/// passing the key on would not reach that toggle over a typing input bar,
+/// where Ctrl-M is a line break in the draft. Passed on from Settings' open
+/// picker, the key would reach that toggle and open the global picker over
+/// Settings' picker.
+pub(crate) fn dismissed_by_the_toggle_key(
     action: crate::widget::model_dropdown::ModelDropdownAction,
     key: KeyEvent,
 ) -> crate::widget::model_dropdown::ModelDropdownAction {

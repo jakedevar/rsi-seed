@@ -1016,18 +1016,19 @@ fn a_trusted_shell_filter_and_the_daemons_own_hooks_still_run_8573() {
         "refs/heads/kept",
         "HEAD",
     ]);
-    let switch = hook_switch_of(&update).unwrap();
+    // #1657: handle PerNameOnly git (Err from hook_switch_of) without panicking when trusted hooks cannot be isolated.
+    let switch = hook_switch_of(&update);
     let hardened = harden_if_sandbox_command_within(&mut update, ProbeBounds::DAEMON_UNBOUNDED);
     let update = update.output().unwrap();
     let mut ran_now = ran(&marks);
     ran_now.sort();
     match switch {
-        HookSwitch::ConfiguredOnly => {
+        Ok(HookSwitch::ConfiguredOnly) => {
             assert_eq!(hardened, Ok(()));
             assert!(update.status.success(), "{update:?}");
             assert_eq!(ran_now, ["reference-transaction", "trusted"]);
         }
-        HookSwitch::Every => {
+        Ok(HookSwitch::Every) | Err(_) => {
             let refused = hardened.unwrap_err();
             assert!(refused.starts_with(HOOK_ISOLATION_UNPROVEN), "{refused}");
             assert!(!update.status.success(), "{update:?}");
@@ -1077,12 +1078,13 @@ fn a_hook_the_sandbox_configures_after_the_probe_never_runs_in_a_daemon_transact
     assert_eq!(ran(&marks), Vec::<String>::new());
 
     let with_trusted = with_trusted.output().unwrap();
-    match hook_switch_of(&Command::new("git")).unwrap() {
-        HookSwitch::ConfiguredOnly => {
+    // #1657: handle PerNameOnly git (Err from hook_switch_of) the same fail-closed way as HookSwitch::Every.
+    match hook_switch_of(&Command::new("git")) {
+        Ok(HookSwitch::ConfiguredOnly) => {
             assert!(with_trusted.status.success(), "{with_trusted:?}");
             assert_eq!(ran(&marks), ["daemon"]);
         }
-        HookSwitch::Every => {
+        Ok(HookSwitch::Every) | Err(_) => {
             assert!(!with_trusted.status.success(), "{with_trusted:?}");
             assert_eq!(ran(&marks), Vec::<String>::new());
         }
@@ -1334,6 +1336,302 @@ fn harden_linked_worktree_removal_matches_with_and_without_sandbox_exec_wrapper_
         );
         assert_eq!(err_wrapped, err_plain);
         assert!(wrapped_held.get_envs().any(|(key, value)| {
+            key == "GIT_CONFIG_COUNT" && value == Some(OsStr::new(DISARM_REFUSED_COUNT))
+        }));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_probe_time_configured_hook_is_disarmed_and_commit_still_lands_1657() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, marks) = sandbox_repo(temp.path());
+    for (key, value) in [
+        (
+            "hook.early.command",
+            format!("touch {}/early-hook", marks.display()),
+        ),
+        ("hook.early.event", "pre-commit".to_owned()),
+    ] {
+        plain_git(&root, &["config", key, &value]);
+    }
+    let output = hardened(&root, &["commit", "-q", "--allow-empty", "-m", "clean"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(ran(&marks), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_config_hook_via_include_worktree_or_ref_transaction_never_runs_1657() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, marks) = sandbox_repo(temp.path());
+
+    // #1657: late creation of an included file referenced at probe time cannot execute a hook.
+    plain_git(&root, &["config", "include.path", "late.cfg"]);
+    let mut commit_inc = Command::new("git");
+    commit_inc
+        .current_dir(&root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["commit", "-q", "--allow-empty", "-m", "late-inc"])
+        .stdin(Stdio::null());
+    harden_if_sandbox_command(&mut commit_inc);
+    std::fs::write(
+        root.join(".git/late.cfg"),
+        format!(
+            "[hook \"lateinc\"]\n\tcommand = touch {}/lateinc\n\tevent = pre-commit\n",
+            marks.display()
+        ),
+    )
+    .unwrap();
+    let _ = commit_inc.output().unwrap();
+    assert_eq!(ran(&marks), Vec::<String>::new());
+    std::fs::remove_file(root.join(".git/late.cfg")).unwrap();
+
+    // #1657: late creation of config.worktree cannot execute a configured hook.
+    plain_git(&root, &["config", "extensions.worktreeConfig", "true"]);
+    let mut commit_wt = Command::new("git");
+    commit_wt
+        .current_dir(&root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["commit", "-q", "--allow-empty", "-m", "late-wt"])
+        .stdin(Stdio::null());
+    harden_if_sandbox_command(&mut commit_wt);
+    std::fs::write(
+        root.join(".git/config.worktree"),
+        format!(
+            "[hook \"latewt\"]\n\tcommand = touch {}/latewt\n\tevent = pre-commit\n",
+            marks.display()
+        ),
+    )
+    .unwrap();
+    let _ = commit_wt.output().unwrap();
+    assert_eq!(ran(&marks), Vec::<String>::new());
+    std::fs::remove_file(root.join(".git/config.worktree")).unwrap();
+
+    // #1657: a late reference-transaction hook cannot execute under update-ref.
+    let mut update = Command::new("git");
+    update
+        .current_dir(&root)
+        .args(["update-ref", "refs/heads/late-tx", "HEAD"])
+        .stdin(Stdio::null());
+    harden_if_sandbox_command(&mut update);
+    for (key, value) in [
+        (
+            "hook.latetx.command",
+            format!("touch {}/latetx", marks.display()),
+        ),
+        ("hook.latetx.event", "reference-transaction".to_owned()),
+    ] {
+        plain_git(&root, &["config", key, &value]);
+    }
+    let _ = update.output().unwrap();
+    assert_eq!(ran(&marks), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn config_snapshot_pre_exec_refuses_drifted_and_created_files_1657() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("cfgdir");
+    std::fs::create_dir(&dir).unwrap();
+    let present = dir.join("config");
+    let empty = dir.join("empty.cfg");
+    let absent = dir.join("config.worktree");
+    let mark = temp.path().join("ran");
+    std::fs::write(&present, "[core]\n\tbare = false\n").unwrap();
+    std::fs::write(&empty, "").unwrap();
+
+    let pinned_dir = exec_fence::snapshot_dir(&dir).unwrap();
+    let present_snap = exec_fence::snapshot_file(&present).unwrap();
+    let empty_snap = exec_fence::snapshot_file(&empty).unwrap();
+    let absent_snap = exec_fence::snapshot_file(&absent).unwrap();
+    assert!(!present_snap.is_missing() && !present_snap.is_empty_present());
+    assert!(!empty_snap.is_missing() && empty_snap.is_empty_present());
+    assert!(absent_snap.is_missing() && !absent_snap.is_empty_present());
+
+    let snapshot = exec_fence::ConfigSnapshot {
+        dirs: vec![pinned_dir],
+        files: vec![present_snap, empty_snap, absent_snap],
+    };
+    let mut unchanged = Command::new("/bin/sh");
+    unchanged.args(["-c", "exit 0"]);
+    exec_fence::confine_config_snapshot(&mut unchanged, &snapshot);
+    let ok = unchanged.output().unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+
+    std::fs::write(&absent, "[hook \"late\"]\n\tcommand = true\n").unwrap();
+    let mut created = Command::new("/bin/sh");
+    created.args(["-c", &format!(": > {}", mark.display())]);
+    exec_fence::confine_config_snapshot(&mut created, &snapshot);
+    let created_out = created.output().unwrap();
+    assert_eq!(created_out.status.code(), Some(128), "{created_out:?}");
+    assert!(created_out.stderr.is_empty(), "{created_out:?}");
+    assert!(!mark.exists());
+
+    std::fs::remove_file(&absent).unwrap();
+    std::fs::write(&present, "[core]\n\tbare = true\n").unwrap();
+    let mut mutated = Command::new("/bin/sh");
+    mutated.args(["-c", &format!(": > {}", mark.display())]);
+    exec_fence::confine_config_snapshot(&mut mutated, &snapshot);
+    let mutated_out = mutated.output().unwrap();
+    assert_eq!(mutated_out.status.code(), Some(128), "{mutated_out:?}");
+    assert!(mutated_out.stderr.is_empty(), "{mutated_out:?}");
+    assert!(!mark.exists());
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn per_name_only_mode_refuses_mutated_config_and_dormant_conditional_includes_1657() {
+    use crate::sandbox_git::hook_isolation::{
+        HookIsolationMode, with_hook_isolation_mode_for_test,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, marks) = sandbox_repo(temp.path());
+
+    with_hook_isolation_mode_for_test(HookIsolationMode::PerNameOnly, || {
+        let unchanged = hardened(&root, &["commit", "-q", "--allow-empty", "-m", "ok"]);
+        assert!(unchanged.status.success(), "{unchanged:?}");
+
+        let mut mutated = Command::new("git");
+        mutated
+            .current_dir(&root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["commit", "-q", "--allow-empty", "-m", "mutated"])
+            .stdin(Stdio::null());
+        harden_if_sandbox_command(&mut mutated);
+        plain_git(
+            &root,
+            &[
+                "config",
+                "hook.late.command",
+                &format!("touch {}/mutated", marks.display()),
+            ],
+        );
+        plain_git(&root, &["config", "hook.late.event", "pre-commit"]);
+        let output = mutated.output().unwrap();
+        assert_eq!(output.status.code(), Some(128), "{output:?}");
+        assert_eq!(ran(&marks), Vec::<String>::new());
+
+        std::fs::write(
+            root.join(".git/dormant.cfg"),
+            format!(
+                "[hook \"dormant\"]\n\tcommand = touch {}/dormant\n\tevent = pre-commit\n",
+                marks.display()
+            ),
+        )
+        .unwrap();
+        plain_git(
+            &root,
+            &["config", "includeIf.onbranch:other.path", "dormant.cfg"],
+        );
+        let mut dormant = Command::new("git");
+        dormant
+            .current_dir(&root)
+            .args(["commit", "-q", "--allow-empty", "-m", "dormant"])
+            .stdin(Stdio::null());
+        let err = crate::sandbox_git::harden_if_sandbox_command_within(
+            &mut dormant,
+            ProbeBounds::DAEMON_UNBOUNDED,
+        )
+        .unwrap_err();
+        assert!(err.contains("conditional config include"), "{err}");
+        assert!(dormant.get_envs().any(|(key, value)| {
+            key == "GIT_CONFIG_COUNT" && value == Some(OsStr::new(DISARM_REFUSED_COUNT))
+        }));
+    });
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn too_many_config_includes_fail_closed_before_reading_past_cap_1657() {
+    use crate::sandbox_git::hook_isolation::{
+        HookIsolationMode, with_hook_isolation_mode_for_test,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, _marks) = sandbox_repo(temp.path());
+    let mut includes = String::new();
+    for index in 0..=exec_fence::MAX_SNAPSHOT_FILES {
+        includes.push_str(&format!("[include]\n\tpath = inc-{index:03}.cfg\n"));
+    }
+    let config_path = root.join(".git/config");
+    let mut body = std::fs::read_to_string(&config_path).unwrap();
+    body.push_str(&includes);
+    std::fs::write(&config_path, body).unwrap();
+    // #1657: symlink the entry past the cap so failing at snapshot_file would report non-regular instead of file cap.
+    std::os::unix::fs::symlink(
+        "/dev/null",
+        root.join(format!(
+            ".git/inc-{:03}.cfg",
+            exec_fence::MAX_SNAPSHOT_FILES
+        )),
+    )
+    .unwrap();
+
+    with_hook_isolation_mode_for_test(HookIsolationMode::PerNameOnly, || {
+        let mut commit = Command::new("git");
+        commit
+            .current_dir(&root)
+            .args(["commit", "-q", "--allow-empty", "-m", "many-includes"])
+            .stdin(Stdio::null());
+        let err = crate::sandbox_git::harden_if_sandbox_command_within(
+            &mut commit,
+            ProbeBounds::DAEMON_UNBOUNDED,
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds file cap"), "{err}");
+        assert!(commit.get_envs().any(|(key, value)| {
+            key == "GIT_CONFIG_COUNT" && value == Some(OsStr::new(DISARM_REFUSED_COUNT))
+        }));
+    });
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn submodule_uninspected_conditional_include_of_shared_config_fails_closed_1657() {
+    use crate::sandbox_git::hook_isolation::{
+        HookIsolationMode, with_hook_isolation_mode_for_test,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, _marks) = sandbox_repo(temp.path());
+    let sub = root.join("sub");
+    plain_git(&root, &["init", "-q", "-b", "main", "sub"]);
+    std::fs::write(sub.join("f"), "x\n").unwrap();
+    plain_git(&sub, &["add", "f"]);
+    plain_git(&sub, &["commit", "-q", "-m", "s"]);
+    plain_git(&root, &["add", "sub"]);
+    plain_git(&root, &["commit", "-q", "-m", "gitlink"]);
+
+    // #1657: superproject pins shared.cfg via include.path; submodule points an inactive includeIf at the same path.
+    let shared = std::fs::canonicalize(&root)
+        .unwrap()
+        .join(".git/shared.cfg");
+    std::fs::write(&shared, "[user]\n\tname = shared\n").unwrap();
+    let shared_str = shared.to_str().unwrap();
+    plain_git(&root, &["config", "include.path", shared_str]);
+    plain_git(
+        &sub,
+        &["config", "includeIf.onbranch:other.path", shared_str],
+    );
+
+    with_hook_isolation_mode_for_test(HookIsolationMode::PerNameOnly, || {
+        let mut status = Command::new("git");
+        status
+            .current_dir(&root)
+            .args(["status", "--porcelain"])
+            .stdin(Stdio::null());
+        let err = crate::sandbox_git::harden_if_sandbox_command_within(
+            &mut status,
+            ProbeBounds::DAEMON_UNBOUNDED,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("uninspected conditional config include exists"),
+            "{err}"
+        );
+        assert!(status.get_envs().any(|(key, value)| {
             key == "GIT_CONFIG_COUNT" && value == Some(OsStr::new(DISARM_REFUSED_COUNT))
         }));
     });

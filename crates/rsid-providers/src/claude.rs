@@ -6280,6 +6280,32 @@ mod seed_instruction_tests {
             );
         }
 
+        // #1661: run pure helper UID/mode predicate assertions unconditionally outside cfg(unix).
+        assert!(crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            1000, 0o100755, 1000
+        ));
+        assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            2000, 0o100755, 1000
+        ));
+        assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            1000, 0o0644, 1000
+        ));
+        assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            1000, 0o0777, 1000
+        ));
+        assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            1000, 0o4755, 1000
+        ));
+        assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            1000, 0o2755, 1000
+        ));
+        assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            1000, 0o104755, 1000
+        ));
+        assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
+            1000, 0o102755, 1000
+        ));
+
         #[cfg(unix)]
         {
             let link = bin_dir.join("seed-rpc-link");
@@ -6329,8 +6355,41 @@ mod seed_instruction_tests {
                 ("setuid-4755", 0o4755),
                 ("setgid-2755", 0o2755),
             ] {
+                use std::os::unix::fs::PermissionsExt as _;
+
                 let h = bin_dir.join(format!("seed-rpc-{name}"));
-                write_helper(&h, file_mode);
+                let special = file_mode & 0o6000;
+                if special != 0 {
+                    // #1661: give setgid fixtures the caller's effective group so the bit can stick unconfined on macOS.
+                    std::fs::write(&h, "#!/bin/sh\n").unwrap();
+                    if (special & 0o2000) != 0 {
+                        let _ = std::os::unix::fs::chown(
+                            &h,
+                            None,
+                            Some(nix::unistd::Gid::effective().as_raw()),
+                        );
+                    }
+                    if let Err(err) =
+                        std::fs::set_permissions(&h, std::fs::Permissions::from_mode(file_mode))
+                    {
+                        assert_eq!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied,
+                            "set_permissions({name}) failed unexpectedly: {err}"
+                        );
+                    }
+                    let actual_special =
+                        std::fs::symlink_metadata(&h).unwrap().permissions().mode() & 0o6000;
+                    if (actual_special & special) != special {
+                        // #1661: skip on-disk assertion when macOS or Seatbelt strips the requested setuid/setgid bit.
+                        eprintln!(
+                            "seatbelt-skip: seed_boundary_mail_hook_command_validates_non_symlink_regular_paths_9658 {name} special bit stripped on disk"
+                        );
+                        continue;
+                    }
+                } else {
+                    write_helper(&h, file_mode);
+                }
                 assert_eq!(
                     seed_claude_boundary_mail_hook_command(Some(&h)),
                     None,
@@ -6338,11 +6397,7 @@ mod seed_instruction_tests {
                 );
             }
 
-            // #9658: Deterministic wrong-UID refusal via pure UID/mode check (works even as root)
-            // #9658: plus filesystem check when running as a non-root UID.
-            assert!(!crate::worker_isolation::is_trusted_seed_helper_uid_mode(
-                2000, 0o100755, 1000
-            ));
+            // #9658: Filesystem wrong-UID check when running as a non-root UID.
             if euid != 0 {
                 let foreign_euid = euid.wrapping_add(1).max(1);
                 assert_eq!(

@@ -444,3 +444,61 @@ fn malformed_sandbox_exec_is_rejected_by_hook_isolation_1620() {
         });
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn per_name_hook_isolation_mode_is_proved_and_unprovable_git_fails_closed_1657() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let report = host_git_report();
+    let release = report.release.expect("git --version parses");
+    warm_host_git_hook_isolation_mode();
+    let mode = hook_isolation_mode_within(&Command::new("git"), None)
+        .expect("host git hook isolation mode probes cleanly");
+    if release >= (2, 54, 0) && release < (2, 56, 0) && report.switch.is_err() {
+        assert_eq!(mode, HookIsolationMode::PerNameOnly, "{report:?}");
+    } else if let Ok(switch) = report.switch {
+        assert_eq!(mode, HookIsolationMode::EventSwitch(switch), "{report:?}");
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let broken_git = temp.path().join("broken-git");
+    std::fs::write(
+        &broken_git,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
+             init) mkdir -p \"$4\" ;;\n\
+             config) ;;\n\
+             hash-object) printf '0000000000000000000000000000000000000000\\n' ;;\n\
+             -c) : > {DIRECTORY_MARK}; : > {CONFIGURED_MARK} ;;\n\
+             esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&broken_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let broken_cmd = Command::new(&broken_git);
+    let err = hook_isolation_mode_within(&broken_cmd, None).unwrap_err();
+    assert!(
+        err.contains("per-name disable"),
+        "expected unprovable git to fail closed: {err}"
+    );
+
+    let hung_git = temp.path().join("hung-git");
+    std::fs::write(&hung_git, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&hung_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = Instant::now();
+    let err = hook_isolation_mode_within(
+        &Command::new(&hung_git),
+        Some(started + Duration::from_millis(200)),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("timed out") || err.contains("no time left"),
+        "expected bounded probe timeout: {err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "probe outran caller deadline: {:?}",
+        started.elapsed()
+    );
+}

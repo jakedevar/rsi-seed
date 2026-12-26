@@ -10,7 +10,7 @@
 //! - `InterruptSession`        -> `null` (client.rs:1999)
 //! - `InterruptSessionNow`     -> `{ "cancelled": true }` (client.rs:2483)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -187,6 +187,9 @@ pub async fn queue_operator_message(daemon: &Arc<Daemon>, params: &Value) -> Res
         || params.idempotency_key.len() > 128
         || params.idempotency_key.contains('\0')
         || params.idempotency_key.starts_with("satellite-relay:")
+        || params
+            .idempotency_key
+            .starts_with(crate::agent_wakes::SEED_WAKE_FIRE_KEY_PREFIX)
     {
         return Err(DaemonError::InvalidParam(
             "invalid operator message idempotency key".into(),
@@ -472,122 +475,6 @@ enum InterruptMode {
     AgentHalt { self_halt: bool },
 }
 
-// #9646: Disable enabled unprotected `main.scheduled_jobs` targeting `target_id` inside an
-// #9646: open IMMEDIATE transaction (covering `resume`, `when`, and `on_terminal` wakes).
-// #9646: Uses `main.scheduled_jobs` only when it is a real table in `main.sqlite_master` so
-// #9646: fresh `seed.db` databases (where `scheduled_jobs` is a TEMP VIEW) stay error-free.
-fn disable_unprotected_wakes_in_tx(
-    store: &rsid_store::store::Store,
-    tx: &Transaction<'_>,
-    target_id: Uuid,
-    now: &str,
-) -> Result<usize> {
-    let sid = target_id.to_string();
-    let has_real_scheduled_jobs: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'scheduled_jobs')",
-        [],
-        |row| row.get(0),
-    )?;
-    let mut disabled = 0_usize;
-    if has_real_scheduled_jobs {
-        let cols: HashSet<String> = {
-            let mut stmt = tx.prepare("PRAGMA main.table_info('scheduled_jobs')")?;
-            let names = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-            names
-        };
-        if cols.contains("wake_session_id") && cols.contains("enabled") {
-            let has_protected = cols.contains("protected");
-            let has_disabled_reason = cols.contains("disabled_reason");
-            let has_updated_at = cols.contains("updated_at");
-            let has_schedule_json = cols.contains("schedule_json");
-            let has_name = cols.contains("name");
-
-            let mut set_clauses = vec!["enabled = 0".to_string()];
-            if has_disabled_reason {
-                set_clauses.push("disabled_reason = 'disabled_by_halt'".to_string());
-            }
-            if has_updated_at {
-                set_clauses.push("updated_at = ?1".to_string());
-            }
-            if has_schedule_json {
-                set_clauses.push(
-                    "schedule_json = CASE WHEN schedule_json IS NOT NULL AND json_valid(schedule_json) \
-                     THEN json_set(schedule_json, '$.disabled_reason', 'disabled_by_halt', '$.disabled_at', ?1) \
-                     ELSE schedule_json END"
-                        .to_string(),
-                );
-            }
-            let set_sql = set_clauses.join(", ");
-
-            if has_protected {
-                let name_filter = if has_name {
-                    " AND COALESCE(name, '') NOT LIKE 'background-process-%'"
-                } else {
-                    ""
-                };
-                let sql = format!(
-                    "UPDATE main.scheduled_jobs SET {set_sql} \
-                     WHERE wake_session_id = ?2 AND enabled = 1 AND COALESCE(protected, 0) = 0{name_filter}"
-                );
-                disabled = tx.execute(&sql, params![now, &sid])?;
-            } else {
-                let select_sql = if has_name {
-                    "SELECT id, name FROM main.scheduled_jobs WHERE wake_session_id = ?1 AND enabled = 1"
-                } else {
-                    "SELECT id, NULL FROM main.scheduled_jobs WHERE wake_session_id = ?1 AND enabled = 1"
-                };
-                let rows: Vec<(String, Option<String>)> = {
-                    let mut stmt = tx.prepare(select_sql)?;
-                    let mapped = stmt
-                        .query_map(params![&sid], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    mapped
-                };
-                let has_hm_watches: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'harness_manager_watches')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let update_sql = format!(
-                    "UPDATE main.scheduled_jobs SET {set_sql} WHERE id = ?2 AND enabled = 1"
-                );
-                for (id_str, name_opt) in rows {
-                    if name_opt
-                        .as_deref()
-                        .is_some_and(|name| name.starts_with("background-process-"))
-                    {
-                        continue;
-                    }
-                    if let Ok(job_id) = Uuid::parse_str(&id_str)
-                        && store.program_guard_owner_for_job_id(&job_id)?.is_some()
-                    {
-                        continue;
-                    }
-                    if has_hm_watches {
-                        let is_watch: bool = tx
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM main.harness_manager_watches WHERE job_id = ?1)",
-                                params![&id_str],
-                                |row| row.get(0),
-                            )
-                            .optional()?
-                            .unwrap_or(false);
-                        if is_watch {
-                            continue;
-                        }
-                    }
-                    disabled += tx.execute(&update_sql, params![now, &id_str])?;
-                }
-            }
-        }
-    }
-    Ok(disabled)
-}
-
 // #9646: Atomically record `session_halt_requested:<target_id>` and disable any enabled
 // #9646: unprotected `scheduled_jobs` targeting `target_id` without ever mutating
 // #9646: `manager_operator_pause:<target_id>`.
@@ -612,9 +499,167 @@ pub(crate) fn record_agent_halt_and_withdraw_wakes(
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         params![&halt_key, &now, &now],
     )?;
-    let disabled = disable_unprotected_wakes_in_tx(store, &tx, target_id, &now)?;
+    let disabled = crate::agent_wakes::disable_unprotected_wakes_in_tx(
+        store,
+        &tx,
+        target_id,
+        &now,
+        "disabled_by_halt",
+    )?;
     tx.commit()?;
     Ok(disabled)
+}
+
+// #9661: Serialize `OperatorPause` identically to `rsid-store` (`"false"` / `"soft"` / `"hard"`).
+fn operator_pause_str(pause: OperatorPause) -> &'static str {
+    match pause {
+        OperatorPause::None => "false",
+        OperatorPause::Soft => "soft",
+        OperatorPause::Hard => "hard",
+    }
+}
+
+// #9661: Atomically record operator interrupt (`session_halt_requested`, `OperatorPause`) AND
+// #9661: withdraw enabled unprotected Seed wakes (`disabled_by_operator_interrupt`) in one tx.
+fn record_operator_interrupt_and_withdraw_wakes(
+    store: &rsid_store::store::Store,
+    target_id: Uuid,
+    pause_level: OperatorPause,
+) -> Result<usize> {
+    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+    let sid = target_id.to_string();
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+        params![&sid],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(DaemonError::SessionNotFound(target_id));
+    }
+    let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
+    let halt_key = format!("session_halt_requested:{sid}");
+    let pause_key = format!("manager_operator_pause:{sid}");
+    tx.execute(
+        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![&halt_key, &now, &now],
+    )?;
+    tx.execute(
+        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![&pause_key, operator_pause_str(pause_level), &now],
+    )?;
+    let disabled = crate::agent_wakes::disable_unprotected_wakes_in_tx(
+        store,
+        &tx,
+        target_id,
+        &now,
+        "disabled_by_operator_interrupt",
+    )?;
+    tx.commit()?;
+    Ok(disabled)
+}
+
+// #9661: Atomically handle operator `InterruptSession` on a parked (`WaitingApproval`) or idle
+// #9661: session: when `WaitingApproval`, verifies zero active `model_invocations`, records
+// #9661: `session_halt_requested` + `OperatorPause`, withdraws armed unprotected wakes, clears
+// #9661: pending question, and transitions to `Interrupted`; when already idle, still withdraws
+// #9661: armed unprotected wakes without mutating `OperatorPause` and returns `Ok((false, n))`.
+fn operator_interrupt_clear_waiting_and_withdraw_wakes(
+    store: &rsid_store::store::Store,
+    target_id: Uuid,
+    pause_level: OperatorPause,
+) -> Result<(bool, usize)> {
+    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+    let sid = target_id.to_string();
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM sessions WHERE id = ?1",
+            params![&sid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(status) = status else {
+        return Err(DaemonError::SessionNotFound(target_id));
+    };
+    let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
+    if status == "WaitingApproval" {
+        let active_inv: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM model_invocations WHERE session_id = ?1 AND status IN ('running','cancellation_requested'))",
+            params![&sid],
+            |row| row.get(0),
+        )?;
+        if active_inv {
+            let detail = "active model invocation exists for waiting session";
+            let data = json!({
+                "code": "provider_stop_unconfirmed",
+                "detail": detail,
+                "pause_recorded": false,
+                "targets": [{
+                    "session_id": target_id,
+                    "invocation_id": null,
+                    "state": "unknown",
+                    "reason": detail,
+                }],
+            });
+            return Err(DaemonError::StructuredRpc {
+                rpc_code: INVALID_PARAMS,
+                message: format!("provider_stop_unconfirmed: {detail}"),
+                data,
+            });
+        }
+        let halt_key = format!("session_halt_requested:{sid}");
+        let pause_key = format!("manager_operator_pause:{sid}");
+        tx.execute(
+            "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![&halt_key, &now, &now],
+        )?;
+        tx.execute(
+            "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![&pause_key, operator_pause_str(pause_level), &now],
+        )?;
+        let disabled = crate::agent_wakes::disable_unprotected_wakes_in_tx(
+            store,
+            &tx,
+            target_id,
+            &now,
+            "disabled_by_operator_interrupt",
+        )?;
+        tx.execute(
+            "UPDATE sessions SET pending_question_json = NULL, updated_at = ?1 \
+             WHERE id = ?2 AND pending_question_json IS NOT NULL",
+            params![&now, &sid],
+        )?;
+        tx.execute(
+            "UPDATE pending_question_publications SET state = 'cleared', updated_at = ?1 \
+             WHERE session_id = ?2 AND state != 'cleared'",
+            params![&now, &sid],
+        )?;
+        let archived_key =
+            rsid_store::store::error_disposition::error_disposition_archived_key(target_id);
+        tx.execute(
+            "DELETE FROM daemon_settings WHERE key = ?1",
+            params![archived_key],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET status = 'Interrupted', stop_reason = 'operator_interrupted', updated_at = ?1 \
+             WHERE id = ?2 AND status = 'WaitingApproval'",
+            params![&now, &sid],
+        )?;
+        tx.commit()?;
+        return Ok((true, disabled));
+    }
+    let disabled = crate::agent_wakes::disable_unprotected_wakes_in_tx(
+        store,
+        &tx,
+        target_id,
+        &now,
+        "disabled_by_operator_interrupt",
+    )?;
+    tx.commit()?;
+    Ok((false, disabled))
 }
 
 // #9646: Atomically execute `AgentHalt` for a parked (`WaitingApproval`) or idle/terminal
@@ -626,7 +671,7 @@ pub(crate) fn record_agent_halt_and_withdraw_wakes(
 fn agent_halt_clear_waiting_and_withdraw_wakes(
     store: &rsid_store::store::Store,
     target_id: Uuid,
-) -> Result<bool> {
+) -> Result<(bool, usize)> {
     let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
     let sid = target_id.to_string();
     let status: Option<String> = tx
@@ -675,7 +720,13 @@ fn agent_halt_clear_waiting_and_withdraw_wakes(
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
             params![&halt_key, &now, &now],
         )?;
-        disable_unprotected_wakes_in_tx(store, &tx, target_id, &now)?;
+        let disabled = crate::agent_wakes::disable_unprotected_wakes_in_tx(
+            store,
+            &tx,
+            target_id,
+            &now,
+            "disabled_by_halt",
+        )?;
         tx.execute(
             "UPDATE sessions SET pending_question_json = NULL, updated_at = ?1 \
              WHERE id = ?2 AND pending_question_json IS NOT NULL",
@@ -698,7 +749,7 @@ fn agent_halt_clear_waiting_and_withdraw_wakes(
             params![&now, &sid],
         )?;
         tx.commit()?;
-        return Ok(true);
+        return Ok((true, disabled));
     }
 
     tx.execute(
@@ -706,9 +757,15 @@ fn agent_halt_clear_waiting_and_withdraw_wakes(
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         params![&halt_key, &now, &now],
     )?;
-    disable_unprotected_wakes_in_tx(store, &tx, target_id, &now)?;
+    let disabled = crate::agent_wakes::disable_unprotected_wakes_in_tx(
+        store,
+        &tx,
+        target_id,
+        &now,
+        "disabled_by_halt",
+    )?;
     tx.commit()?;
-    Ok(false)
+    Ok((false, disabled))
 }
 
 // #9646: Execute `AgentHalt` for a controlled child or self without ever mutating
@@ -808,16 +865,22 @@ impl Interrupt {
         }
         self.recorded.store(1, Ordering::Release);
         let write_result = match self.mode {
+            // #9661: Record operator interrupt + OperatorPause AND withdraw armed unprotected wakes atomically.
             InterruptMode::Operator(pause_level) => tokio::task::block_in_place(|| {
-                store.record_operator_interrupt(self.session_id, pause_level)
+                record_operator_interrupt_and_withdraw_wakes(&store, self.session_id, pause_level)
             }),
             // #9646: Record halt intent and disable unprotected wakes without touching OperatorPause.
             InterruptMode::AgentHalt { .. } => tokio::task::block_in_place(|| {
-                record_agent_halt_and_withdraw_wakes(&store, self.session_id).map(|_| ())
+                record_agent_halt_and_withdraw_wakes(&store, self.session_id)
             }),
         };
-        write_result.inspect_err(|_| self.recorded.store(0, Ordering::Release))?;
+        let disabled_wakes =
+            write_result.inspect_err(|_| self.recorded.store(0, Ordering::Release))?;
         self.recorded.store(2, Ordering::Release);
+        drop(store);
+        if disabled_wakes > 0 {
+            daemon.notify_operator_messages();
+        }
         Ok(())
     }
 
@@ -871,10 +934,11 @@ impl Interrupt {
         if tokio::time::Instant::now() >= self.deadline {
             return Err(self.unconfirmed());
         }
-        let ok = match self.mode {
-            InterruptMode::Operator(pause_level) => {
-                tokio::task::block_in_place(|| store.interrupt_waiting_approval(sid, pause_level))?
-            }
+        let (ok, disabled_wakes) = match self.mode {
+            // #9661: Atomically clear `WaitingApproval` (if parked) and withdraw armed unprotected wakes.
+            InterruptMode::Operator(pause_level) => tokio::task::block_in_place(|| {
+                operator_interrupt_clear_waiting_and_withdraw_wakes(&store, sid, pause_level)
+            })?,
             // #9646: Atomically clear `WaitingApproval` (if parked) and withdraw armed unprotected
             // #9646: wakes inside ONE single IMMEDIATE transaction WITHOUT mutating `manager_operator_pause:<sid>`.
             InterruptMode::AgentHalt { .. } => tokio::task::block_in_place(|| {
@@ -887,6 +951,9 @@ impl Interrupt {
         drop((store, _res, g));
         if ok {
             self.recorded.store(2, Ordering::Release);
+        }
+        if ok || disabled_wakes > 0 {
+            d.notify_operator_messages();
         }
         Ok(ok)
     }
@@ -1009,9 +1076,32 @@ pub async fn run_operator_message_dispatcher(daemon: Arc<Daemon>) {
         if daemon.shutdown.is_cancelled() {
             break;
         }
+        // #9661: Blocker 1 — Run ordinary queued mail dispatch BEFORE evaluating due Seed wakes
+        // #9661: so eligible queued child mail claims its turn before parent `on_terminal` watches
+        // #9661: evaluate; if wakes fire, dispatch again in the same pass so idle wakes start immediately.
         if let Err(error) = dispatch_operator_messages_once(&daemon, &mut backoff).await {
             tracing::warn!(%error, "operator message dispatch pass failed");
         }
+        let wake_pass = match crate::agent_wakes::evaluate_due_wakes_once(&daemon).await {
+            Ok(pass) => pass,
+            Err(error) => {
+                tracing::warn!(%error, "seed wakes evaluation pass failed");
+                crate::agent_wakes::WakeEvalPass {
+                    sleep_for: crate::agent_wakes::WAKE_RUNNER_MAX_TICK,
+                    fired_any: false,
+                    has_more: false,
+                }
+            }
+        };
+        if wake_pass.fired_any
+            && let Err(error) = dispatch_operator_messages_once(&daemon, &mut backoff).await
+        {
+            tracing::warn!(%error, "post-wake operator message dispatch pass failed");
+        }
+        if wake_pass.has_more {
+            daemon.notify_operator_messages();
+        }
+        let next_tick = DISPATCH_FALLBACK_TICK.min(wake_pass.sleep_for);
         tokio::select! {
             biased;
             () = daemon.shutdown.cancelled() => break,
@@ -1025,7 +1115,7 @@ pub async fn run_operator_message_dispatcher(daemon: Arc<Daemon>) {
             () = daemon.operator_messages_notify.notified() => {
                 backoff.clear();
             }
-            () = tokio::time::sleep(DISPATCH_FALLBACK_TICK) => {}
+            () = tokio::time::sleep(next_tick) => {}
         }
     }
 }
@@ -1079,18 +1169,53 @@ pub async fn dispatch_operator_messages_once(
             continue;
         }
         let claimed = daemon
-            .write(move |store| store.claim_operator_message(session_id))
+            .write(move |store| -> Result<Option<(_, bool)>> {
+                let Some(message) = store.claim_operator_message(session_id)? else {
+                    return Ok(None);
+                };
+                // #9661: Round-3 EC1 — Detect proven daemon-fired Seed wake envelopes
+                // #9661: (`seed_wake_fire:*` + unforgeable `seed_wake_msg:<id>` provenance)
+                // #9661: so legacy pre-L31 operator mail keeps normal operator delivery.
+                let is_seed_wake: bool = store
+                    .conn
+                    .query_row(
+                        "SELECT m.idempotency_key GLOB 'seed_wake_fire:*' \
+                                AND EXISTS ( \
+                                    SELECT 1 FROM main.daemon_settings ds \
+                                    WHERE ds.key = 'seed_wake_msg:' || m.id \
+                                ) \
+                         FROM main.operator_messages m WHERE m.id = ?1",
+                        params![message.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false)
+                    && matches!(
+                        rsi_common::daemon_message::daemon_message_source(&message.content),
+                        Some(
+                            crate::agent_wakes::SEED_WAKE_SOURCE_RESUME
+                                | crate::agent_wakes::SEED_WAKE_SOURCE_TERMINAL
+                        )
+                    );
+                Ok(Some((message, is_seed_wake)))
+            })
             .await?;
-        let Some(message) = claimed else {
+        let Some((message, is_seed_wake)) = claimed else {
             skipped.push(session_id);
             continue;
         };
         attempted += 1;
         let message_id = message.id;
+        let msg_session_id = message.session_id;
+        let delivered_content = if is_seed_wake {
+            message.content
+        } else {
+            message.into_delivered_content()
+        };
         let claimed_message = crate::launch::ClaimedOperatorMessage {
-            id: message.id,
-            session_id: message.session_id,
-            delivered_content: message.into_delivered_content(),
+            id: message_id,
+            session_id: msg_session_id,
+            delivered_content,
         };
         match crate::launch::start_queued_operator_message_turn(daemon, claimed_message).await {
             QueuedMessageDispatchOutcome::Started => {
