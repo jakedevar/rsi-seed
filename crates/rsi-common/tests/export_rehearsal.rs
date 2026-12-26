@@ -2076,3 +2076,53 @@ fn e2e_prebuild_bins_fixture_matches_legacy_script_list_when_present() {
         "crates/rsi/tests/fixtures/e2e-prebuild-bins.txt drifted from scripts/e2e-prebuild-bins.txt"
     );
 }
+
+#[test]
+fn regression_multibyte_utf8_rust_source_passes_check_only_in_a_utf8_locale_1648() {
+    // #1648: skip script-invoking test only in standalone 2-crate workspaces lacking crates/seedd.
+    let Some(script) = require_rehearsal_script() else {
+        return;
+    };
+    // #1648: plant multibyte UTF-8 characters in comments, string literals, char literals, and alongside include_str!.
+    let rust_src = concat!(
+        "// multibyte comment \u{2014} em dash\n",
+        "pub const LABEL: &str = \"hello \u{2014} world\";\n",
+        "pub const MARK: char = '\u{2014}';\n",
+        "pub const DATA: &str = include_str!(\"data.txt\"); // trailing \u{2014} note\n",
+    );
+    let src = init_synthetic_seed_repo(
+        &[],
+        "",
+        &[
+            ("crates/seed-bins/src/lib.rs", rust_src),
+            ("crates/seed-bins/src/data.txt", "hello\n"),
+        ],
+    );
+    let out_parent = tempfile::tempdir().expect("create multibyte check-only tempdir");
+    let allow_file = out_parent.path().join("allowlist.txt");
+    std::fs::write(&allow_file, SYNTHETIC_ALLOWLIST).expect("write allowlist");
+
+    let output = Command::new(&script)
+        .args([
+            "--repo",
+            src.path().to_str().expect("utf8 src"),
+            "--allowlist",
+            allow_file.to_str().expect("utf8 allow"),
+            "--check-only",
+        ])
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
+        .output()
+        .expect("run rehearse-export.sh --check-only in UTF-8 locale");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "rehearse-export.sh --check-only failed in UTF-8 locale:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("rehearse-export: clean") || stderr.contains("rehearse-export: clean"),
+        "expected `rehearse-export: clean` in output:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}

@@ -6379,12 +6379,22 @@ pub(crate) fn cmdline_line(
     ]))
 }
 
-/// The longest run at the end of `chars` that is at most `cells` wide.
-fn widest_tail(chars: &[char], cells: usize) -> String {
-    (0..=chars.len())
-        .map(|from| chars[from..].iter().collect::<String>())
-        .find(|tail| crate::ui::navigator_layout::display_width(tail) <= cells)
-        .unwrap_or_default()
+/// The longest run of whole grapheme clusters at the end of `text` whose
+/// widths add up to at most `cells`, and that sum. A row is drawn cluster by
+/// cluster, so the sum is the cells the run takes on it.
+fn widest_tail(text: &str, cells: usize) -> (&str, usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut from = text.len();
+    let mut taken = 0;
+    for (at, cluster) in text.grapheme_indices(true).rev() {
+        let with_cluster = taken + crate::ui::navigator_layout::display_width(cluster);
+        if with_cluster > cells {
+            break;
+        }
+        from = at;
+        taken = with_cluster;
+    }
+    (&text[from..], taken)
 }
 
 /// [`cmdline_line`] as a row of `width` cells of its own draws it. While the
@@ -6392,8 +6402,8 @@ fn widest_tail(chars: &[char], cells: usize) -> String {
 /// that line, and the row cuts its right end. When the cursor's cell would
 /// fall right of the row, the row is the line's first character (`/`, `?` or
 /// `:`), `…`, and the run of the line that ends on the cursor's cell, which
-/// is the row's last cell; a blank follows the `…` when a character two cells
-/// wide would otherwise be cut in half. Under three cells it is
+/// is the row's last cell; blanks follow the `…` where the next cluster to
+/// the left has no room, so none is cut in half. Under three cells it is
 /// [`cmdline_line`]'s line.
 #[must_use]
 pub(crate) fn cmdline_row(
@@ -6410,18 +6420,18 @@ pub(crate) fn cmdline_row(
     if width < 3 || display_width(&before.content) + cursor_cells <= width {
         return Some(whole);
     }
-    let mut typed = before.content.chars();
-    let first: String = typed.next().into_iter().collect();
-    let typed: Vec<char> = typed.collect();
-    let room = width.saturating_sub(1 + cursor_cells);
+    let opener_bytes = before.content.chars().next().map_or(0, char::len_utf8);
+    let (first, typed) = before.content.split_at(opener_bytes);
+    let room = width.saturating_sub(display_width(first) + cursor_cells);
     let mark_cells = room.min(1);
-    let run = widest_tail(&typed, room - mark_cells);
-    let blanks = room - mark_cells - display_width(&run);
+    let run_room = room - mark_cells;
+    let (run, run_cells) = widest_tail(typed, run_room);
+    let blanks = run_room - run_cells;
     let mark = format!("{}{}", "…".repeat(mark_cells), " ".repeat(blanks));
     Some(Line::from(vec![
-        Span::styled(first, before.style),
+        Span::styled(first.to_string(), before.style),
         Span::styled(mark, after.style),
-        Span::styled(run, before.style),
+        Span::styled(run.to_string(), before.style),
         under.clone(),
     ]))
 }
@@ -14796,6 +14806,192 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A stop sign with U+FE0F, a family joined by U+200D, a flag of two
+    /// regional indicators and an `e` with a combining acute: each one
+    /// grapheme cluster.
+    const STOP: &str = "\u{23F9}\u{FE0F}";
+    const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    const FLAG: &str = "\u{1F1EF}\u{1F1F5}";
+    const ACCENTED: &str = "e\u{0301}";
+
+    #[test]
+    fn the_walk_from_the_end_gives_the_longest_tail_that_fits_in_text_of_one_and_two_cell_characters()
+     {
+        use crate::ui::navigator_layout::display_width;
+        let longest_tail_whose_string_fits = |text: &str, cells: usize| {
+            let chars: Vec<char> = text.chars().collect();
+            (0..=chars.len())
+                .map(|from| chars[from..].iter().collect::<String>())
+                .find(|tail| display_width(tail) <= cells)
+                .unwrap_or_default()
+        };
+        let texts = [
+            "",
+            "s/alpha/beta/g",
+            "東京都港区",
+            "ab東京c都港d区e",
+            "東a京bc",
+        ];
+        for text in texts {
+            for cells in 0..=display_width(text) {
+                let tail = longest_tail_whose_string_fits(text, cells);
+                assert_eq!(
+                    widest_tail(text, cells),
+                    (tail.as_str(), display_width(&tail)),
+                    "{text:?} in {cells} cells"
+                );
+            }
+        }
+        assert_eq!(widest_tail("ab東京", 3), ("京", 2), "`東` has no room");
+        assert_eq!(widest_tail("ab東京", 9), ("ab東京", 6), "all of it");
+    }
+
+    #[test]
+    fn the_walk_from_the_end_takes_a_cluster_whole_or_not_at_all_where_a_string_is_not_the_sum_of_its_characters()
+     {
+        use crate::ui::navigator_layout::display_width;
+        use unicode_width::UnicodeWidthChar;
+        let of_its_characters =
+            |text: &str| -> usize { text.chars().map(|c| c.width().unwrap_or(0)).sum() };
+        let cases = [(STOP, 2, 1), (FAMILY, 2, 6), (FLAG, 2, 2), (ACCENTED, 1, 1)];
+        for (cluster, cells, characters) in cases {
+            assert_eq!(display_width(cluster), cells, "{cluster:?} as a string");
+            assert_eq!(
+                of_its_characters(cluster),
+                characters,
+                "{cluster:?} character by character"
+            );
+            let twice = cluster.repeat(2);
+            let text = format!("ab{twice}");
+            let expected = [
+                (0, "", 0),
+                (cells - 1, "", 0),
+                (cells, cluster, cells),
+                (2 * cells - 1, cluster, cells),
+                (2 * cells, twice.as_str(), 2 * cells),
+                (2 * cells + 1, &text[1..], 2 * cells + 1),
+                (2 * cells + 2, text.as_str(), 2 * cells + 2),
+                (2 * cells + 9, text.as_str(), 2 * cells + 2),
+            ];
+            for (room, run, taken) in expected {
+                let case = format!("{text:?} in {room} cells");
+                assert_eq!(widest_tail(&text, room), (run, taken), "{case}");
+                assert_eq!(display_width(run), taken, "{case}: the run as a string");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_command_line_of_emoji_sequences_flags_and_combining_marks_is_never_wider_than_its_row()
+     {
+        use crate::ui::navigator_layout::display_width;
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let lines = [
+            format!("ab{}", STOP.repeat(12)),
+            format!("ab{}", FAMILY.repeat(6)),
+            format!("ab{}", FLAG.repeat(12)),
+            format!("ab{}", ACCENTED.repeat(24)),
+            format!("a{STOP}b{FAMILY}c{FLAG}d{ACCENTED}").repeat(3),
+        ];
+        for typed in &lines {
+            for back in 0..=7 {
+                let field = text_box_with_a_line(':', typed, back);
+                let state = line_state(&field);
+                let as_today = cmdline_line(state, background).expect("the line is open");
+                let before_cells = display_width(&as_today.spans[0].content);
+                let cursor_cells = display_width(&as_today.spans[1].content);
+                for width in 0..=20u16 {
+                    let case = format!(":{typed}, Left {back} times, in {width} cells");
+                    let cells = usize::from(width);
+                    let row = cmdline_row(state, background, cells).expect("the line is open");
+                    if width < 3 || before_cells + cursor_cells.max(1) <= cells {
+                        assert_eq!(row, as_today, "{case}");
+                        continue;
+                    }
+                    let text: String = row.spans.iter().map(|s| &*s.content).collect();
+                    let span_by_span: usize =
+                        row.spans.iter().map(|s| display_width(&s.content)).sum();
+                    assert!(text.starts_with(':'), "{case}: {text:?}");
+                    assert!(
+                        display_width(&text) <= cells,
+                        "{case}: the row's text is {} cells: {text:?}",
+                        display_width(&text)
+                    );
+                    assert!(
+                        span_by_span <= cells,
+                        "{case}: the row's spans are {span_by_span} cells: {text:?}"
+                    );
+                    if cursor_cells == 0 {
+                        continue;
+                    }
+                    assert_eq!(span_by_span, cells, "{case}: {text:?}");
+                    let (_, _, reversed) = row_cells(row, width);
+                    let cursor_at = cells - cursor_cells;
+                    assert_eq!(
+                        reversed.iter().map(|x| usize::from(*x)).collect::<Vec<_>>(),
+                        [cursor_at],
+                        "{case}: the cursor ends the row: {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_command_line_keeps_each_emoji_sequence_flag_and_accented_letter_whole_behind_the_mark()
+     {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let cases = [
+            (STOP, 6, "… ", 3),
+            (FAMILY, 6, "… ", 3),
+            (FLAG, 6, "… ", 3),
+            (ACCENTED, 12, "…", 7),
+        ];
+        for (cluster, typed_times, mark, drawn_times) in cases {
+            let typed = format!("ab{}", cluster.repeat(typed_times));
+            let field = text_box_with_a_line(':', &typed, 0);
+            let row = cmdline_row(line_state(&field), background, 10).expect("the line is open");
+            let said: Vec<&str> = row.spans.iter().map(|span| span.content.as_ref()).collect();
+            let run = cluster.repeat(drawn_times);
+            assert_eq!(said, [":", mark, run.as_str(), " "], ":{typed} in 10 cells");
+            let (_, _, reversed) = row_cells(row, 10);
+            assert_eq!(reversed, [9], ":{typed} in 10 cells: the cursor's blank");
+        }
+    }
+
+    #[test]
+    fn a_command_line_of_six_thousand_characters_is_drawn_in_80_cells_as_the_run_that_ends_on_its_cursor()
+     {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let typed = "0123456789".repeat(600);
+        let bold_but_the_mark: Vec<u16> = [0].into_iter().chain(2..=78).collect();
+
+        let field = text_box_with_a_line(':', &typed, 0);
+        let row = cmdline_row(line_state(&field), background, 80).expect("the line is open");
+        let run = &typed[6000 - 77..];
+        let said: Vec<&str> = row.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(said, [":", "…", run, " "]);
+        assert_eq!(
+            row_cells(row, 80),
+            (format!(":…{run} "), bold_but_the_mark.clone(), vec![79]),
+            "the last 77 characters, then the cursor's blank on cell 79"
+        );
+
+        let field = text_box_with_a_line(':', &typed, 1000);
+        let row = cmdline_row(line_state(&field), background, 80).expect("the line is open");
+        let run = &typed[5000 - 77..5000];
+        let said: Vec<&str> = row.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(said, [":", "…", run, "0"]);
+        assert_eq!(
+            row_cells(row, 80),
+            (format!(":…{run}0"), bold_but_the_mark, vec![79]),
+            "Left a thousand times: the 77 characters before the cursor, which is on cell 79"
+        );
     }
 }
 

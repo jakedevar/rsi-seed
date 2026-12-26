@@ -20,7 +20,7 @@
 //! peer screen of the socket and the scope read at start-up are not the real
 //! ones. The proof run of each step covers those with the real units.
 //!
-//! The file depends only on `std`, `nix`, `rsi-common` and `rsid-ops`, so
+//! #9632: The file depends only on `std`, `nix`, and `rsi-common`, so
 //! another crate's end-to-end harness can include it by `#[path]`.
 
 #[cfg(target_os = "linux")]
@@ -71,8 +71,7 @@ fn c_path(path: &Path) -> io::Result<CString> {
 #[cfg(target_os = "linux")]
 fn worker_slice_files() -> io::Result<[(&'static str, u64); 4]> {
     let (high, max) = rsi_common::worker_memory::default_limits_mib();
-    rsid_ops::process_scope::WorkerScopeLimits::new(high, max, 0, 20)
-        .map(rsid_ops::process_scope::WorkerScopeLimits::expected_files)
+    rsi_common::worker_memory::expected_worker_slice_files(high, max, 0, 20)
         .map_err(|error| refused("worker slice limits", error))
 }
 
@@ -83,7 +82,7 @@ fn worker_slice_files() -> io::Result<[(&'static str, u64); 4]> {
 #[cfg(target_os = "linux")]
 fn stub_worker_slice(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let cgroup = fs::read_to_string("/proc/self/cgroup")?;
-    let manager = rsid_ops::process_scope::user_manager_cgroup_root(&cgroup, getuid().as_raw())
+    let manager = rsi_common::worker_memory::user_manager_cgroup_root(&cgroup, getuid().as_raw())
         .map_err(|error| refused("user manager cgroup", error))?;
     let view = root.join("cgroup-view");
     let slice = view

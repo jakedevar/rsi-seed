@@ -7,6 +7,7 @@
 
 #![allow(dead_code)] // each test file uses part of it
 
+#[path = "../../../rsi-common/tests/support/isolate.rs"]
 #[cfg(target_os = "linux")]
 pub mod isolate;
 #[cfg(not(target_os = "linux"))]

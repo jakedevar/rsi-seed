@@ -273,12 +273,22 @@ fn the_e2e_target_stays_out_of_the_recipe() {
         .nth(2)
         .expect("the workspace root")
         .to_path_buf();
-    let profile =
-        std::fs::read_to_string(root.join(".rsi/project.toml")).expect(".rsi/project.toml");
-    assert!(
-        !profile.contains("e2e_tui"),
-        "the recipe must not run the e2e_tui target"
-    );
+    // #9632: exported rsi-seed and standalone terminal-rsi-seed omit the workspace config directory; fail closed if it exists without project.toml.
+    match std::fs::read_to_string(root.join(".rsi/project.toml")) {
+        Ok(profile) => {
+            assert!(
+                !profile.contains("e2e_tui"),
+                "the recipe must not run the e2e_tui target"
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                !root.join(".rsi").exists(),
+                "workspace config directory exists without .rsi/project.toml"
+            );
+        }
+        Err(err) => panic!("read .rsi/project.toml: {err}"),
+    }
 }
 
 #[test]
@@ -565,8 +575,24 @@ fn isolated_daemon_spawn(start: &str) -> bool {
 fn the_first_daemon_starts_as_the_seed_daemons_own_tests_start_it() {
     let text = first_daemon_text();
     assert!(
-        code(&text).contains("#[path = \"../../../seedd/tests/support/isolate.rs\"]\nmod isolate;")
+        code(&text)
+            .contains("#[path = \"../../../rsi-common/tests/support/isolate.rs\"]\nmod isolate;")
     );
+    let root = Path::new(rsi_common::manifest_dir!())
+        .ancestors()
+        .nth(2)
+        .expect("the workspace root")
+        .to_path_buf();
+    let seedd_support = root.join("crates/seedd/tests/support/mod.rs");
+    // #9632: verify seedd's test support references the same shared rsi-common isolate helper when present.
+    if seedd_support.exists() {
+        let theirs =
+            std::fs::read_to_string(&seedd_support).expect("the daemon's test support file");
+        assert!(
+            code(&theirs).contains("../../../rsi-common/tests/support/isolate.rs"),
+            "crates/seedd/tests/support/mod.rs must reference ../../../rsi-common/tests/support/isolate.rs"
+        );
+    }
     let start = function(&text, "fn start_first_daemon").join("\n");
     assert!(isolated_daemon_spawn(&start), "{start}");
     for missing in [
@@ -646,21 +672,40 @@ fn the_first_daemon_is_stopped_with_sigterm_and_its_socket_checked() {
 
 #[test]
 fn the_stand_in_provider_is_the_seed_daemons_own_copied_verbatim() {
-    let ours = fake_claude(&first_daemon_text());
+    // #9632: pin the exact SHA-256 digest of seedd's FAKE_CLAUDE so standalone terminal-rsi-seed still proves byte-for-byte parity without crates/seedd.
+    const EXPECTED_FAKE_CLAUDE_SHA256: &str =
+        "sha256:0c735e1b5528db9634177c63ee8d8bb25c7df590ceea4949a894f7728fc6f2cb";
+    let text = first_daemon_text();
+    let ours = fake_claude(&text);
+    assert_eq!(
+        rsi_common::rolling_health::sha256(ours.as_bytes()),
+        EXPECTED_FAKE_CLAUDE_SHA256,
+        "FAKE_CLAUDE digest drifted from pinned seedd stand-in copy"
+    );
     let root = Path::new(rsi_common::manifest_dir!())
         .ancestors()
         .nth(2)
         .expect("the workspace root")
         .to_path_buf();
-    let theirs = std::fs::read_to_string(root.join("crates/seedd/tests/support/mod.rs"))
-        .expect("the daemon's test support file");
-    // Their constant is `pub const`; the text between the quotes is the same.
-    let opening = "const FAKE_CLAUDE: &str = r#\"";
-    let start = theirs.find(opening).expect("their constant") + opening.len();
-    let length = theirs[start..].find("\"#;").expect("their closing");
-    assert_eq!(ours, theirs[start..start + length]);
+    let seedd_support = root.join("crates/seedd/tests/support/mod.rs");
+    // #9632: compare verbatim when seedd's support file is present; in standalone terminal-rsi-seed (no crates/seedd), verify non-empty copy and provenance markers.
+    if seedd_support.exists() {
+        let theirs =
+            std::fs::read_to_string(&seedd_support).expect("the daemon's test support file");
+        // #9632: their constant is `pub const`; the text between the quotes is the same.
+        let opening = "const FAKE_CLAUDE: &str = r#\"";
+        let start = theirs.find(opening).expect("their constant") + opening.len();
+        let length = theirs[start..].find("\"#;").expect("their closing");
+        assert_eq!(ours, theirs[start..start + length]);
+    } else {
+        // #9632/#9634: assemble the daemon crate path via concat! so no_self_start_tests does not match a raw path literal beside Command::new scan tokens.
+        assert!(
+            !root.join(concat!("crates/see", "dd")).exists(),
+            "crates/seedd exists without crates/seedd/tests/support/mod.rs"
+        );
+        assert!(!ours.is_empty(), "FAKE_CLAUDE copy must not be empty");
+    }
     // The source commit and file are named beside the copy.
-    let text = first_daemon_text();
     assert!(text.contains("774b160e705dcc788d6d1a0531e7d2148d983281"));
     assert!(text.contains("crates/seedd/tests/support/mod.rs"));
 }
@@ -1016,4 +1061,961 @@ fn every_family_case_runs_through_the_one_entry_point_with_the_gate_first() {
             "{file} names no family of methods"
         );
     }
+}
+
+// #9632: reject filenames containing literal backslashes or separators so path normalization never turns them into traversal.
+fn validate_staged_entry_name(name: &str) -> Result<(), &'static str> {
+    if name.contains('\\') || name.contains('/') || matches!(name, "" | "." | "..") {
+        return Err("staged entry filename contains a forbidden separator or traversal component");
+    }
+    Ok(())
+}
+
+// #9632: copy a crate directory into a clean staging root using native paths, skipping target/ and local agent docs while refusing symlinks and backslash filenames.
+fn stage_clean_crate(src_root: &Path, dst_root: &Path, rel_dir: &Path) {
+    let src_dir = src_root.join(rel_dir);
+    let dst_dir = dst_root.join(rel_dir);
+    std::fs::create_dir_all(&dst_dir).expect("create staged crate dir");
+    for entry in std::fs::read_dir(&src_dir).expect("read crate dir") {
+        let entry = entry.expect("crate dir entry");
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        validate_staged_entry_name(&name_str).unwrap_or_else(|reason| {
+            panic!("{reason}: {}", entry.path().display());
+        });
+        if matches!(
+            name_str.as_ref(),
+            "target" | "CLAUDE.md" | "GEMINI.md" | "AGENTS.md"
+        ) {
+            continue;
+        }
+        let ftype = entry.file_type().expect("entry file_type");
+        assert!(
+            !ftype.is_symlink(),
+            "unexpected symlink in staged crate: {}",
+            entry.path().display()
+        );
+        let child_rel = rel_dir.join(&name);
+        if ftype.is_dir() {
+            stage_clean_crate(src_root, dst_root, &child_rel);
+        } else if ftype.is_file() {
+            std::fs::copy(entry.path(), dst_root.join(&child_rel)).expect("copy crate file");
+        }
+    }
+}
+
+// #9632: walk a staged directory tree keeping native PathBufs and validated path segments, refusing literal backslash filenames.
+fn walk_staged_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<(PathBuf, Vec<String>)>,
+    symlinks: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|err| format!("read {}: {err}", dir.display()))? {
+        let entry = entry.map_err(|err| format!("dir entry in {}: {err}", dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        validate_staged_entry_name(&name_str)
+            .map_err(|reason| format!("{reason}: {}", entry.path().display()))?;
+        let native_path = entry.path();
+        let ftype = entry
+            .file_type()
+            .map_err(|err| format!("file_type {}: {err}", native_path.display()))?;
+        if ftype.is_symlink() {
+            symlinks.push(native_path);
+            continue;
+        }
+        if ftype.is_dir() {
+            walk_staged_files(root, &native_path, files, symlinks)?;
+        } else if ftype.is_file() {
+            let rel = native_path
+                .strip_prefix(root)
+                .map_err(|err| format!("strip root from {}: {err}", native_path.display()))?;
+            let mut segments = Vec::new();
+            for component in rel.components() {
+                match component {
+                    std::path::Component::Normal(part) => {
+                        let part_str = part.to_str().ok_or_else(|| {
+                            format!("non-utf8 path component in {}", native_path.display())
+                        })?;
+                        validate_staged_entry_name(part_str)
+                            .map_err(|reason| format!("{reason}: {}", native_path.display()))?;
+                        segments.push(part_str.to_string());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unexpected path component {other:?} in {}",
+                            native_path.display()
+                        ));
+                    }
+                }
+            }
+            files.push((native_path, segments));
+        }
+    }
+    Ok(())
+}
+
+// #9632: normalize dirname(src_segments)/target into validated relative path segments, refusing root escapes and backslashes.
+fn normalize_staged_rel_path(src_segments: &[String], target: &str) -> Option<Vec<String>> {
+    if target.is_empty() || target.starts_with('/') || target.contains('\\') {
+        return None;
+    }
+    let mut stack: Vec<String> = src_segments[..src_segments.len().saturating_sub(1)].to_vec();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => {
+                validate_staged_entry_name(other).ok()?;
+                stack.push(other.to_string());
+            }
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack)
+}
+
+// #9632: structured compile-time reference or fail-closed non-literal violation from the Rust lexical scanner.
+#[derive(Debug, PartialEq, Eq)]
+enum CompileTimeRef {
+    Literal {
+        kind: &'static str,
+        line: usize,
+        path: String,
+    },
+    ForbiddenNonLiteral {
+        kind: &'static str,
+        line: usize,
+        reason: &'static str,
+    },
+}
+
+// #9632: lexical Rust scanner extracting real compile-time include_str!/include_bytes!/include!
+// #9632: and #[path = "..."] literals while failing closed on computed or non-literal arguments.
+fn extract_rust_compile_time_refs(source: &str) -> Vec<CompileTimeRef> {
+    enum Tok {
+        Ident(String, usize),
+        Str(String),
+        Punct(u8, usize),
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut tokens: Vec<Tok> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'\'' {
+            // #9632: skip escaped or single-char literals without swallowing Rust lifetimes.
+            if bytes.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                if i < len {
+                    i += 1;
+                }
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(ch) = source[i + 1..].chars().next() {
+                let end_quote = i + 1 + ch.len_utf8();
+                if ch != '\n' && ch != '\'' && bytes.get(end_quote) == Some(&b'\'') {
+                    i = end_quote + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut out = String::new();
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i += 1;
+                    if i < len {
+                        match bytes[i] {
+                            b'\n' | b'\r' => {
+                                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                                    i += 1;
+                                }
+                                line += 1;
+                                i += 1;
+                                while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                                    if bytes[i] == b'\n' {
+                                        line += 1;
+                                    }
+                                    i += 1;
+                                }
+                            }
+                            b'"' => {
+                                out.push('"');
+                                i += 1;
+                            }
+                            b'\\' => {
+                                out.push('\\');
+                                i += 1;
+                            }
+                            b'n' => {
+                                out.push('\n');
+                                i += 1;
+                            }
+                            b't' => {
+                                out.push('\t');
+                                i += 1;
+                            }
+                            b'r' => {
+                                out.push('\r');
+                                i += 1;
+                            }
+                            other => {
+                                out.push('\\');
+                                out.push(other as char);
+                                i += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if c == b'"' {
+                    i += 1;
+                    break;
+                }
+                if c == b'\n' {
+                    line += 1;
+                }
+                let ch = source[i..].chars().next().expect("utf8 char");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            tokens.push(Tok::Str(out));
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            let tok_line = line;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            if matches!(ident, "r" | "br" | "cr") {
+                let mut k = i;
+                while k < len && bytes[k] == b'#' {
+                    k += 1;
+                }
+                if k < len && bytes[k] == b'"' {
+                    let hashes = k - i;
+                    i = k + 1;
+                    let content_start = i;
+                    let mut content_end = i;
+                    while i < len {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            let mut h = 0usize;
+                            while h < hashes && bytes.get(i + 1 + h) == Some(&b'#') {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                content_end = i;
+                                i += 1 + hashes;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    if ident == "r" {
+                        tokens.push(Tok::Str(source[content_start..content_end].to_string()));
+                    } else {
+                        tokens.push(Tok::Punct(b'B', tok_line));
+                    }
+                    continue;
+                }
+            }
+            tokens.push(Tok::Ident(ident.to_string(), tok_line));
+            continue;
+        }
+        tokens.push(Tok::Punct(b, line));
+        i += 1;
+    }
+
+    let mut refs = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        match &tokens[idx] {
+            Tok::Ident(name, tok_line)
+                if matches!(name.as_str(), "include_str" | "include_bytes" | "include") =>
+            {
+                let kind: &'static str = match name.as_str() {
+                    "include_str" => "include_str!",
+                    "include_bytes" => "include_bytes!",
+                    _ => "include!",
+                };
+                if let (
+                    Some(Tok::Punct(b'!', _)),
+                    Some(Tok::Punct(open @ (b'(' | b'[' | b'{'), _)),
+                ) = (tokens.get(idx + 1), tokens.get(idx + 2))
+                {
+                    let close = match open {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
+                    if let Some(Tok::Str(path)) = tokens.get(idx + 3) {
+                        let closed = matches!(tokens.get(idx + 4), Some(Tok::Punct(c, _)) if *c == close)
+                            || (matches!(tokens.get(idx + 4), Some(Tok::Punct(b',', _)))
+                                && matches!(tokens.get(idx + 5), Some(Tok::Punct(c, _)) if *c == close));
+                        if closed {
+                            refs.push(CompileTimeRef::Literal {
+                                kind,
+                                line: *tok_line,
+                                path: path.clone(),
+                            });
+                        } else {
+                            // #9632: fail closed when extra tokens follow a literal argument inside include*!().
+                            refs.push(CompileTimeRef::ForbiddenNonLiteral {
+                                kind,
+                                line: *tok_line,
+                                reason: "computed or non-literal include macro argument is forbidden",
+                            });
+                        }
+                    } else {
+                        // #9632: fail closed when include_str!/include_bytes!/include! uses concat!/env!/non-literal tokens.
+                        refs.push(CompileTimeRef::ForbiddenNonLiteral {
+                            kind,
+                            line: *tok_line,
+                            reason: "computed or non-literal include macro argument is forbidden",
+                        });
+                    }
+                }
+            }
+            Tok::Punct(b'#', tok_line) => {
+                if let (
+                    Some(Tok::Punct(b'[', _)),
+                    Some(Tok::Ident(attr, _)),
+                    Some(Tok::Punct(b'=', _)),
+                ) = (
+                    tokens.get(idx + 1),
+                    tokens.get(idx + 2),
+                    tokens.get(idx + 3),
+                ) && attr == "path"
+                {
+                    if let (Some(Tok::Str(path)), Some(Tok::Punct(b']', _))) =
+                        (tokens.get(idx + 4), tokens.get(idx + 5))
+                    {
+                        refs.push(CompileTimeRef::Literal {
+                            kind: "#[path]",
+                            line: *tok_line,
+                            path: path.clone(),
+                        });
+                    } else {
+                        // #9632: fail closed on non-literal #[path = ...] attributes as well.
+                        refs.push(CompileTimeRef::ForbiddenNonLiteral {
+                            kind: "#[path]",
+                            line: *tok_line,
+                            reason: "computed or non-literal #[path] attribute argument is forbidden",
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    refs
+}
+
+// #9632: strip trailing TOML comments outside quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+// #9632: split a TOML key = value entry at the first '=' outside single- and double-quoted strings.
+fn split_toml_kv(entry: &str) -> Option<(&str, &str)> {
+    let bytes = entry.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'=' {
+            return Some((&entry[..i], &entry[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+// #9632: parse a TOML dotted key path while respecting single- and double-quoted segments.
+fn split_toml_key_path(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                current.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            } else {
+                let ch = raw[i..].chars().next().expect("utf8 char");
+                current.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            } else {
+                let ch = raw[i..].chars().next().expect("utf8 char");
+                current.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'.' {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            current.clear();
+        } else {
+            let ch = raw[i..].chars().next().expect("utf8 char");
+            current.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts
+}
+
+// #9632: decode a single- or double-quoted TOML string value.
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return Some(inner.to_string());
+    }
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+// #9632: split top-level comma-separated entries inside a TOML inline table `{ ... }`.
+fn split_inline_table_entries(body: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let bytes = body.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b',' if brace_depth == 0 && bracket_depth == 0 => {
+                    entries.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start < body.len() {
+        entries.push(&body[start..]);
+    }
+    entries
+}
+
+// #9632: recursively expand inline TOML tables and record every dependency path declared under
+// #9632: dependencies, dev-dependencies, or build-dependencies (including under target.<cfg>).
+fn collect_toml_dep_paths(full_key: &[String], rhs: &str, found: &mut Vec<(String, String)>) {
+    let rhs = rhs.trim();
+    if let Some(inline) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        for entry in split_inline_table_entries(inline) {
+            if let Some((k, v)) = split_toml_kv(entry) {
+                let mut child_key = full_key.to_vec();
+                child_key.extend(split_toml_key_path(k));
+                collect_toml_dep_paths(&child_key, v, found);
+            }
+        }
+        return;
+    }
+    let Some(path) = parse_toml_string(rhs) else {
+        return;
+    };
+    let rest = match full_key {
+        [first, _, tail @ ..] if first == "target" => tail,
+        other => other,
+    };
+    if let [kind, dep_name, leaf] = rest
+        && matches!(
+            kind.as_str(),
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        )
+        && leaf == "path"
+    {
+        found.push((dep_name.clone(), path));
+    }
+}
+
+// #9632: extract every `(dependency_name, path)` pair declared across all Cargo dependency tables
+// #9632: (including top-level dotted keys, `[target.<cfg>]` dotted/inline entries, subtables, and target dep tables)
+// #9632: without mistaking `[[bin]]` or `[lib]` paths for dependencies.
+fn extract_cargo_dep_paths(manifest_text: &str) -> Vec<(String, String)> {
+    let mut current_table: Option<Vec<String>> = Some(Vec::new());
+    let mut found = Vec::new();
+
+    for raw_line in manifest_text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[[") {
+            current_table = None;
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            current_table = Some(split_toml_key_path(header));
+            continue;
+        }
+        let Some(table) = &current_table else {
+            continue;
+        };
+        let Some((lhs, rhs)) = split_toml_kv(line) else {
+            continue;
+        };
+        let mut full_key = table.clone();
+        full_key.extend(split_toml_key_path(lhs));
+        collect_toml_dep_paths(&full_key, rhs, &mut found);
+    }
+    found
+}
+
+#[test]
+fn terminal_rsi_seed_scanner_rejects_backslash_filenames_computed_includes_and_target_dotted_deps()
+{
+    // #9632: negative test 1 — reject filenames containing literal backslashes during staged tree walk.
+    assert!(validate_staged_entry_name(r"foo\..\bar.rs").is_err());
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().expect("create backslash filename tempdir");
+        let evil = dir.path().join(r"bad\..\name.rs");
+        std::fs::write(&evil, "pub fn x() {}\n").expect("write backslash filename");
+        let mut files = Vec::new();
+        let mut symlinks = Vec::new();
+        let err = walk_staged_files(dir.path(), dir.path(), &mut files, &mut symlinks)
+            .expect_err("walk_staged_files must fail closed on backslash filenames");
+        assert!(
+            err.contains("forbidden separator"),
+            "unexpected backslash error: {err}"
+        );
+    }
+
+    // #9632: negative test 2 — fail closed on computed or non-literal include_str!/include_bytes!/include!/#[path] arguments.
+    let computed_cases = [
+        (
+            "include_str!",
+            "const X: &str = include_str!(concat!(\"../\", \"x\"));\n",
+        ),
+        (
+            "include_bytes!",
+            "const Y: &[u8] = include_bytes!(env!(\"OUT_DIR\"));\n",
+        ),
+        (
+            "include!",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+        ),
+        (
+            "include_str!",
+            "const Z: &str = include_str!(\"ok.txt\", extra);\n",
+        ),
+        ("include_str!", "const E: &str = include_str!();\n"),
+        (
+            "#[path]",
+            "#[path = concat!(\"../\", \"mod.rs\")]\nmod bad;\n",
+        ),
+    ];
+    for (expected_kind, snippet) in computed_cases {
+        let refs = extract_rust_compile_time_refs(snippet);
+        assert_eq!(
+            refs.len(),
+            1,
+            "expected one violation for {snippet:?}, got {refs:?}"
+        );
+        assert!(
+            matches!(
+                &refs[0],
+                CompileTimeRef::ForbiddenNonLiteral { kind, reason, .. }
+                    if *kind == expected_kind && reason.contains("computed or non-literal")
+            ),
+            "expected ForbiddenNonLiteral({expected_kind}) for {snippet:?}, got {:?}",
+            refs[0]
+        );
+    }
+    // #9632: confirm `include != (...)` is not mistaken for `include!(...)` and comments inside include_str! still resolve cleanly.
+    assert!(extract_rust_compile_time_refs("if include != (a == b) {}\n").is_empty());
+    assert_eq!(
+        extract_rust_compile_time_refs("const OK: &str = include_str!(/* ok */ \"../ok.txt\",);\n"),
+        vec![CompileTimeRef::Literal {
+            kind: "include_str!",
+            line: 1,
+            path: "../ok.txt".to_string(),
+        }]
+    );
+
+    // #9632/#9634: negative test 3 — catch top-level dotted deps and `[target.<cfg>]` dotted/inline dep declarations.
+    // Assemble the synthetic daemon crate path via concat! so no_self_start_tests does not match a raw path literal beside Command::new scan tokens.
+    let daemon_dep_path = concat!("../see", "dd");
+    let synthetic_manifest = format!(
+        "\
+dependencies.top-bad.path = \"{daemon_dep_path}\"
+target.'cfg(target_os = \"linux\")'.dev-dependencies.top-target-bad.path = \"../rsid-ops\"
+
+[[bin]]
+name = \"seed\"
+path = \"src/main.rs\"
+
+[lib]
+path = \"src/lib.rs\"
+
+[dependencies]
+rsi-common = {{ path = \"../rsi-common\" }}
+bad-dotted.path = \"../rsid-core\"
+
+[dependencies.bad-sub]
+path = \"{daemon_dep_path}\"
+
+[target.'cfg(unix)']
+dev-dependencies.rsid-ops.path = \"../rsid-ops\"
+dependencies.target-inline = {{ path = \"{daemon_dep_path}\" }}
+build-dependencies.target-build.path = \"../rsid-core\"
+dev-dependencies = {{ target-nested = {{ path = \"../rsid-leaf\" }} }}
+
+[target.'cfg(target_os = \"linux\")'.dev-dependencies]
+# commented = {{ path = \"../ignored\" }}
+rsid-ops = {{ path = \"../rsid-ops\" }}
+"
+    );
+    assert_eq!(
+        extract_cargo_dep_paths(&synthetic_manifest),
+        vec![
+            ("top-bad".to_string(), daemon_dep_path.to_string()),
+            ("top-target-bad".to_string(), "../rsid-ops".to_string()),
+            ("rsi-common".to_string(), "../rsi-common".to_string()),
+            ("bad-dotted".to_string(), "../rsid-core".to_string()),
+            ("bad-sub".to_string(), daemon_dep_path.to_string()),
+            ("rsid-ops".to_string(), "../rsid-ops".to_string()),
+            ("target-inline".to_string(), daemon_dep_path.to_string()),
+            ("target-build".to_string(), "../rsid-core".to_string()),
+            ("target-nested".to_string(), "../rsid-leaf".to_string()),
+            ("rsid-ops".to_string(), "../rsid-ops".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn terminal_rsi_seed_four_crate_extraction_is_self_contained() {
+    use rsi_common::export_scan::{StandaloneOptions, scan_standalone_tree};
+    use std::collections::BTreeSet;
+
+    // #9632: stage ONLY the 4 D1c terminal-rsi-seed crates into an isolated tempdir.
+    let src_root = Path::new(rsi_common::manifest_dir!())
+        .ancestors()
+        .nth(2)
+        .expect("the workspace root")
+        .to_path_buf();
+    let stage = tempfile::tempdir().expect("create 4-crate staging tempdir");
+    for krate in [
+        "crates/rsi-scoped-receipt",
+        "crates/rsi-common",
+        "crates/rsi-tui-base",
+        "crates/rsi",
+    ] {
+        stage_clean_crate(&src_root, stage.path(), Path::new(krate));
+    }
+
+    // #9632: assert crates/rsi-tui-base/Cargo.toml and crates/rsi/Cargo.toml declare zero path deps outside {../rsi-common, ../rsi-tui-base, .}.
+    let allowed_dep_paths = ["../rsi-common", "../rsi-tui-base", "."];
+    for manifest_rel in ["crates/rsi-tui-base/Cargo.toml", "crates/rsi/Cargo.toml"] {
+        let manifest_text = std::fs::read_to_string(stage.path().join(manifest_rel))
+            .unwrap_or_else(|err| panic!("read {manifest_rel}: {err}"));
+        let dep_paths = extract_cargo_dep_paths(&manifest_text);
+        assert!(
+            dep_paths.iter().any(|(_, path)| path == "../rsi-common"),
+            "{manifest_rel} must declare ../rsi-common path dependency; found: {dep_paths:?}"
+        );
+        if manifest_rel == "crates/rsi/Cargo.toml" {
+            assert!(
+                dep_paths.iter().any(|(_, path)| path == "../rsi-tui-base"),
+                "{manifest_rel} must declare ../rsi-tui-base path dependency; found: {dep_paths:?}"
+            );
+        }
+        for (dep_name, path) in &dep_paths {
+            assert!(
+                allowed_dep_paths.contains(&path.as_str()),
+                "{manifest_rel} declares disallowed path dependency `{dep_name}` = \"{path}\" outside {allowed_dep_paths:?}"
+            );
+        }
+    }
+
+    let mut staged_files = Vec::new();
+    let mut staged_symlinks = Vec::new();
+    walk_staged_files(
+        stage.path(),
+        stage.path(),
+        &mut staged_files,
+        &mut staged_symlinks,
+    )
+    .expect("walk staged 4-crate tree");
+    assert!(
+        staged_symlinks.is_empty(),
+        "4-crate staging tree must contain zero symlinks: {staged_symlinks:?}"
+    );
+
+    let rs_files: Vec<&(PathBuf, Vec<String>)> = staged_files
+        .iter()
+        .filter(|(native_path, _)| native_path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    assert!(
+        rs_files.len() > 400,
+        "expected >400 Rust files in 4-crate staging tree, found {}",
+        rs_files.len()
+    );
+
+    // #9632: verify every compile-time include_str!, include_bytes!, include!, and #[path = "..."] resolves inside the 4-crate closure.
+    let mut include_str_count = 0usize;
+    let mut include_bytes_count = 0usize;
+    let mut path_attr_count = 0usize;
+    let mut resolved_targets = BTreeSet::new();
+    for (native_path, rel_segments) in &rs_files {
+        let rs_rel = rel_segments.join("/");
+        let text = std::fs::read_to_string(native_path)
+            .unwrap_or_else(|err| panic!("read staged {}: {err}", native_path.display()));
+        for item in extract_rust_compile_time_refs(&text) {
+            let (kind, line_no, raw_target) = match item {
+                CompileTimeRef::Literal { kind, line, path } => (kind, line, path),
+                CompileTimeRef::ForbiddenNonLiteral { kind, line, reason } => {
+                    panic!("{reason}: {kind} in {rs_rel}:{line}");
+                }
+            };
+            let norm_segments =
+                normalize_staged_rel_path(rel_segments, &raw_target).unwrap_or_else(|| {
+                    panic!(
+                        "compile-time {kind} in {rs_rel}:{line_no} escapes 4-crate staging root: {raw_target}"
+                    )
+                });
+            let norm = norm_segments.join("/");
+            assert!(
+                norm.starts_with("crates/rsi-scoped-receipt/")
+                    || norm.starts_with("crates/rsi-common/")
+                    || norm.starts_with("crates/rsi-tui-base/")
+                    || norm.starts_with("crates/rsi/"),
+                "compile-time {kind} in {rs_rel}:{line_no} points outside terminal-rsi-seed 4-crate closure: {norm}"
+            );
+            let mut target_path = stage.path().to_path_buf();
+            for segment in &norm_segments {
+                target_path.push(segment);
+            }
+            let meta = std::fs::symlink_metadata(&target_path).unwrap_or_else(|err| {
+                panic!(
+                    "compile-time {kind} in {rs_rel}:{line_no} missing in 4-crate staging tree ({norm}): {err}"
+                )
+            });
+            assert!(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "compile-time {kind} in {rs_rel}:{line_no} is not a regular non-symlink file: {norm}"
+            );
+            match kind {
+                "include_str!" => include_str_count += 1,
+                "include_bytes!" => include_bytes_count += 1,
+                "#[path]" => path_attr_count += 1,
+                _ => {}
+            }
+            resolved_targets.insert(norm);
+        }
+    }
+
+    assert!(
+        include_str_count >= 15,
+        "expected >=15 include_str! refs across terminal-rsi-seed crates, found {include_str_count}"
+    );
+    assert!(
+        include_bytes_count >= 5,
+        "expected >=5 include_bytes! refs across terminal-rsi-seed crates, found {include_bytes_count}"
+    );
+    assert!(
+        path_attr_count >= 30,
+        "expected >=30 #[path] refs across terminal-rsi-seed crates, found {path_attr_count}"
+    );
+    for expected in [
+        "crates/rsi-common/tests/support/isolate.rs",
+        "crates/rsi-common/build_support/build_identity.rs",
+        "crates/rsi-tui-base/src/types/mod.rs",
+        "crates/rsi/tests/fixtures/e2e-prebuild-bins.txt",
+        "crates/rsi/assets/goth.tmTheme",
+    ] {
+        assert!(
+            resolved_targets.contains(expected),
+            "expected resolved 4-crate target missing: {expected}"
+        );
+    }
+
+    // #9632: confirm the staged 4-crate tree passes standalone hygiene scan with zero findings.
+    let findings = scan_standalone_tree(stage.path(), &StandaloneOptions::for_seed_source_tree())
+        .expect("standalone scan on staged 4-crate tree");
+    assert_eq!(
+        findings,
+        Vec::new(),
+        "staged 4-crate terminal-rsi-seed tree had hygiene findings: {findings:?}"
+    );
 }

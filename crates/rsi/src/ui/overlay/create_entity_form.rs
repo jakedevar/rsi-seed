@@ -439,7 +439,11 @@ fn render_body_region(
             spans.push(recording);
         }
         // The engine's `/` `:` line follows the mode while open (#6673).
-        if let Some(line) = crate::ui::session::cmdline_line(&body.vim_state, theme::overlay_bg()) {
+        let line_cells = usize::from(inner.width)
+            .saturating_sub(spans.iter().map(Span::width).sum::<usize>() + 2);
+        if let Some(line) =
+            crate::ui::session::cmdline_row(&body.vim_state, theme::overlay_bg(), line_cells)
+        {
             spans.push(Span::raw("  "));
             spans.extend(line.spans);
         }

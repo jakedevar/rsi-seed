@@ -21,7 +21,7 @@ use super::*;
 use rsi_common::types::SandboxKind;
 
 #[cfg(target_os = "linux")]
-#[path = "../../../seedd/tests/support/isolate.rs"]
+#[path = "../../../rsi-common/tests/support/isolate.rs"]
 mod isolate;
 
 const REFUSED_PROMPT: &str = "fenced launch";

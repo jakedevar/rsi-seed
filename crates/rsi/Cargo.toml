@@ -93,10 +93,9 @@ nix = { workspace = true, features = ["signal"] }
 image = { workspace = true }
 portable-pty = { workspace = true }
 
-# Only the Linux end-to-end harness includes seedd's private namespace helper.
+# #9632: Linux end-to-end harness includes rsi-common's shared private namespace helper.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["mount", "sched"] }
-rsid-ops = { path = "../rsid-ops" }
 
 [[bench]]
 name = "ui_content"

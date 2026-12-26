@@ -136,8 +136,13 @@ pub(super) fn render_provider_form(
         _ => None,
     };
     // The engine's `/` `:` line takes the hint row while open (#6673).
-    let cmdline = focused_surface
-        .and_then(|s| crate::ui::session::cmdline_line(&s.vim_state, theme::overlay_bg()));
+    let cmdline = focused_surface.and_then(|s| {
+        crate::ui::session::cmdline_row(
+            &s.vim_state,
+            theme::overlay_bg(),
+            usize::from(hint_area.width),
+        )
+    });
     let line_open = cmdline.is_some();
     let mut hint_line = if let Some(line) = cmdline {
         line

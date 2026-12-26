@@ -4230,7 +4230,6 @@ dependencies = [
  "ratatui-textarea",
  "rsi-common",
  "rsi-tui-base",
- "rsid-ops",
  "rusqlite",
  "rustix",
  "serde",

@@ -705,9 +705,11 @@ pub(super) fn render_prompt_popup(
             Paragraph::new(hint_line).style(Style::default().bg(theme::overlay_bg())),
             hint_area,
         );
-    } else if let Some(line) =
-        crate::ui::session::cmdline_line(&surface.vim_state, theme::overlay_bg())
-    {
+    } else if let Some(line) = crate::ui::session::cmdline_row(
+        &surface.vim_state,
+        theme::overlay_bg(),
+        usize::from(hint_area.width),
+    ) {
         // The engine's `/` `:` line takes the mode row while open (#6673).
         frame.render_widget(
             Paragraph::new(line).style(Style::default().bg(theme::overlay_bg())),

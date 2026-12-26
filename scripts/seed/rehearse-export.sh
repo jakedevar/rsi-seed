@@ -1,6 +1,8 @@
 #!/bin/bash
 # #9592: Pure-Bash/POSIX fresh-history export rehearsal gate (Linux + macOS Darwin, zero Python).
 set -euo pipefail
+# #1648: BSD awk splits bytes but matches wide chars in UTF-8 locales; pin bytes everywhere.
+export LC_ALL=C
 umask 077
 
 die() {
