@@ -389,7 +389,12 @@ fn stage_candidate_sibling_helpers(
     let Some(parent) = candidate_path.parent() else {
         return Ok(());
     };
-    for helper_name in [identity::HELPER_TURN_SHIM, identity::HELPER_AGENT_MCP] {
+    // #9635: stage `seed-rpc` alongside `seed-turn-shim` and `seed-agent-mcp`.
+    for helper_name in [
+        identity::HELPER_TURN_SHIM,
+        identity::HELPER_AGENT_MCP,
+        identity::HELPER_RPC,
+    ] {
         let src_path = parent.join(helper_name);
         let mut src_file = match OpenOptions::new()
             .read(true)

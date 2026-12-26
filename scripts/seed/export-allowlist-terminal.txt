@@ -1,0 +1,13 @@
+# #1649: Explicit source allowlist for the standalone terminal split export.
+# #1649: Each non-comment line is an exact repo-relative file or directory prefix ending with '/'.
+
+.cargo/config.toml
+Cargo.lock
+Cargo.toml
+LICENSE
+NOTICE
+THIRD_PARTY_NOTICES.md
+rust-toolchain.toml
+
+crates/rsi/
+crates/rsi-tui-base/

@@ -26,6 +26,9 @@ const ROLE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// blocked up to `ROLE_PROBE_TIMEOUT`) on every call.
 const ROLE_PROBE_BACKOFF: Duration = Duration::from_secs(30);
 
+// #9635: CLI flag selecting the closed Seed verb catalog (`SEED_VERBS`) with zero role-probing or `rsi_hook_ask`.
+const SEED_MODE_ARG: &str = "--seed";
+
 /// What one `tools/list` answer advertises.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Listing {
@@ -38,6 +41,8 @@ struct Listing {
     abridge_preloaded: bool,
     /// #8739: also list the tool Claude Code hands an unanswerable permission prompt.
     permission_tool: bool,
+    // #9635: Serve strictly `SEED_VERBS` MCP tools with no manager probing or `rsi_hook_ask`.
+    seed_mode: bool,
 }
 
 /// The MCP `clientInfo.name` of Claude Code (`[observed]` in the claude 2.1.x
@@ -49,7 +54,24 @@ fn initialize_is_claude_code(request: &Value) -> bool {
     request["params"]["clientInfo"]["name"].as_str() == Some(CLAUDE_CODE_CLIENT_NAME)
 }
 
+// #9635: Build MCP `tools/list` strictly from `SEED_VERBS` entries with `tool_name.is_some()`.
+fn seed_tool_entries() -> Vec<Value> {
+    rsi_common::seed_verbs::mcp_tools()
+        .filter_map(|verb| {
+            let name = verb.tool_name?;
+            Some(json!({
+                "name": name,
+                "description": verb.description,
+                "inputSchema": verb.parameters(),
+            }))
+        })
+        .collect()
+}
+
 fn tool_entries(listing: Listing) -> Vec<Value> {
+    if listing.seed_mode {
+        return seed_tool_entries();
+    }
     // #9279: only a manager seat is offered the main-promotion tool; a worker never sees it listed.
     agent_control_catalog_v1()
         .iter()
@@ -317,7 +339,7 @@ where
             id,
             json!({
                 "protocolVersion":"2024-11-05",
-                "capabilities":{"tools":{"listChanged":true}},
+                "capabilities":{"tools":{"listChanged": !listing.seed_mode}},
                 "serverInfo":{"name":"seed-agent-mcp","version":env!("CARGO_PKG_VERSION")},
             }),
         )),
@@ -336,6 +358,49 @@ where
                     tool_error("invalid_input", json!({"field":"name"})),
                 ));
             };
+            // #9635: In `--seed` mode forward strictly `SEED_VERBS` MCP tools (never `rsi_hook_ask` or legacy catalog).
+            if listing.seed_mode {
+                let Some(verb) = rsi_common::seed_verbs::by_tool_name(name) else {
+                    return Some(response(
+                        id,
+                        tool_error("invalid_input", json!({"field":"name"})),
+                    ));
+                };
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Err((code, message)) = verb.validate_params(&arguments) {
+                    return Some(response(
+                        id,
+                        tool_error(
+                            "invalid_input",
+                            json!({"field":"params","code":code,"message":message}),
+                        ),
+                    ));
+                }
+                let normalized = match dispatch(verb.method, arguments) {
+                    Ok(rpc) if rpc.error.is_none() => {
+                        json!({"code":"accepted", "result":rpc.result})
+                    }
+                    Ok(rpc) => json!({"code":"rpc_error", "error":rpc.error}),
+                    Err(error) => {
+                        let timed_out =
+                            rsi_common::agent_rpc_client::response_timeout(&error).is_some();
+                        json!({
+                            "code": if timed_out { "rpc_response_timeout" } else { "rpc_error" },
+                            "message": error.to_string(),
+                        })
+                    }
+                };
+                return Some(response(
+                    id,
+                    json!({
+                        "content":[{"type":"text", "text":serde_json::to_string(&normalized).expect("normalized response serializes")}],
+                        "isError": normalized["code"] != "accepted",
+                    }),
+                ));
+            }
             if listing.permission_tool && name == rsi_common::hook_ask::PERMISSION_TOOL {
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let text = rsi_common::hook_ask::permission_tool_reply(&arguments, |ask| {
@@ -403,6 +468,11 @@ fn canvas_frame_refusal(line: &str) -> Option<Value> {
     ))
 }
 
+// #9635: True when `--seed` was passed on the command line.
+fn seed_mode_requested(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|arg| arg == SEED_MODE_ARG)
+}
+
 /// #8739: the launch that names the permission prompt tool asks for it by argument, so listing it never rests on a client's name.
 fn permission_tool_requested(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|arg| arg == rsi_common::hook_ask::GATEWAY_ARG)
@@ -417,8 +487,10 @@ fn listed_tool_names(args: &[String]) -> Option<String> {
     {
         return None;
     }
+    let seed_mode = seed_mode_requested(args.iter().cloned());
     let names: Vec<Value> = tool_entries(Listing {
-        permission_tool: permission_tool_requested(args.iter().cloned()),
+        permission_tool: !seed_mode && permission_tool_requested(args.iter().cloned()),
+        seed_mode,
         ..Listing::default()
     })
     .into_iter()
@@ -442,7 +514,9 @@ fn main() {
         println!("{names}");
         return;
     }
-    let permission_tool = permission_tool_requested(args.into_iter());
+    // #9635: Seed mode disables manager role-probing and `rsi_hook_ask`.
+    let seed_mode = seed_mode_requested(args.iter().cloned());
+    let permission_tool = !seed_mode && permission_tool_requested(args.into_iter());
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     let mut roles = RoleCache::default();
@@ -485,7 +559,10 @@ fn main() {
         // The roles are asked on `tools/list`. A definite answer is kept for
         // the life of this gateway (one provider session); a failed probe is
         // retried after a backoff (#7557).
-        let preload = is_tools_list && roles.on_tools_list(Instant::now(), probe_roles_over_socket);
+        // #9635: Skip role probing completely in `--seed` mode.
+        let preload = !seed_mode
+            && is_tools_list
+            && roles.on_tools_list(Instant::now(), probe_roles_over_socket);
         let reply = handle_request_for(
             request,
             rsi_common::agent_rpc_client::dispatch_from_env,
@@ -493,22 +570,25 @@ fn main() {
                 preload_manager_tools: preload,
                 abridge_preloaded: preload && claude_code_client,
                 permission_tool,
+                seed_mode,
             },
         );
         if let Some(reply) = reply
-            && writeln!(
+            && (writeln!(
                 stdout,
                 "{}",
                 serde_json::to_string(&reply).expect("MCP reply serializes")
             )
             .is_err()
+                || stdout.flush().is_err())
         {
             break;
         }
         // After a fallback listing, a later message re-probes (the probe runs
         // after the reply, so it never delays that call); a newly named
         // manager seat gets `tools/list_changed` so the client re-lists.
-        if !is_tools_list
+        if !seed_mode
+            && !is_tools_list
             && roles.after_request(Instant::now(), probe_roles_over_socket)
             && (writeln!(
                 stdout,
@@ -1292,5 +1372,102 @@ mod tests {
         );
         assert!(!message.contains("Replay it"), "{message}");
         assert_eq!(reply["result"]["isError"], true);
+    }
+
+    // #9635: Verify `--seed` mode lists strictly `SEED_VERBS` MCP tools, omits `rsi_hook_ask`,
+    // #9635: forwards only `SEED_VERBS` tools, and rejects `playbook` and legacy catalog tools.
+    #[test]
+    fn seed_mode_lists_and_forwards_only_seed_verbs_mcp_tools() {
+        let seed_listing = Listing {
+            seed_mode: true,
+            permission_tool: true,
+            preload_manager_tools: true,
+            abridge_preloaded: true,
+        };
+        let init = handle_request_for(
+            json!({"id": 1, "method": "initialize"}),
+            |_, _| unreachable!("initialize must not dispatch"),
+            seed_listing,
+        )
+        .unwrap();
+        assert_eq!(
+            init["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
+
+        let reply = handle_request_for(
+            json!({"id": 2, "method": "tools/list"}),
+            |_, _| unreachable!("seed tools/list must not probe daemon"),
+            seed_listing,
+        )
+        .unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        let expected: Vec<&str> = rsi_common::seed_verbs::mcp_tools()
+            .filter_map(|v| v.tool_name)
+            .collect();
+        assert_eq!(names, expected);
+        assert_eq!(names, vec!["rsi_control_authority_catalog"]);
+        assert!(tools.iter().all(|entry| entry.get("_meta").is_none()));
+
+        let printed = listed_tool_names(&[
+            SEED_MODE_ARG.to_string(),
+            rsi_common::hook_ask::GATEWAY_ARG.to_string(),
+            rsi_common::hook_ask::GATEWAY_PRINT_ARG.to_string(),
+        ])
+        .unwrap();
+        assert_eq!(printed, r#"["rsi_control_authority_catalog"]"#);
+
+        let ok = handle_request_for(
+            json!({
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "rsi_control_authority_catalog", "arguments": {"fields": "full"}}
+            }),
+            |method, arguments| {
+                assert_eq!(method, "AgentGetAuthorityCatalog");
+                assert_eq!(arguments, json!({"fields": "full"}));
+                Ok(RpcResponse::success(
+                    Some(json!(3)),
+                    json!({"schema_version": 1}),
+                ))
+            },
+            seed_listing,
+        )
+        .unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+
+        let bad_playbook = handle_request_for(
+            json!({
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "rsi_control_authority_catalog", "arguments": {"playbook": "index"}}
+            }),
+            |_, _| unreachable!("playbook must be rejected before dispatch"),
+            seed_listing,
+        )
+        .unwrap();
+        assert_eq!(bad_playbook["result"]["isError"], true);
+
+        for refused_tool in [
+            "rsi_control_status",
+            "rsi_control_get_issue",
+            rsi_common::hook_ask::PERMISSION_TOOL,
+        ] {
+            let refused = handle_request_for(
+                json!({
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": refused_tool, "arguments": {}}
+                }),
+                |_, _| unreachable!("non-seed tool `{refused_tool}` must not dispatch"),
+                seed_listing,
+            )
+            .unwrap();
+            assert_eq!(refused["result"]["isError"], true, "{refused_tool}");
+        }
     }
 }

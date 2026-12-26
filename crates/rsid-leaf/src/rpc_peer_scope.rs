@@ -175,6 +175,135 @@ pub enum PeerClass {
     JobUnit(Option<uuid::Uuid>),
 }
 
+// #9635: Accepted peer classification plus exact Linux `seed-worker-*.scope` unit name under `seed-workers.slice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub scope: PeerScope,
+    pub worker_unit: Option<String>,
+}
+
+impl PeerIdentity {
+    // #9635: Classify an accepted daemon-socket peer and extract its exact Linux worker unit name (None off Linux).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn of_stream(stream: &tokio::net::UnixStream) -> Self {
+        use std::os::fd::AsFd;
+        let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
+        let Some(peer) = peer_cgroup(stream.as_fd(), pid, read_proc_cgroup) else {
+            return Self {
+                scope: PeerScope::Worker,
+                worker_unit: None,
+            };
+        };
+        Self::from_cgroups(Some(&peer), own_cgroup())
+    }
+
+    // #9635: macOS peer identity uses launchd coalition classification and carries no Linux scope unit.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn of_stream(stream: &tokio::net::UnixStream) -> Self {
+        let scope = match coalition::of_stream(stream) {
+            PeerClass::Scope(scope) => scope,
+            PeerClass::JobUnit(_) => PeerScope::Job,
+        };
+        Self {
+            scope,
+            worker_unit: None,
+        }
+    }
+
+    // #9635: Non-Linux/non-macOS Unix carries no cgroup unit identity.
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    #[must_use]
+    pub fn of_stream(_stream: &tokio::net::UnixStream) -> Self {
+        Self {
+            scope: PeerScope::Unrestricted,
+            worker_unit: None,
+        }
+    }
+
+    // #9635: Pure cgroup-based peer identity resolution: extracts `worker_unit` only for
+    // #9635: non-foreign `PeerScope::Worker` peers under `seed-workers.slice`. A valid mixed
+    // #9635: job+worker cgroup record never receives a `worker_unit` and classifies as `Job`.
+    #[must_use]
+    pub fn from_cgroups(peer: Option<&str>, own: Option<&str>) -> Self {
+        let scope = match PeerClass::from_cgroups(peer, own) {
+            PeerClass::Scope(scope) => scope,
+            PeerClass::JobUnit(_) => PeerScope::Job,
+        };
+        if scope != PeerScope::Unrestricted
+            && peer.is_some_and(|cgroup| {
+                !has_foreign_worker_cgroup(cgroup) && job_unit_in_cgroup(cgroup).is_some()
+            })
+        {
+            return Self {
+                scope: PeerScope::Job,
+                worker_unit: None,
+            };
+        }
+        let worker_unit = if scope == PeerScope::Worker {
+            peer.and_then(|cgroup| {
+                if has_foreign_worker_cgroup(cgroup) {
+                    None
+                } else {
+                    worker_unit_in_cgroup(cgroup)
+                }
+            })
+        } else {
+            None
+        };
+        Self { scope, worker_unit }
+    }
+}
+
+// #9635: True when any valid cgroup line places the peer in an old-harness slice or unit.
+fn has_foreign_worker_cgroup(cgroup: &str) -> bool {
+    if cgroup.is_empty() || cgroup.contains(['\0', '\r']) {
+        return true;
+    }
+    for line in cgroup.lines() {
+        let Some(path) = cgroup_path(line) else {
+            return true;
+        };
+        if path.split('/').any(|name| {
+            matches!(name, old_harness::SLICE_WORKERS | old_harness::SLICE_BUILD)
+                || old_harness_unit(name)
+                || (name.ends_with(".service") && old_harness::owns_unit(name))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+// #9635: Extract the exact `seed-worker-*.scope` segment immediately beneath `seed-workers.slice`
+// #9635: from a verified `/proc/<pid>/cgroup` file (`None` if malformed, absent, or conflicting across hierarchies).
+#[must_use]
+pub fn worker_unit_in_cgroup(cgroup: &str) -> Option<String> {
+    if cgroup.is_empty() || cgroup.contains(['\0', '\r']) {
+        return None;
+    }
+    let mut found: Option<&str> = None;
+    for line in cgroup.lines() {
+        let path = cgroup_path(line)?;
+        let mut parts = path.split('/');
+        while let Some(component) = parts.next() {
+            if component == WORKER_SLICE
+                && let Some(unit) = parts.next()
+                && unit.starts_with(identity::WORKER_UNIT_PREFIX)
+                && unit.ends_with(".scope")
+            {
+                match found {
+                    None => found = Some(unit),
+                    Some(prev) if prev == unit => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    found.map(str::to_string)
+}
+
 impl PeerClass {
     /// Classify the peer of an accepted daemon-socket connection.
     #[cfg(target_os = "linux")]
@@ -1393,5 +1522,102 @@ mod tests {
             };
             assert_eq!(pidfd_pid(&pidfd), i32::try_from(std::process::id()).ok());
         }
+    }
+
+    // #9635: Verify exact `seed-worker-*.scope` extraction under `seed-workers.slice` and fail-closed rejection.
+    #[test]
+    fn worker_unit_in_cgroup_extracts_exact_seed_worker_scope_and_rejects_others() {
+        let valid = "0::/user.slice/user-1000.slice/user@1000.service/seed.slice/seed-workers.slice/seed-worker-0b1c-3.scope\n";
+        assert_eq!(
+            worker_unit_in_cgroup(valid).as_deref(),
+            Some("seed-worker-0b1c-3.scope")
+        );
+        let child = "0::/user.slice/user-1000.slice/user@1000.service/seed.slice/seed-workers.slice/seed-worker-0b1c-3.scope/sub\n";
+        assert_eq!(
+            worker_unit_in_cgroup(child).as_deref(),
+            Some("seed-worker-0b1c-3.scope")
+        );
+        let short = "0::/seed-workers.slice/seed-worker-abc-def.scope\n";
+        assert_eq!(
+            worker_unit_in_cgroup(short).as_deref(),
+            Some("seed-worker-abc-def.scope")
+        );
+        // #9635: Units outside `seed-workers.slice`, non-worker units, malformed lines, or conflicting hierarchies return None.
+        for rejected in [
+            "",
+            "0::/app.slice/seed-worker-outside.scope\n",
+            "0::/seed-workers.slice/other.scope\n",
+            "0::/seed-workers.slice/seed-worker-notscope.service\n",
+            "0::/seed-workers.slice/seed-worker-a.scope\r\n",
+            "0::/seed-workers.slice/seed-worker-a.scope\0\n",
+            "0::/seed-workers.slice/seed-worker-a.scope\n1:name=systemd:/seed-workers.slice/seed-worker-b.scope\n",
+            "bad-line\n0::/seed-workers.slice/seed-worker-a.scope\n",
+            DAEMON,
+            JOB,
+            TUI,
+        ] {
+            assert_eq!(worker_unit_in_cgroup(rejected), None, "{rejected:?}");
+        }
+
+        // #9635: PeerIdentity::from_cgroups attaches worker_unit only for non-foreign Worker peers.
+        assert_eq!(
+            PeerIdentity::from_cgroups(Some(valid), Some(DAEMON)),
+            PeerIdentity {
+                scope: PeerScope::Worker,
+                worker_unit: Some("seed-worker-0b1c-3.scope".to_string()),
+            }
+        );
+        assert_eq!(
+            PeerIdentity::from_cgroups(Some(DAEMON), Some(DAEMON)),
+            PeerIdentity {
+                scope: PeerScope::Unrestricted,
+                worker_unit: None,
+            }
+        );
+        assert_eq!(
+            PeerIdentity::from_cgroups(Some(JOB), Some(DAEMON)),
+            PeerIdentity {
+                scope: PeerScope::Job,
+                worker_unit: None,
+            }
+        );
+        assert_eq!(
+            PeerIdentity::from_cgroups(Some(&old_worker()), Some(DAEMON)),
+            PeerIdentity {
+                scope: PeerScope::Worker,
+                worker_unit: None,
+            }
+        );
+        // #9635: Mixed old-harness + seed-workers cgroup fails closed to worker_unit=None.
+        let mixed = format!(
+            "1:name=systemd:/{OLD}.slice/{OLD}-workers.slice/{OLD}-worker-{JOB_ID}-1.scope\n{valid}"
+        );
+        assert_eq!(
+            PeerIdentity::from_cgroups(Some(&mixed), Some(DAEMON)),
+            PeerIdentity {
+                scope: PeerScope::Worker,
+                worker_unit: None,
+            }
+        );
+        // #9635: Mixed seed job + seed worker cgroup classifies as Job with worker_unit=None.
+        let mixed_job_worker = format!(
+            "1:name=systemd:/seed.slice/seed-build.slice/seed-job-{JOB_ID}.service\n{valid}"
+        );
+        assert_eq!(
+            PeerIdentity::from_cgroups(Some(&mixed_job_worker), Some(DAEMON)),
+            PeerIdentity {
+                scope: PeerScope::Job,
+                worker_unit: None,
+            }
+        );
+        // #9635: Malformed mixed job+bad cgroup still fails closed to Worker with worker_unit=None.
+        let malformed_job = format!("0::/seed-job-{JOB_ID}.service\nbad\n");
+        assert_eq!(
+            PeerIdentity::from_cgroups(Some(&malformed_job), Some(DAEMON)),
+            PeerIdentity {
+                scope: PeerScope::Worker,
+                worker_unit: None,
+            }
+        );
     }
 }

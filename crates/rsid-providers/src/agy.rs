@@ -572,6 +572,12 @@ mod seed_instruction_tests {
             agy_launch_system_prompt(&cfg).unwrap().as_deref(),
             Some("explicit agy sys")
         );
+        // #9635: Seed launches carrying `seed_agent_tools: true` keep grown instructions.
+        cfg.seed_agent_tools = true;
+        assert_eq!(
+            agy_launch_system_prompt(&cfg).unwrap().as_deref(),
+            Some(format!("{}\n\nexplicit agy sys", expected.rendered).as_str())
+        );
     }
 
     #[cfg(unix)]

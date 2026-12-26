@@ -149,3 +149,100 @@ fn pipeline_verify_refuses_user_default_socket() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("refusing to dispatch pipeline-verify RPCs"));
 }
+
+// #9635: Verify the built `seed-agent-mcp --seed` binary advertises strictly `SEED_VERBS` MCP
+// #9635: tools, rejects legacy tools without touching the socket, and forwards catalog calls.
+#[test]
+fn seed_agent_mcp_seed_mode_lists_only_seed_verbs_and_forwards_catalog() {
+    use std::process::Stdio;
+
+    const MCP_BIN: &str = env!("CARGO_BIN_EXE_seed-agent-mcp");
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let socket = dir.path().join("daemon.sock");
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping seed-agent-mcp socket test: Unix socket bind denied");
+            return;
+        }
+        Err(err) => panic!("bind mock daemon socket: {err}"),
+    };
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept seed-agent-mcp");
+        let mut line = String::new();
+        {
+            let mut reader = std::io::BufReader::new(&mut stream);
+            reader.read_line(&mut line).expect("read request");
+        }
+        let req: RpcRequest = serde_json::from_str(line.trim()).expect("valid rpc request");
+        assert_eq!(req.method, "AgentGetAuthorityCatalog");
+        let resp = RpcResponse::success(
+            req.id,
+            serde_json::json!({
+                "schema_version": 1,
+                "roles": ["worker"],
+                "pending": false,
+            }),
+        );
+        writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).expect("write response");
+    });
+
+    let mut child = Command::new(MCP_BIN)
+        .arg("--seed")
+        .env("SEED_DAEMON_SOCKET_PATH", &socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn seed-agent-mcp --seed");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+    let mut exchange = |req: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{req}").expect("write mcp req");
+        stdin.flush().expect("flush mcp req");
+        let mut reply = String::new();
+        stdout.read_line(&mut reply).expect("read mcp reply");
+        serde_json::from_str(reply.trim()).expect("parse mcp reply")
+    };
+
+    let init = exchange(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}));
+    assert_eq!(
+        init["result"]["capabilities"]["tools"]["listChanged"],
+        false
+    );
+
+    let list = exchange(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let tool_names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("tool name"))
+        .collect();
+    let expected: Vec<&str> = rsi_common::seed_verbs::mcp_tools()
+        .filter_map(|verb| verb.tool_name)
+        .collect();
+    assert_eq!(tool_names, expected);
+    assert_eq!(tool_names, vec!["rsi_control_authority_catalog"]);
+
+    let refused = exchange(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "rsi_control_status", "arguments": {}}
+    }));
+    assert_eq!(refused["result"]["isError"], true);
+
+    let called = exchange(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "rsi_control_authority_catalog", "arguments": {}}
+    }));
+    assert_eq!(called["result"]["isError"], false);
+
+    drop(stdin);
+    let status = child.wait().expect("wait seed-agent-mcp");
+    assert!(status.success());
+    server.join().expect("mock daemon thread");
+}

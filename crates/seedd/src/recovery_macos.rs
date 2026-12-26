@@ -1167,6 +1167,28 @@ async fn terminate_and_reap_unrecorded_spawn_with(
     }
 }
 
+// #9635: RAII helper ensuring pre-kill cleanup (session token revocation) runs before
+// #9635: `terminate_and_reap_unrecorded_spawn_with` or `kill_guard` signals the spawned child.
+struct BeforeStopGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> BeforeStopGuard<F> {
+    fn disarm(&mut self) {
+        self.0.take();
+    }
+
+    fn run_now(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback();
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for BeforeStopGuard<F> {
+    fn drop(&mut self) {
+        self.run_now();
+    }
+}
+
 // #1633: fail closed if macOS provider identity cannot be captured and persisted; stop and reap, or quarantine custody until both child reap and target_pgid ESRCH are confirmed.
 #[allow(clippy::too_many_arguments)]
 async fn record_spawned_with_timeouts<Q: QuarantineCustody>(
@@ -1181,11 +1203,53 @@ async fn record_spawned_with_timeouts<Q: QuarantineCustody>(
     poller_kill_timeout: Duration,
     poll_interval: Duration,
 ) -> rsid_core::error::Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)> {
-    let (mut process, events) = launched?;
+    record_spawned_with_timeouts_and_before_stop(
+        home,
+        socket,
+        session_id,
+        invocation_id,
+        launched,
+        || (),
+        quarantine,
+        stop_timeout,
+        pgid_grace,
+        poller_kill_timeout,
+        poll_interval,
+    )
+    .await
+}
+
+// #9635: Core macOS post-spawn recorder that invokes `before_stop` before signalling or
+// #9635: drop-killing the spawned provider on persistence failure or cancellation.
+#[allow(clippy::too_many_arguments)]
+async fn record_spawned_with_timeouts_and_before_stop<Q: QuarantineCustody>(
+    home: &Path,
+    socket: &Path,
+    session_id: Uuid,
+    invocation_id: Uuid,
+    launched: rsid_core::error::Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)>,
+    before_stop: impl FnOnce(),
+    quarantine: impl FnOnce() -> Q,
+    stop_timeout: Duration,
+    pgid_grace: Duration,
+    poller_kill_timeout: Duration,
+    poll_interval: Duration,
+) -> rsid_core::error::Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)> {
+    let mut before_stop = BeforeStopGuard(Some(before_stop));
+    let (mut process, events) = match launched {
+        Ok(pair) => pair,
+        Err(error) => {
+            before_stop.run_now();
+            return Err(error);
+        }
+    };
     if process.is_in_process() {
+        before_stop.disarm();
         return Ok((process, events));
     }
     let mut kill_guard = process.terminate_on_drop();
+    // #9635: Bind `before_stop` after `kill_guard` so drop-order revokes before `kill_guard` kills.
+    let mut before_stop = before_stop;
     let raw_pid = spawned_pid(&process);
     let observed_pid = raw_pid
         .and_then(|raw| i32::try_from(raw).ok())
@@ -1201,6 +1265,7 @@ async fn record_spawned_with_timeouts<Q: QuarantineCustody>(
     });
     match persisted {
         Ok(()) => {
+            before_stop.disarm();
             kill_guard.disarm();
             tokio::task::block_in_place(|| {
                 prune_session_records(home, socket, session_id, invocation_id);
@@ -1208,6 +1273,7 @@ async fn record_spawned_with_timeouts<Q: QuarantineCustody>(
             Ok((process, events))
         }
         Err(detail) => {
+            before_stop.run_now();
             let target_pgid = resolve_unrecorded_target_pgid(observed_pid, observed_pgid);
             tracing::error!(
                 %session_id,
@@ -1309,15 +1375,21 @@ pub(crate) async fn record_spawned<Q: QuarantineCustody>(
     session_id: Uuid,
     invocation_id: Uuid,
     launched: rsid_core::error::Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)>,
+    before_stop: impl FnOnce(),
     quarantine: impl FnOnce() -> Q,
 ) -> rsid_core::error::Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)> {
-    record_spawned_at(
+    record_spawned_with_timeouts_and_before_stop(
         &daemon.home,
         &daemon.listen_path,
         session_id,
         invocation_id,
         launched,
+        before_stop,
         quarantine,
+        UNRECORDED_STOP_TIMEOUT,
+        UNRECORDED_PGID_GRACE,
+        UNRECORDED_QUARANTINE_KILL_TIMEOUT,
+        UNRECORDED_QUARANTINE_POLL,
     )
     .await
 }

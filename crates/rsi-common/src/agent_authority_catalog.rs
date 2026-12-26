@@ -40,6 +40,8 @@ pub const MAX_PLAYBOOK_TOPIC_BYTES: usize = 128;
 
 /// Prefix Claude Code puts on the `rsi-agent` MCP server's tools.
 const CLAUDE_MCP_TOOL_PREFIX: &str = "mcp__rsi-agent__";
+// #9635: Prefix Claude Code puts on the `seed-agent` MCP server's tools.
+const SEED_CLAUDE_MCP_TOOL_PREFIX: &str = "mcp__seed-agent__";
 
 /// Longest one-line control description in the summary view, in characters.
 /// #9279: 78 keeps the full-manager summary inside its byte budget.
@@ -90,7 +92,11 @@ impl AgentGetAuthorityCatalogRequestV1 {
         let Some(name) = self.verb.as_deref() else {
             return Ok(None);
         };
-        let name = name.strip_prefix(CLAUDE_MCP_TOOL_PREFIX).unwrap_or(name);
+        // #9635: Strip either `mcp__seed-agent__` or `mcp__rsi-agent__` before catalog matching.
+        let name = name
+            .strip_prefix(SEED_CLAUDE_MCP_TOOL_PREFIX)
+            .or_else(|| name.strip_prefix(CLAUDE_MCP_TOOL_PREFIX))
+            .unwrap_or(name);
         agent_control_catalog_v1()
             .iter()
             .find(|descriptor| {
@@ -448,6 +454,7 @@ mod tests {
             "AgentSpawnChild",
             "rsi_control_spawn",
             "mcp__rsi-agent__rsi_control_spawn",
+            "mcp__seed-agent__rsi_control_spawn",
         ] {
             let request = AgentGetAuthorityCatalogRequestV1 {
                 verb: Some(name.into()),

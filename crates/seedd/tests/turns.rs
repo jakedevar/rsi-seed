@@ -435,9 +435,10 @@ fn a_session_is_launched_polled_settled_and_continued_over_the_socket() {
             "{name} missing:\n{child_env}"
         );
     }
+    // #9635: S1 mints a per-turn peer-bound SEED_SESSION_TOKEN for every launched turn.
     assert!(
-        !child_env.lines().any(|line| line == "SEED_SESSION_TOKEN"),
-        "no session token exists in this step"
+        child_env.lines().any(|line| line == "SEED_SESSION_TOKEN"),
+        "SEED_SESSION_TOKEN must be stamped on launched provider turns:\n{child_env}"
     );
 
     // --- outcome 6: a second turn in the same session -----------------------

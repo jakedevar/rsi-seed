@@ -195,8 +195,7 @@ fn a_client_does_over_the_socket_what_the_terminal_does_first() {
         );
         assert_eq!(refused.message, format!("Method not found: {method}"));
     }
-    // A call that claims a session's authority is refused, not served as the
-    // operator's: this daemon issues no session tokens.
+    // #9635: A tokened call from an Unrestricted peer is refused (R1 / tokened_unrestricted_refused).
     let tokened: RpcRequest = serde_json::from_value(json!({
         "jsonrpc": "2.0", "id": 9001, "method": "ListSessions", "params": null,
         "session_token": "made-up",
@@ -207,7 +206,7 @@ fn a_client_does_over_the_socket_what_the_terminal_does_first() {
         .error
         .expect("a tokened call is refused");
     assert_eq!(refused.code, INVALID_REQUEST, "{}", refused.message);
-    assert!(refused.message.starts_with("session_token_not_supported"));
+    assert!(refused.message.starts_with("tokened_unrestricted_refused"));
     // A line that is not a request is answered, and the connection lives on.
     let garbage: Value = {
         use std::io::{BufRead, BufReader, Write};

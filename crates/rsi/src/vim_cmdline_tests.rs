@@ -18,6 +18,7 @@ use crate::input_surface::InputSurface;
 use crate::types::{OverlayState, Pane};
 use crate::ui::session::cmdline_test_support::{highlighted, rows};
 use crate::vim_conflict_tests::press;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::{Terminal, backend::TestBackend};
 use rsi_tui_base::textarea_cursor::CursorPos;
@@ -575,4 +576,341 @@ async fn on_a_narrow_screen_a_line_typed_past_the_create_entity_forms_body_row_e
     press(&mut app, "<Esc>").await;
     assert!(entity_body(&app).vim_state.cmdline.is_none());
     assert_eq!(entity_body(&app).content(), "alpha beta");
+}
+
+// ---- a line longer than the cells a form's border has for it ----
+
+fn draw_on(app: &mut App, (width, height): (u16, u16)) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::render(frame, app))
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// A line typed past the end of the cells the title of a form's border has
+/// for it.
+struct TitleLine {
+    /// The columns and rows of the screen.
+    screen: (u16, u16),
+    /// The title from the border's left corner up to the line.
+    before: &'static str,
+    /// The opener and the characters typed first: a line that fits.
+    short: &'static str,
+    /// What is typed after them.
+    rest: String,
+    /// The cells the line has.
+    cells: u16,
+    /// Those cells once all of the line is typed.
+    row: String,
+    /// The title from the line up to the border's right corner.
+    after: &'static str,
+}
+
+/// Types `case` into the focused text box of `app`, which is in normal mode,
+/// and draws the whole TUI after its short line and after all of it. Returns
+/// the last screen, the column of the line's first cell and the title's row.
+async fn typed_past_the_titles_cells_the_line_ends_on_its_cursor(
+    app: &mut App,
+    case: &TitleLine,
+) -> (Buffer, u16, u16) {
+    let count = |text: &str| u16::try_from(text.chars().count()).unwrap();
+    press(app, case.short).await;
+    let at_rest = draw_on(app, case.screen);
+    let (x, y) = drawn_at(&at_rest, case.short);
+    let (left, end) = (x - count(case.before), x + case.cells);
+    let right = end + count(case.after);
+    check(
+        cells(&at_rest, y, left, x) == case.before,
+        &format!("the title up to the line is {:?}", case.before),
+        &at_rest,
+    );
+    let after_short = count(case.short);
+    let border = "─".repeat(usize::from(case.cells - after_short - 1));
+    check(
+        cells(&at_rest, y, x + after_short + 1, right + 1) == format!("{}{border}┐", case.after),
+        &format!(
+            "the line has {} cells: after its cursor come {:?}, the border and its right corner",
+            case.cells, case.after
+        ),
+        &at_rest,
+    );
+    assert_eq!(
+        reversed(&at_rest, y, x, end),
+        [x + after_short],
+        "a line that fits is drawn from its start, its cursor after it\n{}",
+        dump(&at_rest)
+    );
+    let bottom = (y + 1..case.screen.1)
+        .find(|row| at_rest[(left, *row)].symbol() != "│")
+        .unwrap();
+    check(
+        bottom > y + 3 && at_rest[(left, bottom)].symbol() == "└",
+        "the form has rows under its title, down to its bottom border",
+        &at_rest,
+    );
+
+    press(app, &case.rest).await;
+    let long = draw_on(app, case.screen);
+    for row in y + 1..=bottom {
+        check(
+            cells(&long, row, left, right + 1) == cells(&at_rest, row, left, right + 1),
+            &format!("row {row} of the form does not move"),
+            &long,
+        );
+    }
+    check(
+        cells(&long, y, left, x) == case.before,
+        "the title up to the line does not move",
+        &long,
+    );
+    check(
+        cells(&long, y, x, end) == case.row,
+        &format!("the line's cells are {:?}", case.row),
+        &long,
+    );
+    check(
+        cells(&long, y, end, right + 1) == format!("{}┐", case.after),
+        &format!(
+            "{:?} follows the line whole, then the border's right corner",
+            case.after
+        ),
+        &long,
+    );
+    assert_eq!(
+        reversed(&long, y, x, end),
+        [end - 1],
+        "the cursor is the last cell the line has\n{}",
+        dump(&long)
+    );
+    (long, x, y)
+}
+
+#[tokio::test]
+async fn on_a_narrow_screen_a_search_typed_past_the_project_forms_border_ends_on_its_cursor() {
+    let _theme = fresh_search_state();
+    let mut app = Box::new(crate::app::app_test_helpers::with_session_list(0));
+    app.overlay = OverlayState::ProjectForm {
+        focused_field: 0,
+        name: String::new(),
+        path: "/srv/app".to_string(),
+        color_index: 0,
+        editing_id: None,
+        text: Default::default(),
+    };
+    crate::overlay::project_form::sync_project_text(&mut app);
+    press(&mut app, "alpha beta<Esc>").await;
+
+    let typed = fifty_digits_after("/zq", "", 24);
+    assert_eq!(typed.row, "/…901234567890123456789 ");
+    let case = TitleLine {
+        screen: NARROW,
+        before: "┌ New Project  NORMAL  ",
+        short: typed.short,
+        rest: typed.rest,
+        cells: typed.cells,
+        row: typed.row,
+        after: "  ",
+    };
+    let (_, x, y) = typed_past_the_titles_cells_the_line_ends_on_its_cursor(&mut app, &case).await;
+
+    crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Home)).await;
+    let home = draw_on(&mut app, NARROW);
+    check(
+        cells(&home, y, x, x + 27) == "/zq012345678901234567890  ┐",
+        "with the cursor at its start the line is cut after its 24 cells, and the two blanks \
+         and the corner follow it",
+        &home,
+    );
+    assert_eq!(
+        reversed(&home, y, x, x + 24),
+        [x + 1],
+        "the cursor is on the first character typed\n{}",
+        dump(&home)
+    );
+
+    press(&mut app, "<Esc>").await;
+    assert!(
+        crate::overlay::project_form::focused_surface(&app.overlay)
+            .is_some_and(|name| name.vim_state.cmdline.is_none())
+    );
+    assert_eq!(project_name(&app), "alpha beta");
+}
+
+/// The Issues workspace with its Create form open on the Title field, `title`
+/// typed into it and Esc pressed.
+async fn issue_create_form_app(title: &str) -> Box<App> {
+    let mut app = Box::new(crate::app::app_test_helpers::with_session_list(0));
+    app.tabs[app.active_tab].project_id = Some(Uuid::new_v4());
+    app.open_or_focus_issues();
+    app.handle_issue_workspace_action(crate::action_registry::ActionId::IssueNew)
+        .await;
+    assert!(app.issue_editor_open(), "the Create form is open");
+    press(&mut app, &format!("{title}<Esc>")).await;
+    app
+}
+
+fn issue_form(app: &App) -> &crate::types::IssueEditorState {
+    match app.focused_pane() {
+        Some(Pane::Issues(state)) => state.transient.editor.as_ref(),
+        _ => None,
+    }
+    .expect("expected the Issue form to stay open")
+}
+
+const ISSUE_SCREEN: (u16, u16) = (125, 30);
+
+#[tokio::test]
+async fn a_line_typed_past_the_issue_editors_border_ends_on_its_cursor_and_the_title_counter_stays_whole()
+ {
+    let _theme = fresh_search_state();
+    let long_title = "0123456789".repeat(15);
+    let cases = [
+        ("alpha beta", 28, ":…5678901234567890123456789 ", "  "),
+        (
+            long_title.as_str(),
+            14,
+            ":…90123456789 ",
+            "  Title 150/200 ",
+        ),
+    ];
+    for (title, room, row, after) in cases {
+        let mut app = issue_create_form_app(title).await;
+        assert_eq!(issue_form(&app).title, title);
+
+        let typed = fifty_digits_after(":zq", "", room);
+        assert_eq!(typed.row, row);
+        let case = TitleLine {
+            screen: ISSUE_SCREEN,
+            before: "┌ Create Issue  NORMAL  ",
+            short: typed.short,
+            rest: typed.rest,
+            cells: typed.cells,
+            row: typed.row,
+            after,
+        };
+        typed_past_the_titles_cells_the_line_ends_on_its_cursor(&mut app, &case).await;
+
+        press(&mut app, "<Esc>").await;
+        assert!(!app.issue_editor_cmdline_open());
+        assert_eq!(issue_form(&app).title, title);
+    }
+}
+
+// ---- the create-entity form's line beside a recording macro ----
+
+/// The create-entity form on its Body in normal mode, `alpha beta` typed
+/// into it and a macro recording into register `a`.
+async fn entity_form_app_recording() -> Box<App> {
+    let mut app = entity_form_app().await;
+    press(&mut app, "ialpha beta<Esc>qa").await;
+    assert_eq!(
+        entity_body(&app).vim_state.macros.recording(),
+        Some('a'),
+        "`qa` in the Body starts a recording"
+    );
+    app
+}
+
+const RECORDING_LEAD: &str = "  Body: -- NORMAL --  recording @a  ";
+
+#[tokio::test]
+async fn on_a_narrow_screen_a_line_typed_past_the_body_row_beside_a_recording_macro_ends_on_its_cursor()
+ {
+    let _theme = fresh_search_state();
+    let mut app = entity_form_app_recording().await;
+
+    let case = fifty_digits_after(":zq", RECORDING_LEAD, 10);
+    assert_eq!(case.row, ":…3456789 ");
+    typed_past_its_cells_the_line_ends_on_its_cursor(&mut app, &case).await;
+
+    press(&mut app, "<Esc>").await;
+    let body = entity_body(&app);
+    assert!(body.vim_state.cmdline.is_none());
+    assert_eq!(body.vim_state.macros.recording(), Some('a'));
+    assert_eq!(body.content(), "alpha beta");
+}
+
+#[tokio::test]
+async fn with_under_three_cells_for_it_the_create_entity_forms_line_is_drawn_from_its_start_and_cut_by_the_row()
+ {
+    let _theme = fresh_search_state();
+    let cases: [(u16, &str, Option<u16>); 4] = [
+        (40, "", None),
+        (41, ":", None),
+        (42, ":z", None),
+        (43, ":… ", Some(40)),
+    ];
+    for (width, shown, cursor) in cases {
+        let mut app = entity_form_app_recording().await;
+        let body_row = format!("│ {RECORDING_LEAD}{shown} │");
+        for typed in [":zq", "0123456789012345678901234567890123456789"] {
+            press(&mut app, typed).await;
+            let screen = draw_on(&mut app, (width, 30));
+            let found: Vec<u16> = (0..30)
+                .filter(|y| cells(&screen, *y, 0, width) == body_row)
+                .collect();
+            assert_eq!(
+                found.len(),
+                1,
+                "at {width} columns, after {typed:?}, the Body row is {body_row:?}\n{}",
+                dump(&screen)
+            );
+            assert_eq!(
+                reversed(&screen, found[0], 0, width),
+                cursor.into_iter().collect::<Vec<_>>(),
+                "at {width} columns, after {typed:?}, the cursor's cell\n{}",
+                dump(&screen)
+            );
+        }
+        press(&mut app, "<Esc>").await;
+        assert!(entity_body(&app).vim_state.cmdline.is_none());
+        assert_eq!(entity_body(&app).content(), "alpha beta");
+    }
+}
+
+// ---- the cursor on a cluster of more than one character ----
+
+#[tokio::test]
+async fn the_cursor_of_the_input_modals_line_is_seen_on_an_accented_letter_typed_as_two_characters()
+{
+    let _theme = fresh_search_state();
+    let mut app = modal_app();
+    press(&mut app, "alpha beta<Esc>:ab").await;
+    let (x, y) = drawn_at(&draw_narrow(&mut app), ":ab");
+    let row = |screen: &Buffer| (cells(screen, y, x, x + 5), reversed(screen, y, x, x + 36));
+
+    press(&mut app, "e\u{0301}").await;
+    let typed = draw_narrow(&mut app);
+    assert_eq!(
+        row(&typed),
+        (":abe\u{0301} ".to_string(), vec![x + 4]),
+        "the accented letter takes one cell and the cursor's blank follows it\n{}",
+        dump(&typed)
+    );
+
+    for presses in 1..=2 {
+        crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Left)).await;
+        let screen = draw_narrow(&mut app);
+        assert_eq!(
+            row(&screen),
+            (":abe\u{0301} ".to_string(), vec![x + 3]),
+            "after Left {presses} time(s) the cursor is the accented letter's cell\n{}",
+            dump(&screen)
+        );
+    }
+
+    crate::event::step_once(&mut app, KeyEvent::from(KeyCode::Left)).await;
+    let screen = draw_narrow(&mut app);
+    assert_eq!(
+        row(&screen),
+        (":abe\u{0301} ".to_string(), vec![x + 2]),
+        "a third Left moves the cursor onto `b`\n{}",
+        dump(&screen)
+    );
+
+    press(&mut app, "<Esc>").await;
+    let surface = modal_surface(&app);
+    assert!(surface.vim_state.cmdline.is_none());
+    assert_eq!(surface.content(), "alpha beta");
 }

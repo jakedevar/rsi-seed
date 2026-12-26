@@ -713,23 +713,30 @@ fn render_editor(frame: &mut Frame, area: Rect, editor: &crate::types::IssueEdit
         }
     }
 
+    let title_chars = editor.title.chars().count();
+    let counter = (matches!(
+        editor.mode,
+        IssueEditorMode::Create | IssueEditorMode::Edit { .. }
+    ) && title_chars >= crate::form_text::ISSUE_TITLE_COUNTER_FROM)
+        .then(|| {
+            Span::raw(format!(
+                "Title {title_chars}/{} ",
+                crate::form_text::ISSUE_TITLE_LIMIT
+            ))
+        });
     let mut title = vec![Span::raw(format!(" {mode} Issue "))];
     if editor.text_field_spec().is_some() && editor.text.surface_for(editor.active_field).is_some()
     {
-        title.extend(mode_spans(editor.text.mode_label(), editor.text.surface()));
+        let around = title[0].width() + 1 + counter.as_ref().map_or(0, Span::width);
+        let cells = usize::from(area.width.saturating_sub(2)).saturating_sub(around);
+        title.extend(mode_spans(
+            editor.text.mode_label(),
+            editor.text.surface(),
+            cells,
+        ));
         title.push(Span::raw(" "));
     }
-    let title_chars = editor.title.chars().count();
-    if matches!(
-        editor.mode,
-        IssueEditorMode::Create | IssueEditorMode::Edit { .. }
-    ) && title_chars >= crate::form_text::ISSUE_TITLE_COUNTER_FROM
-    {
-        title.push(Span::raw(format!(
-            "Title {title_chars}/{} ",
-            crate::form_text::ISSUE_TITLE_LIMIT
-        )));
-    }
+    title.extend(counter);
     let block = theme::panel_block(true).title(Line::from(title));
     let inner = block.inner(area);
     frame.render_widget(block, area);

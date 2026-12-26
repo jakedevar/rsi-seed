@@ -14,7 +14,10 @@ rust-toolchain.toml
 
 # #9592: Seed demo launcher and export rehearsal tooling (legacy scripts/ omitted).
 scripts/seed/TRY-IT.md
+scripts/seed/export-allowlist-protocol.txt
+scripts/seed/export-allowlist-terminal.txt
 scripts/seed/export-allowlist.txt
+scripts/seed/rehearse-export-split.sh
 scripts/seed/rehearse-export.sh
 scripts/seed/try-it.sh
 

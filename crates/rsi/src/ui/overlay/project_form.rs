@@ -80,7 +80,9 @@ pub(super) fn render_project_form(
             .add_modifier(Modifier::BOLD),
     )];
     if focused_field < 2 && text.surface_for(focused_field).is_some() {
-        title_spans.extend(mode_spans(text.mode_label(), text.surface()));
+        let around = title_spans[0].width() + 1;
+        let cells = usize::from(popup_area.width.saturating_sub(2)).saturating_sub(around);
+        title_spans.extend(mode_spans(text.mode_label(), text.surface(), cells));
         title_spans.push(Span::raw(" "));
     }
     let block = theme::overlay_block()

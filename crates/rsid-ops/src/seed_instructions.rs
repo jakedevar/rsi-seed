@@ -1782,9 +1782,11 @@ pub fn resolve_seed_home_for_launch(config: &LaunchConfig) -> PathBuf {
 pub fn for_tokenless_seed_launch(
     config: &LaunchConfig,
 ) -> Result<Option<EffectiveSeedInstructions>> {
+    // #9635: Preserve grown instruction delivery for Seed launches (`seed_agent_tools == true`)
+    // #9635: while still skipping legacy tokened launches (`seed_agent_tools == false`).
     if config.skip_context_pipeline
         || config.rsi_session_id.is_none()
-        || config.rsi_session_token.is_some()
+        || (config.rsi_session_token.is_some() && !config.seed_agent_tools)
     {
         return Ok(None);
     }
@@ -3087,8 +3089,16 @@ mod tests {
         cfg.rsi_session_token = Some("tok-123".into());
         assert_eq!(for_tokenless_seed_launch(&cfg).unwrap(), None);
 
+        // #9635: Seed launches carrying `seed_agent_tools: true` still load grown instructions.
+        cfg.seed_agent_tools = true;
+        let seed_eff = for_tokenless_seed_launch(&cfg)
+            .unwrap()
+            .expect("seed_agent_tools launch loads grown instructions");
+        assert!(seed_eff.rendered.contains("Always keep changes small."));
+
         // #9599: eval replay (skip_context_pipeline = true) stays verbatim.
         cfg.rsi_session_token = None;
+        cfg.seed_agent_tools = false;
         cfg.skip_context_pipeline = true;
         assert_eq!(for_tokenless_seed_launch(&cfg).unwrap(), None);
     }

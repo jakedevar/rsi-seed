@@ -15,7 +15,7 @@ use rsi_common::rpc::{
     INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, RpcError, RpcRequest, RpcResponse, STORE_BUSY,
 };
 use rsid_core::error::DaemonError;
-use rsid_leaf::rpc_peer_scope::{PeerClass, PeerScope, read_rpc_frame_for_peer};
+use rsid_leaf::rpc_peer_scope::{PeerIdentity, PeerScope, read_rpc_frame_for_peer};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -159,6 +159,38 @@ async fn respond(
     subscription: &mut Option<crate::live::Subscription>,
 ) -> RpcResponse {
     let started = Instant::now();
+    // #9635: Tokened `Access::Agent` calls route EXCLUSIVELY through `agent::handle` (SEED_VERBS only)
+    // #9635: and can never reach operator Launch/Continue/Answer/Interrupt or operator `handle()`.
+    if let Access::Agent {
+        session_id,
+        invocation_id,
+    } = access
+    {
+        let outcome = tokio::time::timeout(
+            READ_DEADLINE,
+            crate::agent::handle(daemon, request, session_id, invocation_id),
+        )
+        .await;
+        daemon.note_command(started);
+        return match outcome {
+            Ok(Ok(result)) => RpcResponse::success(request.id.clone(), result),
+            Ok(Err(error)) => daemon_error_response(request, &error),
+            Err(_) => error_response(
+                request,
+                INTERNAL_ERROR,
+                format!(
+                    "{STORE_BUSY}: `{}` did not finish within {} s; nothing partial was returned",
+                    request.method,
+                    READ_DEADLINE.as_secs()
+                ),
+                Some(serde_json::json!({
+                    "code": STORE_BUSY,
+                    "retryable": true,
+                    "retry_after_ms": 1000,
+                })),
+            ),
+        };
+    }
     // A launch answers when its provider has started or it was refused; each
     // step of it is bounded by the kept code it calls (the fence canary is the
     // longest), so it is not cut at the read deadline, which would leave a
@@ -210,14 +242,9 @@ async fn respond(
     }
 }
 
-fn peer_scope(stream: &UnixStream) -> PeerScope {
-    // hub #6678 by name: a peer inside a worker scope must not reach the
-    // tokenless operator surface. The seed has no job units, so a peer in a
-    // job-shaped unit gets the restricted job scope (fail closed).
-    match PeerClass::of_stream(stream) {
-        PeerClass::Scope(scope) => scope,
-        PeerClass::JobUnit(_) => PeerScope::Job,
-    }
+// #9635: Resolve accepted peer scope plus exact Linux worker unit name (None off Linux).
+fn peer_identity(stream: &UnixStream) -> PeerIdentity {
+    PeerIdentity::of_stream(stream)
 }
 
 /// Conversation replies have no size cap. Allow 10 s plus one second per
@@ -252,7 +279,7 @@ fn reset_frame_buffer(frame: &mut Vec<u8>, peer: PeerScope) {
     }
 }
 
-async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerScope) {
+async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerIdentity) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut frame = Vec::new();
@@ -269,16 +296,16 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerSco
             break;
         }
         // #9621: Enforce per-peer wire frame cap (32 MiB unrestricted, 256 KiB restricted).
-        let read = read_rpc_frame_for_peer(peer, &mut reader, &mut writer, &mut frame);
+        let read = read_rpc_frame_for_peer(peer.scope, &mut reader, &mut writer, &mut frame);
         let Some(Some(line)) = socket_io(&daemon, FRAME_TIMEOUT, read).await else {
             break;
         };
         if line.trim().is_empty() {
-            reset_frame_buffer(&mut frame, peer);
+            reset_frame_buffer(&mut frame, peer.scope);
             continue;
         }
         let mut subscription = None;
-        let response = match authority::admit(peer, line, &daemon.operator_key) {
+        let response = match authority::admit(&daemon, &peer, line).await {
             Ok((request, access)) => respond(&daemon, &request, access, &mut subscription).await,
             Err(refusal) => refusal,
         };
@@ -297,7 +324,7 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerSco
             break;
         }
         // #9621: Clear and cap retained frame capacity after writing each response.
-        reset_frame_buffer(&mut frame, peer);
+        reset_frame_buffer(&mut frame, peer.scope);
         if let Some(subscription) = subscription {
             subscription.stream(&daemon, &mut reader, &mut writer).await;
             break;
@@ -327,9 +354,9 @@ pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Res<()> {
             Some(_) = restricted.join_next(), if !restricted.is_empty() => {}
             accepted = listener.accept(), if unrestricted.len() < MAX_UNRESTRICTED => match accepted {
                 Ok((stream, _)) => {
-                    let peer = peer_scope(&stream);
+                    let peer = peer_identity(&stream);
                     // #9621: Reject over-capacity restricted peers before cloning Arc<Daemon> or building serve_connection.
-                    if peer != PeerScope::Unrestricted {
+                    if peer.scope != PeerScope::Unrestricted {
                         if restricted.len() >= MAX_RESTRICTED {
                             continue;
                         }

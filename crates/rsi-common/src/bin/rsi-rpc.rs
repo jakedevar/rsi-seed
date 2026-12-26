@@ -40,10 +40,65 @@ struct Args {
 #[derive(Debug)]
 enum Operation {
     Advertise,
+    // #9635: Advertise strictly the `SEED_VERBS` surface (`seed-rpc --seed agent`).
+    SeedAdvertise,
     Help,
     Schema(AgentControlVerbV1),
+    // #9635: Offline schema envelope strictly from `SEED_VERBS` (`seed-rpc --seed <VERB> --schema`).
+    SeedSchema(&'static rsi_common::seed_verbs::SeedVerb),
     Validate(Args),
+    // #9635: Offline parameter validation strictly against `SEED_VERBS`.
+    SeedValidate(Args, &'static rsi_common::seed_verbs::SeedVerb),
     Dispatch(Args),
+    // #9635: Dispatch under `--seed` mode using `SEED_VERBS` validation when matched.
+    SeedDispatch(Args),
+}
+
+// #9635: Print strictly the `SEED_VERBS` catalog for `seed-rpc --seed agent`.
+fn print_seed_verbs(writer: &mut impl std::io::Write) -> std::io::Result<()> {
+    writeln!(
+        writer,
+        "Start here: seed-rpc --seed AgentGetAuthorityCatalog  (your Seed controls)"
+    )?;
+    writeln!(writer)?;
+    writeln!(writer, "seed-rpc Seed verbs (`SEED_VERBS`):")?;
+    for verb in rsi_common::seed_verbs::SEED_VERBS {
+        writeln!(writer, "  {:<26} {}", verb.method, verb.summary)?;
+    }
+    writeln!(writer)?;
+    writeln!(
+        writer,
+        "Invoke a verb:  seed-rpc --seed <Verb> [--params JSON]"
+    )?;
+    writeln!(writer, "Inspect params: seed-rpc --seed <Verb> --schema")?;
+    writeln!(
+        writer,
+        "Authority token rides $SEED_SESSION_TOKEN (transport-only); never pass it in --params."
+    )
+}
+
+// #9635: Extract `--seed` flag outside `--socket`/`--params` values and before `--`.
+fn extract_seed_flag(raw_args: Vec<String>) -> (bool, Vec<String>) {
+    let mut seed_mode = false;
+    let mut filtered = Vec::with_capacity(raw_args.len());
+    let mut iter = raw_args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            filtered.push(arg);
+            filtered.extend(iter);
+            break;
+        }
+        if arg == "--seed" {
+            seed_mode = true;
+            continue;
+        }
+        let takes_value = matches!(arg.as_str(), "--socket" | "--params");
+        filtered.push(arg);
+        if takes_value && let Some(val) = iter.next() {
+            filtered.push(val);
+        }
+    }
+    (seed_mode, filtered)
 }
 
 /// Print the agent-control verb list. This is the advertise surface reached via
@@ -183,6 +238,13 @@ where
             }
             0
         }
+        Operation::SeedAdvertise => {
+            if let Err(error) = print_seed_verbs(stdout) {
+                let _ = writeln!(stderr, "output error: {error}");
+                return 1;
+            }
+            0
+        }
         Operation::Help => {
             if let Err(error) = print_usage(stderr) {
                 let _ = writeln!(stderr, "output error: {error}");
@@ -197,7 +259,15 @@ where
             }
             0
         }
+        Operation::SeedSchema(verb) => {
+            if let Err(error) = writeln!(stdout, "{}", verb.envelope_json()) {
+                let _ = writeln!(stderr, "output error: {error}");
+                return 1;
+            }
+            0
+        }
         Operation::Validate(args) => validate_agent_params(&args, stdout),
+        Operation::SeedValidate(args, verb) => validate_seed_params(&args, verb, stdout),
         Operation::Dispatch(args) => {
             if AgentControlVerbV1::from_method_name(&args.method).is_some() {
                 let code = validate_agent_params(&args, stdout);
@@ -206,6 +276,43 @@ where
                 }
             }
             dispatch_after_validation(args, stdout, stderr, dispatch_fn)
+        }
+        Operation::SeedDispatch(args) => {
+            if let Some(verb) = rsi_common::seed_verbs::by_method(&args.method) {
+                let code = validate_seed_params(&args, verb, stdout);
+                if code != 0 {
+                    return code;
+                }
+            } else if args.method.starts_with("Agent") {
+                // #9635: In `--seed` mode, reject `Agent*` verbs outside `SEED_VERBS` locally.
+                let envelope = serde_json::json!({
+                    "code": rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED,
+                    "message": format!("`{}` is not in SEED_VERBS", args.method),
+                });
+                let _ = writeln!(stdout, "{}", serde_json::json!({"error": envelope}));
+                return 1;
+            }
+            dispatch_after_validation(args, stdout, stderr, dispatch_fn)
+        }
+    }
+}
+
+// #9635: Validate parameters strictly against one `SEED_VERBS` entry.
+fn validate_seed_params(
+    args: &Args,
+    verb: &'static rsi_common::seed_verbs::SeedVerb,
+    stdout: &mut impl std::io::Write,
+) -> u8 {
+    match verb.validate_params(&args.params) {
+        Ok(()) => 0,
+        Err((code, message)) => {
+            let envelope = serde_json::json!({
+                "code": "invalid_input",
+                "reason": code,
+                "message": message,
+            });
+            let _ = writeln!(stdout, "{}", serde_json::json!({"error": envelope}));
+            1
         }
     }
 }
@@ -298,11 +405,29 @@ fn report_transport_error(error: &std::io::Error, stderr: &mut impl std::io::Wri
 }
 
 fn parse_operation(raw_args: Vec<String>) -> Result<Operation, String> {
+    let (seed_mode, raw_args) = extract_seed_flag(raw_args);
     if raw_args.iter().any(|arg| arg == "--schema") {
-        return parse_schema_operation(raw_args);
+        return parse_schema_operation(raw_args, seed_mode);
     }
     if raw_args.iter().any(|arg| arg == "--validate") {
         let args = parse_args(&raw_args, true)?;
+        if seed_mode {
+            let verb = rsi_common::seed_verbs::by_method(&args.method).ok_or_else(|| {
+                if args.method.starts_with("Agent") {
+                    format!(
+                        "{}: `{}` is not in SEED_VERBS",
+                        rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED,
+                        args.method
+                    )
+                } else {
+                    format!(
+                        "--validate with --seed is available only for SEED_VERBS, not `{}`",
+                        args.method
+                    )
+                }
+            })?;
+            return Ok(Operation::SeedValidate(args, verb));
+        }
         AgentControlVerbV1::from_method_name(&args.method).ok_or_else(|| {
             "--validate is available only for an exact advertised Agent* verb".to_string()
         })?;
@@ -311,15 +436,25 @@ fn parse_operation(raw_args: Vec<String>) -> Result<Operation, String> {
     // Preserve advertise precedence over global help for `seed-rpc agent
     // --help`; schema-form aliases were handled and rejected above.
     if is_agent_advertise_request(&raw_args) {
-        return Ok(Operation::Advertise);
+        return Ok(if seed_mode {
+            Operation::SeedAdvertise
+        } else {
+            Operation::Advertise
+        });
     }
     if raw_args.iter().any(|arg| arg == "-h" || arg == "--help") {
         return Ok(Operation::Help);
     }
-    parse_args(&raw_args, false).map(Operation::Dispatch)
+    parse_args(&raw_args, false).map(|args| {
+        if seed_mode {
+            Operation::SeedDispatch(args)
+        } else {
+            Operation::Dispatch(args)
+        }
+    })
 }
 
-fn parse_schema_operation(raw_args: Vec<String>) -> Result<Operation, String> {
+fn parse_schema_operation(raw_args: Vec<String>, seed_mode: bool) -> Result<Operation, String> {
     let mut method = None;
     let mut schema_seen = false;
     let mut iter = raw_args.into_iter();
@@ -366,6 +501,19 @@ fn parse_schema_operation(raw_args: Vec<String>) -> Result<Operation, String> {
         return Err("--schema must be supplied as a flag, not a flag value".to_string());
     }
     let method = method.ok_or_else(|| "missing <AGENT_VERB> for --schema".to_string())?;
+    if seed_mode {
+        let verb = rsi_common::seed_verbs::by_method(&method).ok_or_else(|| {
+            if method.starts_with("Agent") {
+                format!(
+                    "{}: `{method}` is not in SEED_VERBS",
+                    rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED
+                )
+            } else {
+                format!("--schema with --seed is available only for SEED_VERBS, not `{method}`")
+            }
+        })?;
+        return Ok(Operation::SeedSchema(verb));
+    }
     let verb = AgentControlVerbV1::from_method_name(&method).ok_or_else(|| {
         format!("--schema is available only for an exact advertised Agent* verb, not `{method}`")
     })?;
@@ -946,5 +1094,72 @@ mod tests {
         );
         assert_eq!(code, 0);
         assert!(dispatched.get());
+    }
+
+    // #9635: Verify `seed-rpc --seed` advertises, validates, and returns schemas strictly for `SEED_VERBS`.
+    #[test]
+    fn seed_mode_advertises_validates_and_dispatches_seed_verbs() {
+        let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "agent"]);
+        assert_eq!(code, 0);
+        assert!(stderr.is_empty());
+        assert!(!dispatched);
+        for verb in rsi_common::seed_verbs::SEED_VERBS {
+            assert!(stdout.contains(verb.method), "{stdout}");
+        }
+        assert!(!stdout.contains("AgentGetStatus"), "{stdout}");
+        assert!(!stdout.contains("AgentSpawnChild"), "{stdout}");
+
+        for verb in rsi_common::seed_verbs::SEED_VERBS {
+            let (code, stdout, stderr, dispatched) =
+                run_offline(&["--seed", verb.method, "--schema"]);
+            assert_eq!(code, 0, "{}", verb.method);
+            assert!(stderr.is_empty());
+            assert!(!dispatched);
+            let env: Value = serde_json::from_str(stdout.trim()).unwrap();
+            assert_eq!(env["method"], verb.method);
+            assert_eq!(env["parameters"], verb.parameters());
+        }
+
+        let (code, _, stderr, dispatched) = run_offline(&["--seed", "AgentGetIssue", "--schema"]);
+        assert_eq!(code, 1);
+        assert!(
+            stderr.contains(rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED),
+            "{stderr}"
+        );
+        assert!(!dispatched);
+
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentGetAuthorityCatalog",
+            "--params",
+            r#"{"playbook":"index"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 1);
+        assert!(!dispatched);
+        let err: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(err["error"]["code"], "invalid_input");
+
+        let (code, stdout, _, dispatched) = run_offline(&[
+            "--seed",
+            "AgentGetAuthorityCatalog",
+            "--params",
+            r#"{"fields":"full"}"#,
+            "--validate",
+        ]);
+        assert_eq!(code, 0);
+        assert!(stdout.is_empty());
+        assert!(!dispatched);
+
+        // #9635: Unknown or excluded `Agent*` methods are rejected locally in `--seed` mode.
+        let (code, stdout, stderr, dispatched) = run_offline(&["--seed", "AgentGetIssue"]);
+        assert_eq!(code, 1);
+        assert!(stderr.is_empty());
+        assert!(!dispatched);
+        let err: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            err["error"]["code"],
+            rsi_common::seed_verbs::AGENT_VERB_NOT_IN_SEED
+        );
     }
 }

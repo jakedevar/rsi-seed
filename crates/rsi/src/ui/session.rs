@@ -6354,7 +6354,11 @@ pub(crate) fn recording_span(
 /// The vim engine's open `/`, `?` or `:` line as a surface draws it in its
 /// mode row (or a form in its border), as neovim types it on its last line
 /// (#6673): the prompt (`/pattern`, `:s/a/b/`) with a block cursor on the
-/// line's cursor. `None` when no line is open. The file viewer and the
+/// line's cursor. The cursor's span is the whole grapheme cluster the
+/// cursor's character belongs to (an accented letter typed as two
+/// characters, an emoji sequence, a flag); the typed text is clustered
+/// without its `/`, `?` or `:`, which is never part of that span. `None`
+/// when no line is open. The file viewer and the
 /// prompt editor draw the same state in their bottom bar
 /// (`file_viewer::sync_engine_search`).
 #[must_use]
@@ -6362,21 +6366,40 @@ pub(crate) fn cmdline_line(
     state: &crate::vim_textarea::VimState,
     background: Color,
 ) -> Option<Line<'static>> {
+    use unicode_segmentation::UnicodeSegmentation;
     let line = state.cmdline.as_ref()?;
-    let chars: Vec<char> = line.prompt().chars().collect();
+    let typed = line.text.as_str();
     // The cursor counts characters after the `/`, `?` or `:`.
-    let at = (line.cursor + 1).min(chars.len());
+    let at = typed
+        .char_indices()
+        .nth(line.cursor)
+        .map_or(typed.len(), |(byte, _)| byte);
+    let (from, to) = typed
+        .grapheme_indices(true)
+        .map(|(start, cluster)| (start, start + cluster.len()))
+        .find(|(_, end)| at < *end)
+        .unwrap_or((typed.len(), typed.len()));
     let base = Style::default().fg(theme::text()).bg(background);
-    let before: String = chars[..at].iter().collect();
-    let under = chars
-        .get(at)
-        .map_or_else(|| " ".to_string(), char::to_string);
-    let after: String = chars.get(at + 1..).unwrap_or_default().iter().collect();
+    let before = format!("{}{}", line.prefix(), &typed[..from]);
+    let under = cursor_span_text(&typed[from..to]);
+    let after = typed[to..].to_string();
     Some(Line::from(vec![
         Span::styled(before, base.add_modifier(Modifier::BOLD)),
         Span::styled(under, base.add_modifier(Modifier::REVERSED)),
         Span::styled(after, base),
     ]))
+}
+
+/// What the cursor's span of [`cmdline_line`] holds for `cluster`, the
+/// cluster the cursor stands in (empty at the end of the line): the cluster,
+/// after a blank when it takes no cell of its own (the end of the line, a
+/// combining mark with no letter before it), so the span is at least one
+/// cell wide.
+fn cursor_span_text(cluster: &str) -> String {
+    if crate::ui::navigator_layout::display_width(cluster) > 0 {
+        return cluster.to_string();
+    }
+    format!(" {cluster}")
 }
 
 /// The longest run of whole grapheme clusters at the end of `text` whose
@@ -14924,9 +14947,7 @@ mod tests {
                         span_by_span <= cells,
                         "{case}: the row's spans are {span_by_span} cells: {text:?}"
                     );
-                    if cursor_cells == 0 {
-                        continue;
-                    }
+                    assert!(cursor_cells >= 1, "{case}: the cursor takes a cell");
                     assert_eq!(span_by_span, cells, "{case}: {text:?}");
                     let (_, _, reversed) = row_cells(row, width);
                     let cursor_at = cells - cursor_cells;
@@ -14992,6 +15013,158 @@ mod tests {
             (format!(":…{run}0"), bold_but_the_mark, vec![79]),
             "Left a thousand times: the 77 characters before the cursor, which is on cell 79"
         );
+    }
+
+    /// The spans of `line` as text.
+    fn spans_said<'a>(line: &'a Line<'static>) -> Vec<&'a str> {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn the_cursor_of_a_command_line_is_the_whole_cluster_it_stands_in() {
+        use crate::ui::navigator_layout::display_width;
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let cases = [(ACCENTED, 1), (STOP, 2), (FAMILY, 2), (FLAG, 2)];
+        for (cluster, cluster_cells) in cases {
+            let characters = cluster.chars().count();
+            let typed = format!("ab{cluster}cd");
+            let long = format!("0123456789{cluster}cd");
+            for on in 0..characters {
+                let case = format!("the cursor on character {on} of {cluster:?}");
+                let back = 2 + characters - on;
+
+                let field = text_box_with_a_line(':', &typed, back);
+                let line = cmdline_line(line_state(&field), background).expect("the line is open");
+                assert_eq!(spans_said(&line), [":ab", cluster, "cd"], "{case}");
+                let base = Style::default().fg(theme::text()).bg(background);
+                let styles: Vec<Style> = line.spans.iter().map(|span| span.style).collect();
+                assert_eq!(
+                    styles,
+                    [
+                        base.add_modifier(Modifier::BOLD),
+                        base.add_modifier(Modifier::REVERSED),
+                        base
+                    ],
+                    "{case}"
+                );
+                let (_, bold, reversed) = row_cells(line, 12);
+                assert_eq!(bold, [0, 1, 2], "{case}");
+                assert_eq!(reversed, [3], "{case}: the cluster's first cell");
+
+                let field = text_box_with_a_line(':', &long, back);
+                let row = cmdline_row(line_state(&field), background, 6).expect("the line is open");
+                let run = &"0123456789"[10 - (4 - cluster_cells)..];
+                assert_eq!(
+                    spans_said(&row),
+                    [":", "…", run, cluster],
+                    "{case}, in 6 cells"
+                );
+                let cells: usize = row.spans.iter().map(|s| display_width(&s.content)).sum();
+                assert_eq!(cells, 6, "{case}, in 6 cells");
+                let (_, _, reversed) = row_cells(row, 6);
+                assert_eq!(
+                    reversed,
+                    [6 - u16::try_from(cluster_cells).unwrap()],
+                    "{case}, in 6 cells: the cluster ends the row"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_line_of_one_character_clusters_is_cut_in_three_at_the_cursors_character() {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let base = Style::default().fg(theme::text()).bg(background);
+        for (opener, typed) in [(':', "s/alpha/beta/g"), ('/', "ab東京都港区"), ('/', "")] {
+            let chars: Vec<char> = format!("{opener}{typed}").chars().collect();
+            for back in 0..chars.len() {
+                let field = text_box_with_a_line(opener, typed, back);
+                let line = cmdline_line(line_state(&field), background).expect("the line is open");
+                let at = chars.len() - back;
+                let before: String = chars[..at].iter().collect();
+                let under = chars
+                    .get(at)
+                    .map_or_else(|| " ".to_string(), char::to_string);
+                let after: String = chars.get(at + 1..).unwrap_or_default().iter().collect();
+                assert_eq!(
+                    line,
+                    Line::from(vec![
+                        Span::styled(before, base.add_modifier(Modifier::BOLD)),
+                        Span::styled(under, base.add_modifier(Modifier::REVERSED)),
+                        Span::styled(after, base),
+                    ]),
+                    "{opener}{typed}, Left {back} times"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn at_every_cursor_position_a_command_line_has_one_reversed_span_at_least_one_cell_wide() {
+        use crate::ui::navigator_layout::display_width;
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        let lines = [
+            format!("a{STOP}b{FAMILY}c{FLAG}d{ACCENTED}"),
+            format!("{ACCENTED}{ACCENTED}{FLAG}{FLAG}{STOP}"),
+            format!("\u{0301}a{FAMILY}"),
+            "\u{200D}a".to_string(),
+            "\u{200B}a".to_string(),
+        ];
+        for typed in &lines {
+            let characters = typed.chars().count();
+            for back in 0..=characters {
+                let case = format!(":{typed:?}, Left {back} times");
+                let field = text_box_with_a_line(':', typed, back);
+                let line = cmdline_line(line_state(&field), background).expect("the line is open");
+                let reversed_spans: Vec<usize> = (0..line.spans.len())
+                    .filter(|at| {
+                        line.spans[*at]
+                            .style
+                            .add_modifier
+                            .contains(Modifier::REVERSED)
+                    })
+                    .collect();
+                assert_eq!(reversed_spans, [1], "{case}");
+                assert!(display_width(&line.spans[1].content) >= 1, "{case}");
+                assert_eq!(line.spans[0].content.chars().next(), Some(':'), "{case}");
+                let (_, _, reversed) = row_cells(line, 40);
+                assert_eq!(reversed.len(), 1, "{case}: one reversed cell is drawn");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_on_a_cluster_of_no_width_is_a_blank_that_carries_it() {
+        let _pinned_theme = theme::pin_theme_state();
+        let background = theme::overlay_bg();
+        for mark in ["\u{0301}", "\u{200D}"] {
+            let typed = format!("{mark}ab");
+            let field = text_box_with_a_line(':', &typed, 3);
+            let line = cmdline_line(line_state(&field), background).expect("the line is open");
+            let blank_and_mark = format!(" {mark}");
+            assert_eq!(
+                spans_said(&line),
+                [":", blank_and_mark.as_str(), "ab"],
+                "{mark:?}"
+            );
+            let (_, bold, reversed) = row_cells(line, 8);
+            assert_eq!((bold, reversed), (vec![0], vec![1]), "{mark:?}");
+
+            let field = text_box_with_a_line(':', &typed, 2);
+            let line = cmdline_line(line_state(&field), background).expect("the line is open");
+            let opener_and_mark = format!(":{mark}");
+            assert_eq!(
+                spans_said(&line),
+                [opener_and_mark.as_str(), "a", "b"],
+                "{mark:?}: with the cursor past it the mark is text before the cursor"
+            );
+        }
     }
 }
 

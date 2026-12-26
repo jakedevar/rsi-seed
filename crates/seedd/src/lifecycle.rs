@@ -433,6 +433,8 @@ impl Interrupt {
             tracing::warn!(%session_id, %error, "operator pause failed");
             return Err(gate.err().map(|_| self.unconfirmed()).unwrap_or(error));
         }
+        // #9635: Revoke the session's active token BEFORE signalling SIGINT/SIGKILL to the provider.
+        daemon.tokens.revoke_session(session_id);
         daemon.turns.interrupt(session_id, slot, immediate);
         let settled = slot.settled.cancelled();
         drop(commit);

@@ -206,6 +206,7 @@ pub mod scratch_adopt;
 pub mod scratch_pressure;
 pub mod seed_memory; // #9598: inspectable Seed D2 memory types, recall renderer, and personal-layer guard.
 pub mod seed_policy; // #9603: P4/D3c narrow constrained turn-policy wire contract (SeedPolicySnapshotV1 -> SeedPolicyPlanV1).
+pub mod seed_verbs; // #9635: closed Seed agent verb catalog (`SEED_VERBS`) and authority catalog renderer.
 pub mod session_git_state;
 pub mod session_refs;
 pub mod session_token_redaction;

@@ -770,7 +770,11 @@ fn keyless_peer_gets_two_reads() {
                 let mut request = RpcRequest::new(method.as_str(), Value::Null);
                 request.session_token = token.map(Into::into);
                 let answer = client.exchange(&request);
-                if matches!(method.as_str(), "GetHealthStatus" | "GetDaemonCapabilities") {
+                // #9635: Only TOKENLESS GetHealthStatus/GetDaemonCapabilities are Access::Public;
+                // #9635: tokened requests are checked against peer scope + TokenRegistry.
+                if token.is_none()
+                    && matches!(method.as_str(), "GetHealthStatus" | "GetDaemonCapabilities")
+                {
                     assert!(
                         answer.error.is_none(),
                         "{group} {method}: {:?}",
@@ -782,8 +786,18 @@ fn keyless_peer_gets_two_reads() {
                         .error
                         .unwrap_or_else(|| panic!("{group} served {method}"));
                     let expected = if token.is_some() {
-                        "session_token_not_supported".to_owned()
-                    } else if !scope.admits(&request) {
+                        match scope {
+                            rsid_leaf::rpc_peer_scope::PeerScope::Unrestricted => {
+                                "tokened_unrestricted_refused".to_owned()
+                            }
+                            rsid_leaf::rpc_peer_scope::PeerScope::Worker => {
+                                "agent_verb_unknown_session_token".to_owned()
+                            }
+                            rsid_leaf::rpc_peer_scope::PeerScope::Job => {
+                                "session_token_from_job_scope".to_owned()
+                            }
+                        }
+                    } else if scope != rsid_leaf::rpc_peer_scope::PeerScope::Unrestricted {
                         rsid_leaf::rpc_peer_scope::PeerScope::refusal(&request)
                             .error
                             .unwrap()

@@ -658,59 +658,87 @@ impl CodexClient {
         // #9566: sessions attach rsi-agent MCP and boundary-mail/lifecycle hooks;
         // #9566: tokenless seedd Codex launches require neither seed-agent-mcp nor seed-rpc.
         if config.rsi_session_id.is_some() && config.rsi_session_token.is_some() {
-            if !self.agent_mcp_path.is_absolute() || !self.agent_mcp_path.is_file() {
-                return Err(DaemonError::Process(format!(
-                    "trusted seed-agent-mcp sibling is missing: {}",
-                    self.agent_mcp_path.display()
-                )));
-            }
-            let mcp_path = self.agent_mcp_path.to_string_lossy();
-            cmd.arg("-c")
-                .arg(format!("mcp_servers.rsi-agent.command={mcp_path:?}"))
-                .arg("-c")
-                .arg("mcp_servers.rsi-agent.args=[]");
-            // #1175: `codex exec` runs with approval policy "never", which
-            // rejects every MCP tool call that is not pre-approved ("MCP tool
-            // call requires approval"). Pre-approve this one trusted,
-            // daemon-installed server only; the daemon still authorizes each
-            // call against the session's roles. The MCP server is spawned by
-            // Codex outside the shell sandbox, so it reaches the daemon socket
-            // without any filesystem or network widening. (The in-sandbox
-            // `seed-rpc` fallback cannot: see the issue for the sandbox
-            // network finding.)
-            cmd.arg("-c")
-                .arg("mcp_servers.rsi-agent.default_tools_approval_mode=\"approve\"");
-            cmd.arg("-c").arg(format!(
-                "mcp_servers.rsi-agent.env_vars=[\"{}\",\"{}\"]",
-                rsi_common::identity::ENV_SESSION_TOKEN,
-                rsi_common::identity::ENV_SOCKET
-            ));
-            // #1183: claim this session's mail at each tool boundary, as the
-            // Claude PostToolUse hook does (#1049). The hook is a session-flag
-            // override (never a user or project hooks file); Codex runs it
-            // outside the shell sandbox with this process's environment, so it
-            // reaches the daemon with the session's own token. Codex runs a
-            // hook only once it is trusted, so this launch trusts exactly this
-            // one hook (its key and content hash) through the session-flag
-            // hook state, and every other hook keeps Codex's review.
-            {
-                let command = crate::claude::required_boundary_mail_hook_command(
-                    self.boundary_mail_hook_path.as_deref(),
-                    &[rsi_common::boundary_mail_hook::MAIL_ONLY_FLAG],
-                )?;
-                // #2320: the same command, run at PreToolUse, refuses a shell
-                // command that breaks sandbox custody (branch change, stash,
-                // force push, kill by pattern) before it runs.
-                // #2766: plus the operator's Codex lifecycle hooks (PreCompact);
-                // an empty set passes exactly the three overrides above.
-                let lifecycle = self
-                    .runtime_config
-                    .provider_lifecycle_hooks()
-                    .codex_events();
-                for hook_override in
-                    codex_session_hook_overrides_with_lifecycle(&command, &lifecycle)
+            if config.seed_agent_tools {
+                // #9635: Seed S1 registers `identity::MCP_SERVER_NAME` ("seed-agent") with `args=["--seed"]`,
+                // #9635: skips boundary-mail/lifecycle hooks, and warns+skips MCP when sibling is absent.
+                if !self.agent_mcp_path.is_absolute() || !self.agent_mcp_path.is_file() {
+                    tracing::warn!(
+                        path = %self.agent_mcp_path.display(),
+                        "seed-agent-mcp sibling missing; Codex seed session gets no native agent MCP tools"
+                    );
+                } else {
+                    let server = rsi_common::identity::MCP_SERVER_NAME;
+                    let mcp_path = self.agent_mcp_path.to_string_lossy();
+                    cmd.arg("-c")
+                        .arg(format!("mcp_servers.{server}.command={mcp_path:?}"))
+                        .arg("-c")
+                        .arg(format!("mcp_servers.{server}.args=[\"--seed\"]"))
+                        .arg("-c")
+                        .arg(format!(
+                            "mcp_servers.{server}.default_tools_approval_mode=\"approve\""
+                        ))
+                        .arg("-c")
+                        .arg(format!(
+                            "mcp_servers.{server}.env_vars=[\"{}\",\"{}\"]",
+                            rsi_common::identity::ENV_SESSION_TOKEN,
+                            rsi_common::identity::ENV_SOCKET
+                        ));
+                }
+            } else {
+                if !self.agent_mcp_path.is_absolute() || !self.agent_mcp_path.is_file() {
+                    return Err(DaemonError::Process(format!(
+                        "trusted seed-agent-mcp sibling is missing: {}",
+                        self.agent_mcp_path.display()
+                    )));
+                }
+                let mcp_path = self.agent_mcp_path.to_string_lossy();
+                cmd.arg("-c")
+                    .arg(format!("mcp_servers.rsi-agent.command={mcp_path:?}"))
+                    .arg("-c")
+                    .arg("mcp_servers.rsi-agent.args=[]");
+                // #1175: `codex exec` runs with approval policy "never", which
+                // rejects every MCP tool call that is not pre-approved ("MCP tool
+                // call requires approval"). Pre-approve this one trusted,
+                // daemon-installed server only; the daemon still authorizes each
+                // call against the session's roles. The MCP server is spawned by
+                // Codex outside the shell sandbox, so it reaches the daemon socket
+                // without any filesystem or network widening. (The in-sandbox
+                // `seed-rpc` fallback cannot: see the issue for the sandbox
+                // network finding.)
+                cmd.arg("-c")
+                    .arg("mcp_servers.rsi-agent.default_tools_approval_mode=\"approve\"");
+                cmd.arg("-c").arg(format!(
+                    "mcp_servers.rsi-agent.env_vars=[\"{}\",\"{}\"]",
+                    rsi_common::identity::ENV_SESSION_TOKEN,
+                    rsi_common::identity::ENV_SOCKET
+                ));
+                // #1183: claim this session's mail at each tool boundary, as the
+                // Claude PostToolUse hook does (#1049). The hook is a session-flag
+                // override (never a user or project hooks file); Codex runs it
+                // outside the shell sandbox with this process's environment, so it
+                // reaches the daemon with the session's own token. Codex runs a
+                // hook only once it is trusted, so this launch trusts exactly this
+                // one hook (its key and content hash) through the session-flag
+                // hook state, and every other hook keeps Codex's review.
                 {
-                    cmd.arg("-c").arg(hook_override);
+                    let command = crate::claude::required_boundary_mail_hook_command(
+                        self.boundary_mail_hook_path.as_deref(),
+                        &[rsi_common::boundary_mail_hook::MAIL_ONLY_FLAG],
+                    )?;
+                    // #2320: the same command, run at PreToolUse, refuses a shell
+                    // command that breaks sandbox custody (branch change, stash,
+                    // force push, kill by pattern) before it runs.
+                    // #2766: plus the operator's Codex lifecycle hooks (PreCompact);
+                    // an empty set passes exactly the three overrides above.
+                    let lifecycle = self
+                        .runtime_config
+                        .provider_lifecycle_hooks()
+                        .codex_events();
+                    for hook_override in
+                        codex_session_hook_overrides_with_lifecycle(&command, &lifecycle)
+                    {
+                        cmd.arg("-c").arg(hook_override);
+                    }
                 }
             }
         }
@@ -835,7 +863,9 @@ impl CodexClient {
     /// identity, session token, and the daemon's `seed-rpc` sibling) plus the operator setting.
     fn session_start_hook_installed(&self, config: &LaunchConfig) -> bool {
         // #9566: match build_cmd_with_custom_provider and claude.rs:1182,1191.
+        // #9635: Seed S1 launches install no boundary-mail/lifecycle hook.
         config.inject_harness_preamble
+            && !config.seed_agent_tools
             && config.rsi_session_id.is_some()
             && config.rsi_session_token.is_some()
             && self
@@ -1116,11 +1146,14 @@ impl CodexClient {
                     }
                     Err(e) => {
                         let raw_line = bounded_codex_transcript_field(&line, 8 * 1024);
-                        tracing::warn!(line = %raw_line, error = %e, "Failed to parse Codex JSONL event");
+                        // #9635: Redact any live session bearer before logging or surfacing unparsed Codex stdout.
+                        let safe_line =
+                            rsi_common::session_token_redaction::redact_session_tokens(&raw_line);
+                        tracing::warn!(line = %safe_line, error = %e, "Failed to parse Codex JSONL event");
                         let error_event = StreamEvent {
                             event_type: "process_error".to_string(),
                             data: serde_json::json!({
-                                "error": format!("Failed to parse Codex JSONL line: {}\nRaw line: {}", e, raw_line),
+                                "error": format!("Failed to parse Codex JSONL line: {}\nRaw line: {}", e, safe_line),
                                 "source": "codex_parse",
                             }),
                         };
@@ -1172,8 +1205,11 @@ impl CodexClient {
                         continue;
                     }
                     if let Some(reason) = codex_stderr_suppression_reason(trimmed) {
+                        // #9635: Redact any live session bearer before logging suppressed Codex stderr.
+                        let safe_trimmed =
+                            rsi_common::session_token_redaction::redact_session_tokens(trimmed);
                         tracing::debug!(
-                            line = %trimmed,
+                            line = %safe_trimmed,
                             reason,
                             "Codex CLI: suppressed non-fatal stderr message"
                         );
@@ -1212,15 +1248,19 @@ impl CodexClient {
                             .enumerate()
                             .map(|(index, line)| line.len() + usize::from(index > 0))
                             .sum();
+                        // #9635: Redact any live session bearer before logging or emitting fatal Codex stderr.
+                        let safe_error =
+                            rsi_common::session_token_redaction::redact_session_tokens(&error)
+                                .into_owned();
                         tracing::error!(
-                            line = %error,
+                            line = %safe_error,
                             "Codex CLI rollout recorder exhausted storage"
                         );
                         if stderr_tx
                             .send(StreamEvent {
                                 event_type: "process_error".to_string(),
                                 data: serde_json::json!({
-                                    "error": error,
+                                    "error": safe_error,
                                     "source": "stderr",
                                     "terminal": true,
                                     "error_class": CODEX_STORAGE_FULL_ERROR_CLASS,
@@ -1262,15 +1302,22 @@ impl CodexClient {
 
                 let diagnostic = summarize_codex_stderr_records(&remaining);
                 for record in &remaining {
-                    tracing::warn!(line = %record, "Codex CLI stderr");
+                    // #9635: Redact any live session bearer before logging Codex stderr.
+                    let safe_record =
+                        rsi_common::session_token_redaction::redact_session_tokens(record);
+                    tracing::warn!(line = %safe_record, "Codex CLI stderr");
                 }
 
                 if !diagnostic.records.is_empty() {
+                    // #9635: Redact any live session bearer from rendered Codex stderr diagnostics.
+                    let safe_rendered = rsi_common::session_token_redaction::redact_session_tokens(
+                        &diagnostic.rendered,
+                    );
                     let _ = stderr_tx
                         .send(StreamEvent {
                             event_type: "process_error".to_string(),
                             data: serde_json::json!({
-                                "error": diagnostic.rendered,
+                                "error": safe_rendered.as_ref(),
                                 "source": "stderr",
                                 "stderr_record_count": diagnostic.record_count,
                             }),
@@ -4189,7 +4236,11 @@ fn map_codex_json_to_stream_event_inner(
             let message = match value.get("message").and_then(|v| v.as_str()) {
                 Some(msg) => msg.to_string(),
                 None => {
-                    tracing::warn!(value = %value, "Codex 'error' event missing 'message' field");
+                    // #9635: Redact any live session bearer before logging raw Codex error payloads.
+                    let raw_value = value.to_string();
+                    let safe_value =
+                        rsi_common::session_token_redaction::redact_session_tokens(&raw_value);
+                    tracing::warn!(value = %safe_value, "Codex 'error' event missing 'message' field");
                     "Codex emitted error event with no message field".to_string()
                 }
             };
@@ -4272,9 +4323,14 @@ fn map_codex_json_to_stream_event_inner(
             None
         }
         _ => {
+            // #9635: Redact any live session bearer before logging unrecognized Codex events.
+            let safe_event_type =
+                rsi_common::session_token_redaction::redact_session_tokens(event_type);
+            let raw_value = value.to_string();
+            let safe_value = rsi_common::session_token_redaction::redact_session_tokens(&raw_value);
             tracing::warn!(
-                event_type = %event_type,
-                value = ?value,
+                event_type = %safe_event_type,
+                value = %safe_value,
                 "Codex CLI: unrecognized event type — please update map_codex_json_to_stream_event"
             );
             None
@@ -4389,6 +4445,7 @@ mod tests {
             bench_profile: None,
             loop_knobs: rsi_common::bench_profile::LoopKnobs::default(),
             inject_harness_preamble: true,
+            seed_agent_tools: false,
         }
     }
 
@@ -4403,7 +4460,7 @@ mod tests {
     }
 
     /// Pull args out of a `tokio::process::Command` as owned `String`s.
-    fn cmd_args(cmd: &Command) -> Vec<String> {
+    pub(super) fn cmd_args(cmd: &Command) -> Vec<String> {
         cmd.as_std()
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
@@ -9144,5 +9201,186 @@ mod seed_instruction_and_token_gate_tests {
             del_err.contains(rsid_ops::seed_instructions::CODE_LEDGER_INTEGRITY_MISMATCH),
             "{del_err}"
         );
+    }
+
+    // #9635: Verify Codex `seed_agent_tools: true` registers `mcp_servers.seed-agent.*` with `--seed`,
+    // #9635: skips boundary-mail hooks, skips MCP cleanly when sibling is absent, and stays token-gated.
+    #[test]
+    fn codex_seed_agent_tools_wires_seed_mcp_and_skips_hooks_and_missing_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = dir.path().join(rsi_common::identity::HELPER_AGENT_MCP);
+        std::fs::write(&mcp, "#!/bin/sh\n").unwrap();
+        let rc = RuntimeConfig::from_config(&crate::config::Config::from_env());
+
+        // #9635: With sibling present and token set -> `mcp_servers.seed-agent.*` with `args=["--seed"]`, zero hooks.
+        let client = CodexClient::with_paths_for_test(
+            PathBuf::from("/usr/bin/true"),
+            mcp.clone(),
+            Arc::clone(&rc),
+        )
+        .with_boundary_mail_hook_path_for_test(None);
+        let cfg = LaunchConfig {
+            working_dir: Some(dir.path().to_path_buf()),
+            provider: Some(rsi_common::types::SessionProvider::Codex),
+            rsi_session_id: Some(uuid::Uuid::new_v4()),
+            rsi_session_token: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+            inject_harness_preamble: false,
+            seed_agent_tools: true,
+            ..LaunchConfig::for_query("seed codex")
+        };
+        let args = super::tests::cmd_args(&client.build_cmd(&cfg).unwrap());
+        assert!(
+            args.iter().any(
+                |a| a == &format!("mcp_servers.seed-agent.command={:?}", mcp.to_string_lossy())
+            ),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == "mcp_servers.seed-agent.args=[\"--seed\"]"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == "mcp_servers.seed-agent.default_tools_approval_mode=\"approve\""),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .all(|a| !a.contains("mcp_servers.rsi-agent") && !a.starts_with("hooks.")),
+            "{args:?}"
+        );
+
+        // #9635: With missing sibling -> warn and skip MCP instead of failing launch.
+        let missing = CodexClient::with_paths_for_test(
+            PathBuf::from("/usr/bin/true"),
+            PathBuf::from("/nonexistent/seed-agent-mcp"),
+            Arc::clone(&rc),
+        )
+        .with_boundary_mail_hook_path_for_test(None);
+        let missing_args = super::tests::cmd_args(&missing.build_cmd(&cfg).unwrap());
+        assert!(
+            missing_args
+                .iter()
+                .all(|a| !a.contains("mcp_servers.") && !a.starts_with("hooks.")),
+            "{missing_args:?}"
+        );
+
+        // #9635: Without a session token -> zero MCP registration even when sibling exists.
+        let mut tokenless = cfg;
+        tokenless.rsi_session_token = None;
+        let tokenless_args = super::tests::cmd_args(&client.build_cmd(&tokenless).unwrap());
+        assert!(
+            tokenless_args
+                .iter()
+                .all(|a| !a.contains("mcp_servers.") && !a.starts_with("hooks.")),
+            "{tokenless_args:?}"
+        );
+    }
+
+    // #9635: Round-2 Blocker 1 regression — Codex parse errors, stderr diagnostics, and
+    // #9635: error/unrecognized event logs redact live session bearers to `[REDACTED]`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_stderr_and_parse_error_redact_live_session_bearers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bearer = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let verifier = rsi_common::session_token_redaction::transport_verifier(bearer).unwrap();
+        rsi_common::session_token_redaction::track_live_verifier(verifier);
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_codex = dir.path().join("fake-codex");
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf 'codex-stderr-leak:{bearer}\\n' >&2\nprintf 'codex-parse-leak:{bearer}\\n'\n"
+        );
+        std::fs::write(&fake_codex, script).unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rc = RuntimeConfig::from_config(&crate::config::Config::from_env());
+        let client = CodexClient::with_paths_for_test(
+            fake_codex,
+            PathBuf::from("/nonexistent/seed-agent-mcp"),
+            rc,
+        )
+        .with_boundary_mail_hook_path_for_test(None);
+        let cfg = LaunchConfig {
+            working_dir: Some(dir.path().to_path_buf()),
+            provider: Some(rsi_common::types::SessionProvider::Codex),
+            rsi_session_id: Some(uuid::Uuid::new_v4()),
+            rsi_session_token: Some(bearer.into()),
+            inject_harness_preamble: false,
+            seed_agent_tools: true,
+            ..LaunchConfig::for_query("codex redaction test")
+        };
+
+        let (mut process, mut rx) = client
+            .launch(
+                &cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::CodexCli),
+            )
+            .unwrap();
+        let mut errors = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Some(err) = ev.data.get("error").and_then(Value::as_str) {
+                errors.push(err.to_string());
+            }
+        }
+        let _ = process.wait().await;
+        let combined = errors.join("\n");
+        assert!(
+            combined.contains("codex-parse-leak:[REDACTED]"),
+            "expected redacted parse error:\n{combined}"
+        );
+        assert!(
+            combined.contains("codex-stderr-leak:[REDACTED]"),
+            "expected redacted stderr diagnostic:\n{combined}"
+        );
+        assert!(
+            !combined.contains(bearer),
+            "Codex diagnostics must never contain live bearer:\n{combined}"
+        );
+
+        // #9635: Verify synchronous map_codex_json_to_stream_event warning logs also redact bearers.
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = BufWriter::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        rsid_core::test_tracing::with_default(subscriber, || {
+            let mut thread_id = None;
+            let mut turn_started = false;
+            let _ = map_codex_json_to_stream_event_latched(
+                &serde_json::json!({"type": "error", "detail": format!("err:{bearer}")}),
+                &mut thread_id,
+                &mut turn_started,
+            );
+            let _ = map_codex_json_to_stream_event_latched(
+                &serde_json::json!({"type": format!("future.unknown.{bearer}"), "payload": format!("unk:{bearer}")}),
+                &mut thread_id,
+                &mut turn_started,
+            );
+        });
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(captured.contains("future.unknown.[REDACTED]"), "{captured}");
+        assert!(captured.contains("[REDACTED]"), "{captured}");
+        assert!(!captured.contains(bearer), "{captured}");
+
+        rsi_common::session_token_redaction::untrack_live_verifier(&verifier);
     }
 }

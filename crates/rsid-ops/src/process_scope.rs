@@ -421,6 +421,43 @@ pub fn command_scope(command: &Command) -> Option<String> {
     rsid_core::process_control::worker_scope_of_command(command.as_std())
 }
 
+// #9635: Invocation-keyed worker unit nonce reservations so `seedd` binds the exact
+// #9635: `seed-worker-<invocation_id>-<nonce>.scope` unit name BEFORE provider spawn forks.
+static RESERVED_WORKER_UNIT_NONCES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, Uuid>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+// #9635: Reserve a fresh random nonce for `invocation_id` and return `(nonce, unit_name)`.
+#[must_use]
+pub fn reserve_worker_unit_nonce(invocation_id: Uuid) -> (Uuid, String) {
+    let nonce = Uuid::new_v4();
+    let unit_name = format!(
+        "{}{invocation_id}-{nonce}.scope",
+        rsi_common::identity::WORKER_UNIT_PREFIX
+    );
+    RESERVED_WORKER_UNIT_NONCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(invocation_id, nonce);
+    (nonce, unit_name)
+}
+
+// #9635: Remove any unconsumed reserved worker unit nonce for `invocation_id`.
+pub fn clear_reserved_worker_unit_nonce(invocation_id: Uuid) {
+    RESERVED_WORKER_UNIT_NONCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&invocation_id);
+}
+
+#[cfg(any(test, feature = "test-seam", target_os = "linux"))]
+fn take_reserved_worker_unit_nonce(invocation_id: Uuid) -> Option<Uuid> {
+    RESERVED_WORKER_UNIT_NONCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&invocation_id)
+}
+
 /// A configured command whose direct child is the synchronous `systemd-run`
 /// scope launcher. Its process group is private, so the caller can signal the
 /// wrapper and its descendants as one owned cohort. A distinct unit is used
@@ -511,10 +548,11 @@ impl ScopedWorkerCommand {
                 "worker scope program is empty".into(),
             ));
         }
+        // #9635: Consume any pre-reserved invocation nonce so `seedd`'s token binding matches `--unit`.
+        let nonce = take_reserved_worker_unit_nonce(invocation_id).unwrap_or_else(Uuid::new_v4);
         let unit_name = format!(
-            "{}{invocation_id}-{}.scope",
+            "{}{invocation_id}-{nonce}.scope",
             rsi_common::identity::WORKER_UNIT_PREFIX,
-            Uuid::new_v4()
         );
         let mut command = Command::new(runner);
         command
@@ -1030,5 +1068,54 @@ mod tests {
         scoped.command_mut().arg("30");
         let command = scoped.into_command();
         assert_eq!(command_scope(&command), None);
+    }
+
+    // #9635: Verify reserve_worker_unit_nonce pins one exact unit name and clear_reserved_worker_unit_nonce cancels it.
+    #[test]
+    fn reserved_worker_unit_nonce_is_consumed_once_and_can_be_cleared() {
+        let invocation = Uuid::new_v4();
+        let (nonce, expected_unit) = reserve_worker_unit_nonce(invocation);
+        assert_eq!(
+            expected_unit,
+            format!(
+                "{}{invocation}-{nonce}.scope",
+                rsi_common::identity::WORKER_UNIT_PREFIX
+            )
+        );
+        let first = ScopedWorkerCommand::with_runner(
+            Path::new("/usr/bin/systemd-run"),
+            OsStr::new("fake-provider"),
+            invocation,
+            limits(),
+        )
+        .unwrap();
+        assert_eq!(first.unit_name(), expected_unit);
+        assert_eq!(
+            command_scope(&first.into_command()).as_deref(),
+            Some(expected_unit.as_str())
+        );
+
+        // #9635: A second command for the same invocation receives a fresh distinct nonce.
+        let second = ScopedWorkerCommand::with_runner(
+            Path::new("/fake/systemd-run"),
+            OsStr::new("fake-provider"),
+            invocation,
+            limits(),
+        )
+        .unwrap();
+        assert_ne!(second.unit_name(), expected_unit);
+
+        // #9635: Clearing an unconsumed reservation ensures subsequent builds do not reuse it.
+        let cleared_inv = Uuid::new_v4();
+        let (_, cleared_unit) = reserve_worker_unit_nonce(cleared_inv);
+        clear_reserved_worker_unit_nonce(cleared_inv);
+        let after_clear = ScopedWorkerCommand::with_runner(
+            Path::new("/fake/systemd-run"),
+            OsStr::new("fake-provider"),
+            cleared_inv,
+            limits(),
+        )
+        .unwrap();
+        assert_ne!(after_clear.unit_name(), cleared_unit);
     }
 }

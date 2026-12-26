@@ -161,6 +161,8 @@ pub(crate) struct Seed<'a> {
     pub working_dir: &'a Path,
     pub resume: Option<&'a str>,
     pub agent_mcp: Option<&'a Path>,
+    // #9635: Register MCP under `identity::MCP_SERVER_NAME` ("seed-agent") with `args: ["--seed"]`.
+    pub seed_agent_tools: bool,
 }
 
 /// # Errors
@@ -226,8 +228,17 @@ pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<(), SeedError> {
                 serde_json::json!({})
             }
         };
-        value["mcpServers"]["rsi-agent"] =
-            serde_json::json!({"command": gateway, "disabled": false});
+        // #9635: Seed launches register MCP under `identity::MCP_SERVER_NAME` ("seed-agent") with `args: ["--seed"]`.
+        if seed.seed_agent_tools {
+            value["mcpServers"][rsi_common::identity::MCP_SERVER_NAME] = serde_json::json!({
+                "command": gateway,
+                "args": ["--seed"],
+                "disabled": false,
+            });
+        } else {
+            value["mcpServers"]["rsi-agent"] =
+                serde_json::json!({"command": gateway, "disabled": false});
+        }
         config
             .write(MCP_CONFIG, value.to_string().as_bytes())
             .map_err(SeedError::Prepare)?;
@@ -589,6 +600,16 @@ mod tests {
             resume: Option<&str>,
             agent_mcp: Option<&Path>,
         ) -> Result<(), SeedError> {
+            self.seed_with_mode(resume, agent_mcp, false)
+        }
+
+        // #9635: Seed fixture helper supporting `seed_agent_tools` toggle.
+        fn seed_with_mode(
+            &self,
+            resume: Option<&str>,
+            agent_mcp: Option<&Path>,
+            seed_agent_tools: bool,
+        ) -> Result<(), SeedError> {
             seed_for_launch(&Seed {
                 operator_cli: &self.operator_cli,
                 dir: &self.home,
@@ -596,6 +617,7 @@ mod tests {
                 working_dir: &self.sandbox,
                 resume,
                 agent_mcp,
+                seed_agent_tools,
             })
         }
 
@@ -883,5 +905,21 @@ mod tests {
 
         let report = sweep();
         assert_eq!(report, AgyLoginSweep::default());
+    }
+
+    // #9635: Verify `seed_agent_tools: true` registers `mcpServers["seed-agent"]` with `args: ["--seed"]`.
+    #[test]
+    fn seed_agent_tools_registers_seed_agent_mcp_server_with_seed_flag() {
+        let fixture = Fixture::new(NOW_MS + 3_600_000);
+        fixture
+            .seed_with_mode(None, Some(Path::new("/example/seed-agent-mcp")), true)
+            .unwrap();
+        let path = fixture.home.join(".gemini/config/mcp_config.json");
+        let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let seed_entry = &config["mcpServers"][rsi_common::identity::MCP_SERVER_NAME];
+        assert_eq!(seed_entry["command"], "/example/seed-agent-mcp");
+        assert_eq!(seed_entry["args"], serde_json::json!(["--seed"]));
+        assert_eq!(seed_entry["disabled"], false);
+        assert!(config["mcpServers"].get("rsi-agent").is_none());
     }
 }

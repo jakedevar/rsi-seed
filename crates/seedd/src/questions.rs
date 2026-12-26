@@ -42,6 +42,15 @@ pub(crate) async fn persist_turn_event(
     mut ev: ConversationEvent,
     tq: &mut TurnQuestions,
 ) -> Result<()> {
+    // #9635: Sanitize live session bearers from `tool_input` before extracting or persisting a
+    // #9635: pending question so `sessions.pending_question_json` and `pending_question_publications`
+    // #9635: never persist a raw bearer.
+    if let Some(input) = ev.tool_input.as_mut()
+        && let Some(redacted) =
+            rsi_common::session_token_redaction::redact_session_tokens_in_json(input)
+    {
+        **input = redacted;
+    }
     if let Some(q) = detect(s.provider, &ev) {
         tq.ask_ids.extend(ev.tool_use_id.clone());
         let p = Prov {

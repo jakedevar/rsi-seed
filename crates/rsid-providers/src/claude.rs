@@ -109,6 +109,15 @@ fn managed_agent_dispatch(session_id: Option<uuid::Uuid>) -> bool {
     })
 }
 
+// #9635: Resolve the MCP server name: Seed launches use `identity::MCP_SERVER_NAME` ("seed-agent").
+fn mcp_server_name(config: &LaunchConfig) -> &'static str {
+    if config.seed_agent_tools {
+        rsi_common::identity::MCP_SERVER_NAME
+    } else {
+        AGENT_MCP_SERVER_NAME
+    }
+}
+
 /// #2758: the tool arguments of a read-only Claude session, in `=` form because
 /// both flags are variadic. `--tools` names the built-in tools that exist at all
 /// (no shell, no edit tool); it does not filter MCP tools, so the `rsi-agent`
@@ -119,11 +128,11 @@ fn managed_agent_dispatch(session_id: Option<uuid::Uuid>) -> bool {
 /// `[observed]` claude 2.1.301 `system/init`: `tools` lists the built-ins named
 /// here plus `mcp__<server>__*`, and an MCP call without the allow rule is
 /// denied in don't-ask mode.
-fn claude_read_only_tool_args() -> [String; 2] {
+fn claude_read_only_tool_args(server_name: &str) -> [String; 2] {
     let tools = rsi_common::harness_tool_policy::CLAUDE_READ_ONLY_TOOLS.join(",");
     [
         format!("--tools={tools}"),
-        format!("--allowedTools={tools},mcp__{AGENT_MCP_SERVER_NAME}"),
+        format!("--allowedTools={tools},mcp__{server_name}"),
     ]
 }
 
@@ -922,7 +931,11 @@ impl ClaudeClient {
             return None;
         };
         // #8739: the CLI exits at start unless its permission prompt tool is listed, so the launch asks for it by argument.
-        let args: &[&str] = if hook_ask_tool {
+        // #9635: Seed launches register under `identity::MCP_SERVER_NAME` ("seed-agent") with `args: ["--seed"]`.
+        let server_name = mcp_server_name(config);
+        let args: &[&str] = if config.seed_agent_tools {
+            &["--seed"]
+        } else if hook_ask_tool {
             &[rsi_common::hook_ask::GATEWAY_ARG]
         } else {
             &[]
@@ -930,7 +943,7 @@ impl ClaudeClient {
         Some(
             serde_json::json!({
                 "mcpServers": {
-                    (AGENT_MCP_SERVER_NAME): {
+                    (server_name): {
                         "type": "stdio",
                         "command": path,
                         "args": args,
@@ -1115,7 +1128,7 @@ impl ClaudeClient {
             disallowed_tools_arg.as_str(),
         ]);
         if read_only {
-            cmd.args(claude_read_only_tool_args());
+            cmd.args(claude_read_only_tool_args(mcp_server_name(config)));
         }
 
         // RSI settles the entire CLI process group at each print-mode turn.
@@ -1186,13 +1199,14 @@ impl ClaudeClient {
         // option or the `--` separator, so the CLI's variadic `--mcp-config`
         // takes exactly this payload.
         // #8739: without proof that the gateway lists the tool the CLI would exit at start, so the launch stays as it was.
-        let hook_ask_tool = !read_only && self.hook_ask_proven(config);
+        // #9635: Seed S1 has no ResolveHookAsk verb, so skip `hook_ask_proven` when `seed_agent_tools` is true.
+        let hook_ask_tool = !read_only && !config.seed_agent_tools && self.hook_ask_proven(config);
         if let Some(mcp_config) = self.agent_mcp_config(config, hook_ask_tool) {
             cmd.arg("--mcp-config").arg(mcp_config);
             // #8739: a prompt nobody can see goes to RSI's own MCP tool, which raises it to the operator; `dontAsk` never prompts.
             if hook_ask_tool {
                 cmd.arg(rsi_common::hook_ask::PERMISSION_PROMPT_FLAG).arg(
-                    rsi_common::hook_ask::claude_permission_tool(AGENT_MCP_SERVER_NAME),
+                    rsi_common::hook_ask::claude_permission_tool(mcp_server_name(config)),
                 );
                 // #8739: that tool is handed no reason; the asking hook's own message is only in the hook events.
                 cmd.arg(rsi_common::hook_ask::HOOK_EVENTS_FLAG);
@@ -1202,8 +1216,9 @@ impl ClaudeClient {
         // #1049: deliver mail at tool boundaries. Only sessions rsid launches
         // with its own attribution token get the per-session `--settings`
         // PostToolUse hook; the operator's global settings are never touched.
+        // #9635: Seed S1 has no boundary-mail hook verb, so skip mandatory `seed-rpc` hook when `seed_agent_tools` is true.
         let lifecycle = self.lifecycle_hooks();
-        let hook_command = if config.rsi_session_token.is_some() {
+        let hook_command = if config.rsi_session_token.is_some() && !config.seed_agent_tools {
             Some(required_boundary_mail_hook_command(
                 self.boundary_mail_hook_path.as_deref(),
                 &[],
@@ -1488,13 +1503,19 @@ impl ClaudeClient {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(line = %line, error = %e, "Failed to parse stream event");
+                        // #9635: Redact any live session bearer before logging or surfacing unparsed stdout.
+                        let safe_line =
+                            rsi_common::session_token_redaction::redact_session_tokens(&line);
+                        let raw_error = e.to_string();
+                        let safe_error =
+                            rsi_common::session_token_redaction::redact_session_tokens(&raw_error);
+                        tracing::warn!(line = %safe_line, error = %safe_error, "Failed to parse stream event");
                         // Send a synthetic error event so TUI can display it
                         let error_event = StreamEvent {
                             event_type: "parse_error".to_string(),
                             data: serde_json::json!({
-                                "error": e.to_string(),
-                                "raw_line": line,
+                                "error": safe_error.as_ref(),
+                                "raw_line": safe_line.as_ref(),
                             }),
                         };
                         if event_tx.send(error_event).await.is_err() {
@@ -1540,15 +1561,21 @@ impl ClaudeClient {
                     };
                     if stderr_notice::is_untrusted_workspace_allow_notice(&line) {
                         // #7558: the outcome every launch intends; not a diagnostic.
-                        tracing::debug!(line = %line, "Claude CLI stderr: project allow rules ignored in an untrusted sandbox");
+                        // #9635: Redact any live session bearer before emitting stderr diagnostics.
+                        let safe_line =
+                            rsi_common::session_token_redaction::redact_session_tokens(&line);
+                        tracing::debug!(line = %safe_line, "Claude CLI stderr: project allow rules ignored in an untrusted sandbox");
                         continue;
                     }
                     if !line.trim().is_empty() {
-                        tracing::warn!(line = %line, "Claude CLI stderr");
+                        // #9635: Redact any live session bearer before emitting stderr diagnostics or synthetic events.
+                        let safe_line =
+                            rsi_common::session_token_redaction::redact_session_tokens(&line);
+                        tracing::warn!(line = %safe_line, "Claude CLI stderr");
                         let separator = usize::from(!stderr_lines.is_empty());
                         let next_bytes = stderr_bytes
                             .saturating_add(separator)
-                            .saturating_add(line.len());
+                            .saturating_add(safe_line.len());
                         if next_bytes > PROVIDER_MAX_STDERR_BYTES {
                             let _ = reader_stop.terminate("provider pipe read failed");
                             let _ = stderr_tx.try_send(StreamEvent {
@@ -1566,7 +1593,7 @@ impl ClaudeClient {
                             return;
                         }
                         stderr_bytes = next_bytes;
-                        stderr_lines.push(line);
+                        stderr_lines.push(safe_line.into_owned());
                     }
                 }
 
@@ -2667,7 +2694,7 @@ echo ok
     }
 
     #[cfg(unix)]
-    fn install_fake_claude(dir: &Path) -> (PathBuf, PathBuf) {
+    pub(super) fn install_fake_claude(dir: &Path) -> (PathBuf, PathBuf) {
         let binary_path = dir.join("claude");
         let args_path = dir.join("claude_args.bin");
         fs::write(
@@ -2696,7 +2723,7 @@ printf '{"type":"result","subtype":"turn_completed","usage":{"input_tokens":0,"o
         (binary_path, args_path)
     }
 
-    fn read_nul_args(path: &Path) -> Vec<String> {
+    pub(super) fn read_nul_args(path: &Path) -> Vec<String> {
         let bytes = fs::read(path).expect("read captured args");
         bytes
             .split(|b| *b == 0)
@@ -3066,6 +3093,7 @@ worker prompt body\n\
             bench_profile: None,
             loop_knobs: rsi_common::bench_profile::LoopKnobs::default(),
             inject_harness_preamble: true,
+            seed_agent_tools: false,
         };
         assert_eq!(config.query, "Hello");
         assert_eq!(config.max_turns, Some(5));
@@ -5908,5 +5936,135 @@ mod seed_instruction_tests {
             tamper_err.contains(rsid_ops::seed_instructions::CODE_LEDGER_INTEGRITY_MISMATCH),
             "{tamper_err}"
         );
+    }
+
+    // #9635: Verify Claude `seed_agent_tools: true` registers `seed-agent` MCP with `--seed`,
+    // #9635: uses `mcp__seed-agent` in read-only `--allowedTools`, and skips `rsi_hook_ask` and mail hook.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_seed_agent_tools_wires_seed_mcp_and_skips_hook_ask_and_mail_hook_9635() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (binary_path, args_path) = super::tests::install_fake_claude(tmp.path());
+        let gateway = tmp.path().join(rsi_common::identity::HELPER_AGENT_MCP);
+        std::fs::write(&gateway, "#!/bin/sh\n").unwrap();
+        let mut client = ClaudeClient::with_binary_path_for_test(binary_path);
+        client.agent_mcp_path = Some(gateway.clone());
+        client.boundary_mail_hook_path = None;
+
+        let mut cfg = LaunchConfig {
+            provider: Some(rsi_common::types::SessionProvider::Claude),
+            rsi_session_id: Some(uuid::Uuid::new_v4()),
+            rsi_session_token: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+            inject_harness_preamble: false,
+            seed_agent_tools: true,
+            tool_policy: Some(rsi_common::harness_tool_policy::HarnessToolPolicy {
+                cli_access: Some(rsi_common::harness_tool_policy::CliAccessMode::ReadOnly),
+                ..Default::default()
+            }),
+            ..LaunchConfig::for_query("seed claude query")
+        };
+
+        let (mut proc, mut rx) = client
+            .launch(
+                &cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .unwrap();
+        while rx.recv().await.is_some() {}
+        assert!(proc.wait().await.unwrap().success());
+        let args = super::tests::read_nul_args(&args_path);
+
+        let pos = args
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .unwrap_or_else(|| panic!("missing --mcp-config: {args:?}"));
+        let payload: serde_json::Value = serde_json::from_str(&args[pos + 1]).unwrap();
+        let server = &payload["mcpServers"][rsi_common::identity::MCP_SERVER_NAME];
+        assert_eq!(server["type"], "stdio");
+        assert_eq!(server["command"], gateway.to_str().unwrap());
+        assert_eq!(server["args"], serde_json::json!(["--seed"]));
+        assert!(payload["mcpServers"].get(AGENT_MCP_SERVER_NAME).is_none());
+        assert!(
+            args.iter()
+                .any(|a| a == "--allowedTools=Read,Grep,Glob,mcp__seed-agent"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .all(|a| a != "--settings" && a != rsi_common::hook_ask::PERMISSION_PROMPT_FLAG),
+            "{args:?}"
+        );
+
+        // #9635: Tokenless launch registers no MCP server even when `seed_agent_tools` is true.
+        cfg.rsi_session_token = None;
+        let (mut proc2, mut rx2) = client
+            .launch(
+                &cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .unwrap();
+        while rx2.recv().await.is_some() {}
+        assert!(proc2.wait().await.unwrap().success());
+        let args2 = super::tests::read_nul_args(&args_path);
+        assert!(args2.iter().all(|a| a != "--mcp-config"), "{args2:?}");
+    }
+
+    // #9635: Verify `serde_json::Error` messages quoting a live bearer are redacted in `parse_error`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_parse_error_redacts_live_session_bearer_in_error_and_raw_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bearer = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let verifier = rsi_common::session_token_redaction::transport_verifier(bearer).unwrap();
+        rsi_common::session_token_redaction::track_live_verifier(verifier);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let binary_path = tmp.path().join("fake-claude-parse-err");
+        // #9635: A bare JSON string causes `serde_json::from_str::<StreamEvent>` to quote the bearer in `e.to_string()`.
+        std::fs::write(
+            &binary_path,
+            format!("#!/bin/sh\ncat >/dev/null\nprintf '\"{bearer}\"\\n'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = ClaudeClient::with_binary_path_for_test(binary_path);
+        let cfg = LaunchConfig {
+            working_dir: Some(tmp.path().to_path_buf()),
+            provider: Some(rsi_common::types::SessionProvider::Claude),
+            rsi_session_id: Some(uuid::Uuid::new_v4()),
+            rsi_session_token: Some(bearer.into()),
+            inject_harness_preamble: false,
+            seed_agent_tools: true,
+            ..LaunchConfig::for_query("claude parse error redaction")
+        };
+
+        let (mut proc, mut rx) = client
+            .launch(
+                &cfg,
+                CliExecutionCapability::for_test(RuntimeExecutionRoute::ClaudeCli),
+            )
+            .unwrap();
+        let mut saw_parse_error = false;
+        while let Some(ev) = rx.recv().await {
+            if ev.event_type == "parse_error" {
+                saw_parse_error = true;
+                let err_msg = ev.data["error"].as_str().unwrap_or("");
+                let raw_line = ev.data["raw_line"].as_str().unwrap_or("");
+                assert!(err_msg.contains("[REDACTED]"), "error: {err_msg}");
+                assert!(!err_msg.contains(bearer), "error leaked bearer: {err_msg}");
+                assert!(raw_line.contains("[REDACTED]"), "raw_line: {raw_line}");
+                assert!(
+                    !raw_line.contains(bearer),
+                    "raw_line leaked bearer: {raw_line}"
+                );
+            }
+        }
+        let _ = proc.wait().await;
+        rsi_common::session_token_redaction::untrack_live_verifier(&verifier);
+        assert!(saw_parse_error, "expected parse_error event");
     }
 }

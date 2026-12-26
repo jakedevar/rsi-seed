@@ -1010,7 +1010,8 @@ fn bounded_recall_supersession_operator_only_delete_and_l13_additive_upgrade() {
             .error
             .expect(&format!("session_token {method} must be refused"));
         assert_eq!(err.code, INVALID_REQUEST);
-        assert_eq!(refusal_code(&err), Some("session_token_not_supported"));
+        // #9635: Tokened requests from an Unrestricted peer receive `tokened_unrestricted_refused`.
+        assert_eq!(refusal_code(&err), Some("tokened_unrestricted_refused"));
     }
 
     // Operator-authenticated SeedMemoryDelete scrubs `text` and `verified_how` in SQLite

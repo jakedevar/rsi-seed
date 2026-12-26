@@ -53,6 +53,8 @@ pub struct PreservedStartupSession {
 pub struct Daemon {
     pub home: PathBuf,
     pub operator_key: crate::authority::OperatorKey,
+    // #9635: Verifier-only in-memory registry for live peer-bound session tokens.
+    pub tokens: Arc<crate::tokens::TokenRegistry>,
     /// The socket this daemon listens on (`identity` resolved it).
     pub listen_path: PathBuf,
     pub store: Arc<Mutex<Store>>,
@@ -269,6 +271,7 @@ impl Daemon {
         let daemon = Arc::new(Self {
             home: bound.home.clone(),
             operator_key: crate::authority::OperatorKey::rotate(&bound.home)?,
+            tokens: Arc::new(crate::tokens::TokenRegistry::default()),
             listen_path: bound.socket.clone(),
             store,
             bus,
@@ -430,7 +433,7 @@ pub async fn run(bound: &identity::Bound) -> Res<()> {
     // writes to the database, then remove the socket.
     let _ = tokio::time::timeout(Duration::from_secs(5), dispatcher).await;
     let running = daemon.turns.count();
-    daemon.turns.stop_all().await;
+    daemon.turns.stop_all(&daemon.tokens).await;
     // #9521: every custody effect release already queued reaches the database.
     daemon.sandboxes.stop().await;
     if let Err(error) = daemon.persistence.barrier().await {

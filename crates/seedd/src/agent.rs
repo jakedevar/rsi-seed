@@ -1,0 +1,64 @@
+// #9635: Closed T-only (`SEED_VERBS`) agent RPC dispatch for `Access::Agent` callers.
+// #9635: Never calls `crate::launch::` (enforced by static source check until #9533 lands)
+// #9635: and never falls through to operator handlers.
+
+use std::sync::Arc;
+
+use rsi_common::rpc::{INVALID_PARAMS, INVALID_REQUEST, RpcRequest};
+use rsi_common::seed_verbs::{AGENT_VERB_NOT_IN_SEED, seed_authority_catalog_response};
+use rsid_core::error::{DaemonError, Result};
+use rsid_leaf::rpc_peer_scope::REASON_WORKER_SCOPE_DENIED;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::daemon::Daemon;
+
+// #9635: Re-export R2 `seed_controls` alongside the agent dispatcher.
+#[allow(unused_imports)]
+// #9635: Used by S2-S6 R2 agent handlers and tested directly in `agent_tools_s1`.
+pub use crate::agent_controls::{MAX_CONTROL_DEPTH, seed_controls};
+
+// #9635: Dispatch an admitted `Access::Agent` request strictly across `SEED_VERBS`.
+pub async fn handle(
+    daemon: &Arc<Daemon>,
+    request: &RpcRequest,
+    session_id: Uuid,
+    _invocation_id: Uuid,
+) -> Result<Value> {
+    match request.method.as_str() {
+        "AgentGetAuthorityCatalog" => seed_authority_catalog_response(session_id, &request.params)
+            .map_err(|(code, detail)| {
+                let rpc_code = if code == AGENT_VERB_NOT_IN_SEED {
+                    INVALID_REQUEST
+                } else {
+                    INVALID_PARAMS
+                };
+                DaemonError::StructuredRpc {
+                    rpc_code,
+                    message: format!("{code}: {detail}"),
+                    data: json!({ "code": code, "detail": detail }),
+                }
+            }),
+        // #9635: `startup_calls::health` never attaches operator-only `startup_recovery_preserved_sessions`.
+        "GetHealthStatus" => crate::startup_calls::health(daemon).await,
+        "GetDaemonCapabilities" => crate::startup_calls::capabilities(),
+        other if other.starts_with("Agent") => Err(DaemonError::StructuredRpc {
+            rpc_code: INVALID_REQUEST,
+            message: format!("{AGENT_VERB_NOT_IN_SEED}: method `{other}` is not in SEED_VERBS"),
+            data: json!({
+                "code": AGENT_VERB_NOT_IN_SEED,
+                "method": other,
+            }),
+        }),
+        other => Err(DaemonError::StructuredRpc {
+            rpc_code: INVALID_PARAMS,
+            message: format!(
+                "{REASON_WORKER_SCOPE_DENIED}: method `{other}` is operator-only and cannot be called with a session token"
+            ),
+            data: json!({
+                "code": REASON_WORKER_SCOPE_DENIED,
+                "method": other,
+            }),
+        }),
+    }
+}

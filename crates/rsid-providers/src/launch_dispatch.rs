@@ -446,6 +446,7 @@ mod tests {
             bench_profile: None,
             loop_knobs: Default::default(),
             inject_harness_preamble: true,
+            seed_agent_tools: false,
         };
         let error = check(
             &store,

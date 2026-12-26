@@ -11,6 +11,8 @@
 //! where the peer floor alone cannot restrict it. That must not be something
 //! a production binary can be asked to do.
 
+mod agent; // #9635: closed SEED_VERBS agent RPC dispatcher.
+mod agent_controls; // #9635: R2 sessions.parent_id ancestry walk.
 mod authority;
 mod daemon;
 mod daemon_git;
@@ -30,6 +32,7 @@ mod sandbox;
 mod server;
 mod session_edits;
 mod startup_calls;
+mod tokens; // #9635: verifier-only in-memory session token registry and RAII guards.
 // #9512: `crates/rsid-jobs/src/persistence.rs` lifted unchanged (it came here
 // from the spike, which #9520 removed); these three facades are the whole of
 // what it needs from its old crate root.

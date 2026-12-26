@@ -162,6 +162,9 @@ pub const HELPER_RPC: &str = "seed-rpc";
 /// The agent MCP server, looked up only beside the running executable.
 pub const HELPER_AGENT_MCP: &str = "seed-agent-mcp";
 
+// #9635: MCP server name under which Seed providers register the agent gateway.
+pub const MCP_SERVER_NAME: &str = "seed-agent";
+
 /// The turn shim, looked up only beside the running executable.
 pub const HELPER_TURN_SHIM: &str = "seed-turn-shim";
 

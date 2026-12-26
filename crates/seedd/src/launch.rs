@@ -67,7 +67,8 @@ use rsid_providers::provider_process::{
     ProcessTerminateGuard, ProviderProcess, exit_evidence_to_code,
 };
 use rsid_providers::provider_spawn::{
-    FreshCliLauncher, QuarantineCustody, SpawnedProcess, after_spawn, spawn_provider_process,
+    FreshCliLauncher, QuarantineCustody, SpawnedProcess, after_spawn_with_before_stop,
+    spawn_provider_process,
 };
 use rsid_providers::starting_session::build_starting_session;
 use rsid_store::model_control::{
@@ -330,7 +331,9 @@ impl Turns {
 
     /// Clean stop: cancel every turn (both reserved and attached) and wait for
     /// every provider this daemon started to stop and settle before exiting.
-    pub async fn stop_all(&self) {
+    // #9635: Revoke all live session tokens immediately before cancelling turns.
+    pub async fn stop_all(&self, tokens: &crate::tokens::TokenRegistry) {
+        tokens.revoke_all();
         let turns: Vec<(Uuid, LiveTurn)> = lock(&self.live).drain().collect();
         for (_, turn) in &turns {
             let mut cause = lock(&turn.stop_cause);
@@ -708,6 +711,7 @@ async fn check_runnable(
 
 /// Steps 4 to 6. The spawn result, before the guarded recheck, is the
 /// effect boundary. A store error from recheck has no dispatch refusal code.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_checked(
     daemon: &Arc<Daemon>,
     gate: crate::sandbox::SpawnGate<'_>,
@@ -716,6 +720,7 @@ async fn spawn_checked(
     permit: &AdmissionPermit,
     res: &mut Option<TurnReservation>,
     commit_tx: Option<ContinueAttempt>,
+    token_guard: &crate::tokens::TurnTokenGuard,
 ) -> std::result::Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>, Option<i32>), SpawnFailure> {
     let session_id = res.as_ref().expect("held reservation").session_id;
     let stamp = match rsid_providers::launch_dispatch::check(
@@ -730,11 +735,21 @@ async fn spawn_checked(
     {
         Ok(stamp) => stamp,
         Err(refused) => {
+            // #9635: Revoke minted token before returning pre-spawn dispatch refusal.
+            token_guard.revoke();
             drop(gate);
-            return after_spawn(&daemon.store, session_id, permit, None, Err(refused), || ())
-                .await
-                .map(|(p, rx)| (p, rx, None))
-                .map_err(SpawnFailure::from);
+            return after_spawn_with_before_stop(
+                &daemon.store,
+                session_id,
+                permit,
+                None,
+                Err(refused),
+                || token_guard.revoke(),
+                || (),
+            )
+            .await
+            .map(|(p, rx)| (p, rx, None))
+            .map_err(SpawnFailure::from);
         }
     };
     // Keep single flight through recheck. Take config after authority and
@@ -766,12 +781,14 @@ async fn spawn_checked(
             spawn_provider_process(provider, config, &launcher, permit, guard, &stamp)
         });
         // #1633: persist macOS provider pid/start_time/argv at spawn; fail closed by stopping/reaping or quarantining custody until ESRCH.
+        // #9635: Revoke the minted session token before any macOS post-fork kill signal is sent.
         #[cfg(target_os = "macos")]
         let out = crate::recovery::macos::record_spawned(
             daemon,
             session_id,
             permit.invocation_id(),
             out,
+            || token_guard.revoke(),
             || {
                 let (tx, rx) = oneshot::channel();
                 quarantined = Some(rx);
@@ -782,18 +799,25 @@ async fn spawn_checked(
         out
     }
     .await;
+    if launched.is_err() {
+        // #9635: Revoke immediately when spawn or pre-after_spawn checks fail.
+        token_guard.revoke();
+    }
     let spawned = launched.is_ok() || quarantined.is_some();
     if spawned {
         gate.started(session_id);
     } else {
         drop(gate);
     }
-    after_spawn(
+    // #9635: Revoke the minted session token before `after_spawn_with_before_stop` kills or
+    // #9635: drop-kills the provider on post-spawn dispatch revocation or future abort.
+    after_spawn_with_before_stop(
         &daemon.store,
         session_id,
         permit,
         Some(&stamp),
         launched,
+        || token_guard.revoke(),
         || {
             let (tx, rx) = oneshot::channel();
             quarantined = Some(rx);
@@ -802,12 +826,15 @@ async fn spawn_checked(
     )
     .await
     .map(|(p, rx)| (p, rx, seq))
-    .map_err(|error| SpawnFailure {
-        error,
-        possible_start,
-        spawned,
-        tx_state,
-        quarantined,
+    .map_err(|error| {
+        token_guard.revoke();
+        SpawnFailure {
+            error,
+            possible_start,
+            spawned,
+            tx_state,
+            quarantined,
+        }
     })
 }
 
@@ -853,8 +880,13 @@ async fn close_failed(daemon: &Daemon, permit: &AdmissionPermit, spawned: bool) 
 struct Turn {
     session: Session,
     permit: AdmissionPermit,
+    // #9635: RAII token guard declared before `kill_guard` so struct drop order revokes
+    // #9635: the token before killing the provider; `redaction_guard` drops after `process`.
+    token_guard: crate::tokens::TurnTokenGuard,
     kill_guard: ProcessTerminateGuard,
     process: ProviderProcess,
+    // #9635: Keeps live redaction verifier registered until after provider teardown/flush.
+    redaction_guard: crate::tokens::RedactionVerifierGuard,
     events: mpsc::Receiver<StreamEvent>,
     /// The last sequence already stored for the session.
     sequence: i32,
@@ -1024,12 +1056,23 @@ async fn fail_start(d: &Daemon, f: FailedStart, s: &Arc<TurnSlot>, p: Clear<bool
     out
 }
 
-fn spawn_quarantine(d: &Arc<Daemon>, rx: ReapedSlot, f: FailedStart, why: String) {
+fn spawn_quarantine(
+    d: &Arc<Daemon>,
+    rx: ReapedSlot,
+    f: FailedStart,
+    why: String,
+    // #9635: Keep redaction verifier tracked until quarantine cleanup finishes.
+    redaction_guard: Option<crate::tokens::RedactionVerifierGuard>,
+) {
     let d = Arc::clone(d);
     tokio::spawn(async move {
         if let Ok((res, ok)) = rx.await {
             let _ = fail_start(&d, f, &res.slot, ok.then_some(true).ok_or(why)).await;
+            let _ = d.persistence.barrier().await;
             d.notify_operator_messages();
+        }
+        if let Some(guard) = redaction_guard {
+            guard.untrack();
         }
     });
 }
@@ -1251,11 +1294,15 @@ async fn run_turn(
     // #9522 W1: bind `process` BEFORE `kill_guard` so local variables drop in
     // reverse order: on early return or unwind, `kill_guard` fires synchronously
     // BEFORE `CliTurnProcess::drop` clears `WorkerStopHandle`'s process group.
+    // #9635: Bind `redaction_guard` first so it drops last (after persistence flush),
+    // #9635: and `token_guard` so it revokes on any early exit or unwind.
     let Turn {
+        redaction_guard,
         mut session,
         permit,
         mut process,
         mut kill_guard,
+        token_guard,
         events,
         mut sequence,
         prior_turn_number,
@@ -1594,6 +1641,10 @@ async fn run_turn(
         }
     }
 
+    // #9635: Revoke the turn's session token immediately once the stream loop exits
+    // #9635: (before store-error teardown, EXIT_GRACE, or INTERRUPT_GRACE).
+    token_guard.revoke();
+
     // #9522 outcome 4: an error while storing an event stops the provider
     // explicitly BEFORE the session is marked Failed.
     if let Some(error) = store_error {
@@ -1617,6 +1668,8 @@ async fn run_turn(
         let _commit = slot.commit.lock().await;
         if clean.is_err() {
             unc(daemon, msg_id).await;
+            let _ = daemon.persistence.barrier().await;
+            redaction_guard.untrack();
             return daemon.turns.release(session_id, slot);
         }
         let wall_ms = u64::try_from(started.elapsed().as_millis()).ok();
@@ -1636,7 +1689,10 @@ async fn run_turn(
         let done =
             (!in_process).then(|| session_invocation_completion(&session, status, wall_ms, ec));
         let fin = (done, msg_id.map(|id| (id, false)), false);
-        return finish_turn(daemon, &session, &permit, slot, fin).await;
+        finish_turn(daemon, &session, &permit, slot, fin).await;
+        let _ = daemon.persistence.barrier().await;
+        redaction_guard.untrack();
+        return;
     }
 
     // Record a visible system notice when a turn bound fired (best-effort).
@@ -1858,6 +1914,9 @@ async fn run_turn(
         (done, msg_id.map(|id| (id, m_ok)), clear_hold),
     )
     .await;
+    // #9635: Untrack the live redaction verifier only after all turn events have flushed.
+    let _ = daemon.persistence.barrier().await;
+    redaction_guard.untrack();
     tracing::info!(%session_id, ?status, ?stop_cause, "turn settled");
 }
 
@@ -2095,6 +2154,11 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     // #9521: the sandbox is authenticated and its execution scratch made; the
     // provider gets both, and the fence is planned from them.
     let mut res = Some(reservation);
+    // #9635: Mint a peer-bound session token and enable Seed MCP wiring before spawn.
+    let mut minted_guards: Option<(
+        crate::tokens::TurnTokenGuard,
+        crate::tokens::RedactionVerifierGuard,
+    )> = None;
     let started = match daemon
         .sandboxes
         .open(
@@ -2107,10 +2171,33 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         Ok(workspace) => {
             config.working_dir = Some(workspace.cwd);
             config.execution_scratch = workspace.scratch;
+            config.seed_agent_tools = true;
             // The gate refuses when the fence this daemon enforces cannot be
             // given (`sandbox::fence_floor`).
             match daemon.sandboxes.spawn_gate().await {
-                Ok(g) => spawn_checked(daemon, g, provider, &config, &permit, &mut res, None).await,
+                Ok(g) => match daemon.tokens.mint(session_id, permit.invocation_id()) {
+                    Ok((bearer, token_guard, redaction_guard)) => {
+                        config.rsi_session_token = Some(bearer);
+                        let started = spawn_checked(
+                            daemon,
+                            g,
+                            provider,
+                            &config,
+                            &permit,
+                            &mut res,
+                            None,
+                            &token_guard,
+                        )
+                        .await;
+                        minted_guards = Some((token_guard, redaction_guard));
+                        started
+                    }
+                    Err(error) => {
+                        drop(g);
+                        permit.release_dispatch_hold();
+                        Err(error.into())
+                    }
+                },
                 Err(error) => {
                     permit.release_dispatch_hold();
                     Err(error.into())
@@ -2124,10 +2211,15 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     };
     match started {
         Ok((spawned, events, _)) => {
+            let (token_guard, redaction_guard) =
+                minted_guards.expect("session token minted before spawn");
             let reservation = res.expect("unquarantined launch holds reservation");
             let process = ProviderProcess::from(spawned);
             // #9522 (review warning 3): drop-kill armed across `mark_running`.
             let kill_guard = process.terminate_on_drop();
+            // #9635: Rebind `token_guard` after `kill_guard` so reverse local drop order revokes
+            // #9635: the token before `kill_guard` signals the child on abort across `mark_running`.
+            let token_guard = token_guard;
             if let Err(error) = daemon.persistence.mark_running(session_id).await {
                 tracing::warn!(%session_id, %error, "could not mark the session running");
             }
@@ -2136,6 +2228,8 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                 Turn {
                     session,
                     permit,
+                    token_guard,
+                    redaction_guard,
                     kill_guard,
                     process,
                     events,
@@ -2156,16 +2250,26 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
             Ok(json!({ "session_id": session_id }))
         }
         Err(f) => {
+            // #9635: Revoke minted token immediately on spawn failure; keep redaction guard through cleanup.
+            let redaction_guard = minted_guards.map(|(token_guard, redaction_guard)| {
+                token_guard.revoke();
+                redaction_guard
+            });
             let root = session.sandbox_root.clone();
             let stop = format!("provider_spawn_failed: {}", f.error);
             let row = FailedRow::Settle(session, SessionStatus::Failed, stop, f.spawned);
             let failed = FailedStart(session_id, root, permit, row);
             if let Some(rx) = f.quarantined {
-                spawn_quarantine(daemon, rx, failed, f.error.to_string());
+                spawn_quarantine(daemon, rx, failed, f.error.to_string(), redaction_guard);
                 return Err(f.error);
             }
             let res = res.expect("launch reservation");
-            fail_start(daemon, failed, &res.slot, Ok(f.possible_start)).await?;
+            let result = fail_start(daemon, failed, &res.slot, Ok(f.possible_start)).await;
+            let _ = daemon.persistence.barrier().await;
+            if let Some(guard) = redaction_guard {
+                guard.untrack();
+            }
+            result?;
             Err(f.error)
         }
     }
@@ -2533,12 +2637,16 @@ async fn fail_op_spawn(
     p: AdmissionPermit,
     res: Option<Res>,
     fm: (SpawnFailure, Option<Uuid>),
+    redaction_guard: Option<crate::tokens::RedactionVerifierGuard>,
 ) -> ContinueStartError {
     let (f, msg) = fm;
     let (sid, inv, op) = (s.id, p.invocation_id(), msg.is_none());
     let root = s.sandbox_root.clone();
     if f.tx_state == Some(true) {
         unc(d, msg).await;
+        if let Some(guard) = redaction_guard {
+            guard.untrack();
+        }
         return if op {
             ContinueStartError::PreSpawn(uncertain(inv, false, f.error.to_string()))
         } else {
@@ -2564,7 +2672,7 @@ async fn fail_op_spawn(
     };
     let failed = FailedStart(sid, root, p, row);
     if let Some(rx) = f.quarantined {
-        spawn_quarantine(d, rx, failed, f.error.to_string());
+        spawn_quarantine(d, rx, failed, f.error.to_string(), redaction_guard);
         return if committed || !op {
             post_err(op, inv, f.error, Ok(()))
         } else {
@@ -2572,6 +2680,10 @@ async fn fail_op_spawn(
         };
     }
     let c = fail_start(d, failed, &res.expect("s").slot, Ok(f.possible_start)).await;
+    let _ = d.persistence.barrier().await;
+    if let Some(guard) = redaction_guard {
+        guard.untrack();
+    }
     if committed {
         post_err(op, inv, f.error, c)
     } else {
@@ -2810,6 +2922,29 @@ async fn start_continued_turn(
     };
 
     reservation.tag(&permit);
+    // #9635: Mint a fresh replacement token and enable Seed MCP wiring before spawn.
+    config.seed_agent_tools = true;
+    let (token_guard, redaction_guard) =
+        match daemon.tokens.mint(session_id, permit.invocation_id()) {
+            Ok((bearer, token_guard, redaction_guard)) => {
+                config.rsi_session_token = Some(bearer);
+                (token_guard, redaction_guard)
+            }
+            Err(error) => {
+                drop(gate);
+                permit.release_dispatch_hold();
+                let err = fail_op_spawn(
+                    daemon,
+                    session,
+                    permit,
+                    Some(reservation),
+                    (SpawnFailure::from(error), queued_message_id),
+                    None,
+                )
+                .await;
+                return Err(err);
+            }
+        };
     let tx = ContinueAttempt {
         ids: (session_id, permit.invocation_id(), prior_invocation_id),
         expected: (session.model.clone(), session.effort.clone()),
@@ -2822,14 +2957,34 @@ async fn start_continued_turn(
     (session.model, session.effort) = (config.model.clone(), config.effort.clone());
     (session.stop_reason, session.terminal_reason) = (None, None);
     let mut res = Some(reservation);
-    let (spawned, stream, committed_seq) =
-        match spawn_checked(daemon, gate, provider, &config, &permit, &mut res, Some(tx)).await {
-            Ok(spawned) => spawned,
-            Err(f) => {
-                let err = fail_op_spawn(daemon, session, permit, res, (f, queued_message_id)).await;
-                return Err(err);
-            }
-        };
+    let (spawned, stream, committed_seq) = match spawn_checked(
+        daemon,
+        gate,
+        provider,
+        &config,
+        &permit,
+        &mut res,
+        Some(tx),
+        &token_guard,
+    )
+    .await
+    {
+        Ok(spawned) => spawned,
+        Err(f) => {
+            // #9635: Revoke minted token immediately on spawn failure.
+            token_guard.revoke();
+            let err = fail_op_spawn(
+                daemon,
+                session,
+                permit,
+                res,
+                (f, queued_message_id),
+                Some(redaction_guard),
+            )
+            .await;
+            return Err(err);
+        }
+    };
     let reservation = res.expect("unquarantined continue holds reservation");
 
     // #9522 (review warnings 1 and 3): wrap the spawned provider in
@@ -2839,6 +2994,9 @@ async fn start_continued_turn(
     // guard drops before `process` and stops the cohort synchronously.
     let mut process = ProviderProcess::from(spawned);
     let mut kill_guard = process.terminate_on_drop();
+    // #9635: Rebind `token_guard` after `kill_guard` so reverse local drop order revokes
+    // #9635: the token before `kill_guard` signals the child on abort across `post_spawn`.
+    let token_guard = token_guard;
     let invocation_id = permit.invocation_id();
     let is_operator = queued_message_id.is_none();
 
@@ -2855,6 +3013,8 @@ async fn start_continued_turn(
     let sequence = match post_spawn {
         Ok(sequence) => sequence,
         Err(error) => {
+            // #9635: Revoke minted token before stopping the spawned provider.
+            token_guard.revoke();
             tracing::error!(
                 %session_id,
                 %invocation_id,
@@ -2875,6 +3035,8 @@ async fn start_continued_turn(
                     let mut kill_guard = kill_guard;
                     retain_dead(&mut process, &mut kill_guard, &slot).await;
                     let _ = fail_start(&d, failed, &slot, Ok(true)).await;
+                    let _ = d.persistence.barrier().await;
+                    redaction_guard.untrack();
                     d.notify_operator_messages();
                 }));
                 let _ = tx.send(());
@@ -2882,6 +3044,8 @@ async fn start_continued_turn(
             }
             kill_guard.disarm();
             let c = fail_start(daemon, failed, &reservation.slot, Ok(true)).await;
+            let _ = daemon.persistence.barrier().await;
+            redaction_guard.untrack();
             return Err(post_err(is_operator, invocation_id, error, c));
         }
     };
@@ -2901,6 +3065,8 @@ async fn start_continued_turn(
         Turn {
             session,
             permit,
+            token_guard,
+            redaction_guard,
             kill_guard,
             process,
             events: stream,

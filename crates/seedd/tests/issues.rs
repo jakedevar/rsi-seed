@@ -1758,8 +1758,9 @@ fn session_attributed_callers_and_excluded_methods_are_refused() {
             .error
             .unwrap_or_else(|| panic!("{method} served a session-attributed caller"));
         assert_eq!(error.code, INVALID_REQUEST, "{method}: {}", error.message);
+        // #9635: Tokened requests from an Unrestricted peer receive `tokened_unrestricted_refused`.
         assert!(
-            error.message.starts_with("session_token_not_supported"),
+            error.message.starts_with("tokened_unrestricted_refused"),
             "{method}: {}",
             error.message
         );

@@ -732,6 +732,28 @@ impl QuarantineCustody for () {
 /// took from the session manager, the quarantine of the session's worktree
 /// while an unconfirmed stop is reaped, is now the caller's `quarantine`: it
 /// is called only when the stop could not be confirmed, and what it returns
+// #9635: RAII helper ensuring `before_stop` (e.g., session token revocation) runs before
+// #9635: any post-spawn kill signal or drop-kill guard fires on error or task cancellation.
+struct BeforeStopGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> BeforeStopGuard<F> {
+    fn disarm(&mut self) {
+        self.0.take();
+    }
+
+    fn run_now(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback();
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for BeforeStopGuard<F> {
+    fn drop(&mut self) {
+        self.run_now();
+    }
+}
+
 /// is held until the reaper sees the provider gone.
 ///
 /// # Errors
@@ -747,22 +769,51 @@ pub async fn after_spawn<Q: QuarantineCustody>(
     launched: Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)>,
     quarantine: impl FnOnce() -> Q,
 ) -> Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)> {
+    after_spawn_with_before_stop(
+        store,
+        session_id,
+        permit,
+        stamp,
+        launched,
+        || (),
+        quarantine,
+    )
+    .await
+}
+
+// #9635: Variant of [`after_spawn`] that runs `before_stop` prior to stopping or drop-killing
+// #9635: the spawned child (used by `seedd` to revoke minted session tokens before signalling).
+pub async fn after_spawn_with_before_stop<Q: QuarantineCustody>(
+    store: &rsid_core::store_lock::Mutex<Store>,
+    session_id: Uuid,
+    permit: &AdmissionPermit,
+    stamp: Option<&rsid_store::store::manager_resources::DispatchStamp>,
+    launched: Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)>,
+    before_stop: impl FnOnce(),
+    quarantine: impl FnOnce() -> Q,
+) -> Result<(SpawnedProcess, mpsc::Receiver<StreamEvent>)> {
     use crate::launch_dispatch::{recheck, recheck_held};
 
+    let mut before_stop = BeforeStopGuard(Some(before_stop));
     let (process, events) = match launched {
         Ok(pair) => pair,
         Err(error) => {
+            before_stop.run_now();
             permit.release_dispatch_hold();
             return Err(error);
         }
     };
     let Some(stamp) = stamp else {
+        before_stop.disarm();
         return Ok((process, events));
     };
     // #9522 (review warning 3): keep an RAII kill guard armed across `recheck`
     // so aborting this future (for example after shutdown `STOP_GRACE`) drops
     // the guard before `process` and stops the spawned cohort synchronously.
     let mut kill_guard = process.terminate_on_drop();
+    // #9635: Bind `before_stop` AFTER `kill_guard` so drop-order on future abort runs
+    // #9635: `before_stop` (token revocation) strictly before `kill_guard` signals the child.
+    let mut before_stop = before_stop;
     let rechecked = if process.is_in_process() {
         recheck_held(store, session_id, stamp).await
     } else {
@@ -771,10 +822,12 @@ pub async fn after_spawn<Q: QuarantineCustody>(
     };
     match rechecked {
         Ok(()) => {
+            before_stop.disarm();
             kill_guard.disarm();
             Ok((process, events))
         }
         Err(error) => {
+            before_stop.run_now();
             permit.release_dispatch_hold();
             drop(events);
             Err(stop_revoked(session_id, process, kill_guard, error, quarantine).await)

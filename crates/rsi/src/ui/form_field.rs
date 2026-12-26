@@ -100,8 +100,15 @@ pub(crate) fn render_field(frame: &mut Frame, area: Rect, field: &Field<'_>, bac
 /// What a form shows in its border for the focused field: the mode pill, the macro
 /// it is recording (#6703) and,
 /// while the field's engine has its `/` `?` `:` line open, that line typed
-/// after it (#6673).
-pub(crate) fn mode_spans(label: &str, surface: Option<&InputSurface>) -> Vec<Span<'static>> {
+/// after it (#6673). `cells` is what the border has left for all of it. The
+/// line takes the cells the pill, the recording and the blank each side of it
+/// leave ([`session::cmdline_row`]), so what the form draws after it stays
+/// whole; with under three cells it is drawn whole and the border cuts it.
+pub(crate) fn mode_spans(
+    label: &str,
+    surface: Option<&InputSurface>,
+    cells: usize,
+) -> Vec<Span<'static>> {
     let mut spans = vec![mode_pill(label)];
     // `recording @r` follows the pill, never replaces it (#6703).
     if let Some(recording) =
@@ -110,14 +117,54 @@ pub(crate) fn mode_spans(label: &str, surface: Option<&InputSurface>) -> Vec<Spa
         spans.push(Span::raw(" "));
         spans.push(recording);
     }
+    let taken: usize = spans.iter().map(Span::width).sum();
+    let line_cells = cells.saturating_sub(taken + 2);
     if let Some(line) =
-        surface.and_then(|s| crate::ui::session::cmdline_line(&s.vim_state, theme::overlay_bg()))
+        surface.and_then(|s| session::cmdline_row(&s.vim_state, theme::overlay_bg(), line_cells))
     {
         spans.push(Span::raw(" "));
-        spans.extend(line.spans);
+        spans.extend(cut_to_cells(line.spans, line_cells));
         spans.push(Span::raw(" "));
     }
     spans
+}
+
+/// The longest run of whole grapheme clusters at the start of `text` whose
+/// widths add up to at most `cells`, and that sum.
+fn widest_head(text: &str, cells: usize) -> (&str, usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut to = 0;
+    let mut taken = 0;
+    for (at, cluster) in text.grapheme_indices(true) {
+        let with_cluster = taken + crate::ui::navigator_layout::display_width(cluster);
+        if with_cluster > cells {
+            break;
+        }
+        to = at + cluster.len();
+        taken = with_cluster;
+    }
+    (&text[..to], taken)
+}
+
+/// `spans` up to the last cluster that ends within `cells` cells: the right
+/// end a row of `cells` cells would cut from them. Under three cells they are
+/// returned whole, as [`session::cmdline_row`] returns its line.
+fn cut_to_cells(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
+    if cells < 3 {
+        return spans;
+    }
+    let mut left = cells;
+    let mut kept = Vec::new();
+    for span in spans {
+        let (head, taken) = widest_head(&span.content, left);
+        let whole = head.len() == span.content.len();
+        kept.push(Span::styled(head.to_string(), span.style));
+        left -= taken;
+        if !whole {
+            break;
+        }
+    }
+    kept
 }
 
 /// The mode pill a form shows in its border for the focused field.
@@ -158,5 +205,40 @@ mod tests {
             mode_pill("NORMAL").style.bg,
             Some(theme::overlay_mode_normal_bg())
         );
+    }
+
+    #[test]
+    fn spans_are_cut_after_the_last_whole_character_that_fits_and_left_whole_under_three_cells() {
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let spans = || {
+            vec![
+                Span::styled("/ab", bold),
+                Span::raw("東"),
+                Span::raw("京cd"),
+            ]
+        };
+        let said = |cells: usize| -> Vec<String> {
+            cut_to_cells(spans(), cells)
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect()
+        };
+        assert_eq!(said(12), ["/ab", "東", "京cd"], "nine cells fit in twelve");
+        assert_eq!(said(9), ["/ab", "東", "京cd"]);
+        assert_eq!(said(8), ["/ab", "東", "京c"]);
+        assert_eq!(said(7), ["/ab", "東", "京"]);
+        assert_eq!(said(6), ["/ab", "東", ""], "`京` is not cut in half");
+        assert_eq!(said(5), ["/ab", "東", ""]);
+        assert_eq!(said(4), ["/ab", ""], "nor is `東`");
+        assert_eq!(said(3), ["/ab", ""]);
+        for cells in 0..3 {
+            assert_eq!(said(cells), ["/ab", "東", "京cd"], "{cells} cells");
+        }
+        let cut = cut_to_cells(spans(), 8);
+        assert_eq!(cut[0].style, bold);
+        assert_eq!(cut[2].style, Style::default());
+        assert_eq!(widest_head("ab東京", 3), ("ab", 2));
+        assert_eq!(widest_head("ab東京", 4), ("ab東", 4));
+        assert_eq!(widest_head("e\u{0301}e\u{0301}x", 1), ("e\u{0301}", 1));
     }
 }

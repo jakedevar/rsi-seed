@@ -639,6 +639,88 @@ fn private_cargo_target(provider: FenceProvider, sandbox: &host::SandboxFsFacts)
     })
 }
 
+// #9635: Verify a candidate sibling helper binary directory without following symlinks and
+// #9635: reject `$HOME`, `$SEED_HOME`, `daemon.operator-key`, sandbox roots, old-harness
+// #9635: property, or any never-grantable path.
+fn trusted_seed_helper_dir_from(dir: &Path, anchors: &HostAnchors) -> Option<PathBuf> {
+    if !dir.is_absolute() || dir.parent().is_none() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let real_dir = std::fs::canonicalize(dir).ok()?;
+    if real_dir != dir {
+        return None;
+    }
+    // #9635: Require a regular (non-symlink) `seed-agent-mcp` file inside the verified directory.
+    if !std::fs::symlink_metadata(real_dir.join(rsi_common::identity::HELPER_AGENT_MCP))
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return None;
+    }
+    if real_dir == anchors.home
+        || anchors.home.starts_with(&real_dir)
+        || real_dir.starts_with(&anchors.data_dir)
+        || anchors.data_dir.starts_with(&real_dir)
+        || real_dir.starts_with(&anchors.sandbox_base)
+        || real_dir
+            .join(rsi_common::identity::OPERATOR_KEY_FILENAME)
+            .exists()
+    {
+        return None;
+    }
+    if rsi_common::worker_fs_isolation::old_harness_conflict(&real_dir, anchors).is_some() {
+        return None;
+    }
+    if rsi_common::identity::old_harness::Property::for_user_homes(std::slice::from_ref(
+        &anchors.home,
+    ))
+    .overlaps(&real_dir)
+    .is_some()
+    {
+        return None;
+    }
+    let rules = rsi_common::worker_fs_isolation::never_grant(anchors);
+    if rsi_common::worker_fs_isolation::never_grant_conflict(&real_dir, &rules).is_some() {
+        return None;
+    }
+    Some(real_dir)
+}
+
+// #9635: Push a verified sibling helper binary dir into `host.provider_binary_dirs` when
+// #9635: `seed_agent_tools` is enabled with a live session token (preserving `missing=0`).
+fn maybe_grant_seed_helper_dir_from(
+    config: &LaunchConfig,
+    anchors: &HostAnchors,
+    host: &mut host::HostFsFacts,
+    candidate_dir: Option<&Path>,
+) {
+    if !(config.seed_agent_tools && config.rsi_session_token.is_some()) {
+        return;
+    }
+    let Some(parent) = candidate_dir else {
+        return;
+    };
+    if let Some(dir) = trusted_seed_helper_dir_from(parent, anchors)
+        && !host.provider_binary_dirs.contains(&dir)
+    {
+        host.provider_binary_dirs.push(dir);
+    }
+}
+
+// #9635: Resolve and conditionally grant this daemon's own sibling helper directory.
+fn maybe_grant_seed_helper_dir(
+    config: &LaunchConfig,
+    anchors: &HostAnchors,
+    host: &mut host::HostFsFacts,
+) {
+    let exe = std::env::current_exe().ok();
+    let parent = exe.as_deref().and_then(Path::parent);
+    maybe_grant_seed_helper_dir_from(config, anchors, host, parent);
+}
+
 /// The `enforce` plan of a Claude launch once the mode, OS, kernel and canary
 /// checks passed: seed and set the per-sandbox config dir, then gather the
 /// host facts the fence is built from. Split out so the launch smoke test can
@@ -710,7 +792,9 @@ pub(crate) fn enforce_claude(
     }
     cmd.env("CLAUDE_CONFIG_DIR", &config_dir);
     let env = env_snapshot(cmd);
-    let host = host::gather_host(&anchors, &|name| lookup(&env, name), Some(binary));
+    let mut host = host::gather_host(&anchors, &|name| lookup(&env, name), Some(binary));
+    // #9635: Grant the verified daemon sibling helper directory for Seed MCP under enforce.
+    maybe_grant_seed_helper_dir(config, &anchors, &mut host);
     Ok(FencePlan(Plan::Enforce(Box::new(EnforceInputs {
         provider,
         anchors,
@@ -827,6 +911,8 @@ pub(crate) fn enforce_codex(
     sandbox.daemon_rw_dirs.push(launch_home);
     let env = env_snapshot(cmd);
     let mut host = host::gather_host(&anchors, &|name| lookup(&env, name), Some(binary));
+    // #9635: Grant the verified daemon sibling helper directory for Seed MCP under enforce.
+    maybe_grant_seed_helper_dir(config, &anchors, &mut host);
     host.provider_config_dir = Some(codex_dir);
     host.provider_config_dir_shared = false;
     Ok(FencePlan(Plan::Enforce(Box::new(EnforceInputs {
@@ -876,6 +962,7 @@ pub(crate) fn enforce_agy(
         working_dir: &sandbox.working_dir,
         resume: config.resume_session_id.as_deref(),
         agent_mcp: agent_mcp.as_deref(),
+        seed_agent_tools: config.seed_agent_tools,
     });
     match seeded {
         Ok(()) => {}
@@ -905,6 +992,8 @@ pub(crate) fn enforce_agy(
     // #8895: grants follow the operator's environment, gathered before `HOME` moves into the sandbox.
     let env = env_snapshot(cmd);
     let mut host = host::gather_host(&anchors, &|name| lookup(&env, name), Some(binary));
+    // #9635: Grant the verified daemon sibling helper directory for Seed MCP under enforce.
+    maybe_grant_seed_helper_dir(config, &anchors, &mut host);
     host.provider_config_dir = Some(agy_dir.clone());
     host.provider_config_dir_shared = false;
     agy_home::redirect_home(cmd, &anchors.home, &anchors.data_dir, &agy_dir, &|name| {
@@ -3408,5 +3497,159 @@ mod tests {
             prepend_path_dir(removed.as_deref(), dev_bin),
             OsString::from("/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin")
         );
+    }
+
+    // #9635: Verify trusted sibling helper dir is granted under worker_fs_isolation with missing=0
+    // #9635: while symlinks, $HOME, $SEED_HOME, operator-key dirs, and old-harness dirs are refused.
+    #[test]
+    fn seed_helper_dir_is_granted_only_when_verified_and_safe() {
+        let dir = tempfile::Builder::new()
+            .prefix("seed-helper-grant")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let data_dir = home.join(rsi_common::identity::HOME_DIR_NAME);
+        let sandbox = root.join("sandbox");
+        let bin_seed = root.join("bin-seed");
+        let bin_empty = root.join("bin-empty");
+        let bin_with_key = root.join("bin-with-key");
+        let data_sub = data_dir.join("sub");
+        let old_home_bin = home
+            .join(rsi_common::identity::old_harness::HOME_DIR_NAME)
+            .join("bin");
+        for path in [
+            &home,
+            &data_dir,
+            &sandbox,
+            &bin_seed,
+            &bin_empty,
+            &bin_with_key,
+            &data_sub,
+            &old_home_bin,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for target in [
+            &bin_seed,
+            &bin_with_key,
+            &home,
+            &data_dir,
+            &data_sub,
+            &old_home_bin,
+        ] {
+            std::fs::write(
+                target.join(rsi_common::identity::HELPER_AGENT_MCP),
+                "#!/bin/sh\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            bin_with_key.join(rsi_common::identity::OPERATOR_KEY_FILENAME),
+            "secret-key",
+        )
+        .unwrap();
+        let bin_symlink = root.join("bin-symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&bin_seed, &bin_symlink).unwrap();
+        // #9635: A real directory whose `seed-agent-mcp` entry is a symlink must also be refused.
+        let bin_symlink_helper = root.join("bin-symlink-helper");
+        std::fs::create_dir_all(&bin_symlink_helper).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            bin_seed.join(rsi_common::identity::HELPER_AGENT_MCP),
+            bin_symlink_helper.join(rsi_common::identity::HELPER_AGENT_MCP),
+        )
+        .unwrap();
+
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: data_dir.clone(),
+            sandbox_base: root.join("sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+
+        assert_eq!(
+            trusted_seed_helper_dir_from(&bin_seed, &anchors),
+            Some(bin_seed.clone())
+        );
+        for rejected in [
+            bin_empty.as_path(),
+            bin_symlink.as_path(),
+            bin_symlink_helper.as_path(),
+            home.as_path(),
+            data_dir.as_path(),
+            data_sub.as_path(),
+            bin_with_key.as_path(),
+            old_home_bin.as_path(),
+            Path::new("/"),
+        ] {
+            assert_eq!(
+                trusted_seed_helper_dir_from(rejected, &anchors),
+                None,
+                "directory {} must NOT be granted",
+                rejected.display()
+            );
+        }
+
+        // #9635: Only active when both `seed_agent_tools` and `rsi_session_token` are set.
+        let mut host = host::HostFsFacts::default();
+        let mut cfg = LaunchConfig::for_query("seed helper test");
+        maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
+        assert!(host.provider_binary_dirs.is_empty());
+
+        cfg.seed_agent_tools = true;
+        maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
+        assert!(host.provider_binary_dirs.is_empty());
+
+        cfg.rsi_session_token =
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
+        maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
+        maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut host, Some(&bin_seed));
+        assert_eq!(host.provider_binary_dirs, vec![bin_seed.clone()]);
+
+        // #9635: Policy includes `bin_seed` cleanly with zero refusals and (on Linux Landlock) missing=0.
+        let env: Vec<(String, Option<OsString>)> =
+            vec![("PATH".into(), Some("/usr/bin:/bin".into()))];
+        let mut gathered = host::gather_host(
+            &anchors,
+            &|name| lookup(&env, name),
+            Some(Path::new("/bin/sh")),
+        );
+        maybe_grant_seed_helper_dir_from(&cfg, &anchors, &mut gathered, Some(&bin_seed));
+        assert!(gathered.provider_binary_dirs.contains(&bin_seed));
+        let inputs = EnforceInputs {
+            provider: FenceProvider::ClaudeCli,
+            anchors,
+            host: gathered,
+            sandbox: host::SandboxFsFacts {
+                working_dir: sandbox,
+                ..host::SandboxFsFacts::default()
+            },
+            env,
+            extra: Arc::default(),
+            session: None,
+        };
+        let policy = launch_policy(&inputs, None);
+        assert!(policy.refused.is_empty(), "{:?}", policy.refused);
+        assert!(policy.allows(
+            &bin_seed.join(rsi_common::identity::HELPER_AGENT_MCP),
+            rsi_common::worker_fs_isolation::FsAccess::Ro
+        ));
+        #[cfg(target_os = "linux")]
+        if landlock::kernel_abi().unwrap_or(0) >= 3 {
+            let fence = landlock::LandlockFence::from_policy(&policy).unwrap();
+            assert!(
+                fence.missing().is_empty(),
+                "expected missing=0, got {:?}",
+                fence.missing()
+            );
+        }
     }
 }

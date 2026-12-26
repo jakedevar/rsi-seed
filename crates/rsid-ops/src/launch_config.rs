@@ -176,6 +176,8 @@ pub struct LaunchConfig {
     pub loop_knobs: rsi_common::bench_profile::LoopKnobs,
     /// Allow legacy harness preambles (`load_generic` / `session_start_preamble`); `seedd` sets `false`.
     pub inject_harness_preamble: bool,
+    // #9635: Enable Seed S1 agent MCP wiring (`seed-agent` with `--seed`, no `rsi_hook_ask` or mail hook).
+    pub seed_agent_tools: bool,
 }
 
 impl LaunchConfig {
@@ -238,6 +240,7 @@ impl LaunchConfig {
             bench_profile: None,
             loop_knobs: rsi_common::bench_profile::LoopKnobs::default(),
             inject_harness_preamble: true,
+            seed_agent_tools: false,
         }
     }
 
@@ -330,6 +333,7 @@ mod tests {
             bench_profile: None,
             loop_knobs: rsi_common::bench_profile::LoopKnobs::default(),
             inject_harness_preamble: true,
+            seed_agent_tools: false,
         }
     }
 
