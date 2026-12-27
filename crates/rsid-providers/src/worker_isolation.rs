@@ -3844,6 +3844,30 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn assert_helper_fence_complete(mut policy: SessionFsPolicy) {
+        let resolver = tempfile::tempdir().unwrap();
+        let system_resolver = Path::new("/run/systemd/resolve");
+        let read = policy
+            .grants
+            .iter_mut()
+            .find(|grant| grant.source == "system" && grant.path == system_resolver)
+            .expect("system resolver directory grant");
+        let connect = policy
+            .unix_sockets
+            .iter_mut()
+            .find(|grant| grant.source == "system" && grant.path == system_resolver)
+            .expect("system resolver socket grant");
+        read.path = resolver.path().to_path_buf();
+        connect.path = read.path.clone();
+        let fence = landlock::LandlockFence::from_policy(&policy).unwrap();
+        assert!(
+            fence.missing().is_empty(),
+            "expected missing=0, got {:?}",
+            fence.missing()
+        );
+    }
+
     // #9635: Verify trusted sibling helper dir is granted under worker_fs_isolation with missing=0
     // #9635: while symlinks, $HOME, $SEED_HOME, operator-key dirs, and old-harness dirs are refused.
     #[test]
@@ -4001,12 +4025,7 @@ mod tests {
         ));
         #[cfg(target_os = "linux")]
         if landlock::kernel_abi().unwrap_or(0) >= 3 {
-            let fence = landlock::LandlockFence::from_policy(&policy).unwrap();
-            assert!(
-                fence.missing().is_empty(),
-                "expected missing=0, got {:?}",
-                fence.missing()
-            );
+            assert_helper_fence_complete(policy);
         }
     }
 
@@ -4450,12 +4469,7 @@ mod tests {
             }
             #[cfg(target_os = "linux")]
             if landlock::kernel_abi().unwrap_or(0) >= 3 {
-                let fence = landlock::LandlockFence::from_policy(&policy).unwrap();
-                assert!(
-                    fence.missing().is_empty(),
-                    "expected missing=0, got {:?}",
-                    fence.missing()
-                );
+                assert_helper_fence_complete(policy);
             }
         }
     }

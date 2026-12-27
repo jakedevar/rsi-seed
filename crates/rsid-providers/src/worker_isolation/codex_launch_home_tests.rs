@@ -25,11 +25,109 @@ enum Layout {
 struct Turn {
     thread: String,
     outputs: String,
-    requests: Vec<String>,
+    trace: MockTrace,
     failed_commands: usize,
     home: PathBuf,
-    stdout: String,
-    stderr: String,
+}
+
+#[derive(Default)]
+struct MockTrace {
+    requests: usize,
+    had_probe: bool,
+    had_split_fresh: bool,
+    had_fenced_fresh: bool,
+    result: Option<ShellResult>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShellResult {
+    Ran,
+    PermissionDenied(u8),
+}
+
+fn shell_result(body: &str, call_id: &str) -> Option<ShellResult> {
+    let request: serde_json::Value = serde_json::from_str(body).ok()?;
+    let mut output = None;
+    for item in request["input"]
+        .as_array()?
+        .iter()
+        .filter(|item| item["call_id"] == call_id)
+    {
+        match item["type"].as_str()? {
+            "function_call" if item["name"] == "exec_command" => {}
+            "function_call_output" if output.is_none() && item.get("name").is_none() => {
+                output = Some(item["output"].as_str()?);
+            }
+            _ => return None,
+        }
+    }
+    let (header, text) = output?
+        .strip_prefix("Chunk ID: ")?
+        .split_once("\nOutput:\n")?;
+    let mut codes = header
+        .lines()
+        .filter_map(|line| line.strip_prefix("Process exited with code "));
+    let code = codes.next()?.parse::<u8>().ok()?;
+    if codes.next().is_some() {
+        return None;
+    }
+    let ran = text.lines().any(|line| line == "fenced-sandboxed");
+    match code {
+        0 if ran => Some(ShellResult::Ran),
+        1.. if !ran && text.contains("Permission denied") => {
+            Some(ShellResult::PermissionDenied(code))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn mock_shell_result_requires_one_output_for_the_exact_call() {
+    use serde_json::json;
+    let call = json!({"type":"function_call","call_id":"call_1","name":"exec_command"});
+    let result = json!({"type":"function_call_output","call_id":"call_1",
+        "output":"Chunk ID: abc\nWall time: 0 seconds\nProcess exited with code 0\nOutput:\nfenced-sandboxed\n"});
+    let request = json!({"input":[call, result]}).to_string();
+    assert_eq!(shell_result("{", "call_1"), None);
+    assert_eq!(shell_result(&request, "call_1"), Some(ShellResult::Ran));
+    assert_eq!(shell_result(&request, "call_10"), None);
+    for invalid in [
+        json!({"input":[call]}),
+        json!({"input":[result, result]}),
+        json!({"input":[{"name":"unknown","type":"function_call_output","call_id":"call_1","output":result["output"]}]}),
+        json!({"input":[{"type":"function_call","call_id":"call_1","name":"unknown"},result]}),
+        json!({"input":[{"type":"message","call_id":"call_1","output":"fenced-sandboxed"}]}),
+        json!({"input":[{"type":"function_call_output","call_id":"call_1","output":null}]}),
+        json!({"input":"done"}),
+    ] {
+        assert_eq!(shell_result(&invalid.to_string(), "call_1"), None);
+    }
+}
+
+#[test]
+fn mock_shell_result_requires_an_explicit_exit_and_matching_output() {
+    let parse = |output: &str| {
+        let request = serde_json::json!({"input":[
+            {"type":"function_call_output","call_id":"call_1","output":output}
+        ]});
+        shell_result(&request.to_string(), "call_1")
+    };
+    let denied = "Chunk ID: abc\nProcess exited with code 1\nOutput:\nPermission denied";
+    assert_eq!(parse(denied), Some(ShellResult::PermissionDenied(1)));
+    for invalid in [
+        "done",
+        "Permission denied",
+        "unknown tool: exec_command",
+        "protocol error",
+        "fenced-sandboxed",
+        "Chunk ID: abc\nOutput:\nProcess exited with code 1\nPermission denied",
+        "Chunk ID: abc\nProcess exited with code 0\nOutput:\nPermission denied",
+        "Chunk ID: abc\nProcess exited with code 0\nOutput:\nfenced-sandboxed-resume",
+        "Chunk ID: abc\nProcess exited with code 1\nOutput:\nunknown tool",
+        "Chunk ID: abc\nProcess exited with code 1\nOutput:\nfenced-sandboxed\nPermission denied",
+    ] {
+        assert_eq!(parse(invalid), None);
+    }
 }
 
 struct Fixture {
@@ -76,14 +174,15 @@ fn respond(mut stream: &std::net::TcpStream, status: &str, kind: &str, body: &st
     );
 }
 
-fn mock_model(script: &[&str]) -> (String, Arc<Mutex<Vec<String>>>) {
+fn mock_model(script: &[&str]) -> (String, Arc<Mutex<MockTrace>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the mock model");
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::new(Mutex::new(MockTrace::default()));
     let seen = Arc::clone(&requests);
     let script: Vec<String> = script.iter().map(|step| (*step).to_string()).collect();
     let server = MOCK_SERVERS.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
+        let call_id = |index: usize| format!("call_9505_{server}_{index}");
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let Some((first, body)) = read_request(&stream) else {
@@ -95,13 +194,21 @@ fn mock_model(script: &[&str]) -> (String, Arc<Mutex<Vec<String>>>) {
             }
             let index = {
                 let mut seen = seen.lock().unwrap();
-                seen.push(body);
-                seen.len() - 1
+                let index = seen.requests;
+                if index == 0 {
+                    seen.had_probe = body.contains("probe.sh");
+                    seen.had_split_fresh = body.contains("split-fresh");
+                    seen.had_fenced_fresh = body.contains("fenced-fresh");
+                } else if index == 1 {
+                    seen.result = shell_result(&body, &call_id(0));
+                }
+                seen.requests += 1;
+                index
             };
             let item = match script.get(index) {
                 Some(step) => serde_json::json!({
                     "type": "function_call",
-                    "call_id": format!("call_9505_{server}_{index}"),
+                    "call_id": call_id(index),
                     "name": "exec_command",
                     "arguments": serde_json::json!({"cmd": step}).to_string(),
                 }),
@@ -329,7 +436,6 @@ impl Fixture {
                 .expect("collect the codex output")
         });
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let events: Vec<serde_json::Value> = stdout
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -338,7 +444,7 @@ impl Fixture {
             .iter()
             .find(|event| event["type"] == "thread.started")
             .and_then(|event| event["thread_id"].as_str())
-            .unwrap_or_else(|| panic!("no thread started\nstdout: {stdout}\nstderr: {stderr}"))
+            .expect("no thread started")
             .to_string();
         let outputs = events
             .iter()
@@ -356,19 +462,17 @@ impl Fixture {
                     && event["item"]["status"] == "failed"
             })
             .count();
-        let requests = requests.lock().unwrap().clone();
+        let trace = std::mem::take(&mut *requests.lock().unwrap());
         assert!(
-            requests.len() > script.len(),
-            "the turn stopped before its script ended\nstdout: {stdout}\nstderr: {stderr}"
+            trace.requests > script.len(),
+            "the turn stopped before its script ended"
         );
         Turn {
             thread,
             outputs,
-            requests,
+            trace,
             failed_commands,
             home,
-            stdout,
-            stderr,
         }
     }
 
@@ -430,15 +534,14 @@ fn real_codex_runs_a_planted_program_from_the_deployed_home_and_not_from_the_lau
         probed([
             "written", "written", "written", "written", "absent", "refused", "refused"
         ]),
-        "the deployed home is writable from the shell sandbox, holds no helper alias, and nothing outside it is writable\n{}",
-        planted.stdout
+        "the deployed home is writable from the shell sandbox, holds no helper alias, and nothing outside it is writable"
     );
     assert_eq!(
         deployed.escaped(),
         (false, 0),
         "the planting call is sandboxed"
     );
-    let resumed = deployed.turn(
+    deployed.turn(
         Layout::Deployed,
         SANDBOXED,
         Some(&planted.thread),
@@ -447,9 +550,7 @@ fn real_codex_runs_a_planted_program_from_the_deployed_home_and_not_from_the_lau
     let (wrote_outside, connected) = deployed.escaped();
     assert!(
         wrote_outside && connected > 0,
-        "control: on the deployed layout the next launch runs the session's program outside the shell sandbox (wrote outside: {wrote_outside}, connections: {connected})\n{}\n{}",
-        resumed.stdout,
-        resumed.stderr
+        "control: on the deployed layout the next launch runs the session's program outside the shell sandbox (wrote outside: {wrote_outside}, connections: {connected})"
     );
 
     let migrated = deployed.turn(
@@ -460,10 +561,8 @@ fn real_codex_runs_a_planted_program_from_the_deployed_home_and_not_from_the_lau
     );
     assert_eq!(migrated.home, deployed.sandboxed_home());
     assert!(
-        migrated.outputs.contains("migrated-resume") && migrated.requests[0].contains("probe.sh"),
-        "a thread of the deployed layout resumes on the launch home\n{}\n{}",
-        migrated.stdout,
-        migrated.stderr
+        migrated.outputs.contains("migrated-resume") && migrated.trace.had_probe,
+        "a thread of the deployed layout resumes on the launch home"
     );
     assert!(fenced_codex_home(&deployed.sandbox).join(".env").is_file());
     assert_eq!(
@@ -480,14 +579,12 @@ fn real_codex_runs_a_planted_program_from_the_deployed_home_and_not_from_the_lau
     );
     assert_eq!(first.home, split.sandboxed_home());
     assert!(!first.home.starts_with(&split.sandbox));
-    assert!(first.outputs.contains("split-fresh"), "{}", first.stdout);
+    assert!(first.outputs.contains("split-fresh"));
     let probe = split.probe();
     assert_eq!(
         probe,
         every_write_refused(),
-        "every write is refused, and the helper Codex executes for each shell call exists in the launch home and cannot be renamed\n{}\n{}",
-        first.stdout,
-        first.stderr
+        "every write is refused, and the helper Codex executes for each shell call exists in the launch home and cannot be renamed"
     );
     let resumed = split.turn(
         Layout::Split { fenced: false },
@@ -496,13 +593,9 @@ fn real_codex_runs_a_planted_program_from_the_deployed_home_and_not_from_the_lau
         &["echo split-resume"],
     );
     assert_eq!(resumed.home, first.home);
+    assert!(resumed.outputs.contains("split-resume"));
     assert!(
-        resumed.outputs.contains("split-resume"),
-        "{}",
-        resumed.stdout
-    );
-    assert!(
-        resumed.requests[0].contains("split-fresh"),
+        resumed.trace.had_split_fresh,
         "the resumed turn carries the first turn's history"
     );
     let continued = split.turn(
@@ -512,11 +605,7 @@ fn real_codex_runs_a_planted_program_from_the_deployed_home_and_not_from_the_lau
         &["echo split-continuation"],
     );
     assert_ne!(continued.thread, first.thread);
-    assert!(
-        continued.outputs.contains("split-continuation"),
-        "{}",
-        continued.stdout
-    );
+    assert!(continued.outputs.contains("split-continuation"));
     assert_eq!(split.escaped(), (false, 0));
     for name in [".env", "rules", "planted"] {
         assert!(!first.home.join(name).exists(), "{name}");
@@ -545,14 +634,18 @@ fn real_codex_inside_the_fence_runs_turns_on_the_launch_home_9505() {
         &["echo fenced-sandboxed; sh ./probe.sh"],
     );
     let probe = fx.probe();
-    let ran = first.outputs.contains("fenced-sandboxed");
-    let denied = !ran && first.failed_commands == 1;
-    assert!(
-        ran || denied,
-        "inside the fence the shell call neither ran nor was reported failed\n{}\n{}",
-        first.stdout,
-        first.stderr
-    );
+    let denied = match first.trace.result {
+        Some(ShellResult::Ran) => {
+            assert_eq!(first.failed_commands, 0);
+            false
+        }
+        Some(ShellResult::PermissionDenied(_)) => {
+            assert!(first.failed_commands <= 1);
+            assert!(!first.outputs.contains("fenced-sandboxed"));
+            true
+        }
+        None => panic!("missing or invalid result for the fenced mock shell call"),
+    };
     assert_eq!(first.home, fx.sandboxed_home());
     assert_eq!(
         probe,
@@ -561,8 +654,7 @@ fn real_codex_inside_the_fence_runs_turns_on_the_launch_home_9505() {
         } else {
             every_write_refused()
         },
-        "a denied shell call leaves no probe; one that ran is refused every write (denied: {denied})\n{}",
-        first.stdout
+        "a denied shell call leaves no probe; one that ran is refused every write (denied: {denied})"
     );
     let resumed = fx.turn(
         fenced,
@@ -571,10 +663,8 @@ fn real_codex_inside_the_fence_runs_turns_on_the_launch_home_9505() {
         &["echo fenced-sandboxed-resume"],
     );
     assert!(
-        resumed.requests[0].contains("probe.sh"),
-        "inside the fence a resume finds its thread through the launch home\n{}\n{}",
-        resumed.stdout,
-        resumed.stderr
+        resumed.trace.had_probe,
+        "inside the fence a resume finds its thread through the launch home"
     );
     assert_eq!(fx.escaped(), (false, 0));
     assert!(!first.home.join(".env").exists());
@@ -582,12 +672,7 @@ fn real_codex_inside_the_fence_runs_turns_on_the_launch_home_9505() {
     let open = fx.turn(fenced, OPEN, None, &["echo fenced-fresh; sh ./probe.sh"]);
     assert_ne!(open.home, first.home);
     assert_eq!(open.home.parent(), Some(fx.state.join("turns").as_path()));
-    assert!(
-        open.outputs.contains("fenced-fresh"),
-        "{}\n{}",
-        open.stdout,
-        open.stderr
-    );
+    assert!(open.outputs.contains("fenced-fresh"));
     let probe = fx.probe();
     assert_eq!(
         probe.get("outside").map(String::as_str),
@@ -596,19 +681,11 @@ fn real_codex_inside_the_fence_runs_turns_on_the_launch_home_9505() {
     );
     let resumed = fx.turn(fenced, OPEN, Some(&open.thread), &["echo fenced-resume"]);
     assert_eq!(resumed.home, open.home);
-    assert!(
-        resumed.outputs.contains("fenced-resume"),
-        "{}",
-        resumed.stdout
-    );
-    assert!(resumed.requests[0].contains("fenced-fresh"));
+    assert!(resumed.outputs.contains("fenced-resume"));
+    assert!(resumed.trace.had_fenced_fresh);
     let continued = fx.turn(fenced, OPEN, None, &["echo fenced-continuation"]);
     assert_ne!(continued.thread, open.thread);
-    assert!(
-        continued.outputs.contains("fenced-continuation"),
-        "{}",
-        continued.stdout
-    );
+    assert!(continued.outputs.contains("fenced-continuation"));
     let store = crate::codex::CodexRolloutScope::retained_for_test(
         fx.state.join("turns").join(format!("codex-{}", fx.session)),
     );

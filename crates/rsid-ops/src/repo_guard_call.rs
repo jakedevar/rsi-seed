@@ -169,45 +169,6 @@ fn parse_record(text: &str) -> Result<Record, String> {
     })
 }
 
-/// The installed-scope record (#918, hub #6280) for a guard built from `commit`
-/// (whose tree is `tree`) and whose bytes hash to `binary_sha256`: what a deploy
-/// writes beside the guard it installs. `scripts/rsid-quiet-restart.sh`
-/// (`install_guard_identity`) writes the same record for the installer.
-#[must_use]
-pub fn installed_identity_record(commit: &str, tree: &str, binary_sha256: &str) -> String {
-    let record = serde_json::json!({
-        "schema": 1,
-        "scope": INSTALLED_SCOPE,
-        "commit": commit,
-        "tree": tree,
-        "binary_sha256": binary_sha256,
-    });
-    format!("{record}\n")
-}
-
-/// Check that `text` is an installed-scope record for bytes hashing to
-/// `binary_sha256`: what a deploy accepts from a stage before it installs the
-/// record beside the guard (#918).
-///
-/// # Errors
-/// Why the record is not one: malformed, not the installed scope, or naming
-/// other bytes.
-pub fn check_installed_record(text: &str, binary_sha256: &str) -> Result<(), String> {
-    let record = parse_record(text)?;
-    if !record.installed {
-        return Err(format!(
-            "identity record is not the {INSTALLED_SCOPE} scope"
-        ));
-    }
-    if record.digest != binary_sha256 {
-        return Err(format!(
-            "identity record names binary {}, not the staged guard {binary_sha256}",
-            record.digest
-        ));
-    }
-    Ok(())
-}
-
 /// Check `exe` against its identity record `{"schema":1,"commit","tree",
 /// "binary_sha256"}`: the digest must be the executable's own, and, when
 /// `target_tree` is given, the record's `tree` (the complete tree the guard was
@@ -1138,577 +1099,85 @@ cat "$2""#,
         assert_eq!(authenticated(exe, &repo, ""), None);
     }
 
-    /// A scratch repository with two commits: `(repo, first, first's tree, second)`.
-    fn two_commit_repo(dir: &Path) -> (PathBuf, String, String, String) {
-        let repo = dir.join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-                .args(args)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{args:?}: {output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        git(&["init", "-q"]);
-        std::fs::write(repo.join("file"), "x\n").unwrap();
-        git(&["add", "file"]);
-        git(&["commit", "-q", "-m", "one"]);
-        let (commit, tree) = (
-            git(&["rev-parse", "HEAD"]),
-            git(&["rev-parse", "HEAD^{tree}"]),
-        );
-        std::fs::write(repo.join("file"), "y\n").unwrap();
-        git(&["commit", "-qam", "two"]);
-        let other = git(&["rev-parse", "HEAD"]);
-        (repo, commit, tree, other)
+    fn installed_identity_record(commit: &str, tree: &str, digest: &str) -> String {
+        format!(
+            "{{\"schema\":1,\"scope\":\"installed\",\"commit\":\"{commit}\",\"tree\":\"{tree}\",\"binary_sha256\":\"{digest}\"}}\n"
+        )
     }
 
-    /// Run the installer's own `install_built_binaries` (scripts/rsid-quiet-restart.sh,
-    /// sourced by scripts/install-release.sh for the live install and `--stage-dir`).
-    fn installer_installs(release: &Path, install: &Path, repo: &Path) {
-        let output = installer_run(release, install, repo);
-        assert!(output.status.success(), "{output:?}");
-    }
-
-    /// A copy of the installer library (scripts/rsid-quiet-restart.sh and the
-    /// file it sources) that installs the guard under the seed's name. The
-    /// scripts are the old repository's, kept byte for byte as this test's
-    /// input; the seed has no installer of its own.
-    fn installer_library() -> (tempfile::TempDir, PathBuf) {
-        const OLD_GUARD_NAME: &str = "rsi-repo-guard";
-        let scripts = Path::new(rsi_common::manifest_dir!()).join("../../scripts");
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["rsid-quiet-restart.sh", "repo-guard-bin.sh"] {
-            let text = std::fs::read_to_string(scripts.join(name)).unwrap();
-            assert!(text.contains(OLD_GUARD_NAME), "{name}: {OLD_GUARD_NAME}");
-            let renamed = text.replace(OLD_GUARD_NAME, rsi_common::identity::HELPER_REPO_GUARD);
-            std::fs::write(dir.path().join(name), renamed).unwrap();
-        }
-        let library = dir.path().join("rsid-quiet-restart.sh");
-        (dir, library)
-    }
-
-    fn installer_run(release: &Path, install: &Path, repo: &Path) -> std::process::Output {
-        let (_scripts, library) = installer_library();
-        Command::new("bash")
-            .args([
-                "-c",
-                "source \"$1\" && install_built_binaries \"$2\" \"$3\" \"$4\"",
-                "_",
-            ])
-            .arg(&library)
-            .args([release, install, repo])
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .unwrap()
-    }
-
-    /// #918 (hub #6280): the installer writes `seed-repo-guard.identity.json` beside
-    /// the guard it installs, so the lander's digest check is live. The record is
-    /// the installed scope: it names the bytes and the commit and tree the guard
-    /// was built from, and authenticates the guard for every target (an installed
-    /// guard judges any candidate), while a guard changed after install is refused.
     #[test]
-    fn the_installer_writes_an_identity_record_that_verifies_the_installed_guard_918() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, commit, tree, other) = two_commit_repo(dir.path());
-        let release = dir.path().join("release");
-        let install = dir.path().join("install");
-        std::fs::create_dir_all(&release).unwrap();
-        std::fs::create_dir_all(&install).unwrap();
-        script(
-            &release,
-            &format!("[ \"$1\" = --build-info ] && echo '{commit} 0'\nexit 0"),
-        );
-        let exe = install.join(GUARD_BIN);
-        // A record left by an earlier install never outlives the bytes it named.
-        std::fs::write(identity_path(&exe), "{\"stale\":true}").unwrap();
-
-        installer_installs(&release, &install, &repo);
-
-        assert_eq!(check_identity(&exe, None), Identity::Verified);
-        let record: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(identity_path(&exe)).unwrap()).unwrap();
-        assert_eq!(record["schema"], 1);
-        assert_eq!(record["scope"], INSTALLED_SCOPE);
-        assert_eq!(record["commit"], commit.as_str());
-        assert_eq!(record["tree"], tree.as_str());
-        assert_eq!(
-            record["binary_sha256"],
-            sha256_hex(&std::fs::read(&exe).unwrap()).as_str()
-        );
-        // The installed scope is not bound to one target's tree.
-        for target in [&commit, &other] {
-            assert_eq!(authenticated(exe.clone(), &repo, target), Some(exe.clone()));
-        }
-
-        // A guard doctored after install is refused once the record exists.
-        std::fs::write(&exe, "#!/bin/sh\necho pid_isolation=namespaced\nexit 0\n").unwrap();
-        let Identity::Refused(reason) = check_identity(&exe, None) else {
-            panic!("a tampered installed guard must be refused")
-        };
-        assert!(reason.contains("recorded digest"), "{reason}");
-        assert_eq!(authenticated(exe, &repo, &commit), None);
-    }
-
-    /// #918: the deploy's writer produces the record the installer writes, the
-    /// stage check accepts only that scope for those bytes, and an unknown scope
-    /// is refused rather than read as a weaker record.
-    #[test]
-    fn the_installed_record_writer_and_stage_check_agree_with_check_identity_918() {
+    fn installed_guard_identity_binds_the_binary_across_targets_918() {
         let dir = tempfile::tempdir().unwrap();
         let exe = script(dir.path(), "exit 0");
         let digest = sha256_hex(&std::fs::read(&exe).unwrap());
         let (commit, tree) = ("c".repeat(40), "a".repeat(40));
         let text = installed_identity_record(&commit, &tree, &digest);
-        assert_eq!(check_installed_record(&text, &digest), Ok(()));
-        let refusal = check_installed_record(&text, &"0".repeat(64)).unwrap_err();
-        assert!(refusal.contains("not the staged guard"), "{refusal}");
         std::fs::write(identity_path(&exe), &text).unwrap();
+        assert!(has_installed_record(&exe));
         assert_eq!(check_identity(&exe, None), Identity::Verified);
         assert_eq!(
             check_identity(&exe, Some(&"b".repeat(40))),
             Identity::Verified
         );
-
-        // A per-target record is not the installed scope, and an unknown scope
-        // is malformed.
-        record(&exe, &tree, &digest);
-        let per_target = std::fs::read_to_string(identity_path(&exe)).unwrap();
-        assert!(check_installed_record(&per_target, &digest).is_err());
-        let other = text.replace(INSTALLED_SCOPE, "anything");
-        std::fs::write(identity_path(&exe), &other).unwrap();
-        assert!(matches!(check_identity(&exe, None), Identity::Refused(_)));
-    }
-
-    /// #918, #919 (hub #6310): a guard whose build commit the installing checkout
-    /// has no tree for (a shallow or foreign checkout) never silently loses its
-    /// digest check. The installer keeps a prior record that names these exact
-    /// bytes; otherwise it reports the missing record as an error naming the
-    /// guard (the install completes), and never keeps a stale record beside it.
-    #[test]
-    fn the_installer_keeps_a_matching_record_or_fails_loudly_for_an_unattributed_guard_919() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, commit, tree, _) = two_commit_repo(dir.path());
-        let release = dir.path().join("release");
-        let install = dir.path().join("install");
-        std::fs::create_dir_all(&release).unwrap();
-        std::fs::create_dir_all(&install).unwrap();
-        let built = script(
-            &release,
-            &format!(
-                "[ \"$1\" = --build-info ] && echo '{} 0'\nexit 0",
-                "9".repeat(40)
-            ),
-        );
-        let exe = install.join(GUARD_BIN);
-
-        // A prior record for these very bytes is kept.
-        let same =
-            installed_identity_record(&commit, &tree, &sha256_hex(&std::fs::read(&built).unwrap()));
-        std::fs::write(identity_path(&exe), &same).unwrap();
-        installer_installs(&release, &install, &repo);
-        assert_eq!(check_identity(&exe, None), Identity::Verified);
-        assert_eq!(std::fs::read_to_string(identity_path(&exe)).unwrap(), same);
-
-        // A record for other bytes is never kept, and the install reports the
-        // missing record as an error (it still completes: never stopped
-        // between the copy and the relink).
-        std::fs::write(
-            identity_path(&exe),
-            installed_identity_record(&commit, &tree, &"0".repeat(64)),
-        )
-        .unwrap();
-        let output = installer_run(&release, &install, &repo);
-        assert!(output.status.success(), "{output:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("error: no identity record"), "{stderr}");
-        assert!(exe.is_file());
-        assert_eq!(check_identity(&exe, None), Identity::Absent);
-
-        // A guard that names no build commit at all (one predating
-        // `--build-info`) still installs on the interim trust, with a warning.
-        script(&release, "exit 0");
-        std::fs::write(identity_path(&exe), "{\"stale\":true}").unwrap();
-        installer_installs(&release, &install, &repo);
-        assert_eq!(check_identity(&exe, None), Identity::Absent);
-    }
-
-    /// #933: a receipt-only stage (a checkout with no tree for the guard's build
-    /// commit) gets a verified record from the build receipt's recorded guard
-    /// identity (`<commit> <tree> <sha256>`, as `release-guard
-    /// receipt-guard-tree` prints it), but only for that commit and those exact
-    /// bytes; a checkout that has the commit uses its own tree. A receipt that
-    /// names another commit or other bytes, or an older one that records none,
-    /// still installs, with a loud error naming why (the interim trust).
-    #[test]
-    fn the_installer_attributes_a_guard_from_its_build_receipt_933() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, commit, tree, _) = two_commit_repo(dir.path());
-        let release = dir.path().join("release");
-        let install = dir.path().join("install");
-        std::fs::create_dir_all(&release).unwrap();
-        std::fs::create_dir_all(&install).unwrap();
-        let exe = install.join(GUARD_BIN);
-        let names = |commit: &str| {
-            let built = script(
-                &release,
-                &format!("[ \"$1\" = --build-info ] && echo '{commit} 0'\nexit 0"),
-            );
-            sha256_hex(&std::fs::read(built).unwrap())
-        };
-        let run = |identity: &str| {
-            let _ = std::fs::remove_file(identity_path(&exe));
-            let output = installer_run_with(&release, &install, &repo, identity);
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8_lossy(&output.stderr).into_owned()
-        };
-        let (foreign, recorded) = ("9".repeat(40), "e".repeat(40));
-        let digest = names(&foreign);
-
-        run(&format!("{foreign} {recorded} {digest}"));
-        assert_eq!(check_identity(&exe, None), Identity::Verified);
-        assert_eq!(
-            installed_record(&exe),
-            parsed(&installed_identity_record(&foreign, &recorded, &digest))
-        );
-
-        // The checkout's own tree for a commit it holds.
-        let own = names(&commit);
-        run(&format!("{commit} {recorded} {own}"));
-        assert_eq!(
-            installed_record(&exe),
-            parsed(&installed_identity_record(&commit, &tree, &own))
-        );
-
-        let digest = names(&foreign);
-        for (identity, reason) in [
-            (
-                format!("{} {recorded} {digest}", "8".repeat(40)),
-                "build receipt records the guard tree of commit",
-            ),
-            (
-                format!("{foreign} {recorded} {}", "0".repeat(64)),
-                "build receipt records other guard bytes",
-            ),
-            (
-                "the build receipt records no guard tree (an older daemon)".to_owned(),
-                "records no guard tree",
-            ),
-        ] {
-            let stderr = run(&identity);
-            assert!(stderr.contains("error: no identity record"), "{stderr}");
-            assert!(stderr.contains(reason), "{stderr}");
-            assert!(exe.is_file());
-            assert_eq!(check_identity(&exe, None), Identity::Absent);
-        }
-    }
-
-    fn installer_run_with(
-        release: &Path,
-        install: &Path,
-        repo: &Path,
-        identity: &str,
-    ) -> std::process::Output {
-        installer_library_run(
-            "install_built_binaries \"$2\" \"$3\" \"$4\" \"$5\"",
-            &[release, install, repo, Path::new(identity)],
-        )
-    }
-
-    /// A record text as JSON: the shell and Rust writers order keys differently.
-    fn parsed(text: &str) -> serde_json::Value {
-        serde_json::from_str(text).unwrap()
-    }
-
-    /// The identity record installed beside `exe`, as JSON.
-    fn installed_record(exe: &Path) -> serde_json::Value {
-        parsed(&std::fs::read_to_string(identity_path(exe)).unwrap())
-    }
-
-    /// Run `body` in bash with scripts/rsid-quiet-restart.sh sourced and the
-    /// remaining `args` as `$2`, `$3`, ...
-    fn installer_library_run(body: &str, args: &[&Path]) -> std::process::Output {
-        let (_scripts, library) = installer_library();
-        Command::new("bash")
-            .args(["-c", &format!("source \"$1\" && {body}"), "_"])
-            .arg(&library)
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .unwrap()
-    }
-
-    /// #926 (hub #6337 item 3): when the installer cannot create or write the
-    /// record (a failing `mktemp`: a full or read-only install directory), it
-    /// says so, naming the guard and that no new record was written, keeps a
-    /// prior record that names these exact bytes, and still completes (status
-    /// 0: an install never stops between the copy and the relink, #919).
-    #[test]
-    fn the_installer_names_a_record_it_could_not_write_and_keeps_the_matching_prior_926() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, commit, tree, _) = two_commit_repo(dir.path());
-        let install = dir.path().join("install");
-        std::fs::create_dir_all(&install).unwrap();
-        let exe = script(
-            &install,
-            &format!("[ \"$1\" = --build-info ] && echo '{commit} 0'\nexit 0"),
-        );
-        let same =
-            installed_identity_record(&commit, &tree, &sha256_hex(&std::fs::read(&exe).unwrap()));
-        let prior = install.join(".seed-repo-guard.identity.json.prior-1");
-        std::fs::write(&prior, &same).unwrap();
-
-        let output = installer_library_run(
-            "mktemp() { echo 'mktemp: failed to create file: No space left on device' >&2; return 1; }; \
-             install_guard_identity \"$2\" \"$3\" \"$4\"",
-            &[&install, &repo, &prior],
-        );
-        assert!(output.status.success(), "{output:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("could not be written"), "{stderr}");
-        assert!(stderr.contains(&exe.display().to_string()), "{stderr}");
-        assert_eq!(std::fs::read_to_string(identity_path(&exe)).unwrap(), same);
-        assert_eq!(check_identity(&exe, None), Identity::Verified);
-
-        // With no prior record naming these bytes, the failure is an error that
-        // names what to fix, and the guard is left with no record (never a stale one).
-        std::fs::remove_file(identity_path(&exe)).unwrap();
-        let output = installer_library_run(
-            "mktemp() { return 1; }; install_guard_identity \"$2\" \"$3\"",
-            &[&install, &repo],
-        );
-        assert!(output.status.success(), "{output:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("error: no identity record"), "{stderr}");
-        assert!(stderr.contains("could not be written"), "{stderr}");
-        assert_eq!(check_identity(&exe, None), Identity::Absent);
-    }
-
-    /// #926 (item 2): the installer collects the record asides an interrupted
-    /// installer (`.prior-<pid>`, a `mktemp` temporary) or rollback
-    /// (`.rollback-<pid>`) left in its install directory, adopting one that
-    /// names the installed guard when no record is installed.
-    #[test]
-    fn the_installer_collects_orphan_record_asides_926() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, commit, tree, _) = two_commit_repo(dir.path());
-        let release = dir.path().join("release");
-        let install = dir.path().join("install");
-        std::fs::create_dir_all(&release).unwrap();
-        std::fs::create_dir_all(&install).unwrap();
-        // A guard this checkout cannot attribute, already installed with these bytes.
-        let body = format!(
-            "[ \"$1\" = --build-info ] && echo '{} 0'\nexit 0",
-            "9".repeat(40)
-        );
-        let built = script(&release, &body);
-        let exe = script(&install, &body);
-        let same =
-            installed_identity_record(&commit, &tree, &sha256_hex(&std::fs::read(&built).unwrap()));
-        let orphan =
-            |suffix: &str| install.join(format!(".seed-repo-guard.identity.json.{suffix}"));
-        std::fs::write(orphan("prior-31337"), &same).unwrap();
-        std::fs::write(
-            orphan("rollback-9"),
-            installed_identity_record(&commit, &tree, &"0".repeat(64)),
-        )
-        .unwrap();
-        std::fs::write(orphan("Zq81kT"), "{\"partial\":").unwrap();
-
-        installer_installs(&release, &install, &repo);
-
-        assert_eq!(std::fs::read_to_string(identity_path(&exe)).unwrap(), same);
-        assert_eq!(check_identity(&exe, None), Identity::Verified);
-        let mut asides: Vec<String> = std::fs::read_dir(&install)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".seed-repo-guard.identity.json."))
-            .collect();
-        asides.sort();
-        assert_eq!(asides, Vec::<String>::new());
-    }
-
-    /// Whether the installer's shell reader (`guard_record_names`) accepts the
-    /// record at `path` for bytes hashing to `digest`.
-    fn shell_record_names(path: &Path, digest: &str) -> bool {
-        let output = installer_library_run(
-            "guard_record_names \"$2\" \"$3\"",
-            &[path, Path::new(digest)],
-        );
-        output.status.success()
-    }
-
-    /// #926 (item 4): the installer's shell reader and the Rust reader parse the
-    /// same record texts. The shell keeps a prior record only when Rust would
-    /// accept it too (shell accepted => Rust accepted, for every text here): a
-    /// kept record the lander refuses would stop every gate command
-    /// (`pid_isolation_unavailable`). Both writers' records are accepted by both.
-    /// The shell may refuse a record Rust accepts (it then writes or reports
-    /// none: the interim trust, never a refusal).
-    #[test]
-    fn the_shell_and_rust_record_readers_agree_on_shared_fixtures_926() {
-        let dir = tempfile::tempdir().unwrap();
-        let digest = "d".repeat(64);
-        let (c40, t40, c64, t64) = (
-            "c".repeat(40),
-            "a".repeat(40),
-            "c".repeat(64),
-            "a".repeat(64),
-        );
-        // The shell writer's own record.
-        let shell_written = dir.path().join("seed-repo-guard.identity.json");
-        let output = installer_library_run(
-            "write_guard_identity_record \"$2\" \"$3\" \"$4\" \"$5\"",
-            &[
-                &shell_written,
-                Path::new(&c40),
-                Path::new(&t40),
-                Path::new(&digest),
-            ],
-        );
-        assert!(output.status.success(), "{output:?}");
-        let shell_text = std::fs::read_to_string(&shell_written).unwrap();
-        let canonical = |commit: &str, tree: &str, sha: &str| {
-            format!(
-                "{{\"schema\":1,\"scope\":\"installed\",\"commit\":\"{commit}\",\"tree\":\"{tree}\",\"binary_sha256\":\"{sha}\"}}\n"
-            )
-        };
-        assert_eq!(shell_text, canonical(&c40, &t40, &digest));
-        // (name, text, Rust accepts, shell accepts)
-        let cases: Vec<(&str, String, bool, bool)> = vec![
-            (
-                "rust writer",
-                installed_identity_record(&c40, &t40, &digest),
-                true,
-                true,
-            ),
-            (
-                "rust writer, 64-hex ids",
-                installed_identity_record(&c64, &t64, &digest),
-                true,
-                true,
-            ),
-            ("shell writer", shell_text.clone(), true, true),
-            (
-                "shell form, 64-hex ids",
-                canonical(&c64, &t64, &digest),
-                true,
-                true,
-            ),
-            (
-                "no trailing newline",
-                shell_text.trim_end().to_owned(),
-                true,
-                true,
-            ),
-            (
-                "pretty-printed",
-                shell_text.replace(',', ", ").replace(':', ": "),
-                true,
-                false,
-            ),
-            (
-                "reordered keys",
-                format!(
-                    "{{\"scope\":\"installed\",\"schema\":1,\"commit\":\"{c40}\",\"tree\":\"{t40}\",\"binary_sha256\":\"{digest}\"}}\n"
-                ),
-                true,
-                false,
-            ),
-            (
-                "extra field",
-                shell_text.replacen('{', "{\"note\":\"x\",", 1),
-                true,
-                false,
-            ),
-            (
-                "no commit or tree",
-                format!(
-                    "{{\"schema\":1,\"scope\":\"installed\",\"binary_sha256\":\"{digest}\"}}\n"
-                ),
-                false,
-                false,
-            ),
-            (
-                "tree too short",
-                canonical(&c40, &"a".repeat(39), &digest),
-                false,
-                false,
-            ),
-            (
-                "uppercase digest",
-                canonical(&c40, &t40, &"D".repeat(64)),
-                false,
-                false,
-            ),
-            (
-                "other digest",
-                canonical(&c40, &t40, &"e".repeat(64)),
-                false,
-                false,
-            ),
-            (
-                "per-target scope",
-                shell_text.replace(",\"scope\":\"installed\"", ""),
-                false,
-                false,
-            ),
-            (
-                "unknown scope",
-                shell_text.replace("installed", "pinned"),
-                false,
-                false,
-            ),
-            (
-                "schema 2",
-                shell_text.replace("\"schema\":1", "\"schema\":2"),
-                false,
-                false,
-            ),
-            (
-                "trailing garbage",
-                shell_text.replace("}\n", "}x\n"),
-                false,
-                false,
-            ),
-            (
-                "trailing NUL",
-                shell_text.replace("}\n", "}\0"),
-                false,
-                false,
-            ),
-            (
-                "duplicate digest key",
-                shell_text.replace("}\n", ",\"binary_sha256\":\"bad\"}\n"),
-                false,
-                false,
-            ),
-        ];
-        for (index, (name, text, rust_expected, shell_expected)) in cases.iter().enumerate() {
-            let path = dir.path().join(format!("case-{index}.json"));
-            std::fs::write(&path, text).unwrap();
-            let rust = check_installed_record(text, &digest).is_ok();
-            let shell = shell_record_names(&path, &digest);
+        for target in [&commit, &"b".repeat(40)] {
             assert_eq!(
-                (rust, shell),
-                (*rust_expected, *shell_expected),
-                "{name}: {text:?}"
+                authenticated(exe.clone(), dir.path(), target),
+                Some(exe.clone())
             );
+        }
+
+        record(&exe, &tree, &digest);
+        assert!(!has_installed_record(&exe));
+        std::fs::write(identity_path(&exe), &text).unwrap();
+        std::fs::write(&exe, "changed guard").unwrap();
+        let Identity::Refused(reason) = check_identity(&exe, None) else {
+            panic!("a tampered installed guard must be refused")
+        };
+        assert!(reason.contains("recorded digest"), "{reason}");
+        assert_eq!(authenticated(exe, dir.path(), &commit), None);
+    }
+
+    #[test]
+    fn installed_guard_records_require_valid_scope_ids_and_digest_926() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = script(dir.path(), "exit 0");
+        let digest = sha256_hex(&std::fs::read(&exe).unwrap());
+        let (commit, tree) = ("c".repeat(40), "a".repeat(40));
+        let text = installed_identity_record(&commit, &tree, &digest);
+        let target = "b".repeat(40);
+        for valid in [
+            text.clone(),
+            installed_identity_record(&"c".repeat(64), &"a".repeat(64), &digest),
+            text.trim_end().to_owned(),
+            text.replace(',', ", ").replace(':', ": "),
+            format!(
+                "{{\"scope\":\"installed\",\"schema\":1,\"commit\":\"{commit}\",\"tree\":\"{tree}\",\"binary_sha256\":\"{digest}\"}}\n"
+            ),
+            text.replacen('{', "{\"note\":\"x\",", 1),
+        ] {
+            std::fs::write(identity_path(&exe), &valid).unwrap();
+            assert_eq!(
+                check_identity(&exe, Some(&target)),
+                Identity::Verified,
+                "{valid:?}"
+            );
+        }
+        for invalid in [
+            format!("{{\"schema\":1,\"scope\":\"installed\",\"binary_sha256\":\"{digest}\"}}\n"),
+            installed_identity_record(&commit, &"a".repeat(39), &digest),
+            installed_identity_record(&commit, &tree, &digest.to_uppercase()),
+            installed_identity_record(&commit, &tree, &"e".repeat(64)),
+            text.replace(",\"scope\":\"installed\"", ""),
+            text.replace("installed", "pinned"),
+            text.replace("\"schema\":1", "\"schema\":2"),
+            text.replace("}\n", "}x\n"),
+            text.replace("}\n", "}\0"),
+            text.replace("}\n", ",\"binary_sha256\":\"bad\"}\n"),
+        ] {
+            std::fs::write(identity_path(&exe), &invalid).unwrap();
             assert!(
-                !shell || rust,
-                "{name}: the shell keeps a record Rust refuses: {text:?}"
+                matches!(check_identity(&exe, Some(&target)), Identity::Refused(_)),
+                "{invalid:?}"
             );
         }
     }

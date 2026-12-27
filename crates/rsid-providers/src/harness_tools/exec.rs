@@ -3048,15 +3048,7 @@ mod tests {
     #[tokio::test]
     async fn exec_survives_a_job_rebuilt_scratch_and_names_a_real_mismatch_6154() {
         use std::os::unix::fs::PermissionsExt;
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-harness-exec-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("scratch-");
         let scratch =
             rsid_store::sandbox::execution_scratch::SandboxExecutionScratch::prepare_for_test(
                 root.path(),
@@ -3124,15 +3116,7 @@ mod tests {
     /// discovery stops at the temp root, while the sandbox root is still found.
     #[tokio::test]
     async fn a_shell_temp_dir_is_no_repository_while_the_sandbox_is_901() {
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-harness-exec-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("ceiling-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("ceiling-");
         let sandbox = std::fs::canonicalize(root.path()).unwrap();
         let init = std::process::Command::new("git")
             .args(["init", "-q"])

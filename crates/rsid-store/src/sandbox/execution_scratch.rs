@@ -2260,15 +2260,7 @@ mod tests {
     }
 
     fn disk_backed_fixture() -> tempfile::TempDir {
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-execution-scratch-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(base)
-            .unwrap()
+        crate::test_support::disk_backed_tempdir("scratch-")
     }
 
     #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-01"))]

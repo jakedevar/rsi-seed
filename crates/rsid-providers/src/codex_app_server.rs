@@ -2258,15 +2258,7 @@ mod tests {
     fn app_server_command_stamps_authenticated_execution_scratch() {
         use rsid_store::sandbox::execution_scratch::SandboxExecutionScratch;
 
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-app-server-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("scratch-");
         let scratch = SandboxExecutionScratch::prepare_for_test(root.path()).unwrap();
         let session_id = uuid::Uuid::new_v4();
         let invocation_id = uuid::Uuid::new_v4();

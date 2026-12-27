@@ -8822,7 +8822,10 @@ mod tests {
         // env-guard (RSI-020): scrubs every seed variable before reading config.
         with_clean_env(|| {
             let config = Config::default();
-            assert!(config.socket_path.to_string_lossy().contains("rsi"));
+            assert_eq!(
+                config.socket_path,
+                rsi_common::identity::home().join(rsi_common::identity::SOCKET_FILENAME)
+            );
             assert_eq!(config.event_buffer_size, 100);
             assert!(config.context_rotation_enabled);
             assert!(config.memory_enabled); // default: true

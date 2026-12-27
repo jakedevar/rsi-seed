@@ -1251,15 +1251,7 @@ mod tests {
 
     #[tokio::test]
     async fn bound_shell_stamps_descriptor_target_and_tmpdir_after_env_clear() {
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-harness-shell-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("scratch-");
         let scratch = SandboxExecutionScratch::prepare_for_test(root.path()).unwrap();
         let expected = format!(
             "{}|{}",
@@ -1419,15 +1411,7 @@ mod tests {
                 .mode()
                 & 0o7777
         };
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-harness-shell-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("scratch-1642-")
-            .tempdir_in(&base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("scratch-1642-");
         let scratch = SandboxExecutionScratch::prepare_for_test(root.path()).unwrap();
         let temp = scratch.temp().to_path_buf();
 

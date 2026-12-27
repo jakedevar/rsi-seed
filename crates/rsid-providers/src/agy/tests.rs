@@ -422,20 +422,9 @@ async fn unsupported_cli_refuses_with_the_missing_flag_named() {
 async fn antigravity_launch_stamps_authenticated_execution_environment() {
     use rsid_store::sandbox::execution_scratch::SandboxExecutionScratch;
 
-    let fixture_base = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-        .join("slice8-agy-provider-fixtures");
-    fs::create_dir_all(&fixture_base).unwrap();
-    let root = tempfile::Builder::new()
-        .prefix("scratch-")
-        .tempdir_in(&fixture_base)
-        .unwrap();
+    let root = rsid_store::test_support::disk_backed_tempdir("scratch-");
     let scratch = SandboxExecutionScratch::prepare_for_test(root.path()).unwrap();
-    let tmp = tempfile::Builder::new()
-        .prefix("agy-provider-")
-        .tempdir_in(&fixture_base)
-        .unwrap();
+    let tmp = rsid_store::test_support::disk_backed_tempdir("agy-provider-");
     let binary_path = install_fake_agy(tmp.path(), HELP_1_5_13, TURN);
     let client = AgyClient {
         binary_path,
@@ -464,10 +453,7 @@ async fn antigravity_launch_stamps_authenticated_execution_environment() {
     assert_eq!(parts[3], session_id.to_string());
     assert!(!parts[4].is_empty());
 
-    let ordinary_root = tempfile::Builder::new()
-        .prefix("ordinary-")
-        .tempdir_in(&fixture_base)
-        .unwrap();
+    let ordinary_root = rsid_store::test_support::disk_backed_tempdir("ordinary-");
     let mut ordinary = test_launch_config("ordinary");
     ordinary.working_dir = Some(ordinary_root.path().to_path_buf());
     ordinary.rsi_session_id = Some(session_id);

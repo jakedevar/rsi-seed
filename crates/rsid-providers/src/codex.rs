@@ -5674,15 +5674,7 @@ mod tests {
     fn structured_handoff_turn_passes_output_schema_and_last_message_files() {
         use rsid_store::sandbox::execution_scratch::SandboxExecutionScratch;
 
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-codex-provider-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("handoff-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("handoff-");
         let scratch = SandboxExecutionScratch::prepare_for_test(root.path()).unwrap();
         let client = codex_client_for_test(runtime_config_with_sandbox_mode("workspace-write"));
         let flags = |args: &[String]| {
@@ -5742,15 +5734,7 @@ mod tests {
         use rsi_common::identity;
         use rsid_store::sandbox::execution_scratch::SandboxExecutionScratch;
 
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-codex-provider-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("scratch-");
         let scratch = SandboxExecutionScratch::prepare_for_test(root.path()).unwrap();
         let client = codex_client_for_test(runtime_config_with_sandbox_mode("workspace-write"));
         let session_id = uuid::Uuid::new_v4();
@@ -6263,15 +6247,7 @@ mod tests {
         tempfile::TempDir,
         rsid_store::sandbox::execution_scratch::SandboxExecutionScratch,
     ) {
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("write-roots-codex-fixtures");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("scratch-");
         let scratch =
             rsid_store::sandbox::execution_scratch::SandboxExecutionScratch::prepare_for_test(
                 root.path(),

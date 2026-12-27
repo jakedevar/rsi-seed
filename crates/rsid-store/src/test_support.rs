@@ -229,6 +229,12 @@ pub fn disk_backed_tempdir(label: &str) -> tempfile::TempDir {
         .join("rsid-test-fixtures");
     std::fs::create_dir_all(&base).expect("create disk-backed test fixture root");
     let base = std::fs::canonicalize(&base).expect("canonicalize disk-backed test fixture root");
+    #[cfg(target_os = "linux")]
+    let base = if base.starts_with("/tmp") {
+        PathBuf::from("/var/tmp")
+    } else {
+        base
+    };
     tempfile::Builder::new()
         .prefix(label)
         .tempdir_in(base)

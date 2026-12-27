@@ -1380,6 +1380,28 @@ mod tests {
     /// A young lock may be a live `git maintenance`: leave it, skip, retry.
     #[test]
     fn auto_maintenance_is_turned_off_once_and_other_config_is_left_alone() {
+        const CHILD: &str = "SEED_TEST_MAINTENANCE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let global_config = tempfile::NamedTempFile::new().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "repo_maintenance::tests::auto_maintenance_is_turned_off_once_and_other_config_is_left_alone",
+                ])
+                .env(CHILD, "1")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", global_config.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
         let (dir, worktrees) = shared_repo_with_prune_packable_objects();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")

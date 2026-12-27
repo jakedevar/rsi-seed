@@ -2368,15 +2368,7 @@ echo ok
     }
 
     fn execution_scratch_fixture() -> (TempDir, SandboxExecutionScratch) {
-        let base = rsi_common::identity::env_var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"))
-            .join("slice8-provider-environment-fixtures");
-        fs::create_dir_all(&base).unwrap();
-        let root = tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(base)
-            .unwrap();
+        let root = rsid_store::test_support::disk_backed_tempdir("scratch-");
         let scratch = SandboxExecutionScratch::prepare_for_test(root.path()).unwrap();
         (root, scratch)
     }

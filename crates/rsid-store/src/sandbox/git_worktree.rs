@@ -1544,7 +1544,7 @@ pub fn observe_worktree_ignoring_ignored_locked(
     observe_worktree_inner_locked(origin, root, false)
 }
 
-/// Only Git-ignored Python caches and authenticated daemon scratch are disposable.
+/// Recognize ignored caches, authenticated daemon output and exact build records.
 /// Scratch must be the exact collapsed `!! .rsi-tmp/` root record; separately
 /// reported paths beneath it remain data, even if they resemble Python caches.
 /// Keep byte paths (porcelain -z is unquoted), exact directory components,
@@ -1555,8 +1555,6 @@ pub fn observe_worktree_ignoring_ignored_locked(
 /// must have a `.pyc` final component. The one untracked record accepted is the
 /// daemon's exact root-level build stamp (ignored or untracked), only after
 /// [`daemon_build_stamp_is_authentic`] proves the file at `root` (#2610).
-/// The desktop build output in [`DESKTOP_BUILD_OUTPUT_RECORDS`] is accepted
-/// only as those exact repository-relative records (#6315).
 /// The project's own [`SettlementDeclaration`] (hub #6663) adds records that are
 /// accepted exactly like the built-in ones and never widen anything else.
 fn only_regenerable_ignored_output_with(
@@ -1581,7 +1579,13 @@ fn only_regenerable_ignored_output_with(
             if path == b".rsi-tmp/" {
                 return private_child_directory_is_authentic(root, ".rsi-tmp");
             }
-            if is_desktop_build_output(root, path, declaration) {
+            if declaration.accepts_record(
+                root,
+                path,
+                PROJECT_BUILD_OUTPUT_DIRS.iter().copied(),
+                &[],
+            ) == Some(true)
+            {
                 return true;
             }
             let scratch_path = path
@@ -1598,32 +1602,6 @@ fn only_regenerable_ignored_output_with(
         })
 }
 
-/// Ignored desktop build output that `npm run build`, `npm test` and
-/// `desktop/src-tauri/build.rs` regenerate from tracked sources (rules in
-/// `desktop/.gitignore`, #6315). Exact repository-relative `!!` records only:
-/// the same name anywhere else (`crates/x/dist/`), any other ignored file
-/// beside them and any separately reported path beneath a listed directory
-/// stay data. The directory records are Git's collapsed form, so a file below
-/// one is reported on its own only when a rule re-includes it.
-/// `desktop/node_modules` is listed separately: it may be a symlink to a
-/// sibling sandbox's install (no trailing slash).
-const DESKTOP_BUILD_OUTPUT_RECORDS: &[&[u8]] = &[
-    b"desktop/dist/",
-    b"desktop/PARITY.md",
-    b"desktop/src/actions/index.generated.ts",
-    b"desktop/src/actions/runtime.generated.ts",
-    b"desktop/src-tauri/src/handlers.generated.rs",
-    b"desktop/src-tauri/src/modules.generated.rs",
-    // Per-platform Tauri capability schemas (tauri-utils `Target` names, #798).
-    // The tracked acl-manifests, capabilities and desktop-schema files beside
-    // them are never `!!` records; a change to one is ` M` and stays dirty.
-    b"desktop/src-tauri/gen/schemas/linux-schema.json",
-    b"desktop/src-tauri/gen/schemas/macOS-schema.json",
-    b"desktop/src-tauri/gen/schemas/windows-schema.json",
-    b"desktop/src-tauri/gen/schemas/android-schema.json",
-    b"desktop/src-tauri/gen/schemas/iOS-schema.json",
-];
-
 /// RSI's own collapsed ignored build-output directories in this repository's
 /// layouts (hub #6659; hub #6663 moved every record that belongs to another
 /// project into that project's `[settlement]` declaration, see
@@ -1637,33 +1615,6 @@ const PROJECT_BUILD_OUTPUT_DIRS: &[&[u8]] = &[
     b"remote/ios/build/",
     b"remote/ios/RSIRemote.xcodeproj/",
 ];
-
-/// RSI's own dependency installs: accepted as a real directory (`<path>/`) or
-/// a symlink to a sibling's install (`<path>`) only when `lstat` agrees with
-/// the record. Other projects declare theirs in `[settlement]`.
-const INSTALL_DIRECTORIES: &[&str] = &["desktop/node_modules"];
-
-/// `path` is one ignored `!!` record. `desktop/node_modules` is accepted as a
-/// real directory (`desktop/node_modules/`) or a symlink (`desktop/node_modules`),
-/// each only when a no-follow `lstat` agrees with the record's form; nothing
-/// here opens, reads or follows the link, and non-forced removal unlinks only
-/// the link itself. `desktop/PARITY.md.<pid>.tmp` is the in-flight atomic
-/// write of `desktop/scripts/parity.mjs` (`writeAtomic`, decimal pid).
-/// Every accepted directory record is retained instead when the directory
-/// holds a nested Git repository ([`SettlementDeclaration::accepts_record`]): Git reports
-/// the collapsed `!!` record without looking inside, from any exclude source.
-fn is_desktop_build_output(root: &Path, path: &[u8], declaration: &SettlementDeclaration) -> bool {
-    let builtin = DESKTOP_BUILD_OUTPUT_RECORDS
-        .iter()
-        .chain(PROJECT_BUILD_OUTPUT_DIRS)
-        .copied();
-    if let Some(verdict) = declaration.accepts_record(root, path, builtin, INSTALL_DIRECTORIES) {
-        return verdict;
-    }
-    path.strip_prefix(b"desktop/PARITY.md.")
-        .and_then(|rest| rest.strip_suffix(b".tmp"))
-        .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
-}
 
 /// Drop the one untracked record the daemon itself creates: the root-level
 /// build stamp, and only after [`daemon_build_stamp_is_authentic`] proves the
@@ -14332,227 +14283,86 @@ esac
         }
     }
 
-    /// Every record the desktop build leaves (#6315) plus the script caches
-    /// the Mac evidence showed beside them.
-    const DESKTOP_BUILD_STATUS_6315: &[u8] = b"!! desktop/dist/\0\
-        !! desktop/node_modules/\0\
-        !! desktop/PARITY.md\0\
-        !! desktop/PARITY.md.48213.tmp\0\
-        !! desktop/src/actions/index.generated.ts\0\
-        !! desktop/src/actions/runtime.generated.ts\0\
-        !! desktop/src-tauri/src/handlers.generated.rs\0\
-        !! desktop/src-tauri/src/modules.generated.rs\0\
-        !! desktop/src-tauri/gen/schemas/linux-schema.json\0\
-        !! desktop/src-tauri/gen/schemas/macOS-schema.json\0\
-        !! desktop/src-tauri/gen/schemas/windows-schema.json\0\
-        !! desktop/src-tauri/gen/schemas/android-schema.json\0\
-        !! desktop/src-tauri/gen/schemas/iOS-schema.json\0\
-        !! scripts/__pycache__/\0\
-        !! tools/__pycache__/\0";
-
     #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-04"))]
     #[test]
-    fn settlement_desktop_build_output_accepts_only_exact_records_6315() {
-        let temp = tempfile::tempdir().expect("temporary roots");
-        let with_directory = temp.path().join("directory");
-        std::fs::create_dir_all(with_directory.join("desktop/node_modules/pkg")).unwrap();
-        let sibling = temp.path().join("sibling/desktop/node_modules");
-        std::fs::create_dir_all(&sibling).unwrap();
-        let with_link = temp.path().join("link");
-        std::fs::create_dir_all(with_link.join("desktop")).unwrap();
-        std::os::unix::fs::symlink(&sibling, with_link.join("desktop/node_modules")).unwrap();
-        let with_file = temp.path().join("file");
-        std::fs::create_dir_all(with_file.join("desktop")).unwrap();
-        std::fs::write(with_file.join("desktop/node_modules"), "not an install").unwrap();
-
-        assert!(only_regenerable_ignored_output(
-            &with_directory,
-            DESKTOP_BUILD_STATUS_6315
-        ));
-        for record in DESKTOP_BUILD_STATUS_6315
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty())
-        {
-            let mut status = record.to_vec();
-            status.push(0);
-            assert!(
-                only_regenerable_ignored_output(&with_directory, &status),
-                "{}",
-                String::from_utf8_lossy(record)
-            );
-        }
-        // A symlinked install is reported without the slash and accepted from
-        // `lstat` alone; its target is never opened.
-        assert!(only_regenerable_ignored_output(
-            &with_link,
-            b"!! desktop/node_modules\0!! desktop/dist/\0"
-        ));
-        for (root, record) in [
-            (&with_link, b"!! desktop/node_modules/\0".as_slice()),
-            (&with_directory, b"!! desktop/node_modules\0".as_slice()),
-            (&with_file, b"!! desktop/node_modules\0".as_slice()),
-            (&with_file, b"!! desktop/node_modules/\0".as_slice()),
-            (
-                &temp.path().join("absent"),
-                b"!! desktop/node_modules/\0".as_slice(),
-            ),
-        ] {
-            assert!(
-                !only_regenerable_ignored_output(root, record),
-                "{} at {}",
-                String::from_utf8_lossy(record),
-                root.display()
-            );
-        }
-
+    fn settlement_keeps_undeclared_desktop_output() {
+        let temp = tempfile::tempdir().expect("temporary root");
+        std::fs::create_dir_all(temp.path().join("desktop/node_modules")).unwrap();
+        let output = b"!! target/\0";
+        assert!(only_regenerable_ignored_output(temp.path(), output));
         for record in [
-            b"!! crates/x/dist/\0".as_slice(),
-            b"!! dist/\0".as_slice(),
-            b"!! x/desktop/dist/\0".as_slice(),
-            b"!! desktop/dist\0".as_slice(),
-            b"!! desktop/dist/keep.secret\0".as_slice(),
-            b"!! desktop/node_modules/pkg/index.js\0".as_slice(),
-            b"!! crates/x/node_modules/\0".as_slice(),
-            b"!! node_modules/\0".as_slice(),
-            b"!! PARITY.md\0".as_slice(),
-            b"!! crates/x/PARITY.md\0".as_slice(),
-            b"!! desktop/PARITY.mdx\0".as_slice(),
-            b"!! desktop/PARITY.md.tmp\0".as_slice(),
-            b"!! desktop/PARITY.md..tmp\0".as_slice(),
-            b"!! desktop/PARITY.md.12a.tmp\0".as_slice(),
-            b"!! desktop/PARITY.md.1/2.tmp\0".as_slice(),
-            b"!! desktop/PARITY.md.1.tmp/\0".as_slice(),
-            b"!! desktop/src/actions/other.generated.ts\0".as_slice(),
-            b"!! crates/x/src/actions/index.generated.ts\0".as_slice(),
-            b"!! desktop/src-tauri/gen/foo.txt\0".as_slice(),
-            b"!! desktop/src-tauri/gen/android/\0".as_slice(),
-            b"!! desktop/src-tauri/gen/schemas/\0".as_slice(),
-            b"!! desktop/src-tauri/gen/schemas/plan9-schema.json\0".as_slice(),
-            b"!! desktop/keep.secret\0".as_slice(),
-            b"?? desktop/PARITY.md\0".as_slice(),
-            b"?? desktop/dist/new.js\0".as_slice(),
-            b" M desktop/src-tauri/gen/schemas/capabilities.json\0".as_slice(),
-            b" M desktop/PARITY.md\0".as_slice(),
+            b"!! desktop/dist/\0".as_slice(),
+            b"!! desktop/node_modules/\0",
+            b"!! desktop/PARITY.md\0",
+            b"!! desktop/PARITY.md.48213.tmp\0",
+            b"!! desktop/src/actions/index.generated.ts\0",
         ] {
+            let mut status = output.to_vec();
+            status.extend_from_slice(record);
             assert!(
-                !only_regenerable_ignored_output(&with_directory, record),
+                !only_regenerable_ignored_output(temp.path(), &status),
                 "{}",
-                String::from_utf8_lossy(record)
-            );
-            let mut mixed = DESKTOP_BUILD_STATUS_6315.to_vec();
-            mixed.extend_from_slice(record);
-            assert!(
-                !only_regenerable_ignored_output(&with_directory, &mixed),
-                "beside build output: {}",
                 String::from_utf8_lossy(record)
             );
         }
     }
 
-    /// The real `desktop/.gitignore` rules, a full desktop build's output and a
-    /// symlinked `desktop/node_modules`: the root settles with the digest of a
-    /// root that never built, the link target is untouched, and every extra
-    /// path keeps it (#6315).
     #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-04"))]
     #[test]
-    fn settlement_desktop_build_output_is_regenerable_under_real_rules_6315() {
-        let temp = crate::test_support::disk_backed_tempdir("desktop-output-6315");
-        let repository = stamped_repository(&temp);
-        let ignore_rules =
-            std::fs::read(Path::new(rsi_common::manifest_dir!()).join("../../desktop/.gitignore"))
-                .expect("repository desktop/.gitignore");
-        let schemas = repository.join("desktop/src-tauri/gen/schemas");
-        std::fs::create_dir_all(&schemas).unwrap();
-        std::fs::write(repository.join("desktop/.gitignore"), ignore_rules).unwrap();
-        for tracked in ["acl-manifests", "capabilities", "desktop-schema"] {
-            std::fs::write(schemas.join(format!("{tracked}.json")), "{}\n").unwrap();
-        }
-        git(&repository, &["add", "desktop"]);
-        git(&repository, &["commit", "-qm", "desktop sources"]);
-        let observe = |repository: &Path| {
-            with_repository_mutation(repository, || {
-                observe_worktree_locked(repository, repository)
+    fn settlement_declared_installs_preserve_the_clean_digest_and_adjacent_data() {
+        let temp = tempfile::tempdir().expect("temporary repository");
+        let repository = settlement_fixture(
+            temp.path(),
+            "repository",
+            Some(
+                "version = 1\n[settlement]\nbuild_output = [\"build\"]\ninstall_directories = [\"deps\"]\n",
+            ),
+        );
+        std::fs::write(repository.join(".git/info/exclude"), "/deps\n*.secret\n").unwrap();
+        let observe = || {
+            with_repository_mutation(&repository, || {
+                observe_worktree_locked(&repository, &repository)
             })
             .expect("observe worktree")
         };
-        let before = observe(&repository);
+        let before = observe();
         assert!(before.clean, "{before:?}");
 
-        let sibling = temp.path().join("sibling-sandbox/desktop/node_modules");
-        std::fs::create_dir_all(sibling.join("pkg")).unwrap();
-        std::fs::write(sibling.join("pkg/index.js"), "sibling install").unwrap();
-        std::os::unix::fs::symlink(&sibling, repository.join("desktop/node_modules")).unwrap();
-        for (path, body) in [
-            ("desktop/dist/assets/index.js", "bundle"),
-            ("desktop/PARITY.md", "parity"),
-            ("desktop/PARITY.md.48213.tmp", "parity in flight"),
-            ("desktop/src/actions/index.generated.ts", "generated"),
-            ("desktop/src/actions/runtime.generated.ts", "generated"),
-            ("desktop/src-tauri/src/handlers.generated.rs", "generated"),
-            ("desktop/src-tauri/src/modules.generated.rs", "generated"),
-            ("desktop/src-tauri/gen/schemas/linux-schema.json", "{}"),
-            ("desktop/src-tauri/gen/schemas/macOS-schema.json", "{}"),
-            ("scripts/__pycache__/helper.cpython-313.pyc", "bytecode"),
-            ("tools/__pycache__/helper.cpython-313.pyc", "bytecode"),
-        ] {
-            let path = repository.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        }
-        let linked = observe(&repository);
+        std::fs::create_dir(repository.join("build")).unwrap();
+        std::fs::write(repository.join("build/output"), "generated").unwrap();
+        let sibling = temp.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("package"), "sibling install").unwrap();
+        let install = repository.join("deps");
+        std::os::unix::fs::symlink(&sibling, &install).unwrap();
+        let linked = observe();
         assert!(linked.clean, "{linked:?}");
         assert_eq!(linked.clean_state_digest, before.clean_state_digest);
         assert_eq!(
-            std::fs::read_to_string(sibling.join("pkg/index.js")).unwrap(),
+            std::fs::read_to_string(sibling.join("package")).unwrap(),
             "sibling install"
         );
 
-        std::fs::remove_file(repository.join("desktop/node_modules")).unwrap();
-        std::fs::create_dir_all(repository.join("desktop/node_modules/pkg")).unwrap();
-        std::fs::write(
-            repository.join("desktop/node_modules/pkg/index.js"),
-            "install",
-        )
-        .unwrap();
-        let installed = observe(&repository);
+        std::fs::remove_file(&install).unwrap();
+        std::fs::create_dir(&install).unwrap();
+        std::fs::write(install.join("package"), "local install").unwrap();
+        let installed = observe();
         assert!(installed.clean, "{installed:?}");
         assert_eq!(installed.clean_state_digest, before.clean_state_digest);
 
-        for case in [
-            "gen_other",
-            "gen_mobile",
-            "ignored_beside",
-            "tracked_schema",
-            "untracked_beside",
-        ] {
-            let path = match case {
-                "gen_other" => "desktop/src-tauri/gen/notes.txt",
-                "gen_mobile" => "desktop/src-tauri/gen/android/app/build.gradle.kts",
-                "ignored_beside" => "desktop/dist-notes.secret",
-                "tracked_schema" => "desktop/src-tauri/gen/schemas/capabilities.json",
-                _ => "desktop/src/actions/authored.ts",
-            };
-            let path = repository.join(path);
+        for name in ["deps.secret", "authored", ".rsi/project.toml"] {
+            let path = repository.join(name);
             let original = std::fs::read(&path).ok();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "retain data").unwrap();
-            let observation = observe(&repository);
-            assert!(!observation.clean, "{case}: {observation:?}");
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "retain data",
-                "observation preserves data: {case}"
-            );
+            let observation = observe();
+            assert!(!observation.clean, "{name}: {observation:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "retain data");
             match original {
                 Some(original) => std::fs::write(&path, original).unwrap(),
                 None => std::fs::remove_file(&path).unwrap(),
             }
-            if case == "gen_mobile" {
-                // Git reports an empty ignored directory too.
-                std::fs::remove_dir_all(repository.join("desktop/src-tauri/gen/android")).unwrap();
-            }
         }
-        assert!(observe(&repository).clean, "every case restored");
+        assert!(observe().clean, "every case restored");
     }
 
     #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-04"))]
@@ -14729,8 +14539,8 @@ esac
         .expect("observe ignored content");
     }
 
-    /// Hub #6659: the Mac audit counted roots dirty that `git status --short`
-    /// reports clean, for ignored build output outside the desktop records.
+    /// Hub #6659: the Mac audit counted roots with ignored build output
+    /// as dirty even when `git status --short` reported them clean.
     /// Real `.gitignore` rules, real observer: the output alone is clean, and
     /// each real change beside it (tracked edit, untracked file, unknown
     /// ignored data, the same directory name elsewhere) is still dirty.

@@ -4,11 +4,34 @@ use std::os::unix::fs::PermissionsExt;
 
 const HELP: &str = "--output-format --input-format --dangerously-skip-permissions --print-timeout --model --effort --conversation";
 
+#[cfg(test)]
 fn install_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, body).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A concurrent fork can briefly retain the writer. Only retry the harmless probe.
+    let mut probe = std::process::Command::new(&path);
+    probe
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let mut child = rsid_core::process_control::retry_busy(|| probe.spawn(), std::thread::sleep)
+        .unwrap_or_else(|err| panic!("could not start {name} --help: {err}"));
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{name} --help failed with {status}");
     path
+}
+
+#[test]
+#[should_panic(expected = "agy-failed-help --help failed")]
+fn install_script_rejects_unsuccessful_help() {
+    let dir = tempfile::tempdir().unwrap();
+    install_script(
+        dir.path(),
+        "agy-failed-help",
+        "#!/bin/sh\n[ \"$1\" = --help ] && exit 7\nexit 0\n",
+    );
 }
 
 fn agy_config(query: &str, dir: &Path) -> LaunchConfig {
