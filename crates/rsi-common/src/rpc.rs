@@ -137,7 +137,7 @@ mod transport_bearer_wire {
 }
 
 /// JSON-RPC 2.0 Request
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
     pub jsonrpc: String,
     pub id: Option<Value>,
@@ -162,6 +162,24 @@ pub struct RpcRequest {
         with = "transport_bearer_wire"
     )]
     pub operator_key: Option<AgentTransportBearer>,
+}
+
+impl std::fmt::Debug for RpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: &dyn std::fmt::Debug = if self.method == crate::harness_keys::SET_METHOD {
+            &"<redacted>"
+        } else {
+            &self.params
+        };
+        f.debug_struct("RpcRequest")
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("params", params)
+            .field("session_token", &self.session_token)
+            .field("operator_key", &self.operator_key)
+            .finish()
+    }
 }
 
 impl RpcRequest {

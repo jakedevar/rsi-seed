@@ -25,7 +25,12 @@ scripts/seed/export-allowlist.txt
 scripts/seed/prove-upgrade.sh
 scripts/seed/rehearse-export-split.sh
 scripts/seed/rehearse-export.sh
+scripts/seed/run-session.sh
+scripts/seed/seed-env.sh
+scripts/seed/smoke-session.sh
 scripts/seed/try-it.sh
+scripts/seed/verify.json
+scripts/seed/verify.sh
 
 # #9592: Exact transitive workspace crate closure of the 5 Seed binary targets
 # #9592: (seed, seedd, seed-agent-mcp, seed-rpc, seed-turn-shim) per cargo metadata --no-deps.

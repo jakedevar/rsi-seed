@@ -22,11 +22,16 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-fn rollback_launch_facts(
+/// Undo what a refused attempt wrote before its denied row is inserted: the
+/// launch facts, or for a tentative attempt everything since it began.
+fn rollback_refused_attempt(
     tx: &Transaction<'_>,
     facts: Option<&super::manager_resources::SessionLaunchFacts>,
+    channel: StoreAdmissionChannel,
 ) -> Result<()> {
-    if facts.is_some() {
+    if channel == StoreAdmissionChannel::Tentative {
+        tx.execute_batch("ROLLBACK TO tentative_admission; RELEASE tentative_admission")?;
+    } else if facts.is_some() {
         tx.execute_batch("ROLLBACK TO session_launch_facts; RELEASE session_launch_facts")?;
     }
     Ok(())
@@ -119,11 +124,35 @@ enum InternalStoreAdmissionOutcome {
     },
 }
 
+impl InternalStoreAdmissionOutcome {
+    fn without_capacity_receipt(self) -> Result<StoreAdmissionOutcome> {
+        match self {
+            Self::Admitted(id) => Ok(StoreAdmissionOutcome::Admitted(id)),
+            Self::Duplicate(id) => Ok(StoreAdmissionOutcome::Duplicate(id)),
+            Self::Denied {
+                invocation_id,
+                inserted,
+                reason,
+            } => Ok(StoreAdmissionOutcome::Denied {
+                invocation_id,
+                inserted,
+                reason,
+            }),
+            Self::CapacityDuplicate(_) => Err(DaemonError::Store(
+                "generic_admission_received_capacity_receipt".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreAdmissionChannel {
     Consult,
     Generic,
     ScheduledCapacity,
+    /// #9679: a choice the caller can do without. A refusal leaves one denied
+    /// row and nothing else: no circuit probe, dedup key, route or counter.
+    Tentative,
 }
 
 /// Why the orchestration tier/effort guardrail would refuse a not-yet-admitted
@@ -831,7 +860,7 @@ impl Store {
         origin: Option<&super::manager_resources::ManagerResourceLaunchOrigin>,
         facts: Option<&super::manager_resources::SessionLaunchFacts>,
     ) -> Result<StoreAdmissionOutcome> {
-        match self.admit_model_invocation_for_channel(
+        self.admit_model_invocation_for_channel(
             invocation_id,
             registry,
             model_tier,
@@ -840,24 +869,29 @@ impl Store {
             None,
             origin,
             facts,
-        )? {
-            InternalStoreAdmissionOutcome::Admitted(id) => Ok(StoreAdmissionOutcome::Admitted(id)),
-            InternalStoreAdmissionOutcome::Duplicate(id) => {
-                Ok(StoreAdmissionOutcome::Duplicate(id))
-            }
-            InternalStoreAdmissionOutcome::Denied {
-                invocation_id,
-                inserted,
-                reason,
-            } => Ok(StoreAdmissionOutcome::Denied {
-                invocation_id,
-                inserted,
-                reason,
-            }),
-            InternalStoreAdmissionOutcome::CapacityDuplicate(_) => Err(DaemonError::Store(
-                "generic_admission_received_capacity_receipt".into(),
-            )),
-        }
+        )?
+        .without_capacity_receipt()
+    }
+
+    /// #9679: the same admission for a choice the caller can do without.
+    pub(crate) fn admit_tentative_model_invocation(
+        &self,
+        invocation_id: Uuid,
+        registry: RegistryEntry,
+        model_tier: ModelTier,
+        request: &ModelAdmissionRequest,
+    ) -> Result<StoreAdmissionOutcome> {
+        self.admit_model_invocation_for_channel(
+            invocation_id,
+            registry,
+            model_tier,
+            request,
+            StoreAdmissionChannel::Tentative,
+            None,
+            None,
+            None,
+        )?
+        .without_capacity_receipt()
     }
 
     pub(crate) fn admit_scheduled_capacity_model_invocation(
@@ -946,6 +980,17 @@ impl Store {
         // Reserve the writer before reading scoped usage. A deferred read-to-
         // write upgrade can fail BUSY instead of observing the other admission.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // A refused tentative attempt rolls back to here, and its denied row
+        // holds no key the caller's next attempt needs.
+        let unkeyed =
+            (channel == StoreAdmissionChannel::Tentative).then(|| ModelAdmissionRequest {
+                dedup_key: None,
+                ..request.clone()
+            });
+        if unkeyed.is_some() {
+            tx.execute_batch("SAVEPOINT tentative_admission")?;
+        }
+        let denied_request = unkeyed.as_ref().unwrap_or(request);
         if facts.is_some_and(|facts| Some(facts.session) != request.owner.session_id) {
             return Err(DaemonError::InvalidParam(
                 "session_launch_facts_identity_mismatch".into(),
@@ -984,7 +1029,9 @@ impl Store {
             ));
         }
         let capacity_delivery = match channel {
-            StoreAdmissionChannel::Generic | StoreAdmissionChannel::Consult => {
+            StoreAdmissionChannel::Generic
+            | StoreAdmissionChannel::Consult
+            | StoreAdmissionChannel::Tentative => {
                 if request.trigger == "scheduled_capacity_resume"
                     || request
                         .dedup_key
@@ -1215,7 +1262,7 @@ impl Store {
             (None, None) => Ok(()),
         };
         if let Err(error) = resource_gate {
-            rollback_launch_facts(&tx, facts)?;
+            rollback_refused_attempt(&tx, facts, channel)?;
             insert_model_invocation_denied_tx(
                 &tx,
                 invocation_id,
@@ -1223,7 +1270,7 @@ impl Store {
                 registry.foreground,
                 registry.paid_risk,
                 model_tier,
-                request,
+                denied_request,
                 &policy_snapshot,
                 "manager_resource_denied",
                 &now,
@@ -1244,7 +1291,7 @@ impl Store {
             is_local,
             request.purpose,
         ) {
-            rollback_launch_facts(&tx, facts)?;
+            rollback_refused_attempt(&tx, facts, channel)?;
             insert_model_invocation_denied_tx(
                 &tx,
                 invocation_id,
@@ -1252,7 +1299,7 @@ impl Store {
                 registry.foreground,
                 registry.paid_risk,
                 model_tier,
-                request,
+                denied_request,
                 &policy_snapshot,
                 "policy_denied",
                 &now,
@@ -1268,7 +1315,7 @@ impl Store {
         if let Err(_error) =
             enforce_circuit_policy_tx(&tx, request.provider.as_deref(), invocation_id, &now)
         {
-            rollback_launch_facts(&tx, facts)?;
+            rollback_refused_attempt(&tx, facts, channel)?;
             insert_model_invocation_denied_tx(
                 &tx,
                 invocation_id,
@@ -1276,7 +1323,7 @@ impl Store {
                 registry.foreground,
                 registry.paid_risk,
                 model_tier,
-                request,
+                denied_request,
                 &policy_snapshot,
                 "circuit_open",
                 &now,
@@ -1296,7 +1343,7 @@ impl Store {
             request.effort.as_deref(),
             lineage.tree_scope_id,
         ) {
-            rollback_launch_facts(&tx, facts)?;
+            rollback_refused_attempt(&tx, facts, channel)?;
             insert_model_invocation_denied_tx(
                 &tx,
                 invocation_id,
@@ -1304,7 +1351,7 @@ impl Store {
                 registry.foreground,
                 registry.paid_risk,
                 model_tier,
-                request,
+                denied_request,
                 &policy_snapshot,
                 "orchestration_escalation_denied",
                 &now,
@@ -1338,7 +1385,7 @@ impl Store {
                 request.effort.as_deref(),
                 delta,
             ) {
-                rollback_launch_facts(&tx, facts)?;
+                rollback_refused_attempt(&tx, facts, channel)?;
                 insert_model_invocation_denied_tx(
                     &tx,
                     invocation_id,
@@ -1346,7 +1393,7 @@ impl Store {
                     registry.foreground,
                     registry.paid_risk,
                     model_tier,
-                    request,
+                    denied_request,
                     &policy_snapshot,
                     "budget_denied",
                     &now,
@@ -9419,6 +9466,179 @@ mod tests {
             matches!(replay, StoreAdmissionOutcome::Denied { .. }),
             "non-transient replay must stay denied, got: {replay:?}"
         );
+    }
+
+    /// #9679: a refused tentative attempt leaves its unkeyed denied row and
+    /// nothing else, whatever it claimed before it was refused, so the next
+    /// attempt meets the state it would have met alone.
+    #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
+    #[test]
+    fn a_refused_tentative_admission_leaves_only_its_denied_row_9679() {
+        let store = Store::open_in_memory().expect("store");
+        let registry = registry::lookup(ModelInvocationPurpose::SessionContinueResume)
+            .copied()
+            .expect("registry");
+        let mut plain = request(
+            ModelInvocationPurpose::SessionContinueResume,
+            "session.continue.resume:tentative",
+            Uuid::new_v4(),
+        );
+        plain.effort = Some("xhigh".into());
+        let mut optional = plain.clone();
+        optional.effort = Some("max".into());
+        // The key belongs to an attempt that failed, so a retry releases it.
+        let failed = admit_then_fail(&store, registry, &plain, "process");
+        let policy = serde_json::json!({
+            "scope_kind": "global", "ceiling_effort": "xhigh",
+            "max_calls": 2, "max_calls_per_window": 2, "rate_window_seconds": 3600,
+        });
+        store
+            .update_model_budget_policies(&[serde_json::from_value(policy).expect("policy")], true)
+            .expect("budget");
+        let past = (Utc::now() - chrono::Duration::minutes(10))
+            .to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let circuit = serde_json::json!([{
+            "scope_kind": "provider", "scope_id": "codex", "state": "open", "reason": "quota",
+            "error_class": "quota", "source": "automatic_failure", "opened_at": past,
+            "updated_at": past, "reset_at": null, "cooldown_secs": 1, "probe_after": past,
+        }]);
+        store
+            .set_daemon_setting(KEY_MODEL_CONTROL_CIRCUITS, &circuit.to_string())
+            .expect("a circuit due for its probe");
+
+        // Every row the attempt could touch, without the denied one.
+        let state = || -> Vec<String> {
+            [
+                "SELECT json_group_array(json_array(key, value)) FROM daemon_settings",
+                "SELECT json_group_array(json_array(counter_key, call_count, active_count,
+                    input_tokens, rate_window_started_at, rate_window_call_count, updated_at))
+                 FROM model_budget_counters",
+                "SELECT json_group_array(json_array(id, status, dedup_key))
+                 FROM model_invocations WHERE admission_status = 'admitted'",
+                "SELECT json_group_array(id) FROM model_budget_alert_events",
+            ]
+            .iter()
+            .map(|sql| {
+                store
+                    .conn
+                    .query_row(sql, [], |row| row.get(0))
+                    .expect("state")
+            })
+            .collect()
+        };
+        let before = state();
+        let refused = store
+            .admit_tentative_model_invocation(
+                Uuid::new_v4(),
+                registry,
+                ModelTier::Premium,
+                &optional,
+            )
+            .expect("tentative admission");
+        let StoreAdmissionOutcome::Denied {
+            invocation_id: denied,
+            inserted: true,
+            ..
+        } = refused
+        else {
+            panic!("the ceiling must refuse it: {refused:?}");
+        };
+        assert_eq!(state(), before);
+        let row: (String, String, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT effort, error_class, dedup_key FROM model_invocations WHERE id = ?1",
+                params![denied.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the denied row");
+        assert_eq!(row, ("max".into(), "budget_denied".into(), None));
+
+        // The plain attempt then gets the key, the probe and the last call.
+        let id = Uuid::new_v4();
+        let admitted = store
+            .admit_model_invocation(id, registry, ModelTier::Premium, &plain)
+            .expect("plain admission");
+        assert_eq!(admitted, StoreAdmissionOutcome::Admitted(id));
+        assert_ne!(id, failed);
+        let circuits = store.list_model_circuits().expect("circuits");
+        assert_eq!(circuits[0].state, "half_open");
+        assert_eq!(circuits[0].probe_invocation_id, Some(id));
+    }
+
+    /// #9679: an admitted tentative attempt is an ordinary admission: it holds
+    /// the key and is counted once.
+    #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
+    #[test]
+    fn an_admitted_tentative_admission_is_an_ordinary_one_9679() {
+        let store = Store::open_in_memory().expect("store");
+        let registry = registry::lookup(ModelInvocationPurpose::SessionLaunchFresh)
+            .copied()
+            .expect("registry");
+        let req = request(
+            ModelInvocationPurpose::SessionLaunchFresh,
+            "session.launch.fresh:tentative",
+            Uuid::new_v4(),
+        );
+        let id = Uuid::new_v4();
+        let admitted = store
+            .admit_tentative_model_invocation(id, registry, ModelTier::Premium, &req)
+            .expect("tentative admission");
+        assert_eq!(admitted, StoreAdmissionOutcome::Admitted(id));
+        let calls: i64 = store
+            .conn
+            .query_row(
+                "SELECT MAX(call_count) FROM model_budget_counters WHERE scope_kind = 'global'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("calls");
+        assert_eq!(calls, 1);
+        let replay = store
+            .admit_model_invocation(Uuid::new_v4(), registry, ModelTier::Premium, &req)
+            .expect("replay");
+        assert_eq!(replay, StoreAdmissionOutcome::Duplicate(id));
+    }
+
+    /// #9679: the one denial class that keeps an ordinary attempt's key does
+    /// not keep a tentative one's.
+    #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
+    #[test]
+    fn a_tentative_escalation_denial_keeps_no_key_9679() {
+        let store = Store::open_in_memory().expect("store");
+        let lookup = |purpose| registry::lookup(purpose).copied().expect("registry");
+        let mut root = request(
+            ModelInvocationPurpose::SessionLaunchFresh,
+            "tentative-root",
+            Uuid::new_v4(),
+        );
+        root.effort = Some("low".into());
+        let root_id = Uuid::new_v4();
+        let fresh = lookup(ModelInvocationPurpose::SessionLaunchFresh);
+        store
+            .admit_model_invocation(root_id, fresh, ModelTier::Premium, &root)
+            .expect("root admission");
+        let mut child = request(
+            ModelInvocationPurpose::AgentSpawnChild,
+            "tentative-child",
+            Uuid::new_v4(),
+        );
+        child.parent_invocation_id = Some(root_id);
+        let spawn = lookup(ModelInvocationPurpose::AgentSpawnChild);
+        let refused = store
+            .admit_tentative_model_invocation(Uuid::new_v4(), spawn, ModelTier::Premium, &child)
+            .expect("tentative admission");
+        assert!(
+            matches!(&refused, StoreAdmissionOutcome::Denied { reason, .. }
+                if reason.contains("effort escalation denied")),
+            "{refused:?}"
+        );
+        child.effort = Some("low".into());
+        let id = Uuid::new_v4();
+        let admitted = store
+            .admit_model_invocation(id, spawn, ModelTier::Premium, &child)
+            .expect("plain admission");
+        assert_eq!(admitted, StoreAdmissionOutcome::Admitted(id));
     }
 
     /// The retry itself claims the key, so a *second* concurrent attempt while

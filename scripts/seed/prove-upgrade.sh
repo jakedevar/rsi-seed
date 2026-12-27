@@ -37,16 +37,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# #9666: reuse only try-it's stand-in tools and slice fixture, never its interactive launch.
+# #9666, #9681: reuse shared stand-in tools and slice fixture from seed-env.sh.
 mkdir "$root"/{tools,user,tmp,repo,stand-in}
-awk '
-    /^rehearse\(\) \{/ { fixture=1 }
-    fixture && /^    if \[\[ \$os == Darwin/ { copy=1 }
-    copy { print }
-    copy && /oom_kill 0/ { done=1; exit }
-    END { if (!done) exit 1 }
-' "$(dirname "$0")/try-it.sh" >"$root/tools.sh"
-env -i PATH="$PATH" os=Linux tools="$root/tools" bash -eup "$root/tools.sh"
+seed_self=$0
+while [[ -L $seed_self ]]; do seed_link=$(readlink "$seed_self"); [[ $seed_link == /* ]] && seed_self=$seed_link || seed_self=$(dirname "$seed_self")/$seed_link; done
+# shellcheck source=scripts/seed/seed-env.sh
+source "$(dirname "$seed_self")/seed-env.sh"
+seed_write_standin_tools Linux "$root/tools"
 
 # #9664: like agent_tools_s4a, model the exact minted unit only for the private RPC peers.
 echo '0::/' >"$root/peer"
@@ -354,7 +351,7 @@ if [[ -x $HOME/.cargo/bin/rustup && -f $HOME/.rustup/settings.toml ]]; then
 fi
 manager=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service
 masks=()
-for cli in claude codex gemini antigravity opencode; do
+for cli in claude codex agy gemini antigravity antigravity-cli opencode; do
     if [[ -x /usr/bin/$cli ]]; then masks+=(--ro-bind /dev/null "$(realpath "/usr/bin/$cli")"); fi
 done
 timeout -k 5 240 bwrap --die-with-parent --unshare-pid --unshare-net --proc /proc --dev /dev \

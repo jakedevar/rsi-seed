@@ -678,6 +678,17 @@ impl SpawnedProcess {
         matches!(self, Self::Local(_) | Self::Harness(_))
     }
 
+    /// The OS process that leads this turn's process group, if it has one.
+    #[must_use]
+    pub fn leader_pid(&self) -> Option<u32> {
+        match self {
+            Self::Claude(process) | Self::Codex(process) | Self::Antigravity(process) => {
+                process.pid()
+            }
+            Self::Local(_) | Self::Harness(_) => None,
+        }
+    }
+
     /// Stop the provider now.
     ///
     /// # Errors

@@ -20,23 +20,12 @@ Use the pinned toolchain from the repository root. For a bug fix, add a
 focused regression check first. Run it and confirm it fails for the expected
 reason. Make the smallest fix, rerun the check, then test affected callers.
 
-The full workspace library suite requires desktop and installer fixtures
-that Seed omits. Check the workspace and run a focused test like this one.
-
-```bash
-cargo check --locked --workspace --all-targets
-cargo test --locked -p rsi-common --test export_rehearsal \
-  fresh_export_commits_regular_root_onboarding_files -- --exact
-```
-
-For changes to the export, run both integration targets. The rehearsal
-reads committed HEAD, so commit the files you intend to export first.
-
-```bash
-cargo test --locked -p rsi-common --test export_rehearsal
-cargo test --locked -p rsi-common --test split_export_rehearsal
-scripts/seed/rehearse-export.sh --check-only
-```
+Run `scripts/seed/verify.sh` for the full line. The export rehearsal reads
+committed HEAD, so commit intended export files first. For bounded jobs,
+use `scripts/seed/verify.sh --list`. Read one JSON step per line and run
+its `argv` from the workspace root after its `requires` steps complete.
+Keep [the list](scripts/seed/verify.json) current when adding suites.
+Record exclusions with a reason and Issue number. Report known failures too.
 
 Review the diff and run `git diff --cached --check` before committing.
 Stage only related files. Keep personal paths, secrets, local state and

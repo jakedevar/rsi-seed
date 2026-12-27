@@ -667,6 +667,24 @@ impl Sandboxes {
         count
     }
 
+    /// The live sessions not recorded as started confined.
+    pub fn unfenced_live(&self, sessions: &[Session]) -> Vec<Uuid> {
+        let launched = self
+            .launched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions
+            .iter()
+            .filter(|session| {
+                matches!(
+                    session.status,
+                    SessionStatus::Starting | SessionStatus::Running
+                ) && !matches!(launched.get(&session.id), Some((Fence::Confined, _)))
+            })
+            .map(|session| session.id)
+            .collect()
+    }
+
     /// Clean stop: no new custody effect, and every release already queued
     /// reaches the database.
     pub async fn stop(&self) {

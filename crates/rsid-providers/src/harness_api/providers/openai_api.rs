@@ -94,7 +94,14 @@ impl OpenAiApiProvider {
             .header("content-type", "application/json")
             .json(&body)
             .timeout(crate::harness_api::net::total_timeout(request.stream));
-        let key = self.credential.current();
+        let key = match &self.credential {
+            ApiCredential::Harness(binding) => Some(
+                binding
+                    .resolve(&url)
+                    .map_err(crate::harness_loop::RouteRefusal::into_daemon_error)?,
+            ),
+            other => other.current(),
+        };
         let fingerprint = key.as_ref().map(crate::vault::SecretString::fingerprint);
         if let Some(key) = key {
             req = req.bearer_auth(key.expose());
@@ -262,7 +269,14 @@ impl OpenAiApiProvider {
         cache_hints: bool,
     ) -> DaemonError {
         let status = resp.status().as_u16();
-        let (error, body) = errors::classify_response_body(resp).await;
+        let (mut error, body) = errors::classify_response_body(resp).await;
+        // A provider may quote the Authorization header in its error message.
+        if matches!(self.credential, ApiCredential::Harness(_))
+            && let DaemonError::StructuredRpc { data, .. } = &mut error
+            && let Some(fields) = data.as_object_mut()
+        {
+            fields.remove("provider_message");
+        }
         if let Some(retry) =
             (self.cache_hints.as_ref()).and_then(|latch| latch.refusal(cache_hints, status, &body))
         {

@@ -164,6 +164,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     };
     overlay::render_overlay(frame, overlay_area, app);
     crate::editing_mode_prompt::render(frame, frame.area(), app);
+    if let Some(form) = &app.harness_keys {
+        form.render(frame);
+    }
     app.overlay_visible_last_frame = overlay_is_visible;
 
     // Model dropdown widget (rendered after overlays for painter's algorithm)

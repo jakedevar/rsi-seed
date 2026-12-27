@@ -63,12 +63,27 @@ impl<'ast> Visit<'ast> for Dispatch {
 
 fn main() {
     let _ = build_identity::emit_build_sha();
-    println!("cargo:rerun-if-changed=src/server.rs");
+    for read in [
+        "build.rs",
+        "../rsi-common/build_support/build_identity.rs",
+        "src/server.rs",
+    ] {
+        println!("cargo:rerun-if-changed={read}");
+    }
     let source = std::fs::read_to_string("src/server.rs").expect("read server");
     let server = syn::parse_file(&source).expect("parse server");
     let mut dispatch = Dispatch::default();
     dispatch.visit_file(&server);
     assert_eq!(dispatch.matches, 2, "expected handle and respond dispatch");
+    // The generated file names these modules. A shared build directory last
+    // used by a commit that has one of them reruns where it is missing.
+    for group in &dispatch.groups {
+        let module = group
+            .trim_start_matches("crate::")
+            .trim_end_matches("::METHODS")
+            .replace("::", "/");
+        println!("cargo:rerun-if-changed=src/{module}.rs");
+    }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(
         out.join("served_methods.rs"),

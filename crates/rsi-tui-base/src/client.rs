@@ -7439,3 +7439,43 @@ mod tests {
         );
     }
 }
+
+impl DaemonClient {
+    /// The daemon an operator command talks to: this home's. A test-support build
+    /// also reaches the checked daemon a test names with `SEED_HOME`, which a test
+    /// build otherwise never reads.
+    #[must_use]
+    pub fn for_operator_command() -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(home) =
+            rsi_common::identity::env_var_os(rsi_common::identity::ENV_HOME).map(PathBuf::from)
+            && rsi_common::identity::check_socket(&home.join(rsi_common::identity::SOCKET_FILENAME))
+                .is_ok()
+        {
+            return Self::for_test_daemon(&home);
+        }
+        Self::new(rsi_common::identity::resolve_socket_path())
+    }
+
+    pub async fn harness_keys(&mut self) -> Result<Vec<rsi_common::harness_keys::KeyStatus>> {
+        Ok(serde_json::from_value(
+            self.request("GetHarnessKeys", serde_json::json!({}))
+                .await?,
+        )?)
+    }
+
+    pub async fn update_harness_key(
+        &mut self,
+        route: &str,
+        key: Option<&str>,
+    ) -> Result<Vec<rsi_common::harness_keys::KeyStatus>> {
+        let (method, params) = match key {
+            Some(key) => (
+                "SetHarnessKey",
+                serde_json::json!({"route":route,"key":key}),
+            ),
+            None => ("ClearHarnessKey", serde_json::json!({"route":route})),
+        };
+        Ok(serde_json::from_value(self.request(method, params).await?)?)
+    }
+}

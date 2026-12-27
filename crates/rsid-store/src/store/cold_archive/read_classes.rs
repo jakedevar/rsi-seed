@@ -39,6 +39,8 @@ pub enum Class {
     LogicalAggregate,
     TailExact,
     StatusDisjoint,
+    // #1668: Native Seed stores keep the entire transcript live, including arbitrary ToolUse rows.
+    SchemaDisjoint,
     HoldDisjoint,
     Writer,
     CrossSession,
@@ -107,10 +109,35 @@ pub const PROBE_NAMES: [&str; 21] = [
 ];
 
 use Class::{
-    CrossSession, Ddl, HoldDisjoint, LogicalAggregate, Merge, StatusDisjoint, TailExact, Writer,
+    CrossSession, Ddl, HoldDisjoint, LogicalAggregate, Merge, SchemaDisjoint, StatusDisjoint,
+    TailExact, Writer,
 };
 
 pub const COLD_READER_CLASSES: &[ReaderClass] = &[
+    site(
+        "rsid-store/src/store/seed_probation.rs::const:CORE_SEED_PROBATION_TABLES",
+        SchemaDisjoint,
+        "Seed probation compares the native database rows across its canary run, including the entire live transcript",
+        "conversation_events",
+        "",
+        "",
+    ),
+    site(
+        "rsid-store/src/store/turns.rs::session_resume_summary",
+        SchemaDisjoint,
+        "Only Seed launch reads this summary. Its ToolUse existence check needs the entire live history.",
+        "LOWER(event_type) IN ('message','tooluse')",
+        "",
+        "",
+    ),
+    site(
+        "seedd/src/agent_reads.rs::read_seed_events_page",
+        SchemaDisjoint,
+        "Seed pages all event types directly on its native store, which has no cold sessions.",
+        "FROM conversation_events WHERE session_id = ?1 AND sequence > ?2 AND (?4 IS NULL OR event_type IN (SELECT value FROM json_each(?4)))",
+        "",
+        "",
+    ),
     site(
         "rsid-store/src/store/agent_worker_roster.rs::roster_worker",
         StatusDisjoint,
@@ -194,6 +221,14 @@ pub const COLD_READER_CLASSES: &[ReaderClass] = &[
         "retirement_witness",
     ),
     // --- tail exact: T1 Message / role = 'User' ------------------------------
+    site(
+        "rsid-store/src/store/seed_memory.rs::verify_source_passage_on",
+        TailExact,
+        "T1: the source span is checked only against retained user messages",
+        "event_type = 'Message' AND role = 'User'",
+        "",
+        "user_role_facts",
+    ),
     site(
         "rsid-store/src/store/manager_actions/fence.rs::self_wake_has_newer_operator_input",
         TailExact,
@@ -292,7 +327,7 @@ pub const COLD_READER_CLASSES: &[ReaderClass] = &[
         "user_role_facts",
     ),
     site(
-        "rsid-store/src/store/pending_questions.rs::pending_question_target",
+        "rsid-store/src/store/pending_questions.rs::pending_question_target_on",
         TailExact,
         "T4: the published question's ToolUse row is referenced by pending_question_publications and stays; the later-user probe is T1",
         "e.event_type='ToolUse' AND e.tool_name='AskUserQuestion'",
@@ -325,6 +360,38 @@ pub const COLD_READER_CLASSES: &[ReaderClass] = &[
         "system_facts",
     ),
     // --- tail exact: T2 newest row / T3 newest provider row ------------------
+    site(
+        "seedd/src/agent_reads.rs::read_session_events",
+        TailExact,
+        "T2: the watermark uses the newest sequence. The page reader is classified separately.",
+        "SELECT MAX(sequence) FROM conversation_events WHERE session_id = ?1",
+        "",
+        "max_sequence",
+    ),
+    site(
+        "seedd/src/agent_lifecycle.rs::child_has_provider_start_evidence_tx",
+        TailExact,
+        "T2: retaining the newest event preserves whether the child has any events",
+        "SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id",
+        "",
+        "any_event",
+    ),
+    site(
+        "seedd/src/agent_lifecycle.rs::count_active_direct_children",
+        TailExact,
+        "T2: retaining the newest event preserves whether the child has any events",
+        "SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id",
+        "",
+        "any_event",
+    ),
+    site(
+        "seedd/src/agent_lifecycle.rs::pending_child_is_established",
+        TailExact,
+        "T2: retaining the newest event preserves whether the child has any events",
+        "SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id",
+        "",
+        "any_event",
+    ),
     site(
         "rsid-store/src/store/agent_coordination.rs::continuation_cursor_tx",
         TailExact,
@@ -546,6 +613,38 @@ pub const COLD_READER_CLASSES: &[ReaderClass] = &[
     ),
     // --- writers (Guard 1 refuses a write into a cold session) ---------------
     site(
+        "rsid-store/src/store/events.rs::load_event_by_id",
+        Writer,
+        "Seed live publication reads only insert-hook rowids before releasing the store lock. A rolled-back insert has no row.",
+        "FROM conversation_events WHERE id = ?1",
+        "",
+        "",
+    ),
+    site(
+        "rsid-store/src/store/pending_questions.rs::clear_stale_pending_question_if_unanswerable",
+        Writer,
+        "Appends a System event in the same transaction using the retained newest sequence (T2)",
+        "SELECT COALESCE(MAX(sequence),0)+1 FROM conversation_events WHERE session_id=?1",
+        "",
+        "",
+    ),
+    site(
+        "rsid-store/src/store/turns.rs::run_attempt_tx",
+        Writer,
+        "The continuation sets Starting before allocating the next sequence and appending a user message",
+        "SELECT COALESCE(MAX(sequence),0)+1 FROM conversation_events WHERE session_id=?1",
+        "",
+        "",
+    ),
+    site(
+        "seedd/src/launch.rs::run_continue_tx",
+        Writer,
+        "The wake attribution trigger updates only the row just inserted by the continuation",
+        "UPDATE main.conversation_events SET metadata = json_object(",
+        "",
+        "",
+    ),
+    site(
         "rsid-store/src/store/events.rs::insert_event_in_transaction",
         Writer,
         "the one writer of conversation_events; Guard 1 turns a write into a cold session into cold_session_restore_required",
@@ -644,6 +743,30 @@ pub const COLD_READER_CLASSES: &[ReaderClass] = &[
         "bundle_event_count",
     ),
     // --- ddl (schema text, not a reader) -------------------------------------
+    site(
+        "rsid-store/src/store/seed_schema.rs::const:REQUIRED_SEED_TABLES",
+        Ddl,
+        "The Seed baseline requires the table name",
+        "conversation_events",
+        "",
+        "",
+    ),
+    site(
+        "rsid-store/src/store/seed_schema.rs::const:SEED_BASELINE_DDL_STATIC",
+        Ddl,
+        "Seed creates the live table and checks provenance against its referenced event",
+        "CREATE TABLE conversation_events (",
+        "",
+        "",
+    ),
+    site(
+        "rsid-store/src/store/update_hooks.rs::observe_session_rows",
+        Ddl,
+        "The insert hook compares a table name and forwards rowids without reading events",
+        "conversation_events",
+        "",
+        "",
+    ),
     site(
         "rsid-store/src/store/manager_intent/idle.rs::const:EVENTS_TABLE",
         Ddl,
@@ -1023,6 +1146,22 @@ fn cold_archive_reader_scan_refuses_opaque_impls() {
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
 #[test]
 fn cold_archive_reader_classification() {
+    // #1668: SchemaDisjoint readers rely on Seed having no persistent archive and an empty compatibility view.
+    let seed = crate::store::Store::open_seed_in_memory().unwrap();
+    let has_archive: bool = seed
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name GLOB 'cold_archive_*')
+             OR EXISTS(SELECT 1 FROM cold_archive_sessions)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !has_archive,
+        "reclassify readers that require a live-only Seed store"
+    );
+
     let found = scan_production_sites();
     let classified: BTreeSet<&str> = COLD_READER_CLASSES.iter().map(|entry| entry.site).collect();
     assert_eq!(

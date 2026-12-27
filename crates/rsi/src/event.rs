@@ -342,6 +342,31 @@ async fn step_once_with_clock<C: EventClock>(
         };
     }
 
+    // Consume secret entry before global bindings, editors, macros or clipboard history.
+    if app.harness_keys.is_some()
+        || (key.code == crossterm::event::KeyCode::F(8) && !app.any_overlay_active())
+    {
+        // Some terminals report the paste chord only as a release.
+        let pasting = crate::key_tables::lookup(crate::key_tables::PASTE_KEYS, key, |_| {
+            matches!(key.kind, KeyEventKind::Press | KeyEventKind::Release)
+        })
+        .is_some();
+        let ends_press = crate::key_tables::releases_paste_key(key)
+            && std::mem::take(&mut app.paste_awaiting_release);
+        if pasting && app.harness_keys.is_some() {
+            if !ends_press {
+                app.paste_awaiting_release = key.kind == KeyEventKind::Press;
+                crate::harness_keys::paste_clipboard(app);
+                app.mark_dirty();
+            }
+        } else if key.kind == KeyEventKind::Press {
+            crate::harness_keys::handle(app, key).await;
+            app.mark_dirty();
+        }
+        return KeyStepResult {
+            suppress_poll: true,
+        };
+    }
     // Text surfaces follow the live editing mode before their first key, not
     // only at the next frame (#1628).
     app.sync_standard_surfaces();
@@ -722,6 +747,7 @@ pub async fn run_event_loop(
                         const MOUSE_SCROLL_LINES: usize = 3;
                         match mouse.kind {
                             // The first-start prompt (#1628) owns the mouse too.
+                            _ if app.harness_keys.is_some() => {},
                             _ if app.editing_mode_prompt.is_some() => {
                                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                                     crate::editing_mode_prompt::handle_click(
@@ -791,6 +817,11 @@ pub async fn run_event_loop(
                         app.mark_dirty_for(crate::draw_stats::DirtyReason::Mouse);
                     }
                     Some(Ok(CEvent::Paste(text))) => {
+                        if app.harness_keys.is_some() {
+                            crate::overlay::try_paste_text_overlay(app, &text);
+                            app.mark_dirty();
+                            continue;
+                        }
                         // Bracketed paste from terminal (e.g. Ghostty performable:ctrl+v).
                         // The terminal wraps pasted content in \e[200~...\e[201~ delimiters,
                         // crossterm parses it into this single event with the full text.

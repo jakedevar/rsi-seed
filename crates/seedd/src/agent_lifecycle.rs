@@ -10,6 +10,7 @@ use std::sync::{Arc, Weak};
 use chrono::Utc;
 use rsi_common::daemon_message::wrap_agent_message;
 use rsi_common::rpc::{INVALID_PARAMS, SeedIssueRef};
+use rsi_common::seed_policy::SEED_POLICY_FAILURE_METADATA_KEY;
 use rsi_common::seed_verbs::{
     AGENT_ARCHIVE_IDEMPOTENCY_CONFLICT, AGENT_ARCHIVE_SELF_DENIED, AGENT_CONTINUE_SELF_FORBIDDEN,
     AGENT_HALT_INVALID_REQUEST, AGENT_SEND_IDEMPOTENCY_CONFLICT, AGENT_SEND_INVALID_REQUEST,
@@ -218,6 +219,25 @@ impl Drop for ParentCapLockGuard {
     }
 }
 
+// #9679: SQL for "session `s` has an event that proves its provider started". The daemon's own
+// #9679: record of a dropped turn policy is written before any provider, so it never does.
+// #9679: `?2` is `policy_failure_path()`.
+macro_rules! start_event_exists {
+    () => {
+        "EXISTS ( \
+             SELECT 1 FROM conversation_events ce \
+             WHERE ce.session_id = s.id \
+               AND CASE WHEN ce.event_type = 'System' AND json_valid(ce.metadata) \
+                        THEN json_type(ce.metadata, ?2) IS NULL \
+                        ELSE 1 END \
+         )"
+    };
+}
+
+fn policy_failure_path() -> String {
+    format!("$.{SEED_POLICY_FAILURE_METADATA_KEY}")
+}
+
 // #9652: Count direct children consuming the root session's <=8 started-child cap (excluding
 // #9652: `Deleted`, legacy `'Rotated'`, and confirmed unstarted pre-provider failed/archived rows
 // #9652: that never spawned a provider process) with canonical UUID spellings in SQLite.
@@ -226,7 +246,7 @@ impl Drop for ParentCapLockGuard {
 // #9652: `model_invocations`) so spawn-then-archive loops and failed post-spawn marker writes
 // #9652: cannot bypass the cap.
 fn count_active_direct_children(conn: &Connection, parent_id: Uuid) -> Result<usize> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(concat!(
         "SELECT s.id FROM sessions s \
          WHERE s.parent_id = ?1 \
            AND lower(s.status) NOT IN ('deleted', 'rotated') \
@@ -240,9 +260,9 @@ fn count_active_direct_children(conn: &Connection, parent_id: Uuid) -> Result<us
                AND NOT EXISTS ( \
                    SELECT 1 FROM turn_metrics tm WHERE tm.session_id = s.id \
                ) \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id \
-               ) \
+               AND NOT ",
+        start_event_exists!(),
+        " \
                AND NOT EXISTS ( \
                    SELECT 1 FROM model_invocations mi \
                    WHERE mi.session_id = s.id \
@@ -251,11 +271,12 @@ fn count_active_direct_children(conn: &Connection, parent_id: Uuid) -> Result<us
                      AND lower(mi.status) != 'cancelled' \
                ) \
            )",
-    )?;
+    ))?;
     let ids = stmt
-        .query_map(params![parent_id.to_string()], |row| {
-            row.get::<_, String>(0)
-        })?
+        .query_map(
+            params![parent_id.to_string(), policy_failure_path()],
+            |row| row.get::<_, String>(0),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(ids
         .iter()
@@ -271,7 +292,8 @@ fn count_active_direct_children(conn: &Connection, parent_id: Uuid) -> Result<us
 fn child_has_provider_start_evidence_tx(tx: &Transaction<'_>, child_id: Uuid) -> Result<bool> {
     let cid = child_id.to_string();
     let started: bool = tx.query_row(
-        "SELECT EXISTS( \
+        concat!(
+            "SELECT EXISTS( \
              SELECT 1 FROM sessions s \
              WHERE s.id = ?1 \
                AND ( \
@@ -283,9 +305,9 @@ fn child_has_provider_start_evidence_tx(tx: &Transaction<'_>, child_id: Uuid) ->
                    OR EXISTS ( \
                        SELECT 1 FROM turn_metrics tm WHERE tm.session_id = s.id \
                    ) \
-                   OR EXISTS ( \
-                       SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id \
-                   ) \
+                   OR ",
+            start_event_exists!(),
+            " \
                    OR EXISTS ( \
                        SELECT 1 FROM model_invocations mi \
                        WHERE mi.session_id = s.id \
@@ -295,7 +317,8 @@ fn child_has_provider_start_evidence_tx(tx: &Transaction<'_>, child_id: Uuid) ->
                    ) \
                ) \
          )",
-        params![&cid],
+        ),
+        params![&cid, policy_failure_path()],
         |row| row.get(0),
     )?;
     Ok(started)
@@ -309,7 +332,8 @@ fn child_has_provider_start_evidence_tx(tx: &Transaction<'_>, child_id: Uuid) ->
 fn pending_child_is_established(conn: &Connection, child_id: Uuid) -> Result<bool> {
     let cid = child_id.to_string();
     let established: bool = conn.query_row(
-        "SELECT EXISTS( \
+        concat!(
+            "SELECT EXISTS( \
              SELECT 1 FROM sessions s \
              WHERE s.id = ?1 \
                AND ( \
@@ -322,9 +346,9 @@ fn pending_child_is_established(conn: &Connection, child_id: Uuid) -> Result<boo
                    OR EXISTS ( \
                        SELECT 1 FROM turn_metrics tm WHERE tm.session_id = s.id \
                    ) \
-                   OR EXISTS ( \
-                       SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id \
-                   ) \
+                   OR ",
+            start_event_exists!(),
+            " \
                    OR EXISTS ( \
                        SELECT 1 FROM model_invocations mi \
                        WHERE mi.session_id = s.id \
@@ -334,7 +358,8 @@ fn pending_child_is_established(conn: &Connection, child_id: Uuid) -> Result<boo
                    ) \
                ) \
          )",
-        params![&cid],
+        ),
+        params![&cid, policy_failure_path()],
         |row| row.get(0),
     )?;
     Ok(established)

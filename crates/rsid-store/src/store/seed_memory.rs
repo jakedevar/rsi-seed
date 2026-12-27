@@ -839,6 +839,28 @@ impl Store {
         params: &SeedMemoryRecallParams,
         now: DateTime<Utc>,
     ) -> Result<SeedMemoryRecallResult> {
+        self.seed_memory_recall_with(params, None, now)
+    }
+
+    /// #9679: [`Store::seed_memory_recall`] of a session being launched, asked
+    /// before its provenance row exists: the same permission rules, over the
+    /// project and workspace that row will hold.
+    pub fn seed_memory_recall_at_launch(
+        &self,
+        params: &SeedMemoryRecallParams,
+        launch_project_id: Option<Uuid>,
+        launch_working_dir: &str,
+    ) -> Result<SeedMemoryRecallResult> {
+        let launch = (launch_project_id, launch_working_dir);
+        self.seed_memory_recall_with(params, Some(launch), Utc::now())
+    }
+
+    fn seed_memory_recall_with(
+        &self,
+        params: &SeedMemoryRecallParams,
+        launch: Option<(Option<Uuid>, &str)>,
+        now: DateTime<Utc>,
+    ) -> Result<SeedMemoryRecallResult> {
         if params
             .max_bytes
             .is_some_and(|max_bytes| max_bytes < SEED_MEMORY_RECALL_HEADER.len())
@@ -881,16 +903,22 @@ impl Store {
                 (None, true)
             }
             (Some(sid), None) => {
-                let prov = get_launch_provenance_on(&self.conn, sid)?.ok_or_else(|| {
-                    memory_refusal(
-                        ERR_PROVENANCE_PROJECT_MISMATCH,
-                        format!("session {sid} has no immutable launch provenance"),
-                    )
-                })?;
-                if let Some(project_id) = prov.launch_project_id {
+                let (launch_project_id, launch_working_dir) = match launch {
+                    Some((project_id, working_dir)) => (project_id, working_dir.to_string()),
+                    None => {
+                        let prov = get_launch_provenance_on(&self.conn, sid)?.ok_or_else(|| {
+                            memory_refusal(
+                                ERR_PROVENANCE_PROJECT_MISMATCH,
+                                format!("session {sid} has no immutable launch provenance"),
+                            )
+                        })?;
+                        (prov.launch_project_id, prov.launch_working_dir)
+                    }
+                };
+                if let Some(project_id) = launch_project_id {
                     if let Some(project_path) = load_project_path_on(&self.conn, project_id)?
                         && let Some(path) = project_path.as_deref()
-                        && !Path::new(&prov.launch_working_dir).starts_with(path)
+                        && !Path::new(&launch_working_dir).starts_with(path)
                     {
                         return Err(memory_refusal(
                             ERR_PROVENANCE_PROJECT_MISMATCH,

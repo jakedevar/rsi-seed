@@ -20,6 +20,14 @@ programs=(seed seedd seed-agent-mcp seed-rpc seed-turn-shim)
 for name in "${programs[@]}"; do cp "target/debug/$name" "$bins/"; done
 ```
 
+## Verify the line
+
+From the root, run `scripts/seed/verify.sh` with jq and the build tools
+above. It runs [the verification list](scripts/seed/verify.json), including
+the export rehearsal against committed HEAD. It reports all failed steps
+at the end and exits nonzero even for known failures. Use `--list` to print
+the steps as JSON lines without running them.
+
 ## Try it offline
 
 Keep the same shell. Use an interactive terminal with jq. On Linux you need
@@ -54,3 +62,23 @@ scripts/seed/prove-upgrade.sh "$OLD_BINS" "$bins"
 The offline proof needs Bubblewrap with nested namespaces, systemd tools,
 GNU coreutils, Git, jq, socat and sqlite3. A default rustup or system Rust
 toolchain enables the real Cargo checks. `U3b SKIP` leaves those unproven.
+
+## Run one session or smoke-check a bundle
+
+Run one headless session against a staged bundle and read its JSON result
+(stand-in offline, or omit `--stand-in` for your logged-in provider; add
+`--attach --socket PATH` with the operator key on stdin to use a running daemon):
+
+```bash
+scripts/seed/smoke-session.sh "$bins"
+scripts/seed/smoke-session.sh --real --provider Claude --model claude-haiku-4-5-20251001 "$bins"
+scripts/seed/try-it.sh --preflight "$bins"
+```
+
+Run both the `--real` smoke check and the bundle's own `try-it.sh --preflight`
+before pointing a launcher at a new bundle.
+
+Own-daemon mode uses a throwaway home by default and removes it on exit, which
+takes the session's sandbox and file edits with it. To keep a session's file
+edits, either pass `--home DIR`, pass `--keep-root`, or use `--attach` against
+a daemon that is already running.

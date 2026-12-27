@@ -12,6 +12,7 @@ fn main() -> color_eyre::Result<()> {
 
 async fn run() -> color_eyre::Result<()> {
     color_eyre::install()?;
+    rsi_common::harness_keys::disable_core_dumps()?;
 
     // Initialize tracing to file (not stdout — that's the terminal)
     let log_dir = rsi_common::identity::data_dir();
@@ -20,6 +21,13 @@ async fn run() -> color_eyre::Result<()> {
 
     // #6018: `seed todo` is an operator CLI command, not the TUI. It talks to the daemon and exits.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "key") {
+        if let Err(message) = rsi::harness_keys::command(&args[1..]).await {
+            eprintln!("{bin}: {message}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // #6186: `seed export-scan` needs no daemon either: it reads the project registry.
     if let Some(parsed) = rsi::export_scan::parse(&args) {
         let parsed = parsed.unwrap_or_else(|error| {

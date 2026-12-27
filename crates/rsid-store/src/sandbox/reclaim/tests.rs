@@ -45,6 +45,14 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 }
 
 fn fixture() -> Fixture {
+    fixture_in(&format!("{}/", rsi_common::identity::BRANCH_PREFIX))
+}
+
+fn settlement_fixture() -> Fixture {
+    fixture_in(crate::store::tests::settlement_branch_namespace())
+}
+
+fn fixture_in(namespace: &str) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -65,7 +73,7 @@ fn fixture() -> Fixture {
             &repo,
             SandboxKind::GitWorktree,
             &source,
-            Some(&format!("seed/reclaim-{session_id}")),
+            Some(&format!("{namespace}reclaim-{session_id}")),
         )
         .unwrap();
     let mut session = crate::store::tests::make_test_session();
@@ -2254,7 +2262,7 @@ fn latest_reclaim_reason(f: &Fixture) -> (String, i64) {
 #[test]
 fn a_recovery_required_item_with_a_gone_root_and_a_kept_ref_is_adopted_and_unfences_the_session_9140()
  {
-    let mut f = fixture();
+    let mut f = settlement_fixture();
     let tip = git(&f.repo, &["rev-parse", &format!("refs/heads/{}", f.branch)]);
     seed_recovery_required_item(&mut f, &tip);
     remove_external(&f);
@@ -2291,7 +2299,7 @@ fn a_recovery_required_item_with_a_gone_root_and_a_kept_ref_is_adopted_and_unfen
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-03"))]
 #[test]
 fn a_recovery_required_item_whose_ref_is_gone_is_reported_once_and_never_released_9140() {
-    let mut f = fixture();
+    let mut f = settlement_fixture();
     let tip = git(&f.repo, &["rev-parse", &format!("refs/heads/{}", f.branch)]);
     let run_id = seed_recovery_required_item(&mut f, &tip);
     remove_external(&f);
@@ -2314,7 +2322,7 @@ fn a_recovery_required_item_whose_ref_is_gone_is_reported_once_and_never_release
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-03"))]
 #[test]
 fn a_recovery_required_item_whose_ref_does_not_hold_its_source_is_not_released_9140() {
-    let mut f = fixture();
+    let mut f = settlement_fixture();
     let unrelated = {
         git(&f.repo, &["checkout", "-q", "--orphan", "unrelated"]);
         git(
@@ -2345,7 +2353,7 @@ fn a_recovery_required_item_whose_ref_does_not_hold_its_source_is_not_released_9
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-03"))]
 #[test]
 fn a_recovery_required_item_with_an_existing_root_or_quarantine_is_unchanged_9140() {
-    let mut f = fixture();
+    let mut f = settlement_fixture();
     let tip = git(&f.repo, &["rev-parse", &format!("refs/heads/{}", f.branch)]);
     let run_id = seed_recovery_required_item(&mut f, &tip);
     run(&mut f, false);
@@ -2382,7 +2390,7 @@ fn a_recovery_required_item_with_an_existing_root_or_quarantine_is_unchanged_914
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-03"))]
 #[test]
 fn a_stuck_item_is_reported_only_to_a_grant_that_owns_its_session_9140() {
-    let mut f = fixture();
+    let mut f = settlement_fixture();
     let tip = git(&f.repo, &["rev-parse", &format!("refs/heads/{}", f.branch)]);
     seed_recovery_required_item(&mut f, &tip);
     remove_external(&f);
@@ -2426,7 +2434,7 @@ fn a_stuck_item_is_reported_only_to_a_grant_that_owns_its_session_9140() {
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-03"))]
 #[test]
 fn a_pending_settlement_item_is_judged_before_ordinary_retained_roots_9140() {
-    let mut f = fixture();
+    let mut f = settlement_fixture();
     let tip = git(&f.repo, &["rev-parse", &format!("refs/heads/{}", f.branch)]);
     seed_recovery_required_item(&mut f, &tip);
     let (base, repo) = (f.base.clone(), f.repo.clone());

@@ -74,6 +74,7 @@ fn every_production_handoff_reader_classifies_model_intake_8227() {
     }
     let mut unclassified = Vec::new();
     let mut operator_reads = 0;
+    let mut replacement_guards = 0;
     let mut readers = 0;
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
@@ -90,6 +91,22 @@ fn every_production_handoff_reader_classifies_model_intake_8227() {
                 // #9145: The rowid watermark invalidates dispatch caches without reading handoff evidence.
                 let dispatch_watermark = before.ends_with("\"SELECT COALESCE(MAX(rowid),0) ")
                     && rest == "FROM issue_handoffs";
+                // #1668: The append-only trigger must reject duplicate keys even when the original row is intake evidence.
+                if file.ends_with("rsid-store/src/store/seed_schema.rs")
+                    && text[..at].ends_with(
+                        "CREATE TRIGGER issue_handoffs_no_replace BEFORE INSERT ON issue_handoffs\nWHEN EXISTS(SELECT 1 ",
+                    )
+                    && text[at..].starts_with(
+                        "FROM issue_handoffs
+    WHERE (issue_id=NEW.issue_id AND sequence=NEW.sequence)
+       OR (author_session_id=NEW.author_session_id
+           AND idempotency_key=NEW.idempotency_key))
+BEGIN SELECT RAISE(ABORT,'issue handoffs are never replaced'); END;",
+                    )
+                {
+                    replacement_guards += 1;
+                    continue;
+                }
                 if text[at + rest.len()..]
                     .strip_prefix("\",")
                     .is_some_and(|tail| tail.trim_start().starts_with(INTAKE_CLASSIFIED))
@@ -114,6 +131,10 @@ fn every_production_handoff_reader_classifies_model_intake_8227() {
     assert!(
         readers > 20,
         "the scan found the handoff readers: {readers}"
+    );
+    assert_eq!(
+        replacement_guards, 1,
+        "only the Seed append-only trigger checks both unique keys"
     );
     assert_eq!(
         operator_reads, 2,

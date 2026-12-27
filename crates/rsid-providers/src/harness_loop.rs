@@ -48,6 +48,7 @@ use crate::worker_isolation::{
 
 mod catalog;
 mod endpoint;
+pub mod keys;
 use catalog::{Profile, Selection, Tool};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +101,10 @@ fn fence_refusal(mode: WorkerFsIsolationMode, abi: Option<i64>) -> Option<RouteR
     })
 }
 
-pub fn initialize() {
+/// `named` is the home as the operator gave it, `memory_excluded` whether a
+/// core dump of this process leaves its memory out.
+pub fn initialize(home: &Path, named: &Path, memory_excluded: bool) -> std::io::Result<()> {
+    keys::initialize(home, named, memory_excluded)?;
     #[cfg(feature = "harness-fixture")]
     {
         let vault = crate::vault::VaultHandleBuilder::new(Arc::default())
@@ -116,6 +120,7 @@ pub fn initialize() {
     if let Err(error) = catalog::get() {
         tracing::error!(%error, "Harness unavailable");
     }
+    Ok(())
 }
 
 fn resolve(
@@ -124,11 +129,10 @@ fn resolve(
 ) -> std::result::Result<Selection<'static>, RouteRefusal> {
     let selected = catalog::get()?.select(model, Profile::price)?;
     let id = &selected.profile.model;
-    selected.route.preflight(
-        id,
-        runtime.openrouter_route_resolution(id).0,
-        selected.route.keyed(),
-    )?;
+    keys::RouteKey(selected.route).resolve(&selected.route.endpoint)?;
+    selected
+        .route
+        .preflight(id, runtime.openrouter_route_resolution(id).0, true)?;
     if let Some(reason) = selected
         .route
         .operator_refusal(runtime)

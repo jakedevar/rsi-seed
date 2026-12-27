@@ -208,6 +208,15 @@ fn tokenless_worker_gets_two_reads() {
         }
     }
 
+    instance
+        .client()
+        .call(
+            "SetHarnessKey",
+            json!({"route":"openrouter","key":"made-up-9680"}),
+        )
+        .unwrap();
+    let path = instance.home.join("daemon.harness-keys");
+    let before = fs::read(&path).unwrap();
     let job_uuid = Uuid::new_v4();
     let restricted_cgroups = [
         format!(
@@ -234,6 +243,19 @@ fn tokenless_worker_gets_two_reads() {
 
     for cgroup in &restricted_cgroups {
         set_peer_cgroup(&view, cgroup);
+        for (method, params) in [
+            (
+                "SetHarnessKey",
+                json!({"route":"openrouter","key":"not-allowed"}),
+            ),
+            ("ClearHarnessKey", json!({"route":"openrouter"})),
+        ] {
+            let err = exchange_with_token(&instance.socket, method, params, None)
+                .error
+                .unwrap();
+            assert_eq!(refusal_code(&err), Some(REASON_WORKER_SCOPE_DENIED));
+            assert!(fs::read(&path).unwrap() == before);
+        }
         for method in &methods {
             let reply = exchange_with_token(&instance.socket, method, Value::Null, None);
             if matches!(method.as_str(), "GetHealthStatus" | "GetDaemonCapabilities") {
@@ -585,6 +607,12 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     // The catalog above proves this worker token was admitted in its exact unit.
     // Use well-formed operator parameters so invalid input cannot mask a route.
     for (method, params) in [
+        (
+            "SetHarnessKey",
+            json!({"route":"openrouter","key":"not-allowed"}),
+        ),
+        ("ClearHarnessKey", json!({"route":"openrouter"})),
+        ("GetHarnessKeys", json!({})),
         ("GetModelControlStatus", json!({"recent_limit":12})),
         (
             "UpdateModelControlPolicy",
@@ -612,6 +640,7 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
         assert_eq!(refusal_code(&error), Some(AGENT_VERB_NOT_IN_SEED));
     }
 
+    assert!(!instance.home.join("daemon.harness-keys").exists());
     // #9635: T-only dispatch: operator methods (including F3 reads and Launch/Interrupt) -> worker_scope_operator_rpc_denied.
     for op_method in [
         "GetSession",
@@ -1351,7 +1380,7 @@ fn catalog_equals_dispatch_and_seedd_source_invariants() {
     }
 
     // #9635: Static AST guard 1 — `crates/seedd/src/**` NEVER calls `update_session_parent`.
-    let seedd_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let seedd_src = Path::new(rsi_common::manifest_dir!()).join("src");
     let mut files = Vec::new();
     collect_rs_files(&seedd_src, &mut files);
     assert!(!files.is_empty());

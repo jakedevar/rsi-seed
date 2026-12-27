@@ -22,6 +22,7 @@ fn print_usage(writer: &mut impl std::io::Write) -> std::io::Result<()> {
          usage: seed-rpc <AGENT_VERB> --params JSON --validate\n\
          usage: seed-rpc scratch-quota [PATH]   (scratch filesystem quota options and your usage)\n\
          usage: seed-rpc run-bounded SECONDS STDOUT STDERR BINARY [ARGS...]   (local subprocess deadline)\n\
+         usage: seed-rpc run-session --operator-key-stdin [OPTIONS]   (run one session and print JSON result)\n\
          --params takes inline JSON, @FILE, or - (stdin; needs no scratch file).\n\
          \n\
          Socket resolution: --socket, then SEED_DAEMON_SOCKET_PATH, then SEED_SOCKET/default.\n\
@@ -169,6 +170,17 @@ fn main() -> ExitCode {
             &raw_args[1..],
             &mut std::io::stdout().lock(),
         ));
+    }
+    // #9681: `seed-rpc run-session ...` runs one operator session over the daemon
+    // socket using the operator key from stdin and prints one JSON result object.
+    if raw_args.first().map(String::as_str) == Some("run-session") {
+        let code = rsi_common::seed_run_session::cli_main(
+            &raw_args[1..],
+            std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        );
+        return ExitCode::from(code);
     }
     // #1049/#1097: the Claude PreToolUse/PostToolUse hook (mail delivery and
     // large-output spill). Handled before the verb parser: it is not a verb,

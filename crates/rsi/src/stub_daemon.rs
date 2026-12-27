@@ -20,7 +20,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use uuid::Uuid;
 
-pub(crate) const SERVED_METHODS: [&str; 18] = [
+pub(crate) const SERVED_METHODS: [&str; 21] = [
+    "GetHarnessKeys",
+    "SetHarnessKey",
+    "ClearHarnessKey",
     "GetDaemonCapabilities",
     "GetDaemonInfo",
     "GetHealthStatus",
@@ -373,6 +376,9 @@ fn handle(state: &mut Shared, method: &str, params: &Value) -> Result<Value, Ref
         return Err(not_found(method));
     }
     match method {
+        "GetHarnessKeys" | "SetHarnessKey" | "ClearHarnessKey" => {
+            Ok(json!([{"route":"sample","slot":"example","is_set":false,"set_at":null}]))
+        }
         "GetDaemonCapabilities" => encode(&state.fixtures.capabilities),
         "GetDaemonInfo" => encode(&state.fixtures.daemon_info),
         "GetHealthStatus" => encode(&state.fixtures.health),

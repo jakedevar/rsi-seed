@@ -46,6 +46,7 @@ use rsi_common::types::{
     SandboxCustodyTransitionV1, SandboxKind, SandboxSpec, Session, SessionKind, SessionProvider,
     SessionStatus, TurnMetric,
 };
+use rsi_common::worker_fs_isolation::WorkerFsIsolationMode;
 use rsid_core::error::{DaemonError, Result};
 use rsid_providers::claude::{LaunchConfig, StreamEvent};
 use rsid_providers::harness_loop::HarnessTurn;
@@ -75,7 +76,7 @@ use rsid_providers::provider_spawn::{
 use rsid_providers::starting_session::build_starting_session;
 use rsid_store::model_control::{
     AdmissionDecision, AdmissionPermit, InvocationCompletion, admit_launch_invocation_with_facts,
-    complete_invocation,
+    admit_tentative_launch_invocation, complete_invocation,
 };
 use rsid_store::store::manager_actions::OperatorPause;
 use rsid_store::store::turns::{AnswerTarget, ContinueAttempt, ContinueCommit};
@@ -373,6 +374,11 @@ impl Turns {
     }
 }
 
+fn record_unfenced(daemon: &Daemon, session_id: Uuid, invocation_id: Uuid) -> Result<()> {
+    let name = format!("session {session_id}");
+    crate::unfenced::starting(&daemon.home, name, invocation_id)
+}
+
 /// What this daemon launches: the command-line providers and the native
 /// Harness loop. Every other route needs something this step does not have
 /// (the app-server protocol, credentials routing) and is refused by name.
@@ -646,20 +652,55 @@ async fn ensure_worker_slice(_daemon: &Arc<Daemon>) -> Result<()> {
     Ok(())
 }
 
-async fn admit(
+/// Admit one choice of model and effort for a turn. A resumed turn records the
+/// session's prior token totals as the invocation's baseline (#7763, #1000) so
+/// Model Control settles only this turn's delta. #9679: a `tentative` choice is
+/// one the turn can do without; its refusal leaves only a denied audit row.
+async fn admit_turn(
     daemon: &Arc<Daemon>,
     config: &mut LaunchConfig,
     facts: &LaunchAdmissionFacts<'_>,
+    continued: Option<&Session>,
+    tentative: bool,
 ) -> Result<AdmissionDecision> {
     crate::model_control::resolve_turn_choice(daemon, config, facts).await?;
-    admit_launch_invocation_with_facts(
-        &daemon.store,
-        launch_admission_request(config, facts),
-        &daemon.bus,
-        None,
-        None,
-    )
-    .await
+    let mut request = launch_admission_request(config, facts);
+    // #9667: a Harness row is one request with its own usage, not a growing session total.
+    if let Some(session) = continued
+        && facts.provider != SessionProvider::Harness
+    {
+        request.baseline_input_tokens = session_prompt_baseline(session);
+        request.baseline_output_tokens = session.total_output_tokens.unwrap_or(0);
+        request.baseline_cache_creation_tokens = session.total_cache_creation_tokens.unwrap_or(0);
+        request.baseline_cache_read_tokens = session.total_cache_read_tokens.unwrap_or(0);
+    }
+    if tentative {
+        return admit_tentative_launch_invocation(&daemon.store, request, &daemon.bus).await;
+    }
+    admit_launch_invocation_with_facts(&daemon.store, request, &daemon.bus, None, None).await
+}
+
+/// #9679: admit a turn whose plan replaced `plain`, the model and effort it had.
+/// When the plan's choice is refused, the plan is dropped and its failure
+/// recorded there and then. The plain choice is then admitted once, as it would
+/// be with no policy, and a refusal it earns is the turn's own.
+async fn admit_planned(
+    daemon: &Arc<Daemon>,
+    config: &mut LaunchConfig,
+    facts: &LaunchAdmissionFacts<'_>,
+    continued: Option<&Session>,
+    plain: Option<policy::PlainChoice>,
+    turn_policy: &mut policy::TurnPolicy,
+) -> Result<AdmissionDecision> {
+    if let Some(plain) = plain {
+        if let Ok(decision) = admit_turn(daemon, config, facts, continued, true).await {
+            return Ok(decision);
+        }
+        (config.model, config.effort) = plain;
+        let is_resume = continued.is_some();
+        *turn_policy = policy::refused_at_admission(daemon, facts.session_id, is_resume).await;
+    }
+    admit_turn(daemon, config, facts, continued, false).await
 }
 
 type ReapedSlot = oneshot::Receiver<(TurnReservation, bool)>;
@@ -955,6 +996,13 @@ async fn spawn_checked(
             event_bus: Arc::clone(&daemon.bus),
             model_call_settlements: daemon.settlements.handle()?,
         };
+        // #9680: an unfenced start is recorded before its process exists. The
+        // spawn gate is held, so the mode is the one it starts under.
+        let unfenced = provider != SessionProvider::Harness
+            && daemon.runtime.worker_fs_isolation() != WorkerFsIsolationMode::Enforce;
+        if unfenced {
+            record_unfenced(daemon, session_id, permit.invocation_id())?;
+        }
         if let Some((tx, is_agent_continue)) = commit_tx {
             seq = Some(run_continue_tx(daemon, tx, is_agent_continue, &mut tx_state).await?);
         }
@@ -964,6 +1012,9 @@ async fn spawn_checked(
             Some(turn) => Ok(start_harness_turn(&launcher, turn, config, guard, &stamp)),
             None => spawn_provider_process(provider, config, &launcher, permit, guard, &stamp),
         });
+        if unfenced && let Ok((process, ..)) = &out {
+            crate::unfenced::started(&daemon.home, permit.invocation_id(), process.leader_pid());
+        }
         // #1633: persist macOS provider pid/start_time/argv at spawn; fail closed by stopping/reaping or quarantining custody until ESRCH.
         // #9635: Revoke the minted session token before any macOS post-fork kill signal is sent.
         #[cfg(target_os = "macos")]
@@ -989,7 +1040,15 @@ async fn spawn_checked(
     }
     let spawned = launched.is_ok() || quarantined.is_some();
     if spawned {
-        gate.started(session_id);
+        // Recorded above unless the mode said the fence would confine it.
+        if !gate.started(session_id) && provider != SessionProvider::Harness {
+            let enforced = daemon.runtime.worker_fs_isolation() == WorkerFsIsolationMode::Enforce;
+            if enforced
+                && let Err(error) = record_unfenced(daemon, session_id, permit.invocation_id())
+            {
+                tracing::error!(%session_id, %error, "an unconfined start could not be recorded");
+            }
+        }
     } else {
         drop(gate);
     }
@@ -2258,15 +2317,17 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         inject_harness_preamble: false,
         ..LaunchConfig::for_query(original_query.clone())
     };
-    // #9603: Evaluate constrained turn policy before admission/sandbox allocation so
-    // #9603: integrity/execution/pin failures fail closed cleanly before provider spawn
-    // #9603: and valid unpinned model/effort recommendations enter admission cleanly.
-    let policy_eval = policy::evaluate_turn_policy(
+    // #9603: Evaluate constrained turn policy before admission/sandbox allocation so a
+    // #9603: tampered policy refuses cleanly before provider spawn and an accepted
+    // #9603: unpinned model/effort recommendation enters admission cleanly. #9679: any
+    // #9679: other policy failure leaves `config` as the plain turn has it.
+    let mut turn_policy = policy::evaluate_turn_policy(
         daemon,
         policy::TurnPolicyInput {
             session_id,
             fallback_project_id: project_id,
             use_immutable_provenance_for_snapshot: false,
+            launch_working_dir: Some(&working_dir),
             turn_number: 1,
             is_resume: false,
             provider,
@@ -2280,9 +2341,9 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         },
     )
     .await?;
-    if let Some(evaluated) = policy_eval.as_ref() {
-        policy::apply_plan_model_and_effort(daemon, provider, &mut config, evaluated);
-    }
+    let plain_choice = turn_policy.0.as_mut().and_then(|evaluated| {
+        policy::apply_plan_model_and_effort(provider, &mut config, evaluated)
+    });
     ensure_worker_slice(daemon).await?;
     let facts = LaunchAdmissionFacts {
         session_id,
@@ -2305,7 +2366,17 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
             format!("session {session_id} already has a turn running"),
         )
     })?;
-    let permit = match admit(daemon, &mut config, &facts).await? {
+    let decision = admit_planned(
+        daemon,
+        &mut config,
+        &facts,
+        None,
+        plain_choice,
+        &mut turn_policy,
+    )
+    .await?;
+    let (policy_eval, policy_failure) = turn_policy;
+    let permit = match decision {
         AdmissionDecision::Admitted(permit) => permit,
         AdmissionDecision::Duplicate { invocation_id } => {
             return Err(refusal(
@@ -2391,6 +2462,8 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         drop(registration);
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
+    // #9679: the session row exists now, so a dropped policy can be named on it.
+    let policy_sequence = policy::record_policy_failure(daemon, policy_failure).await;
     // #9598, #9668: record immutable launch (working_dir, project_id) and operator
     // pin provenance durably at admission before dropping REGISTRATIONS or spawning
     // the provider (including when policy is absent/disabled).
@@ -2427,24 +2500,10 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
         return Err(error);
     }
-    // #9603: Now that immutable launch provenance is persisted and `sessions.query`
-    // #9603: holds only the clean user text, resolve on-demand D2 recall via immutable
-    // #9603: provenance and compose the delimited prompt tail before provider spawn.
+    // #9603: `sessions.query` holds only the clean user text; the admitted plan adds
+    // #9603: its recall and guidance to the provider prompt alone.
     if let Some(evaluated) = policy_eval.as_ref() {
-        match policy::compose_provider_query(daemon, session_id, &original_query, evaluated).await {
-            Ok(composed) => {
-                config.query = composed;
-            }
-            Err(error) => {
-                permit.release_dispatch_hold();
-                let root = session.sandbox_root.clone();
-                let stop = format!("policy_tail_failed: {error}");
-                let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
-                let failed = FailedStart(session_id, root, permit, row, true, None);
-                fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
-                return Err(error);
-            }
-        }
+        config.query = policy::compose_provider_query(session_id, &original_query, evaluated);
     }
 
     // #9521: the sandbox is authenticated and its execution scratch made; the
@@ -2529,7 +2588,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                     kill_guard,
                     process,
                     events,
-                    sequence: 0,
+                    sequence: policy_sequence,
                     prior_turn_number: 0,
                     prior_meaningful_output: false,
                     prior_cost_usd: None,
@@ -2625,12 +2684,13 @@ pub(crate) async fn launch_child_session(
         ..LaunchConfig::for_query(original_query.clone())
     };
     // #9646: Agent-supplied `model`/`effort` are never operator pins; keep both pin flags false.
-    let policy_eval = policy::evaluate_turn_policy(
+    let mut turn_policy = policy::evaluate_turn_policy(
         daemon,
         policy::TurnPolicyInput {
             session_id: child_session_id,
             fallback_project_id: spec.project_id,
             use_immutable_provenance_for_snapshot: false,
+            launch_working_dir: Some(&spec.working_dir),
             turn_number: 1,
             is_resume: false,
             provider: spec.provider,
@@ -2644,9 +2704,9 @@ pub(crate) async fn launch_child_session(
         },
     )
     .await?;
-    if let Some(evaluated) = policy_eval.as_ref() {
-        policy::apply_plan_model_and_effort(daemon, spec.provider, &mut config, evaluated);
-    }
+    let plain_choice = turn_policy.0.as_mut().and_then(|evaluated| {
+        policy::apply_plan_model_and_effort(spec.provider, &mut config, evaluated)
+    });
     require_harness_route(daemon, spec.provider, config.model.as_deref())?;
     ensure_worker_slice(daemon).await?;
     let facts = LaunchAdmissionFacts {
@@ -2669,7 +2729,17 @@ pub(crate) async fn launch_child_session(
                 format!("session {child_session_id} already has a turn running"),
             )
         })?;
-    let permit = match admit(daemon, &mut config, &facts).await? {
+    let decision = admit_planned(
+        daemon,
+        &mut config,
+        &facts,
+        None,
+        plain_choice,
+        &mut turn_policy,
+    )
+    .await?;
+    let (policy_eval, policy_failure) = turn_policy;
+    let permit = match decision {
         AdmissionDecision::Admitted(permit) => permit,
         AdmissionDecision::Duplicate { invocation_id } => {
             return Err(refusal(
@@ -2784,6 +2854,8 @@ pub(crate) async fn launch_child_session(
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
 
+    let policy_sequence = policy::record_policy_failure(daemon, policy_failure).await;
+
     // #9646, #9668: Atomically recheck caller's current `sessions.project_id` (guarding against
     // #9646, #9668: concurrent `UpdateSessionProject` during `Sandboxes::allocate` for both bound
     // #9646, #9668: and unbound spawns), record durable launch provenance with `(0, 0)` operator
@@ -2890,29 +2962,7 @@ pub(crate) async fn launch_child_session(
     }
 
     if let Some(evaluated) = policy_eval.as_ref() {
-        match policy::compose_provider_query(daemon, child_session_id, &original_query, evaluated)
-            .await
-        {
-            Ok(composed) => {
-                config.query = composed;
-            }
-            Err(error) => {
-                permit.release_dispatch_hold();
-                let root = session.sandbox_root.clone();
-                let stop = format!("policy_tail_failed: {error}");
-                let row = FailedRow::Settle(session, SessionStatus::Failed, stop, false);
-                let failed = FailedStart(
-                    child_session_id,
-                    root,
-                    permit,
-                    row,
-                    true,
-                    Some(spec.receipt_key),
-                );
-                fail_start(daemon, failed, &reservation.slot, Ok(false)).await?;
-                return Err(error);
-            }
-        }
+        config.query = policy::compose_provider_query(child_session_id, &original_query, evaluated);
     }
 
     let mut res = Some(reservation);
@@ -3030,7 +3080,7 @@ pub(crate) async fn launch_child_session(
                     kill_guard,
                     process,
                     events,
-                    sequence: 0,
+                    sequence: policy_sequence,
                     prior_turn_number: 0,
                     prior_meaningful_output: false,
                     prior_cost_usd: None,
@@ -3071,29 +3121,6 @@ pub(crate) async fn launch_child_session(
             Err(f.error)
         }
     }
-}
-
-/// Admission helper for resumed turns that records the session's prior token
-/// totals as the invocation's baseline (#7763, #1000) so Model Control settles
-/// only this turn's delta.
-async fn admit_continued(
-    daemon: &Arc<Daemon>,
-    config: &mut LaunchConfig,
-    facts: &LaunchAdmissionFacts<'_>,
-    session: &Session,
-) -> Result<AdmissionDecision> {
-    crate::model_control::resolve_turn_choice(daemon, config, facts).await?;
-    let mut request = launch_admission_request(config, facts);
-    // #9667: a Harness row is one request with its own usage, not a growing session total.
-    if facts.provider == SessionProvider::Harness {
-        return admit_launch_invocation_with_facts(&daemon.store, request, &daemon.bus, None, None)
-            .await;
-    }
-    request.baseline_input_tokens = session_prompt_baseline(session);
-    request.baseline_output_tokens = session.total_output_tokens.unwrap_or(0);
-    request.baseline_cache_creation_tokens = session.total_cache_creation_tokens.unwrap_or(0);
-    request.baseline_cache_read_tokens = session.total_cache_read_tokens.unwrap_or(0);
-    admit_launch_invocation_with_facts(&daemon.store, request, &daemon.bus, None, None).await
 }
 
 pub(crate) struct Resume {
@@ -3643,49 +3670,46 @@ async fn start_continued_turn(
         .unwrap_or(0)
         .saturating_add(1)
         .max(2);
-    let policy_applied: Result<()> = async {
-        if let Some(evaluated) = policy::evaluate_turn_policy(
-            daemon,
-            policy::TurnPolicyInput {
-                session_id,
-                fallback_project_id: session.project_id,
-                use_immutable_provenance_for_snapshot: true,
-                turn_number,
-                is_resume: true,
-                provider,
-                requested_model: config.model.clone(),
-                requested_effort: config.effort.clone(),
-                pin_source: policy::TurnPolicyPinSource::DurableOrLegacyFallback,
-                query: &provider_prompt,
-            },
-        )
-        .await?
-        {
-            policy::apply_plan_model_and_effort(daemon, provider, &mut config, &evaluated);
-            config.query =
-                policy::compose_provider_query(daemon, session_id, &provider_prompt, &evaluated)
-                    .await?;
-        }
-        Ok(())
-    }
+    let judged = policy::evaluate_turn_policy(
+        daemon,
+        policy::TurnPolicyInput {
+            session_id,
+            fallback_project_id: session.project_id,
+            use_immutable_provenance_for_snapshot: true,
+            launch_working_dir: None,
+            turn_number,
+            is_resume: true,
+            provider,
+            requested_model: config.model.clone(),
+            requested_effort: config.effort.clone(),
+            pin_source: policy::TurnPolicyPinSource::DurableOrLegacyFallback,
+            query: &provider_prompt,
+        },
+    )
     .await;
-    if let Err(error) = policy_applied {
-        if let Some(message_id) = queued_message_id {
-            let reason = short_hold_reason(&error);
-            let cancelled = cancel.is_cancelled();
-            let _ = daemon
-                .write(move |store| {
-                    crate::agent_wakes::withdraw_or_requeue_pre_spawn(
-                        store,
-                        message_id,
-                        Some(&reason),
-                        cancelled,
-                    )
-                })
-                .await;
+    let mut turn_policy = match judged {
+        Ok(turn_policy) => turn_policy,
+        Err(error) => {
+            if let Some(message_id) = queued_message_id {
+                let reason = short_hold_reason(&error);
+                let cancelled = cancel.is_cancelled();
+                let _ = daemon
+                    .write(move |store| {
+                        crate::agent_wakes::withdraw_or_requeue_pre_spawn(
+                            store,
+                            message_id,
+                            Some(&reason),
+                            cancelled,
+                        )
+                    })
+                    .await;
+            }
+            return Err(ContinueStartError::PreSpawn(error));
         }
-        return Err(ContinueStartError::PreSpawn(error));
-    }
+    };
+    let plain_choice = turn_policy.0.as_mut().and_then(|evaluated| {
+        policy::apply_plan_model_and_effort(provider, &mut config, evaluated)
+    });
     if let Err(error) = ensure_worker_slice(daemon).await {
         if let Some(message_id) = queued_message_id {
             let reason = short_hold_reason(&error);
@@ -3730,11 +3754,19 @@ async fn start_continued_turn(
         if cancel.is_cancelled() {
             return Err(refusal("model_invocation_cancelled", "interrupted"));
         }
-        let decision = admit_continued(daemon, &mut config, &facts, &session).await?;
+        let decision = admit_planned(
+            daemon,
+            &mut config,
+            &facts,
+            Some(&session),
+            plain_choice,
+            &mut turn_policy,
+        )
+        .await?;
         Ok((gate, decision))
     };
     let (gate, decision) = match admission.await {
-        Ok(pair) => pair,
+        Ok(admitted) => admitted,
         Err(error) => {
             if let Some(message_id) = queued_message_id {
                 let reason = short_hold_reason(&error);
@@ -3753,6 +3785,9 @@ async fn start_continued_turn(
             return Err(ContinueStartError::PreSpawn(error));
         }
     };
+    if let Some(evaluated) = turn_policy.0.as_ref() {
+        config.query = policy::compose_provider_query(session_id, &provider_prompt, evaluated);
+    }
     let permit = match decision {
         AdmissionDecision::Admitted(permit) => permit,
         AdmissionDecision::Duplicate { invocation_id } => {

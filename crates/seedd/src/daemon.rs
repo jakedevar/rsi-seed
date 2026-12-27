@@ -239,7 +239,7 @@ fn resolve_fence_default(
 impl Daemon {
     /// Everything before start-up recovery and binding the socket. Any error
     /// here ends the process before it listens.
-    fn start(bound: &identity::Bound) -> Res<Arc<Self>> {
+    fn start(bound: &identity::Bound, named: &std::path::Path) -> Res<Arc<Self>> {
         // Review 6d777bc2: inside its own worker slice the peer screen is off.
         crate::sandbox::refuse_own_worker_placement()?;
         let home_lock = claim_home(&bound.home)?;
@@ -252,7 +252,13 @@ impl Daemon {
         identity::initialize_process_ownership_namespace(&bound.socket)?;
 
         let config = Config::from_env();
-        rsid_providers::harness_loop::initialize();
+        let memory_excluded = rsi_common::harness_keys::disable_core_dumps()?;
+        if !memory_excluded {
+            tracing::warn!(
+                "/proc is not writable: a core dump of this daemon could hold its memory, so it keeps no Harness key"
+            );
+        }
+        rsid_providers::harness_loop::initialize(&bound.home, named, memory_excluded)?;
         let runtime = RuntimeConfig::from_config(&config);
         // #9591: open `seed.db` via the Seed-owned baseline schema entrypoint
         // so `seedd` skips the 238 legacy startup migrations and catalog validators.
@@ -263,6 +269,7 @@ impl Daemon {
         // installed runtime; without this call a CLI launch is silently `off`.
         rsid_providers::worker_isolation::install_runtime(Arc::clone(&runtime));
         let fence_default = resolve_fence_default(&store, &runtime)?;
+        crate::harness_keys::check_mode(&bound.home, runtime.worker_fs_isolation())?;
         tracing::info!(
             persisted_settings = applied,
             worker_fs_isolation = runtime.worker_fs_isolation().as_str(),
@@ -424,8 +431,8 @@ impl Daemon {
 
 /// Start, run start-up recovery before binding the socket, serve until a
 /// termination signal, stop cleanly.
-pub async fn run(bound: &identity::Bound) -> Res<()> {
-    let daemon = Daemon::start(bound)?;
+pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
+    let daemon = Daemon::start(bound, named)?;
     // #9522 W2: run start-up recovery BEFORE binding the socket. A hard
     // recovery error refuses to start with one clear line rather than serving
     // requests with wedged rows. Sessions whose scope is proven foreign or

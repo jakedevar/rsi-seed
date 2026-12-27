@@ -66,6 +66,7 @@ pub mod file_viewer;
 pub use rsi_tui_base::file_viewer_commands;
 pub use rsi_tui_base::form_text;
 pub use rsi_tui_base::git_gutter;
+pub mod harness_keys;
 pub mod input_bar;
 pub use rsi_tui_base::input_surface;
 /// Raw-key dispatch tables live in `rsi-tui-base` (#4228); their tests stay here

@@ -1513,6 +1513,12 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
             Err(err) if err.kind() == ErrorKind::PermissionDenied => println!("DB_EACCES"),
             other => eprintln!("DB_UNEXPECTED:{other:?}"),
         }
+        assert_eq!(
+            fs::File::open(seed_home.join("daemon.harness-keys"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
         match fs::File::open(seed_home.join("daemon.operator-key")) {
             Err(err) if err.kind() == ErrorKind::PermissionDenied => println!("KEY_EACCES"),
             other => eprintln!("KEY_UNEXPECTED:{other:?}"),
@@ -1538,6 +1544,14 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
     // #9664: Precondition — prove all three protected `<SEED_HOME>` targets exist on disk.
     assert!(instance.home.join("seed.db").is_file());
     assert!(instance.home.join("daemon.operator-key").is_file());
+    instance
+        .client()
+        .call(
+            "SetHarnessKey",
+            json!({"route":"openrouter","key":"made-up-job-9680"}),
+        )
+        .unwrap();
+    assert!(instance.home.join("daemon.harness-keys").is_file());
     assert!(instance.home.join("daemon.sock").exists());
 
     // #9664: Stage a copy of this test binary beside stand-in `cargo` in `instance.bin` so
@@ -2553,4 +2567,169 @@ fn s4a_i4_pgid_cancel_timeout_log_cap_wakes_archive_gate_restart_and_probation()
         bytes_before,
         "live seed.db bytes changed during probation gate"
     );
+}
+
+// #9680: a key is stored only when nothing unfenced that this daemon started can still run.
+#[cfg(target_os = "linux")]
+fn set_harness_key(instance: &Instance, view: &Path) -> Result<(), RpcError> {
+    set_peer_cgroup(view, "0::/\n");
+    instance
+        .client()
+        .call(
+            "SetHarnessKey",
+            json!({ "route": "openrouter", "key": "made-up-unfenced-9680" }),
+        )
+        .map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn enforce(instance: &Instance, view: &Path) {
+    set_peer_cgroup(view, "0::/\n");
+    instance
+        .client()
+        .call(
+            "UpdateDaemonConfig",
+            json!({ "field": "worker_fs_isolation", "value": "enforce" }),
+        )
+        .expect("worker_fs_isolation enforce");
+}
+
+#[cfg(target_os = "linux")]
+fn assert_key_refused_naming(instance: &Instance, view: &Path, running: &str) {
+    let error = set_harness_key(instance, view).expect_err("unfenced work is running");
+    assert_eq!(refusal_code(&error), Some("harness_fence_required"));
+    assert!(
+        error.message.contains(running),
+        "{running}: {}",
+        error.message
+    );
+    assert!(!instance.home.join("daemon.harness-keys").exists());
+}
+
+#[cfg(target_os = "linux")]
+fn submit_held_job(
+    instance: &Instance,
+    view: &Path,
+    worker: &LiveWorker,
+    tag: &str,
+) -> (String, i32) {
+    let submitted = call_as_worker(
+        instance,
+        view,
+        worker,
+        "AgentSubmitJob",
+        json!({
+            "kind": "build",
+            "idempotency_key": format!("held-{tag}"),
+            "params": { "command": "check", "package": format!("hold_{tag}") },
+        }),
+    )
+    .result
+    .expect("submit held job");
+    let id = submitted["id"].as_str().unwrap().to_string();
+    let started =
+        PathBuf::from(submitted["cwd"].as_str().unwrap()).join(format!(".job-started-{tag}"));
+    let pid = wait_for("the held job", || {
+        fs::read_to_string(&started).ok()?.trim().parse().ok()
+    });
+    (id, pid)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unfenced_job_still_running_refuses_a_harness_key_9680() {
+    let root = disk_scratch();
+    let repo = repository(&root.path().join("repo-9680-job"));
+    let (instance, view) = with_peer_cgroup(root.path(), "daemon-9680-job");
+    instance.install_provider(S4A_PROVIDER);
+    install_fake_cargo(&instance);
+    run_unfenced(&instance, &view);
+    let worker = launch_root_worker(&instance, &view, &repo, "parent 9680");
+    let (job, pid) = submit_held_job(&instance, &view, &worker, "open");
+    // The turn ends; its job runs on, unfenced.
+    release_worker(&instance, &view, &worker);
+    enforce(&instance, &view);
+    assert_key_refused_naming(&instance, &view, &format!("job {job}"));
+    fs::write(instance.bin.join("release-job-open"), "go\n").unwrap();
+    wait_for("the job's process", || pid_is_dead(pid).then_some(()));
+    wait_for("the key to be accepted", || {
+        set_harness_key(&instance, &view).ok()
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_an_unfenced_provider_leaves_behind_is_named_9680() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    let root = disk_scratch();
+    let repo = repository(&root.path().join("repo-9680-left"));
+    let (instance, view) = with_peer_cgroup(root.path(), "daemon-9680-left");
+    // The provider leaves a process in a session of its own behind.
+    let left = instance.bin.join("left-pid");
+    instance.install_provider(&format!(
+        "#!/bin/sh\nif [ ! -e '{left}' ]; then setsid /bin/sleep 60 </dev/null >/dev/null 2>&1 & printf '%s' \"$!\" > '{left}'; fi\n{}",
+        S4A_PROVIDER.strip_prefix("#!/bin/sh\n").expect("shell stand-in"),
+        left = left.display(),
+    ));
+    run_unfenced(&instance, &view);
+    let worker = launch_root_worker(&instance, &view, &repo, "parent 9680 left");
+    fs::write(
+        instance
+            .bin
+            .join(format!("release-{}-{}", worker.session_id, worker.turn)),
+        "go\n",
+    )
+    .unwrap();
+    // The provider exits. The daemon keeps its turn open for what it left.
+    let exited = instance
+        .bin
+        .join(format!("exited-{}-{}.txt", worker.session_id, worker.turn));
+    wait_for("the provider to exit", || exited.is_file().then_some(()));
+    let pid: i32 = fs::read_to_string(&left).unwrap().parse().unwrap();
+    enforce(&instance, &view);
+    assert_key_refused_naming(&instance, &view, &format!("session {}", worker.session_id));
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    // A test job's daemon may not signal inside its unit, so the operator's
+    // interrupt is what finishes the turn's cleanup.
+    wait_for("the key to be accepted", || {
+        let _ = instance.client().call(
+            "InterruptSession",
+            json!({ "session_id": worker.session_id }),
+        );
+        set_harness_key(&instance, &view).ok()
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unfenced_job_that_outlives_its_daemon_refuses_a_key_9680() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    let root = disk_scratch();
+    let repo = repository(&root.path().join("repo-9680-survivor"));
+    let (mut instance, view) = with_peer_cgroup(root.path(), "daemon-9680-survivor");
+    instance.install_provider(S4A_PROVIDER);
+    install_fake_cargo(&instance);
+    run_unfenced(&instance, &view);
+    let worker = launch_root_worker(&instance, &view, &repo, "parent 9680 survivor");
+    let (job, pid) = submit_held_job(&instance, &view, &worker, "survivor");
+    release_worker(&instance, &view, &worker);
+    enforce(&instance, &view);
+    kill(Pid::from_raw(instance.pid() as i32), Signal::SIGKILL).unwrap();
+    assert!(!instance.stop().success());
+    instance.spawn();
+    assert!(!pid_is_dead(pid), "the job died with its daemon");
+    set_peer_cgroup(&view, "0::/\n");
+    let error = set_harness_key(&instance, &view).expect_err("the survivor is running");
+    assert!(
+        error.message.contains(&format!("job {job}")),
+        "{}",
+        error.message
+    );
+    fs::write(instance.bin.join("release-job-survivor"), "go\n").unwrap();
+    wait_for("the survivor to end", || pid_is_dead(pid).then_some(()));
+    wait_for("the key to be accepted", || {
+        set_harness_key(&instance, &view).ok()
+    });
 }

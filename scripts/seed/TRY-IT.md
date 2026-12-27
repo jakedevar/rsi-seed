@@ -28,6 +28,40 @@ the command is `scripts/seed/try-it.sh --stand-in --preflight /var/tmp/seed-demo
    check mark on the session row. The reply appears above the list.
    In offline mode it reads **PONG from the stand-in provider**.
 
+## Set a Harness key
+
+Use the online Linux demo with the five matching programs. Start
+`scripts/seed/try-it.sh "$bins"` and choose **s** if prompted. From the
+session list press **F8**, select **openrouter** with the arrow keys,
+press **Enter**, paste the key into the hidden field and press **Enter**
+again. Check the set time. Press **Esc** to close. Repeat to replace it.
+To remove it press **Delete** on the route, then **Enter** to confirm.
+
+For a daemon that is already running, `seed key list`, `seed key set
+openrouter` and `seed key clear openrouter` need its `SEED_HOME` and socket.
+`set` reads one line from standard input and refuses visible terminal input.
+From another shell, with the demo running on Linux (bash):
+
+```bash
+home=/var/tmp/seed-demo/real/home
+read -rsp 'Key: ' key; echo
+printf '%s\n' "$key" |
+    SEED_HOME=$home SEED_DAEMON_SOCKET_PATH=$home/daemon.sock "$bins/seed" key set openrouter
+unset key
+```
+
+Keep keys out of shell arguments and history. The key stays set across demo
+runs. A host that ages files out of `/var/tmp` may remove it with the rest of
+the demo home.
+
+The Harness ignores provider key environment variables. The private file
+`daemon.harness-keys` under the Seed home contains plaintext keys (mode
+0600). Keep the home outside repositories and backups shared with others.
+The upgrade gate copies the database only, never the key file. Each key is bound to the route,
+slot and endpoint origin. Set it again after an origin change. Replacing or
+clearing takes effect on the next request, including in a running session.
+Keep worker isolation enforced while keys are stored.
+
 ## Rename, pin and follow up
 
 1. With the finished row selected, press **F2**. In **Rename Session**,

@@ -163,6 +163,50 @@ pub fn dispatch_with_timeout(
     }
 }
 
+/// Read and validate the 32-byte operator key from stdin for launcher/CLI use.
+/// Agent sessions are refused so a worker can never present an operator key.
+#[cfg(unix)]
+pub fn read_launcher_operator_key(
+    input: impl std::io::Read,
+) -> std::io::Result<crate::rpc::AgentTransportBearer> {
+    if [identity::ENV_SESSION_TOKEN, identity::ENV_SESSION_ID]
+        .iter()
+        .any(|name| identity::env_var_os(name).is_some())
+    {
+        return Err(std::io::Error::other(
+            "agent session cannot present an operator key",
+        ));
+    }
+    crate::rpc::operator_key_from(input)
+}
+
+/// Dispatch one operator RPC using a previously read launcher operator key and
+/// an explicit timeout budget, verifying the private 0600 non-symlink socket.
+#[cfg(unix)]
+pub fn dispatch_with_operator_key(
+    socket: &Path,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+    key: &crate::rpc::AgentTransportBearer,
+) -> std::io::Result<RpcResponse> {
+    if timeout.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "daemon RPC timeout must be nonzero",
+        ));
+    }
+    if [identity::ENV_SESSION_TOKEN, identity::ENV_SESSION_ID]
+        .iter()
+        .any(|name| identity::env_var_os(name).is_some())
+    {
+        return Err(std::io::Error::other(
+            "agent session cannot present an operator key",
+        ));
+    }
+    dispatch_unix(socket, method, params, timeout, Some(key.clone()))
+}
+
 /// Only the launcher's explicit stdin mode supplies a key. The ordinary
 /// client, hooks and MCP transport never look for an operator credential.
 #[cfg(unix)]
@@ -172,16 +216,8 @@ pub fn dispatch_for_launcher(
     params: Value,
     input: impl std::io::Read,
 ) -> std::io::Result<RpcResponse> {
-    if [identity::ENV_SESSION_TOKEN, identity::ENV_SESSION_ID]
-        .iter()
-        .any(|name| identity::env_var_os(name).is_some())
-    {
-        return Err(std::io::Error::other(
-            "agent session cannot present an operator key",
-        ));
-    }
-    let key = crate::rpc::operator_key_from(input)?;
-    dispatch_unix(socket, method, params, default_timeout(method), Some(key))
+    let key = read_launcher_operator_key(input)?;
+    dispatch_with_operator_key(socket, method, params, default_timeout(method), &key)
 }
 
 #[cfg(unix)]

@@ -38620,6 +38620,13 @@ fn insert_v94_settlement_run_fixture(
     Ok(())
 }
 
+// #1668: The settlement journal and snapshot validator share a namespace distinct from ordinary Seed branches.
+pub(crate) fn settlement_branch_namespace() -> &'static str {
+    rsi_common::identity::SETTLEMENT_SOURCE_REF_PREFIX
+        .strip_prefix("refs/heads/")
+        .expect("settlement refs must be local branches")
+}
+
 fn seed_v94_settlement_projection_fixture(
     store: &mut Store,
     key: &str,
@@ -38634,17 +38641,7 @@ fn seed_v94_settlement_projection_fixture(
 
     let repository_identity = format!("repo:v95-normalize:{key}");
     let canonical_repo_dir = format!("/tmp/v95-normalize-repo-{key}");
-    // The settlement journal's `source_ref` CHECK is part of a released catalog
-    // and takes only the old namespace (see the constant), so a frozen V94
-    // journal is written in it. A current journal is given the branch a seed
-    // session really has, which the store refuses until that changes.
-    let namespace = if schema_version(&store.conn) == 94 {
-        rsi_common::identity::SETTLEMENT_SOURCE_REF_PREFIX
-            .trim_start_matches("refs/heads/")
-            .to_string()
-    } else {
-        format!("{}/", rsi_common::identity::BRANCH_PREFIX)
-    };
+    let namespace = settlement_branch_namespace();
     let mut items = Vec::new();
     for (index, _) in phases.iter().enumerate() {
         let mut session = make_test_session();

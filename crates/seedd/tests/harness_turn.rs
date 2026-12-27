@@ -1,6 +1,8 @@
 // #9667: the native Harness on the built daemon over its socket, against a loopback model server; no provider CLI, key or outside network is used.
 #![cfg(target_os = "linux")]
 
+#[path = "support/harness_keys.rs"]
+mod harness_keys;
 mod support;
 
 use std::collections::VecDeque;
@@ -21,7 +23,7 @@ use support::{Client, Instance, disk_scratch, repository};
 use uuid::Uuid;
 
 const MODEL: &str = "z-ai/glm-5.3-flash";
-// #9667: the constant the fixture build sends; a real-looking key in the environment must never be used.
+// The operator supplies this inert key through the real socket. Environment decoys must never be used.
 const INERT_KEY: &str = "inert-harness-fixture-key";
 const DECOY_KEY: &str = "decoy-environment-key-9667";
 
@@ -30,6 +32,8 @@ enum Reply {
     Text(&'static str),
     EmptyLengthStop,
     Unauthorized,
+    EchoError(&'static str),
+    Redirect(String),
     Hang,
 }
 
@@ -38,6 +42,8 @@ struct Served {
     replies: VecDeque<Reply>,
     requests: Vec<Value>,
     held: Vec<TcpStream>,
+    expected_key: Option<&'static str>,
+    connections: usize,
 }
 
 #[derive(Clone)]
@@ -54,6 +60,7 @@ impl ModelServer {
         let shared = Arc::clone(&served);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                shared.lock().unwrap().connections += 1;
                 answer(stream, &shared);
             }
         });
@@ -67,6 +74,14 @@ impl ModelServer {
             "an earlier turn left replies unused"
         );
         served.replies.extend(replies);
+    }
+
+    fn expect_key(&self, key: &'static str) {
+        self.served.lock().unwrap().expected_key = Some(key);
+    }
+
+    fn connections(&self) -> usize {
+        self.served.lock().unwrap().connections
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -94,10 +109,11 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Served>) {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).expect("body");
-    assert!(head.starts_with("POST /api/v1/chat/completions "), "{head}");
+    assert!(head.starts_with("POST /api/v1/chat/completions "));
+    let expected = shared.lock().unwrap().expected_key.unwrap_or(INERT_KEY);
     assert!(
         head.to_ascii_lowercase()
-            .contains(&format!("authorization: bearer {INERT_KEY}\r\n")),
+            .contains(&format!("authorization: bearer {expected}\r\n")),
         "the fixture must send only its inert key"
     );
     let mut served = shared.lock().expect("server");
@@ -117,6 +133,14 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Served>) {
             served.held.push(stream);
             return;
         }
+        Reply::Redirect(location) => {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            return;
+        }
+        Reply::EchoError(secret) => ("401 Unauthorized","application/json", json!({"error":{"message":secret}}).to_string()),
         Reply::Unauthorized => (
             "401 Unauthorized",
             "application/json",
@@ -287,6 +311,18 @@ fn keyed(server: &ModelServer) -> Vec<(String, String)> {
     env
 }
 
+fn install_keys(client: &mut Client) {
+    let rows: Vec<Value> = client.read("GetHarnessKeys", json!({}));
+    for row in rows {
+        client
+            .call(
+                "SetHarnessKey",
+                json!({"route":row["route"],"key":INERT_KEY}),
+            )
+            .unwrap();
+    }
+}
+
 fn set(client: &mut Client, field: &str, value: Value) {
     client
         .call(
@@ -335,6 +371,7 @@ fn an_ineligible_harness_launch_is_refused_by_name_and_leaves_nothing_9667() {
     let plain = one.work.join("plain");
     std::fs::create_dir_all(&plain).expect("plain directory");
     let mut client = one.client();
+    install_keys(&mut client);
     for (model, code) in [
         (None, "harness_model_required"),
         (Some("claude-opus-5-5"), "harness_model_not_approved"),
@@ -374,12 +411,6 @@ fn an_ineligible_harness_launch_is_refused_by_name_and_leaves_nothing_9667() {
     );
     // #9667: each operator restriction holds, and lifting it is enough.
     for (field, blocked, open, code) in [
-        (
-            "worker_fs_isolation",
-            json!("off"),
-            json!("enforce"),
-            "harness_fence_required",
-        ),
         (
             "api_route.openrouter",
             json!("codex_cli"),
@@ -454,6 +485,7 @@ fn a_harness_session_runs_fenced_tools_continues_and_counts_each_request_once_96
     let outside = one.work.join("outside.txt");
     std::fs::write(&outside, "never shown\n").expect("outside");
     let mut client = one.client();
+    install_keys(&mut client);
 
     // #9667: turn 1: a write inside the sandbox, recorded, and the final answer.
     server.script([
@@ -604,6 +636,7 @@ fn an_interrupted_or_lost_harness_turn_settles_counts_once_and_can_continue_9667
     let mut one = Instance::start_with_env(tmp.path(), "cut", keyed(&server));
     let checkout = repository(&one.work.join("checkout"));
     let mut client = one.client();
+    install_keys(&mut client);
     let waiting = |server: &ModelServer, count: usize| {
         wait_for("the model request", || {
             (server.requests().len() == count).then_some(())
@@ -718,6 +751,7 @@ fn a_committed_harness_message_starts_the_turn_that_was_prepared_9667() {
     let mut one = Instance::start_with_env(tmp.path(), "commit", keyed(&server));
     let checkout = repository(&one.work.join("checkout"));
     let mut client = one.client();
+    install_keys(&mut client);
     server.script([Reply::Text("first answer")]);
     let id = launch(&mut client, "start", &checkout);
     let row = settled(&one, &mut client, id, SessionStatus::Completed);
@@ -761,7 +795,7 @@ fn a_committed_harness_message_starts_the_turn_that_was_prepared_9667() {
 
 // #9667: holds its turn open and leaves the caller token for the test to use.
 const PARENT: &str = r#"#!/bin/sh
-dir="$(dirname "$0")"
+dir="$PWD"
 printf '{"type":"system","subtype":"init","session_id":"parent-native","model":"fake-model","claude_code_version":"0.0.0"}\n'
 printf '%s' "$SEED_MODEL_INVOCATION_ID" > "$dir/parent-inv"
 printf '%s' "$SEED_SESSION_TOKEN" > "$dir/parent-token.tmp"
@@ -781,17 +815,20 @@ fn a_harness_child_passes_the_same_gate_and_runs_in_its_own_fence_9667() {
     let mut one = Instance::start_with_env(tmp.path(), "child", keyed(&server));
     one.install_provider(PARENT);
     let checkout = repository(&one.work.join("checkout"));
-    // #9667: only the stand-in parent runs unfenced, so that it can leave its token here.
     let mut client = one.client();
-    set(&mut client, "worker_fs_isolation", json!("off"));
+
     let launched: Value = client.read(
         "LaunchSession",
         json!({ "query": "parent", "working_dir": checkout, "tags": ["seed-test"] }),
     );
+    let parent_root = one
+        .home
+        .join("sandboxes")
+        .join(launched["session_id"].as_str().unwrap());
     let token = wait_for("the parent's token", || {
-        std::fs::read_to_string(one.bin.join("parent-token")).ok()
+        std::fs::read_to_string(parent_root.join("parent-token")).ok()
     });
-    let invocation = std::fs::read_to_string(one.bin.join("parent-inv")).expect("invocation");
+    let invocation = std::fs::read_to_string(parent_root.join("parent-inv")).expect("invocation");
     let prefix = format!("{}{invocation}-", rsi_common::identity::WORKER_UNIT_PREFIX);
     let unit = wait_for("the parent's unit", || {
         one.stderr().lines().find_map(|line| {
@@ -843,10 +880,10 @@ fn a_harness_child_passes_the_same_gate_and_runs_in_its_own_fence_9667() {
     assert_eq!(changed, 1);
     let spawn = |model: Option<&str>, key: &str| ask(None, model, key);
     assert_eq!(
-        code(spawn(Some(MODEL), "unfenced")),
-        "harness_fence_required"
+        code(spawn(Some(MODEL), "no-key")),
+        "harness_credential_missing"
     );
-    set(&mut client, "worker_fs_isolation", json!("enforce"));
+    install_keys(&mut client);
     assert_eq!(code(spawn(None, "no-model")), "harness_model_required");
     assert_eq!(
         code(spawn(Some("vendor/unlisted"), "unlisted")),
@@ -876,13 +913,13 @@ fn a_harness_child_passes_the_same_gate_and_runs_in_its_own_fence_9667() {
     let root = row.sandbox_root.expect("the child's own sandbox");
     assert!(root.join("child.txt").is_file() && !checkout.join("child.txt").exists());
 
-    std::fs::write(one.bin.join("parent-release"), "go\n").expect("release");
+    std::fs::write(parent_root.join("parent-release"), "go\n").expect("release");
     drop(client);
     assert!(one.stop().success(), "{}", one.stderr());
 }
 
 fn harness_data(name: &str) -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(rsi_common::manifest_dir!())
         .join("../rsid-providers/assets/harness")
         .join(name);
     serde_json::from_slice(&std::fs::read(path).expect("catalog file")).expect("catalog JSON")
@@ -930,7 +967,7 @@ fn shipped_harness_literals_live_only_in_data_9671() {
             self.0.push(mac.tokens.to_string());
         }
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rsid-providers/src");
+    let root = Path::new(rsi_common::manifest_dir!()).join("../rsid-providers/src");
     let mut paths = vec![
         root.join("harness_loop.rs"),
         root.join("harness_api/providers/openai_api.rs"),
@@ -964,7 +1001,7 @@ fn shipped_harness_literals_live_only_in_data_9671() {
 }
 
 #[test]
-fn two_embedded_routes_swap_the_harness_without_credentials_9671() {
+fn two_embedded_routes_swap_the_harness_without_environment_credentials_9671() {
     let tmp = disk_scratch();
     let primary = ModelServer::start();
     let alternate = ModelServer::start();
@@ -976,6 +1013,7 @@ fn two_embedded_routes_swap_the_harness_without_credentials_9671() {
     let mut one = Instance::start_with_env(tmp.path(), "swap", env);
     let checkout = repository(&one.work.join("checkout"));
     let mut client = one.client();
+    install_keys(&mut client);
     for (server, data, other_field) in [
         (
             &primary,
@@ -1088,6 +1126,7 @@ fn shipped_profiles_launch_and_each_turn_records_the_selection_9671() {
     let mut one = Instance::start_with_env(tmp.path(), "catalog", keyed(&server));
     let checkout = repository(&one.work.join("checkout"));
     let mut client = one.client();
+    install_keys(&mut client);
     let offered: DiscoveredModels = client.read(
         "DiscoverModels",
         json!({"provider":"Harness","include_capabilities":true}),
@@ -1301,16 +1340,18 @@ fn a_harness_session_and_child_preserve_durable_pin_provenance_across_restart_96
     let checkout = repository(&one.work.join("checkout"));
     let mut client = one.client();
 
-    // #9668: Start stand-in parent unfenced (matching #9667's child test), then re-enable enforce.
-    set(&mut client, "worker_fs_isolation", json!("off"));
     let launched: Value = client.read(
         "LaunchSession",
         json!({ "query": "parent", "working_dir": checkout, "tags": ["seed-test"] }),
     );
+    let parent_root = one
+        .home
+        .join("sandboxes")
+        .join(launched["session_id"].as_str().unwrap());
     let token = wait_for("the parent's token", || {
-        std::fs::read_to_string(one.bin.join("parent-token")).ok()
+        std::fs::read_to_string(parent_root.join("parent-token")).ok()
     });
-    let invocation = std::fs::read_to_string(one.bin.join("parent-inv")).expect("invocation");
+    let invocation = std::fs::read_to_string(parent_root.join("parent-inv")).expect("invocation");
     let prefix = format!("{}{invocation}-", rsi_common::identity::WORKER_UNIT_PREFIX);
     let unit = wait_for("the parent's unit", || {
         one.stderr().lines().find_map(|line| {
@@ -1330,7 +1371,7 @@ fn a_harness_session_and_child_preserve_durable_pin_provenance_across_restart_96
         })
         .expect("mark parent Harness");
     assert_eq!(changed, 1);
-    set(&mut client, "worker_fs_isolation", json!("enforce"));
+    install_keys(&mut client);
 
     install_harness_policy(&one.home, "#!/bin/sh\nprintf '{\"schema_version\":1}\\n'\n");
 
@@ -1388,7 +1429,7 @@ fn a_harness_session_and_child_preserve_durable_pin_provenance_across_restart_96
         assert_eq!(c_prov.effort_pinned_by_operator, Some(false));
     }
 
-    std::fs::write(one.bin.join("parent-release"), "go\n").expect("release parent");
+    std::fs::write(parent_root.join("parent-release"), "go\n").expect("release parent");
     drop(client);
     assert!(one.stop().success(), "{}", one.stderr());
 
@@ -1405,16 +1446,22 @@ fn a_harness_session_and_child_preserve_durable_pin_provenance_across_restart_96
     let reqs_before_restart_turns = server.requests().len();
     assert_eq!(reqs_before_restart_turns, 2);
 
-    // #9668: Pinned Harness root fails closed before any model request.
+    // #9668, #9679: Pinned Harness root keeps its pin; the override is recorded, not refused.
+    server.script([Reply::Text("pinned-t2")]);
+    proceed(&mut client, pinned_id, "pinned turn 2");
+    let pinned_t2 = settled(&one, &mut client, pinned_id, SessionStatus::Completed);
+    assert_eq!(pinned_t2.model.as_deref(), Some(MODEL));
+    assert_eq!(server.requests().len(), reqs_before_restart_turns + 1);
     assert_eq!(
-        refused(
-            &mut client,
-            "ContinueSession",
-            json!({ "session_id": pinned_id, "query": "pinned turn 2" }),
-        ),
-        ERR_POLICY_PINNED_OVERRIDE_REFUSED
+        server.requests().last().expect("pinned t2 req")["model"],
+        MODEL
     );
-    assert_eq!(server.requests().len(), reqs_before_restart_turns);
+    let recorded: Vec<Value> = events(&mut client, pinned_id)
+        .iter()
+        .filter_map(|event| event.metadata.as_ref()?.get("policy_failure"))
+        .map(|failure| failure["code"].clone())
+        .collect();
+    assert_eq!(recorded, [json!(ERR_POLICY_PINNED_OVERRIDE_REFUSED)]);
 
     // #9668: Harness child switches cleanly to SWITCHED_MODEL across restart.
     server.script([Reply::Text("child-t2")]);
@@ -1444,6 +1491,7 @@ fn length_stop_recovery_and_final_answer_retry_use_profile_caps_9671() {
     let mut one = Instance::start_with_env(tmp.path(), "recovery-cap", env);
     let checkout = repository(&one.work.join("checkout"));
     let mut client = one.client();
+    install_keys(&mut client);
 
     let shipped = harness_data("profiles.json");
     let shipped_profile = &shipped["profiles"][0];

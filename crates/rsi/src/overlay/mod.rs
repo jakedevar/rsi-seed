@@ -2048,6 +2048,10 @@ pub fn try_paste_overlay(app: &mut App) -> bool {
 /// Try to paste pre-read text into the active overlay (for bracketed paste).
 /// Automatically enters insert mode if the overlay has a text surface but is in normal mode.
 pub fn try_paste_text_overlay(app: &mut App, text: &str) -> bool {
+    if let Some(form) = &mut app.harness_keys {
+        form.paste(text);
+        return true;
+    }
     if matches!(app.overlay, OverlayState::CommandPalette { .. }) {
         command_palette::paste_text(app, text);
         return true;

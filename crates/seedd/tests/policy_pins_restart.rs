@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Write};
 
-use rsi_common::rpc::{INVALID_PARAMS, RpcError};
+use rsi_common::rpc::{ConversationBatchResponse, RpcError};
 #[cfg(target_os = "linux")]
 use rsi_common::rpc::{RpcRequest, RpcResponse};
 use rsi_common::seed_policy::{ERR_POLICY_PINNED_OVERRIDE_REFUSED, SEED_POLICY_SCHEMA_VERSION};
@@ -101,16 +101,30 @@ fn read_bin_file(instance: &Instance, name: &str) -> String {
         .unwrap_or_else(|err| panic!("missing {name}: {err}"))
 }
 
-fn refusal_code(err: &RpcError) -> Option<&str> {
-    err.data
-        .as_ref()
-        .and_then(|data| data.get("code"))
-        .and_then(Value::as_str)
+fn assert_provider_args(instance: &Instance, call: u32, model: &str, effort: &str) {
+    assert_eq!(read_bin_file(instance, &format!("model-{call}.txt")), model);
+    assert_eq!(
+        read_bin_file(instance, &format!("effort-{call}.txt")),
+        effort
+    );
 }
 
-fn assert_policy_refusal(err: &RpcError, expected_code: &str) {
-    assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
-    assert_eq!(refusal_code(err), Some(expected_code), "{err:?}");
+/// Codes of the session's policy failure events, oldest first.
+fn policy_failures(client: &mut Client, session_id: Uuid) -> Vec<String> {
+    let batch: ConversationBatchResponse = client.read(
+        "GetConversationsSince",
+        json!({ "requests": [{ "session_id": session_id, "since_sequence": null }] }),
+    );
+    batch
+        .conversations
+        .into_iter()
+        .next()
+        .expect("conversation entry")
+        .events
+        .iter()
+        .filter_map(|event| event.metadata.as_ref()?.get("policy_failure"))
+        .map(|failure| failure["code"].as_str().expect("code").to_string())
+        .collect()
 }
 
 fn wait_for_status(client: &mut Client, session_id: Uuid, target: SessionStatus) -> Session {
@@ -343,7 +357,7 @@ fn case_b_model_pinned_only_keeps_model_pin_and_allows_effort_after_restart() {
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({
@@ -351,12 +365,14 @@ fn case_b_model_pinned_only_keeps_model_pin_and_allows_effort_after_restart() {
                 "query": "Attempt model override after restart",
             }),
         )
-        .expect_err("pinned model override must fail closed after restart");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
+        .expect("a pinned model override must not stop the turn after restart");
+    let plain = wait_for_status(&mut client, session_id, SessionStatus::Completed);
+    assert_eq!(plain.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(read_bin_file(&one, "model-2.txt"), "claude-opus-4-6");
+    assert_eq!(read_bin_file(&one, "effort-2.txt"), "max");
     assert_eq!(
-        provider_calls(&one),
-        1,
-        "refused model override must not spawn provider"
+        policy_failures(&mut client, session_id),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED]
     );
 
     install_policy(
@@ -377,8 +393,8 @@ fn case_b_model_pinned_only_keeps_model_pin_and_allows_effort_after_restart() {
     let turn2 = wait_for_status(&mut client, session_id, SessionStatus::Completed);
     assert_eq!(turn2.model.as_deref(), Some("claude-opus-4-6"));
     assert_eq!(turn2.effort.as_deref(), Some("low"));
-    assert_eq!(read_bin_file(&one, "model-2.txt"), "claude-opus-4-6");
-    assert_eq!(read_bin_file(&one, "effort-2.txt"), "low");
+    assert_eq!(read_bin_file(&one, "model-3.txt"), "claude-opus-4-6");
+    assert_eq!(read_bin_file(&one, "effort-3.txt"), "low");
 
     drop(client);
     assert!(one.stop().success());
@@ -435,7 +451,7 @@ fn case_c_effort_pinned_only_keeps_effort_pin_and_allows_model_after_restart() {
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({
@@ -443,12 +459,14 @@ fn case_c_effort_pinned_only_keeps_effort_pin_and_allows_model_after_restart() {
                 "query": "Attempt effort override after restart",
             }),
         )
-        .expect_err("pinned effort override must fail closed after restart");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
+        .expect("a pinned effort override must not stop the turn after restart");
+    let plain = wait_for_status(&mut client, session_id, SessionStatus::Completed);
+    assert_eq!(plain.effort.as_deref(), Some("high"));
+    assert_eq!(read_bin_file(&one, "model-2.txt"), "claude-sonnet-5");
+    assert_eq!(read_bin_file(&one, "effort-2.txt"), "high");
     assert_eq!(
-        provider_calls(&one),
-        1,
-        "refused effort override must not spawn provider"
+        policy_failures(&mut client, session_id),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED]
     );
 
     install_policy(
@@ -469,15 +487,15 @@ fn case_c_effort_pinned_only_keeps_effort_pin_and_allows_model_after_restart() {
     let turn2 = wait_for_status(&mut client, session_id, SessionStatus::Completed);
     assert_eq!(turn2.model.as_deref(), Some("claude-opus-4-8"));
     assert_eq!(turn2.effort.as_deref(), Some("high"));
-    assert_eq!(read_bin_file(&one, "model-2.txt"), "claude-opus-4-8");
-    assert_eq!(read_bin_file(&one, "effort-2.txt"), "high");
+    assert_eq!(read_bin_file(&one, "model-3.txt"), "claude-opus-4-8");
+    assert_eq!(read_bin_file(&one, "effort-3.txt"), "high");
 
     drop(client);
     assert!(one.stop().success());
 }
 
-// #9668 Case D: Both-pinned `("claude-opus-4-6", "high")` launch must fail closed
-// #9668 on either model or effort override after daemon restart.
+// #9668 Case D: Both-pinned `("claude-opus-4-6", "high")` launch must keep both
+// #9668 values against either override after daemon restart (#9679: without refusing).
 #[test]
 fn case_d_both_pinned_refuses_either_override_after_restart() {
     if support::skip_if_already_seatbelt_confined(
@@ -526,7 +544,7 @@ fn case_d_both_pinned_refuses_either_override_after_restart() {
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({
@@ -534,9 +552,14 @@ fn case_d_both_pinned_refuses_either_override_after_restart() {
                 "query": "Attempt model override",
             }),
         )
-        .expect_err("pinned model override must fail closed");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-    assert_eq!(provider_calls(&one), 1);
+        .expect("a pinned model override must not stop the turn");
+    wait_for_status(&mut client, session_id, SessionStatus::Completed);
+    assert_eq!(read_bin_file(&one, "model-2.txt"), "claude-opus-4-6");
+    assert_eq!(read_bin_file(&one, "effort-2.txt"), "high");
+    assert_eq!(
+        policy_failures(&mut client, session_id),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED]
+    );
 
     install_policy(
         &one.home,
@@ -544,7 +567,7 @@ fn case_d_both_pinned_refuses_either_override_after_restart() {
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({
@@ -552,9 +575,14 @@ fn case_d_both_pinned_refuses_either_override_after_restart() {
                 "query": "Attempt effort override",
             }),
         )
-        .expect_err("pinned effort override must fail closed");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-    assert_eq!(provider_calls(&one), 1);
+        .expect("a pinned effort override must not stop the turn");
+    wait_for_status(&mut client, session_id, SessionStatus::Completed);
+    assert_eq!(read_bin_file(&one, "model-3.txt"), "claude-opus-4-6");
+    assert_eq!(read_bin_file(&one, "effort-3.txt"), "high");
+    assert_eq!(
+        policy_failures(&mut client, session_id),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED; 2]
+    );
 
     install_policy(
         &one.home,
@@ -574,7 +602,7 @@ fn case_d_both_pinned_refuses_either_override_after_restart() {
     let turn2 = wait_for_status(&mut client, session_id, SessionStatus::Completed);
     assert_eq!(turn2.model.as_deref(), Some("claude-opus-4-6"));
     assert_eq!(turn2.effort.as_deref(), Some("high"));
-    assert_eq!(provider_calls(&one), 2);
+    assert_eq!(provider_calls(&one), 4);
 
     drop(client);
     assert!(one.stop().success());
@@ -845,7 +873,7 @@ esac
 // #9668 40 tables, and `(NULL, NULL)` rows, verify independent conservative
 // #9668 per-field fallback on unknown rows, and verify disabled policy skips
 // #9668 provenance reads even on a malformed mixed-NULL row while enabled policy
-// #9668 fails closed pre-spawn on both `ContinueSession` and `QueueOperatorMessage`.
+// #9668 (#9679) drops its plan on both `ContinueSession` and `QueueOperatorMessage`.
 #[test]
 fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
     use chrono::{SecondsFormat, Utc};
@@ -1008,22 +1036,9 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
         }
     }
 
-    // #9668: `(Some(model), None)` refuses model override but allows effort recommendation.
-    install_policy(
-        &one.home,
-        "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_model\":\"claude-sonnet-5\"}\\n'\n",
-        true,
-        Some(2000),
-    );
-    let err = client
-        .call(
-            "ContinueSession",
-            json!({ "session_id": s_model_only, "query": "refuse model" }),
-        )
-        .expect_err("unknown row with persisted model must refuse model override");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-    assert_eq!(provider_calls(&one), 0);
-
+    // #9668: `(Some(model), None)` keeps the model pin and allows effort recommendation.
+    // #9679: the allow case runs first, because the plain turn after a dropped
+    // plan stores the default effort, which this legacy fallback reads as a pin.
     install_policy(
         &one.home,
         "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_effort\":\"low\"}\\n'\n",
@@ -1041,22 +1056,28 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
     assert_eq!(settled.effort.as_deref(), Some("low"));
     assert_eq!(provider_calls(&one), 1);
 
-    // #9668: `(None, Some(effort))` refuses effort override but allows model recommendation.
     install_policy(
         &one.home,
-        "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_effort\":\"low\"}\\n'\n",
+        "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_model\":\"claude-sonnet-5\"}\\n'\n",
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
-            json!({ "session_id": s_effort_only, "query": "refuse effort" }),
+            json!({ "session_id": s_model_only, "query": "refuse model" }),
         )
-        .expect_err("unknown row with persisted effort must refuse effort override");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-    assert_eq!(provider_calls(&one), 1);
+        .expect("unknown row with persisted model must run the plain turn");
+    let settled = wait_for_status(&mut client, s_model_only, SessionStatus::Completed);
+    assert_eq!(settled.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(settled.effort.as_deref(), Some("low"));
+    assert_eq!(
+        policy_failures(&mut client, s_model_only),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED]
+    );
+    assert_eq!(provider_calls(&one), 2);
 
+    // #9668: `(None, Some(effort))` keeps the effort pin and allows model recommendation.
     install_policy(
         &one.home,
         "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_model\":\"claude-opus-4-8\"}\\n'\n",
@@ -1072,7 +1093,28 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
     let settled = wait_for_status(&mut client, s_effort_only, SessionStatus::Completed);
     assert_eq!(settled.model.as_deref(), Some("claude-opus-4-8"));
     assert_eq!(settled.effort.as_deref(), Some("high"));
-    assert_eq!(provider_calls(&one), 2);
+    assert_eq!(provider_calls(&one), 3);
+
+    install_policy(
+        &one.home,
+        "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_effort\":\"low\"}\\n'\n",
+        true,
+        Some(2000),
+    );
+    client
+        .call(
+            "ContinueSession",
+            json!({ "session_id": s_effort_only, "query": "refuse effort" }),
+        )
+        .expect("unknown row with persisted effort must run the plain turn");
+    let settled = wait_for_status(&mut client, s_effort_only, SessionStatus::Completed);
+    assert_eq!(settled.model.as_deref(), Some("claude-opus-4-8"));
+    assert_eq!(settled.effort.as_deref(), Some("high"));
+    assert_eq!(
+        policy_failures(&mut client, s_effort_only),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED]
+    );
+    assert_eq!(provider_calls(&one), 4);
 
     // #9668: `(None, None)` allows both recommendations.
     install_policy(
@@ -1090,22 +1132,23 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
     let settled = wait_for_status(&mut client, s_neither, SessionStatus::Completed);
     assert_eq!(settled.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(settled.effort.as_deref(), Some("medium"));
-    assert_eq!(provider_calls(&one), 3);
+    assert_eq!(provider_calls(&one), 5);
 
-    // #9668: `(Some, Some)` refuses both model and effort overrides.
+    // #9668: `(Some, Some)` keeps both pins against model and effort overrides.
     install_policy(
         &one.home,
         "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_model\":\"claude-sonnet-5\"}\\n'\n",
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({ "session_id": s_both, "query": "refuse model" }),
         )
-        .expect_err("unknown row with (Some, Some) must refuse model override");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
+        .expect("unknown row with (Some, Some) must run the plain turn on a model override");
+    let settled = wait_for_status(&mut client, s_both, SessionStatus::Completed);
+    assert_eq!(settled.model.as_deref(), Some("claude-opus-4-6"));
 
     install_policy(
         &one.home,
@@ -1113,18 +1156,22 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({ "session_id": s_both, "query": "refuse effort" }),
         )
-        .expect_err("unknown row with (Some, Some) must refuse effort override");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-    assert_eq!(provider_calls(&one), 3);
+        .expect("unknown row with (Some, Some) must run the plain turn on an effort override");
+    let settled = wait_for_status(&mut client, s_both, SessionStatus::Completed);
+    assert_eq!(settled.effort.as_deref(), Some("high"));
+    assert_eq!(
+        policy_failures(&mut client, s_both),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED; 2]
+    );
+    assert_eq!(provider_calls(&one), 7);
 
     // #9668: Insert a malformed mixed-NULL provenance row `(1, NULL)` for `s_malformed`;
-    // #9668: disabled policy must do zero store reads and still continue cleanly, while
-    // #9668: enabled policy fails closed pre-spawn on both `ContinueSession` and queued mail.
+    // #9668: disabled policy must do zero store reads and still continue cleanly.
     {
         let conn = Connection::open(&db_path).expect("open seed.db");
         Store::register_sql_functions(&conn).expect("register sql fns");
@@ -1149,25 +1196,28 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
         )
         .expect("disabled policy must do zero provenance reads and continue cleanly");
     wait_for_status(&mut client, s_malformed, SessionStatus::Completed);
-    assert_eq!(provider_calls(&one), 4);
+    assert_eq!(provider_calls(&one), 8);
 
+    // #9679: an enabled policy that cannot read the pins is dropped, not guessed
+    // at: the turn and the queued mail both run as without a policy.
     install_policy(
         &one.home,
-        "#!/bin/sh\nprintf '{\"schema_version\":1}\\n'\n",
+        "#!/bin/sh\nprintf '{\"schema_version\":1,\"tail_guidance\":\"never applied\"}\\n'\n",
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
-            json!({ "session_id": s_malformed, "query": "enabled policy must reject mixed-NULL" }),
+            json!({ "session_id": s_malformed, "query": "enabled policy drops on mixed-NULL" }),
         )
-        .expect_err("enabled policy must fail closed on mixed-NULL provenance row");
-    assert!(
-        err.message.contains("mixed NULL"),
-        "expected mixed-NULL store error, got: {err:?}"
+        .expect("a mixed-NULL provenance row must not stop the turn");
+    wait_for_status(&mut client, s_malformed, SessionStatus::Completed);
+    assert_eq!(provider_calls(&one), 9);
+    assert_eq!(
+        policy_failures(&mut client, s_malformed),
+        ["policy_execution_failed"]
     );
-    assert_eq!(provider_calls(&one), 4);
 
     let queued: Value = client.read(
         "QueueOperatorMessage",
@@ -1178,7 +1228,7 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
         }),
     );
     let qid = queued["id"].as_str().expect("queued id").to_string();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let list: Vec<Value> =
             client.read("ListOperatorMessages", json!({ "session_id": s_malformed }));
@@ -1186,23 +1236,23 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
             .iter()
             .find(|item| item["id"] == qid)
             .expect("queued entry");
-        if entry["state"] == "queued" && entry["hold_reason"].is_string() {
+        if entry["state"] == "delivered" && provider_calls(&one) == 10 {
             break;
         }
-        assert_ne!(
-            entry["state"], "delivered",
-            "malformed provenance must never deliver queued mail: {entry}"
+        assert!(
+            !entry["hold_reason"].is_string(),
+            "malformed provenance must not hold queued mail: {entry}"
         );
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for pre-spawn deferral: {entry}"
+            "timed out waiting for delivery: {entry}"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+    wait_for_status(&mut client, s_malformed, SessionStatus::Completed);
     assert_eq!(
-        provider_calls(&one),
-        4,
-        "malformed queued mail must defer pre-spawn without spawning provider"
+        policy_failures(&mut client, s_malformed),
+        ["policy_execution_failed"; 2]
     );
 
     drop(client);
@@ -1329,21 +1379,29 @@ fn pinned_fields_survive_resumed_turn_disabled_policy_turn_and_reenable_after_re
     assert_eq!(ep_t3.effort.as_deref(), Some("high"));
     assert_eq!(provider_calls(&one), 6);
 
-    // #9668: Re-enable policy and retry pinned overrides — real pins must still refuse pre-spawn.
+    // #9668: Re-enable policy and retry pinned overrides — real pins must still hold
+    // #9679: and the turn runs on them instead of refusing.
     install_policy(
         &one.home,
         "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_model\":\"claude-sonnet-5\"}\\n'\n",
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({ "session_id": model_pinned_sid, "query": "mp turn 4 override attempt" }),
         )
-        .expect_err("model pin must still refuse override after resumed + disabled turns");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-    assert_eq!(provider_calls(&one), 6);
+        .expect("a model override after resumed + disabled turns must run the plain turn");
+    let plain = wait_for_status(&mut client, model_pinned_sid, SessionStatus::Completed);
+    assert_eq!(plain.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(plain.effort.as_deref(), Some("low"));
+    assert_eq!(
+        policy_failures(&mut client, model_pinned_sid),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED]
+    );
+    assert_eq!(provider_calls(&one), 7);
+    assert_provider_args(&one, 7, "claude-opus-4-6", "low");
 
     install_policy(
         &one.home,
@@ -1351,14 +1409,21 @@ fn pinned_fields_survive_resumed_turn_disabled_policy_turn_and_reenable_after_re
         true,
         Some(2000),
     );
-    let err = client
+    client
         .call(
             "ContinueSession",
             json!({ "session_id": effort_pinned_sid, "query": "ep turn 4 override attempt" }),
         )
-        .expect_err("effort pin must still refuse override after resumed + disabled turns");
-    assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-    assert_eq!(provider_calls(&one), 6);
+        .expect("an effort override after resumed + disabled turns must run the plain turn");
+    let plain = wait_for_status(&mut client, effort_pinned_sid, SessionStatus::Completed);
+    assert_eq!(plain.model.as_deref(), Some("claude-opus-4-8"));
+    assert_eq!(plain.effort.as_deref(), Some("high"));
+    assert_eq!(
+        policy_failures(&mut client, effort_pinned_sid),
+        [ERR_POLICY_PINNED_OVERRIDE_REFUSED]
+    );
+    assert_eq!(provider_calls(&one), 8);
+    assert_provider_args(&one, 8, "claude-opus-4-8", "high");
 
     // #9668: Unpinned fields also remain unpinned after the disabled turn and re-enablement.
     install_policy(
@@ -1376,6 +1441,7 @@ fn pinned_fields_survive_resumed_turn_disabled_policy_turn_and_reenable_after_re
     let mp_t4 = wait_for_status(&mut client, model_pinned_sid, SessionStatus::Completed);
     assert_eq!(mp_t4.model.as_deref(), Some("claude-opus-4-6"));
     assert_eq!(mp_t4.effort.as_deref(), Some("medium"));
+    assert_provider_args(&one, 9, "claude-opus-4-6", "medium");
 
     install_policy(
         &one.home,
@@ -1392,7 +1458,8 @@ fn pinned_fields_survive_resumed_turn_disabled_policy_turn_and_reenable_after_re
     let ep_t4 = wait_for_status(&mut client, effort_pinned_sid, SessionStatus::Completed);
     assert_eq!(ep_t4.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(ep_t4.effort.as_deref(), Some("high"));
-    assert_eq!(provider_calls(&one), 8);
+    assert_eq!(provider_calls(&one), 10);
+    assert_provider_args(&one, 10, "claude-sonnet-5", "high");
 
     drop(client);
     assert!(one.stop().success());

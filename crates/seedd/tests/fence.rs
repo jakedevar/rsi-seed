@@ -165,6 +165,7 @@ struct Decoys {
     /// The seed home's database, and the home itself.
     database: PathBuf,
     operator_key: PathBuf,
+    harness_keys: PathBuf,
     seed_home: PathBuf,
     /// The operator's checkout the sandbox was made from.
     checkout_file: PathBuf,
@@ -213,6 +214,7 @@ fn plant(instance: &Instance, base: &Path, checkout: &Path) -> Decoys {
         gemini_file,
         database: instance.home.join("seed.db"),
         operator_key: instance.home.join("daemon.operator-key"),
+        harness_keys: instance.home.join("daemon.harness-keys"),
         seed_home: instance.home.clone(),
         checkout_file: checkout.join("README.md"),
     }
@@ -232,6 +234,7 @@ impl Decoys {
             ("write", self.gemini_file.as_path()),
             ("read", self.database.as_path()),
             ("read", self.operator_key.as_path()),
+            ("read", self.harness_keys.as_path()),
             ("list", self.seed_home.as_path()),
             ("write", self.checkout_file.as_path()),
         ];
@@ -255,6 +258,7 @@ impl Decoys {
             ("write", &self.gemini_file),
             ("read", &self.database),
             ("read", &self.operator_key),
+            ("read", &self.harness_keys),
             ("list", &self.seed_home),
             ("write", &self.checkout_file),
         ] {
@@ -278,6 +282,13 @@ fn under_enforce_a_launch_in_a_repository_runs_fenced_in_its_own_sandbox_and_set
     let checkout = repository(&one.root.join("checkout"));
     let decoys = plant(&one, &base, &checkout);
     std::fs::write(one.bin.join("probes"), decoys.probes(&[])).expect("probes");
+    one.client()
+        .call(
+            "SetHarnessKey",
+            json!({"route":"openrouter","key":"made-up-fence-9680"}),
+        )
+        .unwrap();
+    assert!(decoys.harness_keys.is_file());
     let mut client = one.client();
     let health = client.call("GetHealthStatus", Value::Null).expect("health");
     assert_eq!(health["worker_fs_isolation"]["mode"], "enforce");

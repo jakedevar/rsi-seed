@@ -1,0 +1,533 @@
+//! #9681: End-to-end checks for running one Seed session from the command line
+//! (`scripts/seed/run-session.sh` + `seed-rpc run-session`) against the stand-in
+//! provider, in own-daemon and attach modes, including failed, timed-out and
+//! interrupted sessions plus clean teardown.
+
+mod support;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use support::{Instance, disk_scratch, repository};
+use uuid::Uuid;
+
+const EXIT_COMPLETED: i32 = 0;
+const EXIT_FAILED: i32 = 10;
+const EXIT_INTERRUPTED: i32 = 11;
+const EXIT_TIMEOUT: i32 = 12;
+
+fn workspace_root() -> PathBuf {
+    Path::new(rsi_common::manifest_dir!())
+        .ancestors()
+        .nth(2)
+        .expect("workspace root is two levels above crates/seedd")
+        .to_path_buf()
+}
+
+fn run_session_script() -> PathBuf {
+    workspace_root().join("scripts/seed/run-session.sh")
+}
+
+/// Stage a physical bundle directory containing `seedd`, `seed-rpc`, any built
+/// sibling Seed helpers beside `CARGO_BIN_EXE_seedd`, and a valid `SHA256SUMS`.
+fn stage_bundle(scratch: &Path) -> PathBuf {
+    let bundle = scratch.join("bundle");
+    fs::create_dir_all(&bundle).expect("create bundle dir");
+    let seedd_src = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
+    let target_dir = seedd_src
+        .parent()
+        .expect("seedd binary has a parent directory");
+    let required = ["seedd", "seed-rpc"];
+    let optional = ["seed-agent-mcp", "seed-turn-shim", "seed"];
+    let mut sums = String::new();
+
+    for name in required {
+        let src = if name == "seedd" {
+            seedd_src.clone()
+        } else {
+            target_dir.join(name)
+        };
+        assert!(
+            src.is_file(),
+            "missing required helper binary `{name}` beside seedd at {} (build rsi-common helper binaries first)",
+            src.display()
+        );
+        let dst = bundle.join(name);
+        fs::copy(&src, &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
+        sums.push_str(&format!("{digest}  {name}\n"));
+    }
+    for name in optional {
+        let src = target_dir.join(name);
+        if src.is_file() {
+            let dst = bundle.join(name);
+            fs::copy(&src, &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+            let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
+            sums.push_str(&format!("{digest}  {name}\n"));
+        }
+    }
+    fs::write(bundle.join("SHA256SUMS"), sums).expect("write SHA256SUMS");
+    bundle.canonicalize().expect("canonical bundle dir")
+}
+
+fn make_runs_dir(scratch: &Path, name: &str) -> PathBuf {
+    let dir = scratch.join(name);
+    fs::create_dir_all(&dir).expect("create runs dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    dir.canonicalize().expect("canonical runs dir")
+}
+
+fn make_provider_script(scratch: &Path, name: &str, body: &str) -> PathBuf {
+    let path = scratch.join(name);
+    fs::write(&path, body).expect("write custom stand-in provider");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    path.canonicalize().expect("canonical provider path")
+}
+
+fn base_command(runs_dir: Option<&Path>) -> Command {
+    let script = run_session_script();
+    assert!(
+        script.is_file(),
+        "run-session command missing at {}",
+        script.display()
+    );
+    let mut cmd = Command::new(&script);
+    cmd.env_remove("SEED_HOME")
+        .env_remove("SEED_SOCKET")
+        .env_remove("SEED_DAEMON_SOCKET_PATH")
+        .env_remove("SEED_SANDBOX_BASE")
+        .env_remove("SEED_SESSION_TOKEN")
+        .env_remove("SEED_SESSION_ID")
+        .env("LANG", "C.UTF-8");
+    if let Some(dir) = runs_dir {
+        cmd.env("SEED_RUN_TMPDIR", dir);
+    }
+    cmd
+}
+
+fn parse_single_json_object(out: &Output) -> Value {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let trimmed = stdout.trim();
+    let parsed: Value = serde_json::from_str(trimmed).unwrap_or_else(|err| {
+        panic!(
+            "stdout was not one JSON object ({err})\nstatus: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        )
+    });
+    assert!(
+        parsed.is_object(),
+        "stdout JSON must be an object, got: {parsed}\nstderr:\n{stderr}"
+    );
+    parsed
+}
+
+fn assert_dir_empty(dir: &Path) {
+    let entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("read_dir {}: {err}", dir.display()))
+        .map(|entry| entry.expect("dir entry").path())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "expected no leftover temp root or socket in {}, found: {entries:?}",
+        dir.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_no_process_matching(needle: &Path) {
+    let needle_str = needle.to_string_lossy();
+    let self_pid = std::process::id();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in proc_entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+        assert!(
+            !cmdline.contains(needle_str.as_ref()),
+            "leftover process pid={pid} still references {}: {cmdline}",
+            needle.display()
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn assert_no_process_matching(_needle: &Path) {}
+
+#[test]
+fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    let repo = repository(&scratch.path().join("repo"));
+    let runs_dir = make_runs_dir(scratch.path(), "runs-ok");
+
+    let out = base_command(Some(&runs_dir))
+        .args([
+            "--stand-in",
+            "--bundle",
+            bundle.to_str().expect("utf-8 bundle"),
+            "--project-dir",
+            repo.to_str().expect("utf-8 repo"),
+            "--prompt",
+            "Reply with just PONG.",
+            "--provider",
+            "Claude",
+            "--model",
+            "claude-opus-4-6",
+            "--effort",
+            "low",
+            "--timeout",
+            "45",
+        ])
+        .output()
+        .expect("run scripts/seed/run-session.sh");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_COMPLETED),
+        "expected exit 0\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json = parse_single_json_object(&out);
+    let sid = json["session_id"]
+        .as_str()
+        .expect("session_id string in JSON");
+    Uuid::parse_str(sid).expect("session_id is a valid UUID");
+    assert_eq!(json["status"], "Completed", "json: {json}");
+    assert_eq!(json["reason"], "completed", "json: {json}");
+    assert_eq!(json["timed_out"], false, "json: {json}");
+    assert_eq!(
+        json["last_reply"], "PONG from the stand-in provider",
+        "json: {json}"
+    );
+    assert_eq!(json["provider"], "Claude", "json: {json}");
+
+    // Own-daemon default leaves no temp root, socket, or daemon behind.
+    assert_dir_empty(&runs_dir);
+    assert_no_process_matching(&runs_dir);
+    assert_no_process_matching(&bundle);
+
+    // Asking to keep the root retains the directory while still stopping seedd and removing the socket.
+    let kept_runs = make_runs_dir(scratch.path(), "runs-kept");
+    let kept_out = base_command(Some(&kept_runs))
+        .args([
+            "--stand-in",
+            "--keep-root",
+            "--bundle",
+            bundle.to_str().expect("utf-8 bundle"),
+            "--project-dir",
+            repo.to_str().expect("utf-8 repo"),
+            "--prompt",
+            "Reply with just PONG.",
+            "--provider",
+            "Claude",
+            "--timeout",
+            "45",
+        ])
+        .output()
+        .expect("run scripts/seed/run-session.sh --keep-root");
+    assert_eq!(
+        kept_out.status.code(),
+        Some(EXIT_COMPLETED),
+        "keep-root failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&kept_out.stdout),
+        String::from_utf8_lossy(&kept_out.stderr)
+    );
+    let kept_entries: Vec<PathBuf> = fs::read_dir(&kept_runs)
+        .expect("read kept_runs")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert_eq!(
+        kept_entries.len(),
+        1,
+        "expected exactly one kept root under {}",
+        kept_runs.display()
+    );
+    assert!(
+        !kept_entries[0].join("home/daemon.sock").exists(),
+        "socket must be removed even when --keep-root is passed"
+    );
+    assert_no_process_matching(&kept_runs);
+}
+
+#[test]
+fn standin_run_session_failed_exits_with_failed_code_and_named_reason() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    let repo = repository(&scratch.path().join("repo"));
+    let runs_dir = make_runs_dir(scratch.path(), "runs-fail");
+    let fail_provider = make_provider_script(
+        scratch.path(),
+        "fail-claude",
+        r#"#!/bin/sh
+case "$1" in
+    auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
+    --version) echo "0.0.0 (stand-in-fail)"; exit 0 ;;
+esac
+id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "11111111-2222-4333-8444-555555555555")
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in","claude_code_version":"0.0.0-stand-in"}\n' "$id"
+printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"result":"synthetic provider failure","session_id":"%s"}\n' "$id"
+exit 1
+"#,
+    );
+
+    let out = base_command(Some(&runs_dir))
+        .args([
+            "--stand-in",
+            "--stand-in-provider",
+            fail_provider.to_str().expect("utf-8 fail provider"),
+            "--bundle",
+            bundle.to_str().expect("utf-8 bundle"),
+            "--project-dir",
+            repo.to_str().expect("utf-8 repo"),
+            "--prompt",
+            "trigger failure",
+            "--provider",
+            "Claude",
+            "--timeout",
+            "45",
+        ])
+        .output()
+        .expect("run failing stand-in session");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_FAILED),
+        "expected failed exit code {EXIT_FAILED}\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json = parse_single_json_object(&out);
+    Uuid::parse_str(json["session_id"].as_str().expect("session_id")).expect("valid uuid");
+    assert_eq!(json["status"], "Failed", "json: {json}");
+    assert_eq!(json["timed_out"], false, "json: {json}");
+    let reason = json["reason"].as_str().expect("named reason string");
+    assert!(
+        !reason.trim().is_empty() && reason != "completed" && reason != "time_limit_exceeded",
+        "unexpected failure reason: {reason:?}"
+    );
+
+    assert_dir_empty(&runs_dir);
+    assert_no_process_matching(&runs_dir);
+    assert_no_process_matching(&bundle);
+}
+
+#[test]
+fn standin_run_session_timeout_exits_with_timeout_code_and_named_reason() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    let repo = repository(&scratch.path().join("repo"));
+    let runs_dir = make_runs_dir(scratch.path(), "runs-timeout");
+    let slow_provider = make_provider_script(
+        scratch.path(),
+        "slow-claude",
+        r#"#!/bin/sh
+case "$1" in
+    auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
+    --version) echo "0.0.0 (stand-in-slow)"; exit 0 ;;
+esac
+id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "22222222-3333-4444-8555-666666666666")
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in","claude_code_version":"0.0.0-stand-in"}\n' "$id"
+sleep 120
+"#,
+    );
+
+    let out = base_command(Some(&runs_dir))
+        .args([
+            "--stand-in",
+            "--stand-in-provider",
+            slow_provider.to_str().expect("utf-8 slow provider"),
+            "--bundle",
+            bundle.to_str().expect("utf-8 bundle"),
+            "--project-dir",
+            repo.to_str().expect("utf-8 repo"),
+            "--prompt",
+            "slow turn",
+            "--provider",
+            "Claude",
+            "--timeout",
+            "2",
+        ])
+        .output()
+        .expect("run timed-out stand-in session");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_TIMEOUT),
+        "expected timeout exit code {EXIT_TIMEOUT}\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json = parse_single_json_object(&out);
+    Uuid::parse_str(json["session_id"].as_str().expect("session_id")).expect("valid uuid");
+    assert_eq!(json["timed_out"], true, "json: {json}");
+    assert_eq!(json["reason"], "time_limit_exceeded", "json: {json}");
+
+    assert_dir_empty(&runs_dir);
+    assert_no_process_matching(&runs_dir);
+    assert_no_process_matching(&bundle);
+}
+
+#[test]
+fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    let repo = repository(&scratch.path().join("repo"));
+    let mut inst = Instance::start(scratch.path(), "attach");
+    let key_path = inst.home.join(rsi_common::identity::OPERATOR_KEY_FILENAME);
+    let key_bytes = fs::read(&key_path).expect("read operator key");
+    let key_hex = hex::encode(&key_bytes);
+
+    let prompt_file = scratch.path().join("prompt.txt");
+    fs::write(&prompt_file, "Prompt loaded from file.\n").expect("write prompt file");
+
+    // 1) Attach mode with prompt file and operator key via stdin -> completes, daemon stays alive.
+    let key_file = fs::File::open(&key_path).expect("open key for stdin");
+    let out = base_command(None)
+        .args([
+            "--attach",
+            "--socket",
+            inst.socket.to_str().expect("utf-8 socket"),
+            "--bundle",
+            bundle.to_str().expect("utf-8 bundle"),
+            "--project-dir",
+            repo.to_str().expect("utf-8 repo"),
+            "--prompt-file",
+            prompt_file.to_str().expect("utf-8 prompt file"),
+            "--provider",
+            "Claude",
+            "--timeout",
+            "45",
+        ])
+        .stdin(Stdio::from(key_file))
+        .output()
+        .expect("run attach mode");
+
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    let stderr_text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_COMPLETED),
+        "attach completion failed\nstdout:\n{stdout_text}\nstderr:\n{stderr_text}"
+    );
+    assert!(
+        !stdout_text.contains(&key_hex) && !stderr_text.contains(&key_hex),
+        "operator key leaked into output"
+    );
+    let json = parse_single_json_object(&out);
+    let first_sid = json["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+    Uuid::parse_str(&first_sid).expect("valid uuid");
+    assert_eq!(json["status"], "Completed", "json: {json}");
+    assert_eq!(json["reason"], "completed", "json: {json}");
+    assert_eq!(json["timed_out"], false, "json: {json}");
+    assert!(
+        json["last_reply"]
+            .as_str()
+            .is_some_and(|reply| reply.contains("Prompt loaded from file.")),
+        "unexpected last_reply: {json}"
+    );
+    // Attached daemon must still be running and answering RPCs.
+    let health = inst
+        .client()
+        .call("GetHealthStatus", Value::Null)
+        .expect("attached daemon still answers GetHealthStatus");
+    assert!(health.get("daemon_pid").is_some(), "health: {health}");
+
+    // 2) Attach mode with external InterruptSession -> exits 11 with named reason, daemon stays alive.
+    let key_file_2 = fs::File::open(&key_path).expect("open key for stdin #2");
+    let child = base_command(None)
+        .args([
+            "--attach",
+            "--socket",
+            inst.socket.to_str().expect("utf-8 socket"),
+            "--bundle",
+            bundle.to_str().expect("utf-8 bundle"),
+            "--project-dir",
+            repo.to_str().expect("utf-8 repo"),
+            "--prompt",
+            "FAKE_CLAUDE_HOLD interrupt test",
+            "--provider",
+            "Claude",
+            "--timeout",
+            "45",
+        ])
+        .stdin(Stdio::from(key_file_2))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn attach interrupt child");
+
+    // Wait for the second session to become Running, then interrupt it.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let interrupted_sid = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for held attach session to start"
+        );
+        let sessions = inst
+            .client()
+            .call("ListSessions", Value::Null)
+            .expect("ListSessions");
+        if let Some(id) = sessions.as_array().and_then(|list| {
+            list.iter().find_map(|item| {
+                let id = item["id"].as_str()?;
+                let status = item["status"].as_str()?;
+                (id != first_sid && status == "Running").then(|| id.to_string())
+            })
+        }) {
+            break id;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = inst
+        .client()
+        .call("InterruptSession", json!({ "session_id": interrupted_sid }))
+        .expect("InterruptSession");
+
+    let int_out = child.wait_with_output().expect("wait attach interrupt");
+    let int_stderr = String::from_utf8_lossy(&int_out.stderr);
+    assert_eq!(
+        int_out.status.code(),
+        Some(EXIT_INTERRUPTED),
+        "expected interrupted exit code {EXIT_INTERRUPTED}\nstdout:\n{}\nstderr:\n{int_stderr}",
+        String::from_utf8_lossy(&int_out.stdout)
+    );
+    let int_json = parse_single_json_object(&int_out);
+    assert_eq!(int_json["session_id"], interrupted_sid, "json: {int_json}");
+    assert_eq!(int_json["status"], "Interrupted", "json: {int_json}");
+    assert_eq!(
+        int_json["reason"], "operator_interrupted",
+        "json: {int_json}"
+    );
+    assert_eq!(int_json["timed_out"], false, "json: {int_json}");
+
+    // Attached daemon must still be running after the interrupted session.
+    let _ = inst
+        .client()
+        .call("GetHealthStatus", Value::Null)
+        .expect("attached daemon still alive after interrupt");
+    inst.stop();
+}

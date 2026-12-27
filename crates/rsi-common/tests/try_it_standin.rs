@@ -13,15 +13,15 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-// #1666: skip only in standalone 2-crate protocol exports lacking crates/seedd; fail closed in full workspaces.
-fn require_try_it_script() -> Option<PathBuf> {
-    let script = workspace_root().join("scripts/seed/try-it.sh");
+// #1666, #9681: skip only in standalone 2-crate protocol exports lacking crates/seedd; fail closed in full workspaces.
+fn require_standin_script() -> Option<PathBuf> {
+    let script = workspace_root().join("scripts/seed/seed-env.sh");
     if script.exists() {
         return Some(script);
     }
     assert!(
         !workspace_root().join("crates/seedd").exists(),
-        "try-it script missing in full Seed workspace: {}",
+        "shared seed-env script missing in full Seed workspace: {}",
         script.display()
     );
     None
@@ -46,7 +46,7 @@ fn extract_standin_bodies(script_text: &str) -> Vec<String> {
     }
     assert!(
         capturing.is_none(),
-        "unterminated CLAUDE heredoc in scripts/seed/try-it.sh"
+        "unterminated CLAUDE heredoc in scripts/seed/seed-env.sh"
     );
     assert_eq!(
         bodies.len(),
@@ -65,7 +65,7 @@ fn extract_standin_bodies(script_text: &str) -> Vec<String> {
 
 #[test]
 fn standin_provider_resume_cases() {
-    let Some(script) = require_try_it_script() else {
+    let Some(script) = require_standin_script() else {
         return;
     };
     let text = fs::read_to_string(&script)

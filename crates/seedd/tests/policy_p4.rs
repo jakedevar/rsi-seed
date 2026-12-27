@@ -15,12 +15,12 @@
 //!    strictly to immutable launch provenance (even after `UpdateSessionProject`),
 //!    and stores only clean user text in `sessions.query`, `conversation_events`,
 //!    and durable continue retry fingerprints.
-//! 3. Invalid unpinned model/effort recommendations for the session's provider are
-//!    ignored safely without breaking launch.
+//! 3. Invalid unpinned model/effort recommendations for the session's provider
+//!    drop the whole plan without breaking launch (#9679).
 //! 4. Tampered `seed-policy` digest, symlinked binary/manifest, non-`0600`
-//!    manifest, non-`0700` policy dir, group/world-writable binary, timeout hang
-//!    with a `setsid`-detached sleeper holding stdio open, >64 KiB stdout, and
-//!    pinned model/effort override proposals all fail closed BEFORE provider spawn.
+//!    manifest, non-`0700` policy dir and group/world-writable binary all fail
+//!    closed BEFORE provider spawn. Every other policy failure runs the plain
+//!    turn (`policy_failures.rs`).
 
 mod support;
 
@@ -32,9 +32,8 @@ use std::time::{Duration, Instant};
 use rsi_common::rpc::{ConversationBatchResponse, INVALID_PARAMS, RpcError};
 use rsi_common::seed_memory::SEED_MEMORY_RECALL_HEADER;
 use rsi_common::seed_policy::{
-    ERR_POLICY_EXECUTION_FAILED, ERR_POLICY_INTEGRITY_REFUSED, ERR_POLICY_OUTPUT_TOO_LARGE,
-    ERR_POLICY_PINNED_OVERRIDE_REFUSED, ERR_POLICY_PLAN_INVALID, ERR_POLICY_TIMEOUT,
-    SEED_POLICY_SCHEMA_VERSION, SEED_POLICY_TAIL_END, SEED_POLICY_TAIL_START,
+    ERR_POLICY_INTEGRITY_REFUSED, SEED_POLICY_SCHEMA_VERSION, SEED_POLICY_TAIL_END,
+    SEED_POLICY_TAIL_START,
 };
 use rsi_common::types::{
     ConversationEvent, EventType, Project, Role, Session, SessionProvider, SessionStatus,
@@ -815,24 +814,31 @@ fn unpinned_invalid_provider_model_and_effort_are_not_applied() {
     assert_eq!(settled.effort, None);
     assert_eq!(read_bin_file(&one, "model-1.txt"), "");
     assert_eq!(read_bin_file(&one, "effort-1.txt"), "");
-    assert!(
-        read_bin_file(&one, "prompt-1.txt").contains("Keep default provider model."),
-        "valid tail_guidance still applies"
+    assert_eq!(
+        read_bin_file(&one, "prompt-1.txt"),
+        "Check provider model guard.",
+        "#9679: a plan applies whole or not at all"
     );
+    let failures = poll_events(&mut client, sid)
+        .iter()
+        .filter(|event| {
+            event
+                .metadata
+                .as_ref()
+                .is_some_and(|data| data.get("policy_failure").is_some())
+        })
+        .count();
+    assert_eq!(failures, 1);
 
     assert!(one.stop().success());
 }
 
 /// #9603 Test 4: Tampered digest, symlinked binary/manifest, non-`0600` manifest,
-/// non-`0700` policy dir, group/world-writable binary, timeout hang with a `setsid`
-/// detached sleeper holding stdio open, >64 KiB stdout, and pinned model/effort
-/// override proposals ALL fail closed BEFORE provider spawn on `LaunchSession` and
-/// `ContinueSession`.
+/// non-`0700` policy dir and group/world-writable binary ALL fail closed BEFORE
+/// provider spawn on `LaunchSession` and `ContinueSession`.
 #[test]
-fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_spawn() {
-    if support::skip_if_already_seatbelt_confined(
-        "fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_spawn",
-    ) {
+fn fail_closed_integrity_before_provider_spawn() {
+    if support::skip_if_already_seatbelt_confined("fail_closed_integrity_before_provider_spawn") {
         return;
     }
     let scratch = scratch();
@@ -917,74 +923,6 @@ fn fail_closed_integrity_timeout_oversized_and_pinned_override_before_provider_s
         let err = launch_session(&mut client, base_launch(None, None))
             .expect_err("group-writable binary must fail closed");
         assert_policy_refusal(&err, ERR_POLICY_INTEGRITY_REFUSED);
-        assert_eq!(provider_calls(&one), 0);
-    }
-
-    // #9603: 5. Timeout hang with a `setsid`-detached background sleeper holding stdout/stderr open.
-    {
-        let hang_script = "#!/bin/sh\nif command -v setsid >/dev/null 2>&1; then setsid sh -c 'sleep 30' </dev/null & else sh -c 'sleep 30' </dev/null & fi\nsleep 30\n";
-        install_policy(&one.home, hang_script, true, Some(150));
-        let started = Instant::now();
-        let err = launch_session(&mut client, base_launch(None, None))
-            .expect_err("hanging policy with detached sleeper must time out without hanging");
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "timeout took too long: {:?}",
-            started.elapsed()
-        );
-        assert_policy_refusal(&err, ERR_POLICY_TIMEOUT);
-        assert_eq!(provider_calls(&one), 0);
-    }
-
-    // #9603: 6. >64 KiB stdout.
-    {
-        let flood_script =
-            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' 'x'\n";
-        install_policy(&one.home, flood_script, true, Some(2000));
-        let err = launch_session(&mut client, base_launch(None, None))
-            .expect_err(">64 KiB stdout must fail closed");
-        assert_policy_refusal(&err, ERR_POLICY_OUTPUT_TOO_LARGE);
-        assert_eq!(provider_calls(&one), 0);
-    }
-
-    // #9603: 7. Operator-pinned model override proposal.
-    {
-        let override_model = "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_model\":\"claude-sonnet-5\"}\\n'\n";
-        install_policy(&one.home, override_model, true, Some(2000));
-        let err = launch_session(&mut client, base_launch(Some("claude-opus-5-5"), None))
-            .expect_err("pinned model override must fail closed");
-        assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-        assert_eq!(provider_calls(&one), 0);
-    }
-
-    // #9603: 8. Operator-pinned effort override proposal.
-    {
-        let override_effort =
-            "#!/bin/sh\nprintf '{\"schema_version\":1,\"recommended_effort\":\"low\"}\\n'\n";
-        install_policy(&one.home, override_effort, true, Some(2000));
-        let err = launch_session(
-            &mut client,
-            base_launch(Some("claude-sonnet-5"), Some("high")),
-        )
-        .expect_err("pinned effort override must fail closed");
-        assert_policy_refusal(&err, ERR_POLICY_PINNED_OVERRIDE_REFUSED);
-        assert_eq!(provider_calls(&one), 0);
-    }
-
-    // #9621: 8b. Non-zero policy exit and invalid JSON plan carry single-prefix refusal details.
-    {
-        let fail_script = "#!/bin/sh\necho 'boom' >&2\nexit 17\n";
-        install_policy(&one.home, fail_script, true, Some(2000));
-        let err = launch_session(&mut client, base_launch(None, None))
-            .expect_err("non-zero policy exit must fail closed");
-        assert_policy_refusal(&err, ERR_POLICY_EXECUTION_FAILED);
-        assert_eq!(provider_calls(&one), 0);
-
-        let bad_json_script = "#!/bin/sh\nprintf 'not-json\\n'\n";
-        install_policy(&one.home, bad_json_script, true, Some(2000));
-        let err = launch_session(&mut client, base_launch(None, None))
-            .expect_err("invalid JSON policy plan must fail closed");
-        assert_policy_refusal(&err, ERR_POLICY_PLAN_INVALID);
         assert_eq!(provider_calls(&one), 0);
     }
 

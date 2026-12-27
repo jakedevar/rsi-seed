@@ -21,40 +21,7 @@ pub(super) fn loopback(value: &str) -> Option<String> {
     (url.scheme() == "http" && host.is_loopback()).then(|| value.to_owned())
 }
 
-#[cfg(any(test, not(any(feature = "test-seam", feature = "harness-fixture"))))]
-pub(super) fn admit(route: &Route, vault: &crate::vault::VaultHandle) -> Result<ApiCredential> {
-    let Some(slot) = route.slot else {
-        return Ok(ApiCredential::None);
-    };
-    vault
-        .admission_with_background_refresh(slot)
-        .map_err(crate::vault::CredentialRefusal::into_daemon_error)?;
-    Ok(ApiCredential::for_slot_only_in(vault, slot))
-}
-
 impl Route {
-    pub(super) fn keyed(&self) -> bool {
-        !self.unavailable
-            && self
-                .slot
-                .is_none_or(|slot| crate::vault::global().resolvable(slot))
-    }
-
-    #[cfg(not(any(test, feature = "test-seam", feature = "harness-fixture")))]
-    fn credential(&self) -> Result<ApiCredential> {
-        admit(self, &crate::vault::global())
-    }
-
-    #[cfg(any(test, feature = "test-seam", feature = "harness-fixture"))]
-    fn credential(&self) -> Result<ApiCredential> {
-        if self.slot.is_some() || loopback(&self.endpoint).is_none() {
-            return Err(crate::error::DaemonError::InvalidParam(
-                "no Harness fixture server".into(),
-            ));
-        }
-        Ok(ApiCredential::explicit(Some("inert-harness-fixture-key")))
-    }
-
     pub(super) fn preflight(
         &self,
         model: &str,
@@ -105,11 +72,11 @@ impl Route {
         }
     }
 
-    pub(super) fn provider(&self, p: &Profile) -> Result<Arc<dyn ApiProvider>> {
+    pub(super) fn provider(&'static self, p: &Profile) -> Result<Arc<dyn ApiProvider>> {
         match self.dialect {
             Dialect::ChatCompletions => Ok(Arc::new(OpenAiApiProvider::catalog_route(
                 self.endpoint.clone(),
-                self.credential()?,
+                ApiCredential::Harness(super::keys::RouteKey(self)),
                 ProviderQuirks {
                     native_tools: matches!(p.tool_format, Format::NativeFunction),
                     max_tokens_field: match p.token_field {

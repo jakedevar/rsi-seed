@@ -8,6 +8,12 @@ export PATH
 
 die() { printf 'try-it: %s\n' "$*" >&2; exit 1; }
 usage() { echo 'Usage: try-it.sh [--stand-in] [--preflight] /path/to/plain-binaries'; }
+SEED_ENV_PROG=try-it
+seed_self=$0
+while [[ -L $seed_self ]]; do seed_link=$(readlink "$seed_self"); [[ $seed_link == /* ]] && seed_self=$seed_link || seed_self=$(dirname "$seed_self")/$seed_link; done
+seed_env_lib=$(dirname "$seed_self")/seed-env.sh
+# shellcheck source=scripts/seed/seed-env.sh
+source "$seed_env_lib"
 
 original=("$@")
 mode=real
@@ -292,7 +298,7 @@ else
     check_path "$bins"
     [[ $(realpath -m -- "$bins") == "$bins" ]] || die "Give the physical binary directory"
 fi
-programs=(seed seedd seed-agent-mcp seed-rpc seed-turn-shim)
+programs=("${SEED_BUNDLE_PROGRAMS[@]}")
 for name in "${programs[@]}"; do
     [[ -f $bins/$name && -x $bins/$name && ! -L $bins/$name ]] ||
         die "Expected a plain executable at $bins/$name"
@@ -351,93 +357,18 @@ fi
 # Only the masked namespace sees substitute systemd programs and slice files.
 rehearse() {
     # Keep tools in scope for the EXIT trap even when bwrap fails.
-    local workers mib high limit
     local -a flags=(--stand-in)
     if [[ $preflight == yes ]]; then flags+=(--preflight); fi
     tools=$(mktemp -d "$demo/tools.XXXXXXXX")
     trap 'rm -rf -- "$tools"' EXIT
     trap 'exit 143' HUP INT QUIT TERM
-    if [[ $os == Darwin ]]; then
-        # #1625: macOS has no /proc/sys/kernel/random/uuid; generate session ids with uuidgen.
-        cat >"$tools/claude" <<'CLAUDE'
-#!/bin/sh
-case "$1" in
-    auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
-    --version) echo "0.0.0 (stand-in)"; exit 0 ;;
-esac
-model=stand-in
-id=$(/usr/bin/uuidgen | /usr/bin/tr '[:upper:]' '[:lower:]')
-# #1666: accept --resume=ID (claude.rs) and --resume ID, stopping option parsing at --.
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --) break ;;
-        --model) model=$2; shift ;;
-        --resume) id=$2; shift ;;
-        --resume=*) id=${1#--resume=} ;;
-    esac
-    shift
-done
-printf '{"type":"system","subtype":"init","session_id":"%s","model":"%s","claude_code_version":"0.0.0-stand-in"}\n' "$id" "$model"
-echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"PONG from the stand-in provider"}]}}'
-printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0,"result":"PONG","session_id":"%s"}\n' "$id"
-CLAUDE
-    else
-        cat >"$tools/claude" <<'CLAUDE'
-#!/bin/sh
-case "$1" in
-    auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
-    --version) echo "0.0.0 (stand-in)"; exit 0 ;;
-esac
-model=stand-in
-id=$(cat /proc/sys/kernel/random/uuid)
-# #1666: accept --resume=ID (claude.rs) and --resume ID, stopping option parsing at --.
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --) break ;;
-        --model) model=$2; shift ;;
-        --resume) id=$2; shift ;;
-        --resume=*) id=${1#--resume=} ;;
-    esac
-    shift
-done
-printf '{"type":"system","subtype":"init","session_id":"%s","model":"%s","claude_code_version":"0.0.0-stand-in"}\n' "$id" "$model"
-echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"PONG from the stand-in provider"}]}}'
-printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0,"result":"PONG","session_id":"%s"}\n' "$id"
-CLAUDE
-    fi
-    printf '#!/bin/sh\nexit 0\n' >"$tools/systemctl"
-    cat >"$tools/systemd-run" <<'RUN'
-#!/bin/sh
-if [ "$1" = --version ]; then echo 'systemd 257 (stand-in)'; exit 0; fi
-while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
-shift
-exec "$@"
-RUN
-    chmod 700 "$tools"/{claude,systemctl,systemd-run}
-    workers=$tools/view/seed.slice/seed-workers.slice
-    mkdir -p "$workers"
-    if [[ $os == Darwin ]]; then
-        # #1625: macOS has no /proc/meminfo; read physical memory via sysctl hw.memsize.
-        mib=$(($(/usr/sbin/sysctl -n hw.memsize) / 1048576))
-    else
-        # rsi-common::worker_memory and seedd::daemon::worker_limits
-        read -r _ mib _ </proc/meminfo
-        mib=$((mib / 1024))
-    fi
-    high=$((mib * 55 / 100))
-    limit=$((mib * 70 / 100))
-    high=$((high < 256 ? 256 : high > 1048575 ? 1048575 : high))
-    limit=$((limit <= high ? high + 1 : limit > 1048576 ? 1048576 : limit))
-    echo $((high << 20)) >"$workers/memory.high"
-    echo $((limit << 20)) >"$workers/memory.max"
-    echo 0 >"$workers/memory.swap.max"
-    echo 20 >"$workers/cpu.weight"
-    echo 'oom_kill 0' >"$workers/memory.events"
+    seed_write_standin_tools "$os" "$tools"
     private_dir "$demo/user"
     if [[ $os == Darwin ]]; then
         # #1625: macOS has no bwrap and Seatbelt forbids nesting; isolate with env -i, private HOME/SEED_* under root and stand-in tools only.
         cp -- "$0" "$tools/try-it.sh"
-        chmod 700 "$tools/try-it.sh"
+        cp -- "$seed_env_lib" "$tools/seed-env.sh"
+        chmod 700 "$tools/try-it.sh" "$tools/seed-env.sh"
         (
             cd "$demo"
             # #1629: exec the stand-in shell so no intermediate subshell remains holding cwd under $root.
@@ -455,7 +386,9 @@ RUN
         --tmpfs "$account/.cargo" --tmpfs /srv/rsi-build --tmpfs "$runtime" --tmpfs /tmp \
         --ro-bind "$tools/systemctl" /usr/bin/systemctl \
         --ro-bind "$tools/systemd-run" /usr/bin/systemd-run \
-        --ro-bind "$tools/view" "$manager" --ro-bind "$(realpath "$0")" "$runtime/try-it.sh" \
+        --ro-bind "$tools/view" "$manager" \
+        --ro-bind "$(realpath "$0")" "$runtime/try-it.sh" \
+        --ro-bind "$(realpath "$seed_env_lib")" "$runtime/seed-env.sh" \
         --chdir "$demo" /usr/bin/env -i PATH=/usr/bin:/bin HOME="$demo/user" \
         LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" DEMO_TOOLS="$tools" \
         ${demo_root_env[@]+"${demo_root_env[@]}"} \
@@ -520,7 +453,7 @@ else
     flock -n 9 || die "A demo is already using $demo"
 fi
 for path in "$home" "$logs" "$demo/tmp"; do private_dir "$path"; done
-for path in "$repo" "$sock" "$home"/{seedd.lock,daemon.operator-key,seed.db,seed.db-wal,seed.db-shm,tui.log,sandboxes}; do
+for path in "$repo" "$sock" "$home"/{seedd.lock,daemon.operator-key,daemon.harness-keys,daemon.harness-keys.pending,seed.db,seed.db-wal,seed.db-shm,tui.log,sandboxes}; do
     [[ ! -L $path ]] || die "Refusing redirected path $path"
 done
 
@@ -572,29 +505,27 @@ else
 fi
 
 systemctl_user() { timeout -k 2 12 systemctl --user --no-pager "$@"; }
-units() {
-    [[ $os != Darwin ]] || return 0
-    [[ $mode == real ]] || return 0
-    systemctl_user list-units --no-legend --plain 'seed.slice' 'seed-*.slice' 'seed-*.scope' 'seed-*.service' |
-        awk '{print $1}' | sort
-}
-before=$(units) || die "Cannot reach the systemd user manager"
+[[ $os == Darwin || $mode != real ]] ||
+    systemctl_user list-units --no-pager >/dev/null || die "Cannot reach the systemd user manager"
 
 check_units() {
-    local name path after
-    [[ $os != Darwin ]] || return 0
-    [[ $mode == real ]] || return 0
-    # Never stop an existing shared slice, or one with processes in it.
-    for name in seed-workers.slice seed.slice; do
-        grep -Fxq "$name" <<<"$before" && continue
-        path=$manager/seed.slice
-        [[ $name == seed.slice ]] || path+=/$name
-        if [[ -e $path/cgroup.events ]] && grep -qx 'populated 0' "$path/cgroup.events"; then
-            systemctl_user stop "$name" || return 1
-        fi
+    local scope_dir procs pid_val sid_val
+    [[ $os != Darwin && $mode == real ]] || return 0
+    # Shared slices (seed.slice, seed-workers.slice) are never stopped and never counted as leftovers.
+    systemctl_user list-units --no-pager >/dev/null || return 1
+    for scope_dir in "$manager"/seed.slice/seed-workers.slice/seed-*.scope "$manager"/seed.slice/seed-build.slice/seed-*.scope; do
+        procs=$(cat -- "$scope_dir/cgroup.procs" 2>/dev/null) || continue
+        while IFS= read -r pid_val; do
+            [[ -n $pid_val ]] || continue
+            sid_val=$(ps -o sid= -p "$pid_val" 2>/dev/null | tr -d '[:space:]') || continue
+            if [[ $sid_val == "$daemon" ]] ||
+                { tr '\0' '\n' <"/proc/$pid_val/environ" | grep -Fxq "SEED_HOME=$home"; } 2>/dev/null; then
+                echo "Leftover process pid=$pid_val in own scope $(basename "$scope_dir")" >&2
+                return 1
+            fi
+        done <<<"$procs"
     done
-    after=$(units) || return 1
-    diff -u <(printf '%s\n' "$before") <(printf '%s\n' "$after")
+    return 0
 }
 
 # A private socket, owned by us, whose health reply names our exact child.

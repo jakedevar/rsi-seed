@@ -40,8 +40,8 @@ use rsi_common::asset_fs::AssetDir;
 use rsi_common::seed_policy::{
     ERR_POLICY_EXECUTION_FAILED, ERR_POLICY_INTEGRITY_REFUSED, ERR_POLICY_OUTPUT_TOO_LARGE,
     ERR_POLICY_PLAN_INVALID, ERR_POLICY_TIMEOUT, SEED_POLICY_QUERY_PREVIEW_MAX_BYTES,
-    SEED_POLICY_SCHEMA_VERSION, SeedPolicyError, SeedPolicyPlanV1, SeedPolicySnapshotV1,
-    ValidatedSeedPolicyPlan, validate_policy_plan,
+    SEED_POLICY_RECALL_MAX_LIMIT, SEED_POLICY_SCHEMA_VERSION, SeedPolicyError, SeedPolicyPlanV1,
+    SeedPolicySnapshotV1, ValidatedSeedPolicyPlan, validate_policy_plan,
 };
 #[cfg(unix)]
 use rsi_common::worker_fs_isolation::{
@@ -76,10 +76,6 @@ pub const POLICY_MAX_STDIO_BYTES: usize = 64 * 1024;
 pub const POLICY_MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// #9603: Maximum size of `bin/seed-policy` staged into the immutable copy (`16 MiB`).
 pub const POLICY_MAX_EXECUTABLE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// #9603: Maximum sanitized stderr bytes echoed in an execution-failure diagnostic.
-#[cfg(unix)]
-const MAX_STDERR_SNIPPET_BYTES: usize = 256;
 
 /// #9603: On-disk manifest schema at `<seed_home>/grown/policy/manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +135,21 @@ impl SeedPolicyRunError {
             | Self::ExecutionFailed(detail)
             | Self::PlanDecodeFailed(detail) => detail.clone(),
             Self::PlanValidation(err) => err.to_string(),
+        }
+    }
+
+    /// #9679: [`Self::detail`] for the session event and the daemon log, without
+    /// the two numbers a plan chose itself.
+    #[must_use]
+    pub fn recorded_cause(&self) -> String {
+        match self {
+            Self::PlanValidation(SeedPolicyError::UnsupportedSchemaVersion(_)) => format!(
+                "unsupported policy plan schema_version; expected {SEED_POLICY_SCHEMA_VERSION}"
+            ),
+            Self::PlanValidation(SeedPolicyError::InvalidRecallLimit(_)) => {
+                format!("policy plan `recall_limit` must be in 1..={SEED_POLICY_RECALL_MAX_LIMIT}")
+            }
+            _ => self.detail(),
         }
     }
 }
@@ -237,6 +248,12 @@ fn is_valid_sha256_digest(digest: &str) -> bool {
 
 fn integrity_err(detail: impl Into<String>) -> SeedPolicyRunError {
     SeedPolicyRunError::IntegrityRefused(detail.into())
+}
+
+/// #9679: an I/O fault while staging is not tampering, so it must not refuse the turn.
+#[cfg(unix)]
+fn staging_err(detail: impl Into<String>) -> SeedPolicyRunError {
+    SeedPolicyRunError::ExecutionFailed(detail.into())
 }
 
 /// #9603: Verify `<seed_home>/grown/policy` layout, ownership, strict permissions,
@@ -477,7 +494,7 @@ mod unix_prepare {
     ) -> Result<AssetDir, SeedPolicyRunError> {
         let grown_fd = grown
             .try_clone_file()
-            .map_err(|err| integrity_err(format!("grown: clone descriptor failed: {err}")))?;
+            .map_err(|err| staging_err(format!("grown: clone descriptor failed: {err}")))?;
         let created = match statat(
             &grown_fd,
             POLICY_RUNTIME_DIR_NAME,
@@ -502,14 +519,14 @@ mod unix_prepare {
                     Ok(()) => true,
                     Err(rustix::io::Errno::EXIST) => false,
                     Err(err) => {
-                        return Err(integrity_err(format!(
+                        return Err(staging_err(format!(
                             "grown/.policy-runtime: mkdirat failed: {err}"
                         )));
                     }
                 }
             }
             Err(err) => {
-                return Err(integrity_err(format!(
+                return Err(staging_err(format!(
                     "grown/.policy-runtime: statat failed: {err}"
                 )));
             }
@@ -519,31 +536,58 @@ mod unix_prepare {
             open_required_dir(grown, POLICY_RUNTIME_DIR_NAME, "grown/.policy-runtime")?;
         if created {
             let rt_fd = runtime_dir.try_clone_file().map_err(|err| {
-                integrity_err(format!("grown/.policy-runtime: clone fd failed: {err}"))
+                staging_err(format!("grown/.policy-runtime: clone fd failed: {err}"))
             })?;
             rt_fd
                 .set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(|err| {
-                    integrity_err(format!("grown/.policy-runtime: chmod 0700 failed: {err}"))
+                    staging_err(format!("grown/.policy-runtime: chmod 0700 failed: {err}"))
                 })?;
         }
         check_dir_exact_0700(&runtime_dir, euid, "grown/.policy-runtime")?;
         Ok(runtime_dir)
     }
 
+    /// #9679: read the whole source and check it against the manifest before
+    /// anything is staged, so a staging fault cannot hide a changed file. The
+    /// returned bytes are the ones staged.
+    fn read_verified_executable(
+        src_file: File,
+        expected_sha256: &str,
+    ) -> Result<Vec<u8>, SeedPolicyRunError> {
+        let mut bytes = Vec::new();
+        src_file
+            .take(POLICY_MAX_EXECUTABLE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| integrity_err(format!("bin/seed-policy: read failed: {err}")))?;
+        if bytes.len() as u64 > POLICY_MAX_EXECUTABLE_BYTES {
+            return Err(integrity_err(format!(
+                "bin/seed-policy exceeds {POLICY_MAX_EXECUTABLE_BYTES}-byte limit"
+            )));
+        }
+        if bytes.is_empty() {
+            return Err(integrity_err("bin/seed-policy is empty"));
+        }
+        if sha256_hex_digest(&bytes) != expected_sha256 {
+            return Err(integrity_err(
+                "bin/seed-policy SHA-256 digest disagrees with manifest.json",
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn stage_verified_executable(
         runtime_dir: &AssetDir,
         runtime_path: &Path,
-        mut src_file: File,
-        expected_sha256: &str,
+        verified: &[u8],
         euid: u32,
     ) -> Result<StagedPolicyImage, SeedPolicyRunError> {
-        let rt_fd = runtime_dir.try_clone_file().map_err(|err| {
-            integrity_err(format!("grown/.policy-runtime: clone fd failed: {err}"))
-        })?;
+        let rt_fd = runtime_dir
+            .try_clone_file()
+            .map_err(|err| staging_err(format!("grown/.policy-runtime: clone fd failed: {err}")))?;
         let run_dir_name = format!(".run-{}", Uuid::new_v4());
         mkdirat(&rt_fd, &run_dir_name, Mode::RUSR | Mode::WUSR | Mode::XUSR).map_err(|err| {
-            integrity_err(format!(
+            staging_err(format!(
                 "grown/.policy-runtime/{run_dir_name}: mkdirat failed: {err}"
             ))
         })?;
@@ -559,12 +603,10 @@ mod unix_prepare {
         let run_dir = open_required_dir(runtime_dir, &run_dir_name, "policy staging dir")?;
         let run_dir_fd = run_dir
             .try_clone_file()
-            .map_err(|err| integrity_err(format!("policy staging dir: clone fd failed: {err}")))?;
+            .map_err(|err| staging_err(format!("policy staging dir: clone fd failed: {err}")))?;
         run_dir_fd
             .set_permissions(std::fs::Permissions::from_mode(0o700))
-            .map_err(|err| {
-                integrity_err(format!("policy staging dir: chmod 0700 failed: {err}"))
-            })?;
+            .map_err(|err| staging_err(format!("policy staging dir: chmod 0700 failed: {err}")))?;
         check_dir_exact_0700(&run_dir, euid, "policy staging dir")?;
 
         let mut dst_file: File = openat(
@@ -574,56 +616,27 @@ mod unix_prepare {
             Mode::RUSR | Mode::XUSR,
         )
         .map_err(|err| {
-            integrity_err(format!(
+            staging_err(format!(
                 "policy staged executable: openat create failed: {err}"
             ))
         })?
         .into();
 
-        // #9603: Stream-copy bounded <= 16 MiB into the private single-link inode while
-        // #9603: hashing the exact bytes written so in-place overwrites on the source
-        // #9603: inode can never affect the staged image.
-        let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
-        let mut buf = [0_u8; 64 * 1024];
-        loop {
-            match src_file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total = total.saturating_add(n as u64);
-                    if total > POLICY_MAX_EXECUTABLE_BYTES {
-                        return Err(integrity_err(format!(
-                            "bin/seed-policy exceeds {POLICY_MAX_EXECUTABLE_BYTES}-byte limit"
-                        )));
-                    }
-                    dst_file.write_all(&buf[..n]).map_err(|err| {
-                        integrity_err(format!("policy staged executable: write failed: {err}"))
-                    })?;
-                    hasher.update(&buf[..n]);
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                Err(err) => {
-                    return Err(integrity_err(format!(
-                        "bin/seed-policy: read failed: {err}"
-                    )));
-                }
-            }
-        }
-        if total == 0 {
-            return Err(integrity_err("bin/seed-policy is empty"));
-        }
+        // #9603: The private single-link inode receives the verified bytes, so
+        // #9603: in-place overwrites on the source inode can never affect the
+        // #9603: staged image.
+        dst_file
+            .write_all(verified)
+            .map_err(|err| staging_err(format!("policy staged executable: write failed: {err}")))?;
 
-        let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
-        if actual != expected_sha256 {
-            return Err(integrity_err(
-                "bin/seed-policy SHA-256 digest disagrees with manifest.json",
-            ));
-        }
-
-        let dst_meta = dst_file.metadata().map_err(|err| {
-            integrity_err(format!("policy staged executable: fstat failed: {err}"))
-        })?;
-        if !dst_meta.is_file() || dst_meta.uid() != euid || dst_meta.nlink() != 1 {
+        let dst_meta = dst_file
+            .metadata()
+            .map_err(|err| staging_err(format!("policy staged executable: fstat failed: {err}")))?;
+        if !dst_meta.is_file()
+            || dst_meta.uid() != euid
+            || dst_meta.nlink() != 1
+            || dst_meta.len() != verified.len() as u64
+        {
             return Err(integrity_err(
                 "policy staged executable failed single-link/ownership verification",
             ));
@@ -632,22 +645,20 @@ mod unix_prepare {
         dst_file
             .set_permissions(std::fs::Permissions::from_mode(0o500))
             .map_err(|err| {
-                integrity_err(format!(
+                staging_err(format!(
                     "policy staged executable: fchmod 0500 failed: {err}"
                 ))
             })?;
-        dst_file.flush().map_err(|err| {
-            integrity_err(format!("policy staged executable: flush failed: {err}"))
-        })?;
+        dst_file
+            .flush()
+            .map_err(|err| staging_err(format!("policy staged executable: flush failed: {err}")))?;
         // #9603: Close the sole write descriptor completely before sealing the directory
         // #9603: and spawning, preventing ETXTBSY and leaving zero writable handles.
         drop(dst_file);
 
         run_dir_fd
             .set_permissions(std::fs::Permissions::from_mode(0o500))
-            .map_err(|err| {
-                integrity_err(format!("policy staging dir: chmod 0500 failed: {err}"))
-            })?;
+            .map_err(|err| staging_err(format!("policy staging dir: chmod 0500 failed: {err}")))?;
         Ok(staged)
     }
 
@@ -735,17 +746,12 @@ mod unix_prepare {
             )));
         }
 
+        let verified = read_verified_executable(exe_file, &manifest.executable_sha256)?;
         let runtime_dir = ensure_runtime_dir_0700(&grown, euid)?;
         let runtime_path = canonical_home
             .join(POLICY_GROWN_DIR_NAME)
             .join(POLICY_RUNTIME_DIR_NAME);
-        let staged = stage_verified_executable(
-            &runtime_dir,
-            &runtime_path,
-            exe_file,
-            &manifest.executable_sha256,
-            euid,
-        )?;
+        let staged = stage_verified_executable(&runtime_dir, &runtime_path, &verified, euid)?;
 
         Ok(Some(PreparedTurnPolicy {
             staged,
@@ -1509,25 +1515,6 @@ fn drain_nonblocking_pipe<R: Read>(
 }
 
 #[cfg(unix)]
-fn sanitize_stderr_snippet(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
-    for ch in text.trim().chars() {
-        let mapped = if ch.is_control() && ch != ' ' {
-            ' '
-        } else {
-            ch
-        };
-        if out.len() + mapped.len_utf8() > MAX_STDERR_SNIPPET_BYTES {
-            out.push_str("...");
-            break;
-        }
-        out.push(mapped);
-    }
-    out
-}
-
-#[cfg(unix)]
 struct PolicyCwdGuard {
     dir: Option<tempfile::TempDir>,
 }
@@ -1797,21 +1784,30 @@ fn execute_prepared(
             "seed-policy terminated without exit status".into(),
         ));
     };
+    // #9679: the detail reaches the log and the session, so it carries no byte
+    // the policy wrote: only a status, a length or a parse position.
     if !status.success() {
-        let snippet = sanitize_stderr_snippet(&stderr_buf);
-        let detail = if snippet.is_empty() {
-            format!("seed-policy exited unsuccessfully ({status})")
-        } else {
-            format!("seed-policy exited unsuccessfully ({status}): {snippet}")
-        };
-        return Err(SeedPolicyRunError::ExecutionFailed(detail));
+        return Err(SeedPolicyRunError::ExecutionFailed(format!(
+            "seed-policy exited unsuccessfully ({status}), {} bytes on stderr",
+            stderr_buf.len()
+        )));
     }
 
     let stdout_text = String::from_utf8(stdout_buf).map_err(|_| {
         SeedPolicyRunError::PlanDecodeFailed("seed-policy stdout is not valid UTF-8".into())
     })?;
+    if stdout_text.trim().is_empty() {
+        return Err(SeedPolicyRunError::PlanDecodeFailed(
+            "seed-policy printed nothing".into(),
+        ));
+    }
     let plan: SeedPolicyPlanV1 = serde_json::from_str(stdout_text.trim()).map_err(|err| {
-        SeedPolicyRunError::PlanDecodeFailed(format!("invalid SeedPolicyPlanV1 JSON: {err}"))
+        SeedPolicyRunError::PlanDecodeFailed(format!(
+            "invalid SeedPolicyPlanV1 JSON: {:?} error at line {} column {}",
+            err.classify(),
+            err.line(),
+            err.column()
+        ))
     })?;
     Ok(validate_policy_plan(snapshot, plan)?)
 }

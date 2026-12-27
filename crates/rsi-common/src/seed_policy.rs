@@ -38,21 +38,31 @@ pub const SEED_POLICY_TAIL_START: &str = "[seed-policy-tail]";
 pub const SEED_POLICY_TAIL_END: &str = "[/seed-policy-tail]";
 
 /// #9603: Stable refusal code when `<seed_home>/grown/policy` integrity checks fail closed.
+/// #9679: the only policy code that refuses a turn. The codes below name the
+/// cause in a [`SEED_POLICY_FAILURE_METADATA_KEY`] event and the turn runs
+/// without the policy.
 pub const ERR_POLICY_INTEGRITY_REFUSED: &str = "policy_integrity_refused";
 
-/// #9603: Stable refusal code when a policy plan fails schema or field validation.
+/// #9679: metadata key of the `System` event that records a dropped policy, as
+/// `{"code": ..., "detail": ...}`.
+pub const SEED_POLICY_FAILURE_METADATA_KEY: &str = "policy_failure";
+
+/// #9679: byte bound of that event's single-line `detail`.
+pub const SEED_POLICY_FAILURE_DETAIL_MAX_BYTES: usize = 256;
+
+/// #9603: Stable code when a policy plan fails validation or asks for what it may not have.
 pub const ERR_POLICY_PLAN_INVALID: &str = "policy_plan_invalid";
 
-/// #9603: Stable refusal code when a policy plan tries to override an operator-pinned model or effort.
+/// #9603: Stable code when a policy plan tries to override an operator-pinned model or effort.
 pub const ERR_POLICY_PINNED_OVERRIDE_REFUSED: &str = "policy_pinned_override_refused";
 
-/// #9603: Stable refusal code when the policy subprocess exits non-zero or fails to spawn.
+/// #9603: Stable code when the policy cannot be staged or spawned, or exits unsuccessfully.
 pub const ERR_POLICY_EXECUTION_FAILED: &str = "policy_execution_failed";
 
-/// #9603: Stable refusal code when the policy subprocess exceeds its timeout.
+/// #9603: Stable code when the policy subprocess exceeds its timeout.
 pub const ERR_POLICY_TIMEOUT: &str = "policy_timeout";
 
-/// #9603: Stable refusal code when the policy subprocess exceeds the 64 KiB stdio cap.
+/// #9603: Stable code when the policy subprocess exceeds the 64 KiB stdio cap.
 pub const ERR_POLICY_OUTPUT_TOO_LARGE: &str = "policy_output_too_large";
 
 /// #9603: Immutable, credential-free turn snapshot passed on stdin to the constrained

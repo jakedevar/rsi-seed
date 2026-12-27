@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use super::RouteRefusal;
-use crate::vault::Slot;
 use rsid_store::model_control::{
     ModelPrice, PriceBasis, discovered_price, is_variable_price_model, variable_price_ceiling,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[serde(transparent)]
+pub(super) struct Slot(pub String);
 
 type Check<T> = Result<T, RouteRefusal>;
 
@@ -25,7 +28,9 @@ pub(super) struct Route {
     pub display_name: String,
     pub dialect: Dialect,
     pub endpoint: String,
-    pub slot: Option<Slot>,
+    pub slot: Slot,
+    #[serde(skip)]
+    pub fixture: bool,
     #[serde(skip)]
     pub unavailable: bool,
 }
@@ -153,7 +158,7 @@ impl Profile {
 }
 
 pub(super) struct Catalog {
-    routes: Vec<Route>,
+    pub(super) routes: Vec<Route>,
     profiles: Vec<Profile>,
     policy: Policy,
 }
@@ -210,7 +215,7 @@ fn valid_endpoint(route: &Route) -> bool {
         && url.query().is_none()
         && url.fragment().is_none()
         && (url.scheme() == "https"
-            || (route.slot.is_none()
+            || (route.fixture
                 && url.scheme() == "http"
                 && url.host_str().is_some_and(|h| {
                     h.trim_matches(['[', ']'])
@@ -236,8 +241,14 @@ impl Catalog {
             ));
         }
         let mut ids = HashSet::new();
+        let mut slots = HashSet::new();
         for r in &routes.routes {
-            if !valid_id(&r.id) || !ids.insert(&r.id) || r.display_name.trim().is_empty() {
+            if !valid_id(&r.slot.0)
+                || !slots.insert(&r.slot)
+                || !valid_id(&r.id)
+                || !ids.insert(&r.id)
+                || r.display_name.trim().is_empty()
+            {
                 return Err(RouteRefusal::new("harness_routes_malformed", &r.id));
             }
             if !valid_endpoint(r) {
@@ -398,7 +409,7 @@ fn fixture() -> Check<Catalog> {
         if !valid_endpoint(route) {
             return Err(RouteRefusal::new("harness_endpoint_invalid", &route.id));
         }
-        route.slot = None;
+        route.fixture = true;
         route.unavailable = url.is_none();
         if let Some(raw) = &url {
             route.endpoint = endpoint::loopback(raw)
@@ -421,10 +432,8 @@ fn fixture() -> Check<Catalog> {
             ));
         }
         for mut route in extra.routes {
-            if route.slot.is_some()
-                || !valid_endpoint(&route)
-                || endpoint::loopback(&route.endpoint).is_none()
-            {
+            route.fixture = true;
+            if !valid_endpoint(&route) || endpoint::loopback(&route.endpoint).is_none() {
                 return Err(RouteRefusal::new("harness_endpoint_invalid", &route.id));
             }
             route.endpoint = endpoint::loopback(&raw)
@@ -472,7 +481,7 @@ mod tests {
         for (path, value, code) in [
             (
                 "/routes/routes/0/slot",
-                json!("mystery"),
+                json!(""),
                 "harness_routes_malformed",
             ),
             (
@@ -565,8 +574,7 @@ mod tests {
             );
         }
         let mut v = files();
-        v["routes"]["routes"][0]["slot"] = Value::Null;
-        v["routes"]["routes"][0]["endpoint"] = json!("http://127.0.0.1/v1");
+        v["routes"]["routes"][0]["slot"] = json!("custom-slot");
         assert!(load(&v).is_ok());
         v["routes"]["routes"][0]["endpoint"] = json!("http://192.0.2.1/v1");
         assert_eq!(load(&v).err().unwrap().code, "harness_endpoint_invalid");

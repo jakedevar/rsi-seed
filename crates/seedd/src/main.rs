@@ -22,6 +22,7 @@ mod agent_wakes; // #9661: S4b Seed wakes runner & Agent{ScheduleWake,ListWakes,
 mod authority;
 mod daemon;
 mod daemon_git;
+mod harness_keys;
 mod issues;
 mod launch;
 mod lifecycle;
@@ -40,6 +41,7 @@ mod server;
 mod session_edits;
 mod startup_calls;
 mod tokens; // #9635: verifier-only in-memory session token registry and RAII guards.
+mod unfenced; // #9680: what was started unfenced and may still run.
 // #9512: `crates/rsid-jobs/src/persistence.rs` lifted unchanged (it came here
 // from the spike, which #9520 removed); these three facades are the whole of
 // what it needs from its old crate root.
@@ -170,6 +172,8 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(identity::HOME_REFUSAL_EXIT_CODE).unwrap_or(78));
         }
     };
+    // Read before the bound home replaces the environment's name for it.
+    let named = identity::home_as_named(args.home.as_deref(), &bound.home);
     eprintln!(
         "seedd identity: home={} socket={} database={} slice={} build={} test_seam={} old_harness_env_removed=[{}] old_harness_valued_removed=[{}] path_entries_dropped={} git_env_removed=[{}]",
         bound.home.display(),
@@ -215,7 +219,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = match runtime.block_on(daemon::run(bound)) {
+    let code = match runtime.block_on(daemon::run(bound, &named)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("seedd: {error}");

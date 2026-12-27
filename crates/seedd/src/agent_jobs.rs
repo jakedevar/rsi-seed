@@ -2019,9 +2019,23 @@ async fn run_seed_job_task(input: JobRunnerTaskInput) {
                 }
             })
             .and_then(|scratch| build_confined_cargo_command(&daemon, &cwd, &scratch, &spec))
-            {
-                Ok(mut cmd) => match cmd.spawn() {
-                    Ok(child) => Ok(child),
+            .and_then(|mut cmd| {
+                // #9680: an unfenced job is recorded before it exists.
+                cmd.env(rsi_common::identity::ENV_JOB_ID, job_id.to_string());
+                let unfenced =
+                    daemon.runtime.worker_fs_isolation() != WorkerFsIsolationMode::Enforce;
+                if unfenced {
+                    crate::unfenced::starting(&daemon.home, format!("job {job_id}"), job_id)?;
+                }
+                Ok((cmd, unfenced))
+            }) {
+                Ok((mut cmd, unfenced)) => match cmd.spawn() {
+                    Ok(child) => {
+                        if unfenced {
+                            crate::unfenced::started(&daemon.home, job_id, child.id());
+                        }
+                        Ok(child)
+                    }
                     Err(err) => Err(Some(format!("failed to spawn cargo job: {err}"))),
                 },
                 Err(err) => Err(Some(err.to_string())),

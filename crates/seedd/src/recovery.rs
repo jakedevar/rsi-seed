@@ -347,6 +347,25 @@ fn all_worker_scope_units(slice_dir: &Path) -> std::io::Result<Vec<String>> {
     }
 }
 
+/// Whether a worker scope of this invocation may still hold a process. What
+/// cannot be read counts as running.
+#[cfg(target_os = "linux")]
+pub(crate) fn worker_scope_may_run(invocation_id: Uuid) -> bool {
+    let Some(slice) = seed_worker_slice_dir() else {
+        return false;
+    };
+    matching_scope_units(&slice, invocation_id).map_or(true, |units| {
+        units
+            .iter()
+            .any(|unit| !unit_is_clear(&slice, unit).unwrap_or(false))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn worker_scope_may_run(_invocation_id: Uuid) -> bool {
+    false
+}
+
 /// All worker scope unit names in `slice_dir` matching `seed-worker-<inv>-*.scope`.
 fn matching_scope_units(slice_dir: &Path, invocation_id: Uuid) -> std::io::Result<Vec<String>> {
     let prefix = format!("{}{invocation_id}-", identity::WORKER_UNIT_PREFIX);

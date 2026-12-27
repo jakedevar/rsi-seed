@@ -415,6 +415,7 @@ pub enum CapacityAdmissionDecision {
 enum AdmissionStoreChannel {
     Generic,
     ScheduledCapacity,
+    Tentative,
 }
 
 enum ProcessedAdmission {
@@ -899,15 +900,25 @@ async fn admit_invocation_through_store_channel(
         };
     let guard = store.lock().await;
     let outcome = match channel {
-        AdmissionStoreChannel::Generic => {
-            match guard.admit_model_invocation_with_launch_facts(
-                invocation_id,
-                *registry,
-                model_tier,
-                &request,
-                launch_origin,
-                launch_facts,
-            )? {
+        AdmissionStoreChannel::Generic | AdmissionStoreChannel::Tentative => {
+            let admitted = if matches!(channel, AdmissionStoreChannel::Tentative) {
+                guard.admit_tentative_model_invocation(
+                    invocation_id,
+                    *registry,
+                    model_tier,
+                    &request,
+                )
+            } else {
+                guard.admit_model_invocation_with_launch_facts(
+                    invocation_id,
+                    *registry,
+                    model_tier,
+                    &request,
+                    launch_origin,
+                    launch_facts,
+                )
+            };
+            match admitted? {
                 crate::store::StoreAdmissionOutcome::Admitted(id) => {
                     StoreChannelAdmissionOutcome::Admitted(id)
                 }
@@ -1016,16 +1027,43 @@ pub async fn admit_launch_invocation_with_facts(
     launch_origin: Option<&crate::store::manager_resources::ManagerResourceLaunchOrigin>,
     launch_facts: Option<&crate::store::manager_resources::SessionLaunchFacts>,
 ) -> Result<AdmissionDecision> {
-    match admit_invocation_through_store_channel(
-        store,
-        request,
-        event_bus,
-        AdmissionStoreChannel::Generic,
-        launch_origin,
-        launch_facts,
+    launch_decision(
+        admit_invocation_through_store_channel(
+            store,
+            request,
+            event_bus,
+            AdmissionStoreChannel::Generic,
+            launch_origin,
+            launch_facts,
+        )
+        .await?,
     )
-    .await?
-    {
+}
+
+/// #9679: admit a launch under a choice its caller can do without. Every check
+/// is the same; a refusal leaves one denied audit row and nothing else, so the
+/// caller can then ask [`admit_launch_invocation_with_facts`] for the launch
+/// without that choice.
+pub async fn admit_tentative_launch_invocation(
+    store: &Arc<rsid_core::store_lock::Mutex<Store>>,
+    request: ModelAdmissionRequest,
+    event_bus: &Arc<EventBus>,
+) -> Result<AdmissionDecision> {
+    launch_decision(
+        admit_invocation_through_store_channel(
+            store,
+            request,
+            event_bus,
+            AdmissionStoreChannel::Tentative,
+            None,
+            None,
+        )
+        .await?,
+    )
+}
+
+fn launch_decision(admission: ProcessedAdmission) -> Result<AdmissionDecision> {
+    match admission {
         ProcessedAdmission::Admitted(permit) => Ok(AdmissionDecision::Admitted(permit)),
         ProcessedAdmission::Duplicate(invocation_id) => {
             Ok(AdmissionDecision::Duplicate { invocation_id })

@@ -146,7 +146,9 @@ fn discovery_reads_bundled_catalogs_without_writes_or_processes() {
     assert_eq!(
         harness.unavailable,
         unavailable(&rsid_providers::harness_loop::approved_models(), |_| {
-            "harness_credential_missing: no OpenRouter API key is configured".to_string()
+            "harness_credential_missing: no OpenRouter API key is configured, \
+             use seed key set openrouter or press F8 in Seed"
+                .to_string()
         })
     );
     for params in [
@@ -939,7 +941,7 @@ fn the_production_daemon_knows_one_harness_endpoint_9667() {
     assert!(holds("https://openrouter.ai/api/v1"));
     let fixture_profiles: Value = serde_json::from_slice(
         &fs::read(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            PathBuf::from(rsi_common::manifest_dir!())
                 .join("../rsid-providers/assets/harness/fixture/profiles.json"),
         )
         .unwrap(),

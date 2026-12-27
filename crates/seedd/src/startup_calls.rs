@@ -522,6 +522,12 @@ pub async fn update_config(daemon: &Arc<Daemon>, params: &Value) -> Result<Value
             Err(error) => return Err(field_error(&update.field, error)),
         }
     }
+    if updates
+        .iter()
+        .any(|u| u.field == rsi_common::worker_fs_isolation::FIELD)
+    {
+        crate::harness_keys::check_mode(&daemon.home, scratch.worker_fs_isolation())?;
+    }
     let rows: Vec<(String, Value)> = updates
         .iter()
         .filter_map(|update| {

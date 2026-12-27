@@ -198,6 +198,16 @@ async fn respond(
             ),
         };
     }
+    if access != Access::Operator && crate::harness_keys::METHODS.contains(&request.method.as_str())
+    {
+        return daemon_error_response(
+            request,
+            &crate::launch::refusal(
+                "operator_key_required",
+                "Harness keys require operator authority",
+            ),
+        );
+    }
     // Keep both operations operator-only even if the public read list grows.
     if access != Access::Operator
         && matches!(
@@ -219,6 +229,9 @@ async fn respond(
     // provider running behind an error.
     let outcome = match request.method.as_str() {
         // A store write may finish after a read timeout. Await its actual outcome.
+        method if crate::harness_keys::METHODS.contains(&method) => Ok(Some(
+            crate::harness_keys::handle(daemon, method, frame).await,
+        )),
         "UpdateModelControlPolicy" => Ok(Some(
             crate::model_policy::update(daemon, &request.params, frame).await,
         )),
@@ -299,6 +312,7 @@ fn reset_frame_buffer(frame: &mut Vec<u8>, peer: PeerScope) {
     } else {
         MAX_RETAINED_FRAME_CAPACITY_RESTRICTED
     };
+    frame.fill(0);
     frame.clear();
     if frame.capacity() > max_retained {
         frame.shrink_to(max_retained);

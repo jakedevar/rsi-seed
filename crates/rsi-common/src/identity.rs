@@ -76,6 +76,8 @@ pub const ENV_SESSION_ID: &str = "SEED_SESSION_ID";
 
 /// Non-secret durable model invocation correlation for structured producers.
 /// This value grants no authority; daemon import re-derives it from SQLite.
+/// The bounded job a process belongs to.
+pub const ENV_JOB_ID: &str = "SEED_JOB_ID";
 pub const ENV_MODEL_INVOCATION_ID: &str = "SEED_MODEL_INVOCATION_ID";
 
 /// Non-secret ownership namespace shared by every external process launched
@@ -683,6 +685,17 @@ fn resolve(explicit: Option<&Path>) -> Result<Bound, HomeRefusal> {
         .or_else(|| nonempty_os(ENV_SOCKET))
         .map(PathBuf::from);
     check_home(&home, socket.as_deref(), &user_homes())
+}
+
+/// The home as the caller named it, before [`check_home`] followed its links:
+/// `explicit`, else [`ENV_HOME`], else the default home.
+#[must_use]
+pub fn home_as_named(explicit: Option<&Path>, resolved: &Path) -> PathBuf {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| nonempty_os(ENV_HOME).map(PathBuf::from))
+        .or_else(|| default_home().ok())
+        .unwrap_or_else(|| resolved.to_path_buf())
 }
 
 /// `<user home>/.rsi-seed`. There is no fallback: without a user home and

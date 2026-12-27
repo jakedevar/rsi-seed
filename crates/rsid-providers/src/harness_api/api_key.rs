@@ -17,6 +17,8 @@ use crate::vault::{SecretString, Slot, VaultHandle};
 /// provider struct as a plain string.
 #[derive(Clone)]
 pub enum ApiCredential {
+    /// A Seed route authorizes only a request to its pinned origin.
+    Harness(crate::harness_loop::keys::RouteKey),
     /// Keyless route (explicit local base URL without a key).
     None,
     /// Explicit key from `LaunchConfig` (legacy override; fixed for the run).
@@ -35,6 +37,7 @@ pub enum ApiCredential {
 impl std::fmt::Debug for ApiCredential {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Harness(_) => formatter.write_str("ApiCredential::Harness"),
             Self::None => formatter.write_str("ApiCredential::None"),
             Self::Fixed(secret) => write!(formatter, "ApiCredential::Fixed({secret:?})"),
             Self::Vault { slot, .. } => write!(formatter, "ApiCredential::Vault({slot:?})"),
@@ -104,7 +107,7 @@ impl ApiCredential {
     #[must_use]
     pub fn current(&self) -> Option<SecretString> {
         match self {
-            Self::None => None,
+            Self::None | Self::Harness(_) => None,
             Self::Fixed(secret) => Some(secret.clone()),
             Self::Vault { vault, slot } => vault
                 .resolve_with_generic_fallback(*slot)

@@ -545,6 +545,7 @@ pub struct App {
     pub(crate) aws_setup_prompted: bool,
     /// Issue #1628: the required first-start editing-mode modal, while open.
     pub editing_mode_prompt: Option<crate::editing_mode_prompt::EditingModePrompt>,
+    pub(crate) harness_keys: Option<crate::harness_keys::Form>,
     /// Cursor and selection of the focused single-line text field under
     /// Standard editing (#1628).
     pub field_edit: crate::field_edit::FieldEdit,
@@ -1335,6 +1336,7 @@ impl App {
             available_models: models_for_provider(selected_provider),
             aws_setup_prompted: false,
             editing_mode_prompt: None,
+            harness_keys: None,
             field_edit: crate::field_edit::FieldEdit::default(),
             editing_mode_resolved: false,
             pending_editing_mode_default: None,

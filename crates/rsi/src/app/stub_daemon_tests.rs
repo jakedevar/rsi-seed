@@ -1210,3 +1210,151 @@ async fn a_refused_subscribe_falls_back_to_the_poll_fed_list_and_says_so_once() 
     settle(&mut app).await;
     assert!(app.sessions.contains_key(&launched.id), "the row appears");
 }
+
+#[tokio::test]
+async fn harness_key_form_9680() {
+    use crate::event::step_once;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+    let stub = StubDaemon::start().await;
+    let mut app = Box::new(app_for(&stub));
+    app.client.connect().await.unwrap();
+    app.poll.connected = true;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut screen = |app: &mut App| {
+        terminal.draw(|f| crate::ui::render(f, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    step_once(&mut app, key(KeyCode::F(8))).await;
+    assert_eq!(stub.call_count("GetHarnessKeys"), 1);
+    assert!(screen(&mut app).contains("sample"));
+    for finish in [KeyCode::Esc, KeyCode::Enter, KeyCode::Enter] {
+        step_once(&mut app, key(KeyCode::Enter)).await;
+        step_once(&mut app, key(KeyCode::Char('a'))).await;
+        assert!(crate::overlay::try_paste_text_overlay(
+            &mut app,
+            "secret-9680"
+        ));
+        assert!(!screen(&mut app).contains("secret-9680"));
+        step_once(&mut app, key(finish)).await;
+        assert!(!screen(&mut app).contains("secret-9680"));
+        if finish == KeyCode::Esc {
+            assert_eq!(stub.call_count("SetHarnessKey"), 0);
+        }
+    }
+    let writes = stub.calls_to("SetHarnessKey");
+    assert_eq!(writes.len(), 2);
+    // A paste replaces what was typed.
+    assert!(
+        writes
+            .iter()
+            .all(|c| c.params == serde_json::json!({"route":"sample","key":"secret-9680"}))
+    );
+    step_once(&mut app, key(KeyCode::Delete)).await;
+    assert_eq!(stub.call_count("ClearHarnessKey"), 0);
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    assert_eq!(
+        stub.calls_to("ClearHarnessKey")[0].params,
+        serde_json::json!({"route":"sample"})
+    );
+}
+
+#[tokio::test]
+async fn harness_key_paste_arrives_once_9680() {
+    use crate::event::step_once;
+    use crate::harness_keys::TEST_CLIPBOARD;
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    let stub = StubDaemon::start().await;
+    let mut app = Box::new(app_for(&stub));
+    app.client.connect().await.unwrap();
+    app.poll.connected = true;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl_v = |kind| KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::CONTROL, kind);
+    let bracketed = |app: &mut App, text| {
+        assert!(crate::overlay::try_paste_text_overlay(app, text));
+    };
+    TEST_CLIPBOARD.set(Some("clip-9680\n"));
+    step_once(&mut app, key(KeyCode::F(8))).await;
+
+    // A bracketed paste with a trailing newline, sent twice by one press.
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    bracketed(&mut app, "line-9680\r\n");
+    bracketed(&mut app, "line-9680\r\n");
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    // Ctrl+V that the terminal reports only as a release.
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    step_once(&mut app, ctrl_v(KeyEventKind::Release)).await;
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    // Ctrl+V and the bracketed paste of the same clipboard.
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    step_once(&mut app, ctrl_v(KeyEventKind::Press)).await;
+    bracketed(&mut app, "clip-9680\n");
+    step_once(&mut app, ctrl_v(KeyEventKind::Release)).await;
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    TEST_CLIPBOARD.set(None);
+
+    let sent: Vec<_> = stub
+        .calls_to("SetHarnessKey")
+        .into_iter()
+        .map(|call| call.params["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(sent, ["line-9680", "clip-9680", "clip-9680"]);
+}
+
+#[tokio::test]
+async fn harness_key_paste_replaces_whenever_it_arrives_9680() {
+    use crate::event::step_once;
+    use crate::harness_keys::TEST_CLIPBOARD;
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    let stub = StubDaemon::start().await;
+    let mut app = Box::new(app_for(&stub));
+    app.client.connect().await.unwrap();
+    app.poll.connected = true;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let release = KeyEvent::new_with_kind(
+        KeyCode::Char('v'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Release,
+    );
+    let bracketed = |app: &mut App| {
+        assert!(crate::overlay::try_paste_text_overlay(app, "clip-9680"));
+    };
+    let later = || tokio::time::sleep(std::time::Duration::from_millis(200));
+    TEST_CLIPBOARD.set(Some("clip-9680"));
+    step_once(&mut app, key(KeyCode::F(8))).await;
+
+    // The paste event on key-down, the chord's release long after.
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    bracketed(&mut app);
+    later().await;
+    step_once(&mut app, release).await;
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    // The same two in the other order.
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    step_once(&mut app, release).await;
+    later().await;
+    bracketed(&mut app);
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    // A chord of another modifier types nothing.
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    bracketed(&mut app);
+    for modifier in [KeyModifiers::SUPER, KeyModifiers::META, KeyModifiers::HYPER] {
+        step_once(&mut app, KeyEvent::new(KeyCode::Char('v'), modifier)).await;
+    }
+    step_once(&mut app, key(KeyCode::Enter)).await;
+    TEST_CLIPBOARD.set(None);
+
+    let sent: Vec<_> = stub
+        .calls_to("SetHarnessKey")
+        .into_iter()
+        .map(|call| call.params["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(sent, ["clip-9680", "clip-9680", "clip-9680"]);
+}

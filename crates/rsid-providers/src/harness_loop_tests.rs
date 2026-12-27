@@ -9,34 +9,6 @@ const APPROVED_MODELS: [&str; 6] = [
     "minimax/minimax-m3",
 ];
 
-fn admit_openrouter(vault: &crate::vault::VaultHandle) -> Result<()> {
-    let catalog = catalog::shipped();
-    let selected = catalog
-        .select(Some(APPROVED_MODELS[0]), Profile::price)
-        .expect("approved");
-    endpoint::admit(selected.route, vault).map(drop)
-}
-
-#[test]
-fn request_credentials_follow_only_the_catalog_slot_9671() {
-    let vault = recording_vault();
-    let mut route: catalog::Route = serde_json::from_value(serde_json::json!({
-        "id":"test", "display_name":"Test", "dialect":"chat_completions",
-        "endpoint":"https://example.invalid", "slot":"groq"
-    }))
-    .unwrap();
-    KEY_READS.set(Some(Vec::new()));
-    let credential = endpoint::admit(&route, &vault).unwrap();
-    assert_eq!(KEY_READS.take().unwrap(), ["GROQ_API_KEY"]);
-    KEY_READS.set(Some(Vec::new()));
-    assert!(credential.current().is_some());
-    assert_eq!(KEY_READS.take().unwrap(), ["GROQ_API_KEY"]);
-    route.slot = None;
-    KEY_READS.set(Some(Vec::new()));
-    assert!(endpoint::admit(&route, &vault).unwrap().current().is_none());
-    assert!(KEY_READS.take().unwrap().is_empty());
-}
-
 fn route_refusal(
     model: Option<&str>,
     route: impl Fn(&str) -> OpenRouterRoute,
@@ -179,8 +151,10 @@ fn a_test_build_reaches_only_a_loopback_server_9667() {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Unprobed;
 
+#[cfg(target_os = "linux")]
 #[async_trait]
 impl crate::vault::check::CredentialProbe for Unprobed {
     async fn probe(
@@ -192,12 +166,14 @@ impl crate::vault::check::CredentialProbe for Unprobed {
     }
 }
 
+#[cfg(target_os = "linux")]
 thread_local! {
     static KEY_READS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 // #9667: while this thread records, every variable a vault asks for holds a decoy; otherwise it is the real one.
+#[cfg(target_os = "linux")]
 fn recording_vault() -> crate::vault::VaultHandle {
     let env = |name: &str| {
         KEY_READS
@@ -214,49 +190,6 @@ fn recording_vault() -> crate::vault::VaultHandle {
         .probe(Arc::new(Unprobed))
         .open()
         .expect("a file-less vault")
-}
-
-struct Rejecting;
-
-#[async_trait]
-impl crate::vault::check::CredentialProbe for Rejecting {
-    async fn probe(
-        &self,
-        _slot: crate::vault::Slot,
-        _secret: &crate::vault::secret::SecretString,
-    ) -> crate::vault::check::ProbeOutcome {
-        crate::vault::check::ProbeOutcome::Http {
-            status: 401,
-            body: b"{}".to_vec(),
-        }
-    }
-}
-
-// #9667: what a production build runs; every vendor's variable holds a decoy, and only OpenRouter's is read.
-#[tokio::test]
-async fn production_admission_consults_only_the_openrouter_slot_9667() {
-    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = Arc::clone(&reads);
-    let vault = crate::vault::VaultHandleBuilder::new(Arc::default())
-        .env(move |name| {
-            seen.lock().expect("reads").push(name.to_owned());
-            Some("decoy-key-9667".into())
-        })
-        .probe(Arc::new(Rejecting))
-        .open()
-        .expect("a file-less vault");
-    assert!(admit_openrouter(&vault).is_ok());
-    vault.check_now(crate::vault::Slot::Openrouter).await;
-    let refused = admit_openrouter(&vault).expect_err("a key OpenRouter refused");
-    assert!(refused.to_string().contains("openrouter"), "{refused}");
-    let reads = reads.lock().expect("reads");
-    assert!(!reads.is_empty());
-    assert!(
-        reads
-            .iter()
-            .all(|name| ["OPEN_ROUTER", "OPENROUTER_API_KEY"].contains(&name.as_str())),
-        "{reads:?}"
-    );
 }
 
 // #9671: pin each shipped profile's limits to what ed6c114ba58b68d4cc40a49dfb4494aa67db7e02 gave each model:
@@ -316,125 +249,6 @@ fn shipped_profile_limits_match_baseline_ed6c114ba5_9671() {
             "{model}"
         );
     }
-}
-
-struct RecordingRejecting(Arc<std::sync::Mutex<Vec<crate::vault::Slot>>>);
-
-#[async_trait]
-impl crate::vault::check::CredentialProbe for RecordingRejecting {
-    async fn probe(
-        &self,
-        slot: crate::vault::Slot,
-        _secret: &crate::vault::secret::SecretString,
-    ) -> crate::vault::check::ProbeOutcome {
-        self.0.lock().expect("probed").push(slot);
-        crate::vault::check::ProbeOutcome::Http {
-            status: 401,
-            body: b"{}".to_vec(),
-        }
-    }
-}
-
-// #9671: admission starts background refresh for the route's own slot so a revoked key is refused before commit on the next launch, and never touches any other slot.
-#[tokio::test]
-async fn background_refresh_refuses_revoked_key_on_second_admission_and_touches_only_route_slot_9671()
- {
-    let make_vault = || {
-        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let probed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = Arc::clone(&reads);
-        let vault = crate::vault::VaultHandleBuilder::new(Arc::default())
-            .env(move |name| {
-                seen.lock().expect("reads").push(name.to_owned());
-                Some("decoy-key-9671".into())
-            })
-            .probe(Arc::new(RecordingRejecting(Arc::clone(&probed))))
-            .open()
-            .expect("a file-less vault");
-        (vault, reads, probed)
-    };
-
-    let catalog = catalog::shipped();
-    let shipped_route = catalog
-        .select(Some(APPROVED_MODELS[0]), Profile::price)
-        .expect("shipped")
-        .route;
-    let (vault, reads, probed) = make_vault();
-    assert!(endpoint::admit(shipped_route, &vault).is_ok());
-    let mut refused = None;
-    for _ in 0..200 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        if let Err(err) = endpoint::admit(shipped_route, &vault) {
-            refused = Some(err);
-            break;
-        }
-    }
-    let refused = refused.expect("background refresh should refuse revoked openrouter key");
-    assert!(refused.to_string().contains("openrouter"), "{refused}");
-    assert_eq!(
-        *probed.lock().expect("probed"),
-        vec![crate::vault::Slot::Openrouter]
-    );
-    let openrouter_reads = reads.lock().expect("reads");
-    assert!(!openrouter_reads.is_empty());
-    assert!(
-        openrouter_reads
-            .iter()
-            .all(|name| ["OPEN_ROUTER", "OPENROUTER_API_KEY"].contains(&name.as_str())),
-        "{openrouter_reads:?}"
-    );
-
-    let openai_route: catalog::Route = serde_json::from_value(serde_json::json!({
-        "id": "openai-test",
-        "display_name": "OpenAI Test",
-        "dialect": "chat_completions",
-        "endpoint": "https://example.invalid",
-        "slot": "openai"
-    }))
-    .unwrap();
-    let (vault, reads, probed) = make_vault();
-    assert!(endpoint::admit(&openai_route, &vault).is_ok());
-    let mut refused = None;
-    for _ in 0..200 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        if let Err(err) = endpoint::admit(&openai_route, &vault) {
-            refused = Some(err);
-            break;
-        }
-    }
-    let refused = refused.expect("background refresh should refuse revoked openai key");
-    assert!(refused.to_string().contains("openai"), "{refused}");
-    assert_eq!(
-        *probed.lock().expect("probed"),
-        vec![crate::vault::Slot::Openai]
-    );
-    let openai_reads = reads.lock().expect("reads");
-    assert!(!openai_reads.is_empty());
-    assert!(
-        openai_reads.iter().all(|name| name == "OPENAI_API_KEY"),
-        "{openai_reads:?}"
-    );
-
-    let slotless_route: catalog::Route = serde_json::from_value(serde_json::json!({
-        "id": "slotless-test",
-        "display_name": "Slotless Test",
-        "dialect": "chat_completions",
-        "endpoint": "http://127.0.0.1:9/api/v1",
-        "slot": null
-    }))
-    .unwrap();
-    let (vault, reads, probed) = make_vault();
-    assert!(
-        endpoint::admit(&slotless_route, &vault)
-            .unwrap()
-            .current()
-            .is_none()
-    );
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    assert!(reads.lock().expect("reads").is_empty());
-    assert!(probed.lock().expect("probed").is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -781,6 +595,14 @@ mod fenced {
             return;
         }
         assert!(crate::vault::install_global(recording_vault()).is_ok());
+        let home = tempfile::tempdir().unwrap();
+        // #9680: the store is read only through a private home.
+        std::fs::set_permissions(
+            home.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        keys::initialize(home.path(), home.path(), true).unwrap();
         // #9667: an execution scratch is refused on a memory filesystem, which /tmp can be.
         let sandbox = tempfile::tempdir_in("/var/tmp").expect("sandbox");
         let runtime = RuntimeConfig::from_config(&crate::config::Config::from_env());
@@ -806,10 +628,14 @@ mod fenced {
             }
             let reads = KEY_READS.take().expect("recorded");
             resolved.extend(reads.into_iter().map(|name| (model, name)));
-            // #9667: the fence follows admission, so a host that cannot build one still got past it.
-            if let Err(error) = prepared {
+            // #9667: no key is set and no vendor environment variable can supply one.
+            {
+                let error = prepared.expect_err("no stored key");
                 let error = error.to_string();
-                assert!(error.contains("worker_fs_isolation_"), "{model}: {error}");
+                assert!(
+                    error.contains("harness_credential_missing"),
+                    "{model}: {error}"
+                );
             }
         }
         assert!(resolved.is_empty(), "{resolved:?}");

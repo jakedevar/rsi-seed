@@ -2737,7 +2737,7 @@ impl SourceWorktreeTargetedDependenciesV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::tests::rewind_store_to_schema_version;
+    use crate::store::tests::{rewind_store_to_schema_version, settlement_branch_namespace};
     use rsi_common::types::{Recurrence, ScheduleSpec, ScheduledJob, WakeMode};
     use rusqlite::types::ToSql;
     use std::fs;
@@ -2960,7 +2960,7 @@ mod tests {
             let owner_id = Uuid::from_u128(0x10000 + ordinal);
             insert_test_session(&tx, owner_id, &repository_dir, "Completed");
             verify_test_session_projection(&tx, owner_id, &repository_dir, None);
-            let branch = format!("seed/v120-{ordinal:04}");
+            let branch = format!("{}v120-{ordinal:04}", settlement_branch_namespace());
             insert_test_root(
                 &tx,
                 owner_id,
@@ -3059,7 +3059,7 @@ mod tests {
                 repository_identity,
                 &repository_dir,
                 &roots_dir.join(owner_id.to_string()),
-                &format!("seed/v120-concurrent-{ordinal}"),
+                &format!("{}v120-concurrent-{ordinal}", settlement_branch_namespace()),
             );
         }
         tx.commit().expect("commit concurrent snapshot seed");
@@ -3092,7 +3092,7 @@ mod tests {
                         repository_identity,
                         &repository_dir,
                         &roots_dir.join(owner.to_string()),
-                        &format!("seed/v120-{label}"),
+                        &format!("{}v120-{label}", settlement_branch_namespace()),
                     );
                 }
                 tx.commit().expect("commit concurrent lower-key insertions");

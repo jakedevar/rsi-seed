@@ -1,0 +1,97 @@
+{
+  "steps": [
+    {"name":"helpers", "package":"rsi-common", "kind":"build", "features":[], "bins":["seed-rpc", "seed-agent-mcp"]},
+    {"name":"helpers-seed", "package":"rsi", "kind":"build", "features":[], "bins":["seed"]},
+    {"name":"helpers-turn-shim", "package":"rsi-turn-shim", "kind":"build", "features":[], "bins":["seed-turn-shim"]},
+    {"name":"workspace", "package":"workspace", "kind":"check", "features":[]},
+    {"name":"verification", "package":"rsi-common", "kind":"test", "features":[], "targets":["verification"]},
+
+    {"name":"rsi-lib", "package":"rsi", "kind":"lib", "features":[]},
+    {"name":"rsi-tui-base-lib", "package":"rsi-tui-base", "kind":"lib", "features":[]},
+    {"name":"rsid-core-lib", "package":"rsid-core", "kind":"lib", "features":[]},
+    {"name":"rsid-config-lib", "package":"rsid-config", "kind":"lib", "features":[]},
+    {"name":"rsid-leaf-lib", "package":"rsid-leaf", "kind":"lib", "features":[]},
+    {"name":"rsid-ops-lib", "package":"rsid-ops", "kind":"lib", "features":[]},
+    {"name":"rsid-providers-lib", "package":"rsid-providers", "kind":"lib", "features":[]},
+    {"name":"rsid-store-lib-1", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":["store::m"]},
+    {"name":"rsid-store-lib-2", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":["store::p", "store::r", "store::t"]},
+    {"name":"rsid-store-lib-3", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":["store::a", "store::c", "store::h", "store::s"]},
+    {"name":"rsid-store-lib-4", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "sandbox::", "config_store_tests::", "model_control::", "store_support::", "test_support::",
+        "ticket_budget_ports::", "store::_", "store::b", "store::d", "store::e", "store::f", "store::g",
+        "store::i", "store::j", "store::k", "store::l", "store::n", "store::o", "store::q", "store::u",
+        "store::v", "store::w", "store::x", "store::y", "store::z"
+      ]},
+    {"name":"rsid-store-archive-lib", "package":"rsid-store-archive", "kind":"lib", "features":[]},
+    {"name":"rsid-store-dag-lib", "package":"rsid-store-dag", "kind":"lib", "features":[]},
+    {"name":"rsid-store-ext-lib", "package":"rsid-store-ext", "kind":"lib", "features":[]},
+    {"name":"rsid-harness-lib", "package":"rsid-harness", "kind":"lib", "features":[]},
+    {"name":"rsi-common-lib", "package":"rsi-common", "kind":"lib", "features":[]},
+    {"name":"rsi-scoped-receipt-lib", "package":"rsi-scoped-receipt", "kind":"lib", "features":[]},
+    {"name":"rsi-graph-lib", "package":"rsi-graph", "kind":"lib", "features":[]},
+    {"name":"rsi-worker-fence-lib", "package":"rsi-worker-fence", "kind":"lib", "features":[]},
+    {"name":"registry", "package":"rsid-config", "kind":"registry", "features":[],
+      "filter":"model_control::validator::tests::the_production_registry_validates_this_tree"},
+
+    {"name":"rsi-tests", "package":"rsi", "kind":"test", "features":[],
+      "targets":["fixture_actors", "harness_key_cli", "theme_opaque_bg", "tui_integration"]},
+    {"name":"rsi-common-tests", "package":"rsi-common", "kind":"test", "features":[],
+      "targets":[
+        "command_validator_portability", "contract_validator", "export_rehearsal",
+        "handoff_cli", "handoff_corpus", "handoff_skill_blocker", "known_failure_cli",
+        "manifest_corpus", "manifest_dir_guard", "research_cli", "research_consumer_fallback",
+        "research_corpus", "rpc_cli", "rpc_snapshots", "run_session_driver_repairs", "seed_names",
+        "split_export_rehearsal",
+        "try_it_standin"
+      ]},
+    {"name":"rsi-graph-tests", "package":"rsi-graph", "kind":"test", "features":[], "targets":["integration"]},
+    {"name":"rsi-turn-shim-tests", "package":"rsi-turn-shim", "kind":"test", "features":[], "targets":["turn_shim"]},
+    {"name":"rsi-worker-fence-tests", "package":"rsi-worker-fence", "kind":"test", "features":[], "targets":["object_stores"]},
+    {"name":"rsid-harness-tests", "package":"rsid-harness", "kind":"test", "features":[],
+      "targets":["stream_accumulators", "stream_bounds", "stream_memory"]},
+    {"name":"rsid-ops-tests", "package":"rsid-ops", "kind":"test", "features":[], "targets":["guard_verification_target"]},
+    {"name":"rsid-store-tests", "package":"rsid-store", "kind":"test", "features":[], "targets":["migration_source"]},
+    {"name":"seedd-tests", "package":"seedd", "kind":"test", "features":[], "requires":["helpers"],
+      "targets":[
+        "agent_tools_s1", "agent_tools_s2", "agent_tools_s2b", "agent_tools_s3",
+        "agent_tools_s4a", "agent_tools_s4b", "agent_tools_s6", "agent_tools_s6b",
+        "agent_tools_s6c", "agent_tools_s6d", "attempt_part6", "budget", "custody_part5a",
+        "custody_part5b", "daemon_git", "fence", "git_sites", "interrupt_order", "issues",
+        "lifecycle", "live", "mail_part7", "memory_d2", "model_control", "policy_failures", "policy_p4",
+        "policy_pins_restart", "projects", "questions_part13", "recovery_macos", "repository",
+        "run_session_cli", "run_session_repairs", "run_session_round2_repairs", "seed_gate_probation",
+        "seed_schema_baseline", "session_edits", "smoke_session", "socket", "start_order",
+        "try_it_links_9680", "turns"
+      ]},
+    {"name":"harness_turn", "package":"seedd", "kind":"test", "features":["harness-fixture"],
+      "requires":["helpers"], "targets":["harness_turn"]},
+    {"name":"export", "package":"rsi-common", "kind":"export", "features":[], "targets":["standalone_export"]}
+  ],
+  "excluded": [
+    {"package":"rsi", "kind":"test", "targets":["e2e_tui"], "issue":1380,
+      "reason":"Requires the legacy daemon and screens removed from Seed."},
+    {"package":"rsi-socket-hold", "kind":"test", "targets":["socket_hold"], "issue":9592,
+      "reason":"The standalone Seed export omits this legacy socket helper crate."}
+  ],
+  "known": [
+    {"issue":9677, "step":"rsid-ops-lib", "reason":"The Harness budget fixture expects running-total increments.",
+      "tests":["ticket_budget::tests::a_stored_policy_reaches_review_and_continuation_and_ledger_uses_increments"]},
+    {"issue":9688, "step":"seedd-tests", "reason":"Token revocation can race the session check.",
+      "tests":["agent_tools_s4a::s4a_i2_i3_r2_isolation_lazy_ddl_idempotency_caps_redaction_and_tx_revocation"]},
+    {"issue":9672, "step":"rsid-store-lib-4", "reason":"Item 12. The export omits the desktop ignore rules.",
+      "tests":["settlement_desktop_build_output_is_regenerable_under_real_rules_6315"]},
+    {"issue":9672, "step":"rsid-ops-lib", "reason":"Item 12. The export omits the installer scripts.",
+      "tests":[
+        "the_installer_writes_an_identity_record_that_verifies_the_installed_guard_918",
+        "the_installer_keeps_a_matching_record_or_fails_loudly_for_an_unattributed_guard_919",
+        "the_installer_attributes_a_guard_from_its_build_receipt_933",
+        "the_installer_names_a_record_it_could_not_write_and_keeps_the_matching_prior_926",
+        "the_installer_collects_orphan_record_asides_926",
+        "the_shell_and_rust_record_readers_agree_on_shared_fixtures_926"
+      ]}
+  ]
+}

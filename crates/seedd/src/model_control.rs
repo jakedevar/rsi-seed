@@ -60,6 +60,15 @@ async fn effort_required(
     }))
 }
 
+/// The model admission runs for a requested id: trimmed, blank as unnamed, then
+/// the provider's default rule. #9679: a turn-policy plan is checked against it.
+pub(crate) fn admission_model(
+    provider: SessionProvider,
+    requested: Option<&str>,
+) -> Option<String> {
+    provider_effective_model(provider, requested.map(str::trim).filter(|s| !s.is_empty()))
+}
+
 /// Resolve the pair on the very configuration admission and the adapter
 /// consume. A provider default with no known id stays unnamed.
 pub(crate) async fn resolve_turn_choice(
@@ -68,12 +77,7 @@ pub(crate) async fn resolve_turn_choice(
     facts: &LaunchAdmissionFacts<'_>,
 ) -> Result<()> {
     let provider = facts.provider;
-    let requested_model = config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    config.model = provider_effective_model(provider, requested_model);
+    config.model = admission_model(provider, config.model.as_deref());
     let model = config.model.as_deref();
     let label = model.unwrap_or("the default model");
     let pinned = model.and_then(|id| id_pinned_effort(provider, id));
