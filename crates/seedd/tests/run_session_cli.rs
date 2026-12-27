@@ -303,7 +303,7 @@ case "$1" in
 esac
 id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "11111111-2222-4333-8444-555555555555")
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in","claude_code_version":"0.0.0-stand-in"}\n' "$id"
-printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"result":"synthetic provider failure","session_id":"%s"}\n' "$id"
+printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"cache_read_input_tokens":0},"result":"synthetic provider failure","session_id":"%s"}\n' "$id"
 exit 1
 "#,
     );
@@ -337,6 +337,10 @@ exit 1
     let json = parse_single_json_object(&out);
     Uuid::parse_str(json["session_id"].as_str().expect("session_id")).expect("valid uuid");
     assert_eq!(json["status"], "Failed", "json: {json}");
+    assert_eq!(json["input_tokens"], 0);
+    assert_eq!(json.get("output_tokens"), Some(&Value::Null));
+    assert_eq!(json["cache_read_tokens"], 0);
+    assert_eq!(json.get("cache_creation_tokens"), Some(&Value::Null));
     assert_eq!(json["timed_out"], false, "json: {json}");
     let reason = json["reason"].as_str().expect("named reason string");
     assert!(
@@ -457,10 +461,7 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
     assert_eq!(json.get("input_tokens"), Some(&Value::Null));
     assert_eq!(json.get("output_tokens"), Some(&Value::Null));
     assert!(json["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
-    let first_sid = json["session_id"]
-        .as_str()
-        .expect("session_id")
-        .to_string();
+    let first_sid = json["session_id"].as_str().expect("session_id").to_string();
     Uuid::parse_str(&first_sid).expect("valid uuid");
     assert_eq!(json["status"], "Completed", "json: {json}");
     assert_eq!(json["reason"], "completed", "json: {json}");
