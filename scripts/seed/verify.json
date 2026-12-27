@@ -52,9 +52,7 @@
       ]},
     {"name":"rsid-store-lib-8", "package":"rsid-store", "kind":"lib", "features":[],
       "filters":[
-        "store::tests::v", "store::tests::h1_v1", "store::tests::h1_v9", "store::tests::h1_f",
-        "store::tests::h1_q", "store::tests::h1_r", "store::tests::h1_t", "store::tests::ha",
-        "store::tests::he", "store::tests::hi", "store::tests::ho", "store::tests::hu"
+        "store::tests::h1_v1", "store::tests::h1_v9", "store::tests::h1_r"
       ]},
     {"name":"rsid-store-lib-9", "package":"rsid-store", "kind":"lib", "features":[],
       "filters":[
@@ -71,6 +69,40 @@
         "store::tests::ta", "store::tests::te", "store::tests::to", "store::tests::tr",
         "store::tests::u", "store::tests::w", "store::tests::x", "store::tests::y",
         "store::tests::z", "store::tests::_"
+      ]},
+    {"name":"rsid-store-lib-11", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::v10", "store::tests::v110", "store::tests::v111", "store::tests::v113",
+        "store::tests::v114", "store::tests::v115", "store::tests::v116", "store::tests::v117",
+        "store::tests::v118", "store::tests::v119", "store::tests::v12", "store::tests::v13",
+        "store::tests::v14", "store::tests::v15", "store::tests::v16", "store::tests::v17",
+        "store::tests::v18", "store::tests::v19"
+      ]},
+    {"name":"rsid-store-lib-12", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::v112"
+      ]},
+    {"name":"rsid-store-lib-13", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::v0", "store::tests::v2", "store::tests::v3", "store::tests::v4",
+        "store::tests::v5", "store::tests::v6", "store::tests::v7", "store::tests::v8",
+        "store::tests::v90", "store::tests::v91", "store::tests::v92", "store::tests::v93",
+        "store::tests::v94"
+      ]},
+    {"name":"rsid-store-lib-14", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::v95_a", "store::tests::v95_b", "store::tests::v95_d", "store::tests::v95_e",
+        "store::tests::v95_m", "store::tests::v95_n"
+      ]},
+    {"name":"rsid-store-lib-15", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::v95_r", "store::tests::v95_s", "store::tests::v96", "store::tests::v97",
+        "store::tests::v98", "store::tests::v99"
+      ]},
+    {"name":"rsid-store-lib-16", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::h1_f", "store::tests::h1_q", "store::tests::h1_t", "store::tests::ha",
+        "store::tests::he", "store::tests::hi", "store::tests::ho", "store::tests::hu"
       ]},
     {"name":"rsid-store-archive-lib", "package":"rsid-store-archive", "kind":"lib", "features":[]},
     {"name":"rsid-store-dag-lib", "package":"rsid-store-dag", "kind":"lib", "features":[]},
