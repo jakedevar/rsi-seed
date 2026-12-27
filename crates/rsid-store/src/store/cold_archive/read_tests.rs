@@ -983,12 +983,21 @@ fn probes() -> Vec<(&'static str, fn(&Store, Uuid) -> String)> {
                 id,
             )
         }),
-        probe!("any_event", |store, id| {
-            scalar(
-                store,
-                "SELECT EXISTS(SELECT 1 FROM conversation_events WHERE session_id=?1)",
-                id,
-            )
+        probe!("start_event_exists", |store, id| {
+            use super::read_classes::START_EVENT_EXISTS;
+            use rsi_common::seed_policy::SEED_POLICY_FAILURE_METADATA_KEY;
+            store
+                .conn
+                .query_row(
+                    &format!("SELECT {START_EVENT_EXISTS} FROM sessions s WHERE s.id = ?1"),
+                    params![
+                        id.to_string(),
+                        format!("$.{SEED_POLICY_FAILURE_METADATA_KEY}")
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+                .to_string()
         }),
         probe!("sequence_after", |store, id| {
             [0, 4, 9, 10]

@@ -50,7 +50,7 @@ pub enum Class {
 /// One classified site.
 #[derive(Debug, Clone, Copy)]
 pub struct ReaderClass {
-    /// `<crate>/src/<path>::<function>` (`const:NAME` for a module constant).
+    /// `<crate>/src/<path>::<function>` (`const:NAME` or `macro:NAME` for shared SQL).
     pub site: &'static str,
     pub class: Class,
     /// The rule or hold that makes the site correct.
@@ -94,7 +94,7 @@ pub const PROBE_NAMES: [&str; 21] = [
     "program_gate_window",
     "retirement_witness",
     "max_sequence",
-    "any_event",
+    "start_event_exists",
     "sequence_after",
     "provider_after",
     "max_created_at",
@@ -112,6 +112,23 @@ use Class::{
     CrossSession, Ddl, HoldDisjoint, LogicalAggregate, Merge, SchemaDisjoint, StatusDisjoint,
     TailExact, Writer,
 };
+
+pub(super) const START_EVENT_EXISTS: &str = "EXISTS (
+    SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id
+    AND CASE WHEN ce.event_type = 'System' AND json_valid(ce.metadata)
+             THEN json_type(ce.metadata, ?2) IS NULL ELSE 1 END )";
+
+const fn start_event_reader(name: &'static str) -> ReaderClass {
+    site(
+        name,
+        TailExact,
+        "T1 keeps every System row, so excluding policy failures is unchanged. \
+         Every non-System row qualifies and T6 keeps one whenever any exist.",
+        START_EVENT_EXISTS,
+        "",
+        "start_event_exists",
+    )
+}
 
 pub const COLD_READER_CLASSES: &[ReaderClass] = &[
     site(
@@ -359,6 +376,11 @@ pub const COLD_READER_CLASSES: &[ReaderClass] = &[
         "",
         "system_facts",
     ),
+    // --- tail exact: T1 System rows / T6 non-System witness ------------------
+    start_event_reader("seedd/src/agent_lifecycle.rs::macro:start_event_exists"),
+    start_event_reader("seedd/src/agent_lifecycle.rs::child_has_provider_start_evidence_tx"),
+    start_event_reader("seedd/src/agent_lifecycle.rs::count_active_direct_children"),
+    start_event_reader("seedd/src/agent_lifecycle.rs::pending_child_is_established"),
     // --- tail exact: T2 newest row / T3 newest provider row ------------------
     site(
         "seedd/src/agent_reads.rs::read_session_events",
@@ -367,30 +389,6 @@ pub const COLD_READER_CLASSES: &[ReaderClass] = &[
         "SELECT MAX(sequence) FROM conversation_events WHERE session_id = ?1",
         "",
         "max_sequence",
-    ),
-    site(
-        "seedd/src/agent_lifecycle.rs::child_has_provider_start_evidence_tx",
-        TailExact,
-        "T2: retaining the newest event preserves whether the child has any events",
-        "SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id",
-        "",
-        "any_event",
-    ),
-    site(
-        "seedd/src/agent_lifecycle.rs::count_active_direct_children",
-        TailExact,
-        "T2: retaining the newest event preserves whether the child has any events",
-        "SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id",
-        "",
-        "any_event",
-    ),
-    site(
-        "seedd/src/agent_lifecycle.rs::pending_child_is_established",
-        TailExact,
-        "T2: retaining the newest event preserves whether the child has any events",
-        "SELECT 1 FROM conversation_events ce WHERE ce.session_id = s.id",
-        "",
-        "any_event",
     ),
     site(
         "rsid-store/src/store/agent_coordination.rs::continuation_cursor_tx",
@@ -843,8 +841,7 @@ fn test_gated(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Collects, per named function (or module constant), the text of every string
-/// literal inside it.
+/// Collects literals at each definition and attributes local macro SQL to its callers.
 #[derive(Default)]
 struct Literals {
     stack: Vec<String>,
@@ -860,10 +857,31 @@ impl Literals {
         }
     }
 
+    fn note_invocation(&mut self, name: &proc_macro2::Ident) {
+        if let Some(sql) = self
+            .by_site
+            .get(&format!("macro:{name}"))
+            .filter(|sql| sql.contains("conversation_events"))
+            .cloned()
+        {
+            self.note(&sql);
+        }
+    }
+
     fn note_tokens(&mut self, stream: &proc_macro2::TokenStream) {
-        for tree in stream.clone() {
+        use proc_macro2::TokenTree::{Group, Ident, Literal, Punct};
+        // syn leaves calls inside concat! and other macro arguments as raw tokens.
+        let tokens: Vec<_> = stream.clone().into_iter().collect();
+        for window in tokens.windows(3) {
+            if let [Ident(name), Punct(bang), Group(_)] = window
+                && bang.as_char() == '!'
+            {
+                self.note_invocation(name);
+            }
+        }
+        for tree in tokens {
             match tree {
-                proc_macro2::TokenTree::Literal(literal) => {
+                Literal(literal) => {
                     let text = literal.to_string();
                     if text.starts_with('"') || text.starts_with('r') {
                         match syn::parse_str::<syn::LitStr>(&text) {
@@ -872,7 +890,7 @@ impl Literals {
                         }
                     }
                 }
-                proc_macro2::TokenTree::Group(group) => self.note_tokens(&group.stream()),
+                Group(group) => self.note_tokens(&group.stream()),
                 _ => {}
             }
         }
@@ -934,9 +952,30 @@ impl<'ast> syn::visit::Visit<'ast> for Literals {
         self.note(&node.value());
     }
 
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if test_gated(&node.attrs) {
+            return;
+        }
+        if let Some(name) = &node.ident {
+            self.stack.push(format!("macro:{name}"));
+            self.note_tokens(&node.mac.tokens);
+            self.stack.pop();
+        } else {
+            self.visit_macro(&node.mac);
+        }
+    }
+
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let name = &node.path.segments.last().unwrap().ident;
+        let standalone = self.stack.is_empty();
+        if standalone {
+            self.stack.push(format!("macro-call:{name}"));
+        }
+        self.note_invocation(name);
         self.note_tokens(&node.tokens);
-        syn::visit::visit_macro(self, node);
+        if standalone {
+            self.stack.pop();
+        }
     }
 }
 
@@ -1141,6 +1180,41 @@ fn cold_archive_reader_scan_refuses_opaque_impls() {
     )
     .unwrap();
     scan_sources_under(root.path());
+}
+
+#[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
+#[test]
+fn cold_archive_reader_scan_tracks_item_macros_and_callers() {
+    let parsed = rsi_common::rust_syntax::parse_file(
+        r#"
+        macro_rules! events { () => { "SELECT id FROM conversation_events" }; }
+        define_reader!("SELECT id FROM conversation_events");
+        #[cfg(test)]
+        macro_rules! fixture { () => { "conversation_events" }; }
+        fn direct() { let _ = events!(); }
+        fn nested() { let _ = concat!("query: ", events!()); }
+        fn unrelated() { let _ = "events!()"; }
+        "#,
+    )
+    .unwrap();
+    let mut literals = Literals::default();
+    syn::visit::Visit::visit_file(&mut literals, &parsed);
+    for site in [
+        "macro:events",
+        "macro-call:define_reader",
+        "direct",
+        "nested",
+    ] {
+        assert!(
+            literals
+                .by_site
+                .get(site)
+                .is_some_and(|text| text.contains("SELECT id FROM conversation_events")),
+            "missing SQL at {site}"
+        );
+    }
+    assert!(!literals.by_site["unrelated"].contains("conversation_events"));
+    assert!(!literals.by_site.contains_key("macro:fixture"));
 }
 
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
