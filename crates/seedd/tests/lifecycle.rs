@@ -1133,7 +1133,8 @@ if [ -n "$unit" ]; then
   sdir="{slice}/$unit"
   mkdir -p "$sdir"
   trap '' INT
-  "$@" &
+  # Model a scope with a private process group so a stop also kills the hold's sleep.
+  setsid "$@" &
   child=$!
   printf '%s\n' "$child" > "$sdir/cgroup.procs"
   wait "$child"
@@ -1156,7 +1157,7 @@ case "$*" in
       if [ -f "$sdir/cgroup.procs" ]; then
         while read -r p; do
           if [ -n "$p" ]; then
-            kill -9 -- -"$p" "$p" 2>/dev/null || kill -9 "$p" 2>/dev/null || true
+            /bin/kill -KILL -- "-$p" || exit 1
             i=0
             while kill -0 "$p" 2>/dev/null && [ "$i" -lt 40 ]; do
               sleep 0.05
@@ -1299,6 +1300,30 @@ done
     let a_sock = a_dir.join("home/daemon.sock");
     let b_sock = b_dir.join("home/daemon.sock");
 
+    let wait_for_a_scope = |inv: Uuid, pid_file: &str| {
+        let prefix = format!("seed-worker-{inv}-");
+        let pid_path = a_dir.join("bin").join(pid_file);
+        wait_for(&format!("provider in {prefix}*.scope"), || {
+            let pid = std::fs::read_to_string(&pid_path).ok()?;
+            let leader = nix::unistd::Pid::from_raw(pid.trim().parse().ok()?);
+            if nix::unistd::getpgid(Some(leader)).ok()? != leader {
+                return None;
+            }
+            for entry in std::fs::read_dir(&slice_dir).expect("read slice") {
+                let entry = entry.expect("scope entry");
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&prefix) && name.ends_with(".scope") {
+                    let procs = std::fs::read_to_string(entry.path().join("cgroup.procs")).ok()?;
+                    if procs.lines().any(|p| p == pid.trim()) {
+                        return Some(pid);
+                    }
+                }
+            }
+            None
+        })
+    };
+
     // Start both A and B inside the shared masked namespace.
     assert!(send_ctl("start a").starts_with("STARTED a "));
     assert!(send_ctl("start b").starts_with("STARTED b "));
@@ -1325,12 +1350,12 @@ done
         (poll(&mut client_a, sid_a, None).len() >= 3 && poll(&mut client_b, sid_b, None).len() >= 3)
             .then_some(())
     });
-    let pid_a = read_file(&a_dir.join("bin"), "pid-1.txt");
-    let pid_b = read_file(&b_dir.join("bin"), "pid-1.txt");
-    assert!(process_alive(&pid_a) && process_alive(&pid_b));
     let mc_a: ModelControlStatusReport =
         client_a.read("GetModelControlStatus", json!({ "recent_limit": 8 }));
     let inv_a = mc_a.active_invocations[0].record.id;
+    let pid_a = wait_for_a_scope(inv_a, "pid-1.txt");
+    let pid_b = read_file(&b_dir.join("bin"), "pid-1.txt");
+    assert!(process_alive(&pid_a) && process_alive(&pid_b));
 
     // Hard-kill A! Its provider pid_a stays alive; B keeps running.
     drop(client_a);
@@ -1392,8 +1417,6 @@ done
             && session(&mut client_a, w2_sid).status == SessionStatus::Running)
             .then_some(())
     });
-    let pid_w2 = read_file(&a_dir.join("bin"), "pid-3.txt");
-    assert!(process_alive(&pid_w2));
     let mc_w2: ModelControlStatusReport =
         client_a.read("GetModelControlStatus", json!({ "recent_limit": 8 }));
     let inv_w2 = mc_w2
@@ -1403,6 +1426,8 @@ done
         .expect("active inv_w2")
         .record
         .id;
+    let pid_w2 = wait_for_a_scope(inv_w2, "pid-3.txt");
+    assert!(process_alive(&pid_w2));
     drop(client_a);
     assert!(send_ctl("kill9 a").starts_with("KILLED a "));
     assert!(process_alive(&pid_w2));
