@@ -78,20 +78,9 @@
       "reason":"The standalone Seed export omits this legacy socket helper crate."}
   ],
   "known": [
-    {"issue":9677, "step":"rsid-ops-lib", "reason":"The Harness budget fixture expects running-total increments.",
+    {"issue":9699, "step":"rsid-ops-lib", "reason":"The Harness budget fixture expects running-total increments.",
       "tests":["ticket_budget::tests::a_stored_policy_reaches_review_and_continuation_and_ledger_uses_increments"]},
-    {"issue":9688, "step":"seedd-tests", "reason":"Token revocation can race the session check.",
-      "tests":["agent_tools_s4a::s4a_i2_i3_r2_isolation_lazy_ddl_idempotency_caps_redaction_and_tx_revocation"]},
-    {"issue":9672, "step":"rsid-store-lib-4", "reason":"Item 12. The export omits the desktop ignore rules.",
-      "tests":["settlement_desktop_build_output_is_regenerable_under_real_rules_6315"]},
-    {"issue":9672, "step":"rsid-ops-lib", "reason":"Item 12. The export omits the installer scripts.",
-      "tests":[
-        "the_installer_writes_an_identity_record_that_verifies_the_installed_guard_918",
-        "the_installer_keeps_a_matching_record_or_fails_loudly_for_an_unattributed_guard_919",
-        "the_installer_attributes_a_guard_from_its_build_receipt_933",
-        "the_installer_names_a_record_it_could_not_write_and_keeps_the_matching_prior_926",
-        "the_installer_collects_orphan_record_asides_926",
-        "the_shell_and_rust_record_readers_agree_on_shared_fixtures_926"
-      ]}
+    {"issue":9705, "step":"seedd-tests", "reason":"Token revocation can race the session check.",
+      "tests":["agent_tools_s4a::s4a_i2_i3_r2_isolation_lazy_ddl_idempotency_caps_redaction_and_tx_revocation"]}
   ]
 }
