@@ -3,6 +3,8 @@
 //! TUI, and never sends a write twice when the daemon may have applied it.
 
 use super::*;
+use std::future::Future;
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -15,8 +17,48 @@ fn split(stream: UnixStream) -> (Reader, OwnedWriteHalf) {
     (BufReader::new(read).lines(), write)
 }
 
+/// The longest a test waits for the other side. It only keeps a hang from
+/// lasting: when it passes, the test fails and names the wait.
+const PEER_WAIT: Duration = Duration::from_secs(60);
+
+async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
+    tokio::time::timeout(PEER_WAIT, wait)
+        .await
+        .unwrap_or_else(|_| panic!("still waiting after {PEER_WAIT:?} for {what}"))
+}
+
+async fn accept(listener: &UnixListener) -> UnixStream {
+    within("the client to connect", listener.accept())
+        .await
+        .unwrap()
+        .0
+}
+
+/// The client's next line, or `None` once it closed the connection.
+async fn next_line(lines: &mut Reader) -> Option<String> {
+    within("the client to send a line or close", lines.next_line())
+        .await
+        .unwrap()
+}
+
+/// The daemon closes a connection. A sibling test that forks holds a copy of
+/// every open socket until its exec (#9752). Dropping this end does not close
+/// the connection while a copy is open: the client's write succeeds and it
+/// never reconnects. A shutdown closes it whatever copies exist. The returned
+/// copy makes that case happen on every run.
+#[must_use]
+fn daemon_close(stream: UnixStream) -> OwnedFd {
+    let inherited = stream.as_fd().try_clone_to_owned().unwrap();
+    stream
+        .into_std()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    inherited
+}
+
 async fn next_request(lines: &mut Reader) -> RpcRequest {
-    let line = lines.next_line().await.unwrap().expect("a request line");
+    let line = next_line(lines).await.expect("a request line");
     serde_json::from_str(&line).unwrap()
 }
 
@@ -119,12 +161,12 @@ async fn unreadable_or_stale_operator_key_recovers_on_reconnect() {
     let mut client = DaemonClient::for_test_daemon(dir.path());
     let missing = client.connect().await.unwrap_err();
     assert!(missing.to_string().contains("daemon.operator-key"));
-    drop(listener.accept().await.unwrap());
+    drop(accept(&listener).await);
     std::fs::write(&key, [1; 32]).unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     client.connect().await.unwrap();
     let stale = async {
-        let (mut lines, mut writer) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut writer) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         assert_eq!(request.operator_key, Some("01".repeat(32).into()));
         let error = serde_json::json!({"jsonrpc":"2.0","id":request.id,
@@ -134,7 +176,13 @@ async fn unreadable_or_stale_operator_key_recovers_on_reconnect() {
             .await
             .unwrap();
     };
-    let (result, ()) = tokio::join!(client.get_daemon_capabilities(), stale);
+    let (result, ()) = tokio::join!(
+        within(
+            "the capabilities read to return",
+            client.get_daemon_capabilities()
+        ),
+        stale
+    );
     assert!(
         result
             .unwrap_err()
@@ -144,12 +192,15 @@ async fn unreadable_or_stale_operator_key_recovers_on_reconnect() {
     assert!(!client.is_connected());
     std::fs::write(&key, [2; 32]).unwrap();
     let fresh = async {
-        let (mut lines, mut writer) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut writer) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         assert_eq!(request.operator_key, Some("02".repeat(32).into()));
         reply(&mut writer, &request, serde_json::json!([])).await;
     };
-    let (result, ()) = tokio::join!(client.list_sessions(), fresh);
+    let (result, ()) = tokio::join!(
+        within("the session list to return", client.list_sessions()),
+        fresh
+    );
     assert!(result.unwrap().is_empty());
 }
 
@@ -198,11 +249,11 @@ async fn todo_close_reopens_a_connection_the_daemon_closed() {
     let mut client = DaemonClient::new(socket);
     client.connect().await.unwrap();
     // The daemon's idle close.
-    drop(listener.accept().await.unwrap());
+    let _inherited = daemon_close(accept(&listener).await);
 
     let todo_id = uuid::Uuid::new_v4();
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         assert_eq!(request.method, "OperatorTodoClose");
         assert_eq!(request.params["todo_id"], todo_id.to_string());
@@ -210,11 +261,14 @@ async fn todo_close_reopens_a_connection_the_daemon_closed() {
         (lines, write)
     };
     let (closed, _conn) = tokio::join!(
-        client.close_operator_todo_with_evidence(
-            todo_id,
-            rsi_common::operator_todos::OperatorTodoStatusV1::Done,
-            Some("ran".into()),
-            true,
+        within(
+            "the to-do close to return",
+            client.close_operator_todo_with_evidence(
+                todo_id,
+                rsi_common::operator_todos::OperatorTodoStatusV1::Done,
+                Some("ran".into()),
+                true,
+            )
         ),
         server
     );
@@ -236,18 +290,21 @@ async fn manager_view_read_is_resent_once_after_a_lost_reply() {
     client.connect().await.unwrap();
 
     let server = async {
-        let (mut lines, write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, write) = split(accept(&listener).await);
         let first = next_request(&mut lines).await;
         assert_eq!(first.method, "GetGlobalManagerWorkspace");
         drop((lines, write)); // lost reply
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let second = next_request(&mut lines).await;
         assert_eq!(second.method, "GetGlobalManagerWorkspace");
         reply(&mut write, &second, serde_json::json!({"loaded": true})).await;
         (lines, write)
     };
     let (result, _conn) = tokio::join!(
-        client.request("GetGlobalManagerWorkspace", Value::Null),
+        within(
+            "the workspace read to return",
+            client.request("GetGlobalManagerWorkspace", Value::Null)
+        ),
         server
     );
     assert_eq!(result.unwrap(), serde_json::json!({"loaded": true}));
@@ -266,14 +323,17 @@ async fn a_write_whose_reply_is_lost_is_sent_once_and_the_next_call_reconnects()
     client.connect().await.unwrap();
 
     let server = async {
-        let (mut lines, write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, write) = split(accept(&listener).await);
         assert_eq!(next_request(&mut lines).await.method, "OperatorTodoClose");
         drop((lines, write));
     };
     let (result, ()) = tokio::join!(
-        client.close_operator_todo(
-            uuid::Uuid::new_v4(),
-            rsi_common::operator_todos::OperatorTodoStatusV1::Done,
+        within(
+            "the to-do close to return",
+            client.close_operator_todo(
+                uuid::Uuid::new_v4(),
+                rsi_common::operator_todos::OperatorTodoStatusV1::Done,
+            )
         ),
         server
     );
@@ -285,13 +345,16 @@ async fn a_write_whose_reply_is_lost_is_sent_once_and_the_next_call_reconnects()
     assert_eq!(client.take_transport_loss(), None);
 
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         assert_eq!(request.method, "ListProjects", "the write was not resent");
         reply(&mut write, &request, serde_json::json!([])).await;
         (lines, write)
     };
-    let (projects, _conn) = tokio::join!(client.list_projects(), server);
+    let (projects, _conn) = tokio::join!(
+        within("the project list to return", client.list_projects()),
+        server
+    );
     assert!(projects.unwrap().is_empty());
 }
 
@@ -304,22 +367,25 @@ async fn an_idle_connection_is_reopened_before_sending() {
     let listener = UnixListener::bind(&socket).unwrap();
     let mut client = DaemonClient::new(socket).with_idle_reopen_after(Duration::ZERO);
     client.connect().await.unwrap();
-    let (mut idle, _idle_write) = split(listener.accept().await.unwrap().0);
+    let (mut idle, _idle_write) = split(accept(&listener).await);
 
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         assert_eq!(request.method, "ContinueSession");
         reply(&mut write, &request, Value::Null).await;
         (lines, write)
     };
     let (result, _conn) = tokio::join!(
-        client.continue_session(uuid::Uuid::new_v4(), "hello", uuid::Uuid::new_v4()),
+        within(
+            "the continue to return",
+            client.continue_session(uuid::Uuid::new_v4(), "hello", uuid::Uuid::new_v4())
+        ),
         server
     );
     result.unwrap();
     assert!(
-        idle.next_line().await.unwrap().is_none(),
+        next_line(&mut idle).await.is_none(),
         "the idle connection carried nothing and was closed"
     );
 }
@@ -335,11 +401,13 @@ async fn a_failed_reopen_reports_the_daemon_unavailable_and_recovers_on_restart(
     let listener = UnixListener::bind(&socket).unwrap();
     let mut client = DaemonClient::new(socket.clone());
     client.connect().await.unwrap();
-    drop(listener.accept().await.unwrap());
+    let _inherited = daemon_close(accept(&listener).await);
     drop(listener);
     std::fs::remove_file(&socket).unwrap();
 
-    let error = client.list_projects().await.unwrap_err();
+    let error = within("the project list to return", client.list_projects())
+        .await
+        .unwrap_err();
     assert!(matches!(error, ClientError::Io(_)), "{error:?}");
     let loss = client
         .take_transport_loss()
@@ -348,12 +416,15 @@ async fn a_failed_reopen_reports_the_daemon_unavailable_and_recovers_on_restart(
 
     let listener = UnixListener::bind(&socket).unwrap();
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         reply(&mut write, &request, serde_json::json!([])).await;
         (lines, write)
     };
-    let (projects, _conn) = tokio::join!(client.list_projects(), server);
+    let (projects, _conn) = tokio::join!(
+        within("the project list to return", client.list_projects()),
+        server
+    );
     assert!(projects.unwrap().is_empty());
     assert_eq!(client.take_transport_loss(), None);
 }
@@ -367,16 +438,19 @@ async fn fire_and_forget_reopens_a_closed_connection() {
     let listener = UnixListener::bind(&socket).unwrap();
     let mut client = DaemonClient::new(socket);
     client.connect().await.unwrap();
-    drop(listener.accept().await.unwrap());
+    let _inherited = daemon_close(accept(&listener).await);
 
     let server = async {
-        let (mut lines, write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         assert_eq!(request.method, "SaveEspGame");
         (lines, write)
     };
     let (sent, _conn) = tokio::join!(
-        client.fire_and_forget("SaveEspGame", serde_json::json!({})),
+        within(
+            "the fire-and-forget send to return",
+            client.fire_and_forget("SaveEspGame", serde_json::json!({}))
+        ),
         server
     );
     sent.unwrap();
@@ -392,9 +466,11 @@ async fn an_explicit_disconnect_stays_disconnected() {
     let listener = UnixListener::bind(&socket).unwrap();
     let mut client = DaemonClient::new(socket);
     client.connect().await.unwrap();
-    let _first = listener.accept().await.unwrap();
+    let _first = accept(&listener).await;
     client.disconnect();
-    let error = client.list_projects().await.unwrap_err();
+    let error = within("the project list to return", client.list_projects())
+        .await
+        .unwrap_err();
     assert!(matches!(error, ClientError::NotConnected), "{error:?}");
     assert_no_more_connections(&listener).await;
 }
@@ -483,7 +559,7 @@ async fn connect_to_an_unresponsive_socket_returns_within_the_bound() {
     let bound = Duration::from_millis(300);
     let mut client = DaemonClient::new(socket).with_connect_timeout(bound);
     let started = std::time::Instant::now();
-    let outcome = client.connect().await;
+    let outcome = within("the connect to return", client.connect()).await;
     let elapsed = started.elapsed();
     assert!(outcome.is_err(), "a full backlog cannot connect");
     assert!(
@@ -531,27 +607,39 @@ async fn a_lost_continue_reply_is_retried_with_the_key_it_was_given() {
     let server = async {
         let mut keys = Vec::new();
         // The daemon applies the request, then the connection dies unanswered.
-        let (mut lines, write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, write) = split(accept(&listener).await);
         keys.push(next_request(&mut lines).await.params["idempotency_key"].clone());
         drop((lines, write));
         // The client's own resend is lost too.
-        let (mut lines, write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, write) = split(accept(&listener).await);
         keys.push(next_request(&mut lines).await.params["idempotency_key"].clone());
         drop((lines, write));
         keys
     };
-    let (first, mut keys) = tokio::join!(client.continue_session(session, "hello", key), server);
+    let (first, mut keys) = tokio::join!(
+        within(
+            "the continue to return",
+            client.continue_session(session, "hello", key)
+        ),
+        server
+    );
     let error = first.unwrap_err();
     assert!(error.outcome_unknown(), "{error}");
 
     // The operator retries with the key the App kept and the reply arrives.
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         reply(&mut write, &request, Value::Null).await;
         request.params["idempotency_key"].clone()
     };
-    let (retry, retry_key) = tokio::join!(client.continue_session(session, "hello", key), server);
+    let (retry, retry_key) = tokio::join!(
+        within(
+            "the continue to return",
+            client.continue_session(session, "hello", key)
+        ),
+        server
+    );
     retry.unwrap();
     keys.push(retry_key);
     assert!(keys.iter().all(|sent| *sent == key.to_string()), "{keys:?}");
@@ -573,7 +661,7 @@ async fn a_capabilities_answer_with_served_methods_decides_what_is_refused() {
     );
 
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         assert_eq!(request.method, "GetDaemonCapabilities");
         let mut answer = serde_json::to_value(DaemonCapabilities::default()).unwrap();
@@ -581,7 +669,13 @@ async fn a_capabilities_answer_with_served_methods_decides_what_is_refused() {
         reply(&mut write, &request, answer).await;
         (lines, write)
     };
-    let (capabilities, _conn) = tokio::join!(client.get_daemon_capabilities(), server);
+    let (capabilities, _conn) = tokio::join!(
+        within(
+            "the capabilities read to return",
+            client.get_daemon_capabilities()
+        ),
+        server
+    );
     capabilities.unwrap();
 
     assert!(!client.method_refused("ListSessions"));
@@ -602,7 +696,7 @@ async fn a_capabilities_answer_without_served_methods_leaves_the_remembered_refu
     client.connect().await.unwrap();
 
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         let answer = serde_json::to_value(DaemonCapabilities::default()).unwrap();
         reply(&mut write, &request, answer).await;
@@ -620,10 +714,19 @@ async fn a_capabilities_answer_without_served_methods_leaves_the_remembered_refu
         (lines, write)
     };
     let asked = async {
-        client.get_daemon_capabilities().await.unwrap();
+        within(
+            "the capabilities read to return",
+            client.get_daemon_capabilities(),
+        )
+        .await
+        .unwrap();
         assert!(!client.method_refused("ListSessionChildren"));
         assert!(crate::served_methods::DaemonFeature::RotateSession.offered(client.socket_path()));
-        let refused = client.list_session_children(None).await;
+        let refused = within(
+            "the child list to return",
+            client.list_session_children(None),
+        )
+        .await;
         assert!(refused.is_err_and(|error| error.is_method_not_found()));
     };
     let (_, _conn) = tokio::join!(asked, server);
@@ -641,17 +744,20 @@ async fn a_reopened_connection_forgets_the_refused_methods() {
     let listener = UnixListener::bind(&socket).unwrap();
     let mut client = DaemonClient::new(socket.clone()).with_idle_reopen_after(Duration::ZERO);
     client.connect().await.unwrap();
-    let (_idle, _idle_write) = split(listener.accept().await.unwrap().0);
+    let (_idle, _idle_write) = split(accept(&listener).await);
     remember_refused_method(&socket, "ListSessionChildren");
     assert!(client.method_refused("ListSessionChildren"));
 
     let server = async {
-        let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+        let (mut lines, mut write) = split(accept(&listener).await);
         let request = next_request(&mut lines).await;
         reply(&mut write, &request, serde_json::json!([])).await;
         (lines, write)
     };
-    let (projects, _conn) = tokio::join!(client.list_projects(), server);
+    let (projects, _conn) = tokio::join!(
+        within("the project list to return", client.list_projects()),
+        server
+    );
     projects.unwrap();
     assert!(!client.method_refused("ListSessionChildren"));
 }
@@ -664,13 +770,16 @@ async fn an_open_connection_keeps_the_refused_methods() {
     let listener = UnixListener::bind(&socket).unwrap();
     let mut client = DaemonClient::new(socket.clone());
     client.connect().await.unwrap();
-    let (mut lines, mut write) = split(listener.accept().await.unwrap().0);
+    let (mut lines, mut write) = split(accept(&listener).await);
     remember_refused_method(&socket, "ListSessionChildren");
     let server = async {
         let request = next_request(&mut lines).await;
         reply(&mut write, &request, serde_json::json!([])).await;
     };
-    let (projects, ()) = tokio::join!(client.list_projects(), server);
+    let (projects, ()) = tokio::join!(
+        within("the project list to return", client.list_projects()),
+        server
+    );
     projects.unwrap();
     assert!(client.method_refused("ListSessionChildren"));
     forget_refused_methods(&socket);
