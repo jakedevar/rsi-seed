@@ -179,6 +179,7 @@ fn listed_commands_match_the_plan_and_collect_all_failures() {
     let lines = String::from_utf8(output.stdout).unwrap();
     let mut names = BTreeSet::new();
     let mut commands = Vec::new();
+    let mut stand_in_failures = Vec::new();
     let steps = plan["steps"].as_array().unwrap();
     assert_eq!(lines.lines().count(), steps.len());
     for (line, step) in lines.lines().zip(steps) {
@@ -199,6 +200,10 @@ fn listed_commands_match_the_plan_and_collect_all_failures() {
             assert!(args.windows(2).any(|w| w == ["--bin", "seed-agent-mcp"]));
         }
         commands.push(args.join(" "));
+        // The stand-in for Cargo below fails exactly these subcommands.
+        if matches!(args[1], "build" | "check") {
+            stand_in_failures.push(step["name"].as_str().unwrap());
+        }
         if step["package"] == "seedd" {
             assert!(names.contains("helpers"));
             assert_eq!(step["requires"], serde_json::json!(["helpers"]));
@@ -239,8 +244,14 @@ fn listed_commands_match_the_plan_and_collect_all_failures() {
             .collect::<Vec<_>>(),
         commands
     );
-    assert_eq!(
-        String::from_utf8(run.stderr).unwrap().trim(),
-        "Failed steps:\n  helpers\n  workspace"
-    );
+    // Every failed step is reported, in list order, and no other step is.
+    for required in ["helpers", "workspace"] {
+        assert!(stand_in_failures.contains(&required));
+    }
+    let expected = stand_in_failures
+        .iter()
+        .fold(String::from("Failed steps:"), |text, name| {
+            text + "\n  " + name
+        });
+    assert_eq!(String::from_utf8(run.stderr).unwrap().trim(), expected);
 }

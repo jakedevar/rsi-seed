@@ -612,6 +612,7 @@ const REPLAY_SAFE_READS: &[&str] = &[
     "GetGlobalDashboard",
     "GetGlobalManager",
     "GetGlobalManagerWorkspace",
+    "GetHarnessKeys",
     "GetHarnessManager",
     "GetHarnessManagerPolicy",
     "GetHarnessManagerState",
