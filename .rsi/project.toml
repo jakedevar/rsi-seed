@@ -1,0 +1,42 @@
+# The checks that must pass before a change lands: a quick, deterministic part
+# of scripts/seed/verify.json. Run the whole list with scripts/seed/verify.sh.
+
+version = 1
+job_features = ["harness-fixture"]
+verification = ["check", "list", "terminal", "client", "sessions", "store"]
+
+[recipes.check]
+runner = "exec"
+argv = ["cargo", "check", "--locked", "--workspace", "--all-targets"]
+timeout_minutes = 20
+cpu_quota_percent = 1600
+
+[recipes.list]
+runner = "exec"
+argv = ["cargo", "test", "--locked", "-p", "rsi-common", "--test", "verification"]
+timeout_minutes = 10
+cpu_quota_percent = 1600
+
+[recipes.terminal]
+runner = "exec"
+argv = ["cargo", "test", "--locked", "-p", "rsi", "--lib", "key_tables::"]
+timeout_minutes = 15
+cpu_quota_percent = 1600
+
+[recipes.client]
+runner = "exec"
+argv = ["cargo", "test", "--locked", "-p", "rsi-tui-base", "--lib", "client::reconnect_tests::"]
+timeout_minutes = 10
+cpu_quota_percent = 1600
+
+[recipes.sessions]
+runner = "exec"
+argv = ["cargo", "test", "--locked", "-p", "seedd", "--test", "run_session_cli", "--test", "smoke_session", "--test", "policy_failures"]
+timeout_minutes = 20
+cpu_quota_percent = 1600
+
+[recipes.store]
+runner = "exec"
+argv = ["cargo", "test", "--locked", "-p", "rsid-store", "--lib", "--", "store::model_control::", "store::cold_archive::read_"]
+timeout_minutes = 20
+cpu_quota_percent = 1600
