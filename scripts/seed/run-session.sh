@@ -258,6 +258,8 @@ run_with_own_daemon() {
         clean=(/usr/bin/env -i HOME="$child_home" SEED_HOME="$home"
             SEED_DAEMON_SOCKET_PATH="$sock" SEED_SANDBOX_BASE="$home/sandboxes"
             LANG=C.UTF-8 PATH="$child_path" TMPDIR="$tmp")
+        # #1678: the macOS CLI finds its login under USER. Pass on the caller's, if any.
+        if [[ $mode == real && -n ${USER+x} ]]; then clean+=(USER="$USER"); fi
     else
         clean=(/usr/bin/env -i HOME="$child_home" SEED_HOME="$home"
             SEED_DAEMON_SOCKET_PATH="$sock" SEED_SANDBOX_BASE="$home/sandboxes"
