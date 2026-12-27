@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -186,6 +187,38 @@ pub const INSTALL_DIR_NAME: &str = "install";
 
 /// Exit status of a binary that refuses its home ([`home`]): `EX_CONFIG`.
 pub const HOME_REFUSAL_EXIT_CODE: i32 = 78;
+
+/// The tool server's argument naming the file that keeps why it refused to
+/// start ([`HOME_REFUSAL_EXIT_CODE`]).
+pub const REFUSAL_RECORD_ARG: &str = "--refusal-record";
+
+/// That file's name, in the session's temporary directory.
+pub const REFUSAL_RECORD_FILENAME: &str = "tool-server-refusal";
+
+/// Keep `line` in the file a tool server's launch named after
+/// [`REFUSAL_RECORD_ARG`]: a provider keeps none of its tool server's stderr.
+/// Only a new file is written, so a link planted at the name is not followed.
+fn record_refusal(line: &str) {
+    let mut args = std::env::args_os().skip_while(|arg| arg != REFUSAL_RECORD_ARG);
+    if let Some(path) = args.nth(1).map(PathBuf::from)
+        && check_not_old_harness(&path).is_ok()
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Every refusal of this module ends here: the reason on one line of stderr,
+/// and in the launch's record.
+fn refuse_start(reason: impl std::fmt::Display) -> ! {
+    let line = format!("{CLI_BINARY}: refusing to start: {reason}").replace(char::is_control, " ");
+    eprintln!("{line}");
+    record_refusal(&line);
+    std::process::exit(HOME_REFUSAL_EXIT_CODE);
+}
 
 /// Whether this build carries the test seam. A test-seam build never resolves
 /// the default home under the user's home directory (see [`home`]).
@@ -494,8 +527,7 @@ pub fn remove_dir_all_beside(
 pub fn env_path(name: &str) -> Option<PathBuf> {
     let path = PathBuf::from(nonempty_os(name)?);
     if let Err(refusal) = check_not_old_harness(&path) {
-        eprintln!("{CLI_BINARY}: refusing to start: {name}: {refusal}");
-        std::process::exit(HOME_REFUSAL_EXIT_CODE);
+        refuse_start(format_args!("{name}: {refusal}"));
     }
     Some(path)
 }
@@ -540,15 +572,14 @@ pub fn check_socket(socket: &Path) -> Result<PathBuf, HomeRefusal> {
 /// ([`test_seam_binary_may_run`]).
 pub fn enter_process() -> &'static old_harness::Disinherited {
     if !test_seam_binary_may_run(TEST_SEAM_BUILD, |name| std::env::var_os(name).is_some()) {
-        eprintln!(
-            "{CLI_BINARY}: refusing to start: this binary was built with the test seam (a \
-             `cargo test` or `cargo build --all-targets` build): its default home is a \
-             temporary directory and its home is not checked. Build it with `cargo build \
-             --bin <name>` or `--release`; a test that runs it sets {ENV_TEST_SEAM_BINARY}."
-        );
-        std::process::exit(HOME_REFUSAL_EXIT_CODE);
+        refuse_start(format_args!(
+            "this binary was built with the test seam (a `cargo test` or `cargo build \
+             --all-targets` build): its default home is a temporary directory and its home is \
+             not checked. Build it with `cargo build --bin <name>` or `--release`; a test that \
+             runs it sets {ENV_TEST_SEAM_BINARY}."
+        ));
     }
-    old_harness::enter_process_knowing(&user_homes())
+    old_harness::enter_process_knowing(&user_homes(), record_refusal)
 }
 
 /// What a test sets for a binary it starts with a cleared environment, so that
@@ -755,10 +786,7 @@ fn bound() -> Bound {
     BOUND
         .get_or_init(|| match resolve(None) {
             Ok(bound) => bound,
-            Err(refusal) => {
-                eprintln!("{CLI_BINARY}: refusing to start: {refusal}");
-                std::process::exit(HOME_REFUSAL_EXIT_CODE);
-            }
+            Err(refusal) => refuse_start(refusal),
         })
         .clone()
 }
@@ -953,11 +981,9 @@ fn foreign_value(key: &OsStr, value: &OsStr) -> Foreign {
         if !seed_value_reaches_old_harness(&name, value, cwd.as_deref(), old_harness_property()) {
             return Foreign::No;
         }
-        eprintln!(
-            "{CLI_BINARY}: refusing to start: {name} names a path inside the old harness's \
-             property; the seed keeps no state there"
-        );
-        std::process::exit(HOME_REFUSAL_EXIT_CODE);
+        refuse_start(format_args!(
+            "{name} names a path inside the old harness's property; the seed keeps no state there"
+        ));
     }
     if !old_harness_property().owns_env_value(value) {
         return Foreign::No;

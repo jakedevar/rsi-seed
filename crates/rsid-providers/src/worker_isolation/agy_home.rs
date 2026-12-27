@@ -163,6 +163,10 @@ pub(crate) struct Seed<'a> {
     pub agent_mcp: Option<&'a Path>,
     // #9635: Register MCP under `identity::MCP_SERVER_NAME` ("seed-agent") with `args: ["--seed"]`.
     pub seed_agent_tools: bool,
+    /// The Seed tool server's arguments.
+    pub server_args: &'a [String],
+    /// The operator's `HOME`, which the Seed tool server is given back.
+    pub operator_home: &'a Path,
 }
 
 /// # Errors
@@ -230,9 +234,13 @@ pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<(), SeedError> {
         };
         // #9635: Seed launches register MCP under `identity::MCP_SERVER_NAME` ("seed-agent") with `args: ["--seed"]`.
         if seed.seed_agent_tools {
+            // agy hands a tool server its own environment under this `env`. Its
+            // `HOME` lies inside the seed home, which would then appear to hold
+            // an old harness home, and the server would refuse to start.
             value["mcpServers"][rsi_common::identity::MCP_SERVER_NAME] = serde_json::json!({
                 "command": gateway,
-                "args": ["--seed"],
+                "args": seed.server_args,
+                "env": {"HOME": seed.operator_home},
                 "disabled": false,
             });
         } else {
@@ -618,6 +626,8 @@ mod tests {
                 resume,
                 agent_mcp,
                 seed_agent_tools,
+                server_args: &["--seed".to_string()],
+                operator_home: &self.sandbox.with_file_name("operator"),
             })
         }
 
@@ -921,5 +931,25 @@ mod tests {
         assert_eq!(seed_entry["args"], serde_json::json!(["--seed"]));
         assert_eq!(seed_entry["disabled"], false);
         assert!(config["mcpServers"].get("rsi-agent").is_none());
+    }
+
+    // agy starts a tool server with its own environment, `HOME` included, and lays the entry's `env` on top.
+    #[test]
+    fn the_seed_tool_server_accepts_a_seed_home_that_holds_the_agy_home() {
+        let fixture = Fixture::new(NOW_MS + 3_600_000);
+        fixture
+            .seed_with_mode(None, Some(Path::new("/example/seed-agent-mcp")), true)
+            .unwrap();
+        let path = fixture.home.join(".gemini/config/mcp_config.json");
+        let config: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let server_home =
+            config["mcpServers"][rsi_common::identity::MCP_SERVER_NAME]["env"]["HOME"]
+                .as_str()
+                .map_or_else(|| fixture.home.clone(), PathBuf::from);
+        let operator_home = fixture.sandbox.with_file_name("operator");
+        assert_eq!(server_home, operator_home);
+        // As in a live session, the sandbox and so the agy home are inside the seed home.
+        rsi_common::identity::check_home(&fixture.sandbox, None, &[operator_home, server_home])
+            .expect("the tool server accepts the seed home");
     }
 }

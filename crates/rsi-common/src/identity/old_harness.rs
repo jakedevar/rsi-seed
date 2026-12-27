@@ -463,14 +463,17 @@ static DISINHERITED: OnceLock<Disinherited> = OnceLock::new();
 /// Linux that is checked, and a process that already has a second thread is
 /// ended with status 70 instead.
 pub fn enter_process() -> &'static Disinherited {
-    enter_process_knowing(&[])
+    enter_process_knowing(&[], |_| {})
 }
 
 /// [`enter_process`] for a caller that knows more homes of the user than this
 /// file can find by itself (`rsi-common` passes the name service's answer, so
 /// that a redirected `HOME` hides nothing on a host whose users are not in the
-/// passwd file).
-pub fn enter_process_knowing(more_user_homes: &[PathBuf]) -> &'static Disinherited {
+/// passwd file). `on_refusal` is given the line a refused `HOME` prints.
+pub fn enter_process_knowing(
+    more_user_homes: &[PathBuf],
+    on_refusal: fn(&str),
+) -> &'static Disinherited {
     DISINHERITED.get_or_init(|| {
         let mut homes = user_homes();
         for home in more_user_homes {
@@ -491,11 +494,14 @@ pub fn enter_process_knowing(more_user_homes: &[PathBuf]) -> &'static Disinherit
         // this process exists (checked above where the platform can tell).
         let report = unsafe { disinherit(&Property::for_user_homes(&homes)) };
         if let Some(home) = &report.foreign_home {
-            eprintln!(
+            let line = format!(
                 "seed: refusing to start: HOME ({}) lies in the old harness's property; the \
                  seed keeps no state there and uses no default in its place",
                 home.display()
-            );
+            )
+            .replace(char::is_control, " ");
+            eprintln!("{line}");
+            on_refusal(&line);
             std::process::exit(FOREIGN_HOME_EXIT_CODE);
         }
         report

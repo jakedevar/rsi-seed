@@ -1308,6 +1308,8 @@ pub(crate) fn enforce_agy(
         resume: config.resume_session_id.as_deref(),
         agent_mcp: agent_mcp.as_deref(),
         seed_agent_tools: config.seed_agent_tools,
+        server_args: &crate::claude::seed_agent_mcp_args(config),
+        operator_home: &anchors.home,
     });
     match seeded {
         Ok(()) => {}

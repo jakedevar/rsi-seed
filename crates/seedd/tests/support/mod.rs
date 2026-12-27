@@ -251,6 +251,22 @@ impl Instance {
     /// Start a daemon in `<scratch>/<name>` with extra environment variables
     /// (for example `SEED_STALL_TIMEOUT_RUNNING_SECS` and `SEED_TURN_MAX_DURATION_SECS`).
     pub fn start_with_env(scratch: &Path, name: &str, env: Vec<(String, String)>) -> Self {
+        let program = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
+        Self::start_from(scratch, name, env, program)
+    }
+
+    /// [`Instance::start`] on another `seedd`, such as a staged bundle's, whose
+    /// sibling helpers the daemon then uses.
+    pub fn start_program(scratch: &Path, name: &str, program: PathBuf) -> Self {
+        Self::start_from(scratch, name, Vec::new(), program)
+    }
+
+    fn start_from(
+        scratch: &Path,
+        name: &str,
+        env: Vec<(String, String)>,
+        executable: PathBuf,
+    ) -> Self {
         let root = scratch.join(name);
         std::fs::create_dir_all(root.join("work")).expect("work dir");
         // #1623: canonicalize non-Linux scratch roots so self.root matches isolate_with.
@@ -263,7 +279,6 @@ impl Instance {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         staged::ready(&fake);
         let home = root.join("seed-home");
-        let executable = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
         // #1402: isolate_with masks the old harness home before exec. A
         // supervised build can live under that mask. Stage only the built
         // daemon in this fixture's private scratch, keeping the mask intact.
