@@ -20,6 +20,23 @@ programs=(seed seedd seed-agent-mcp seed-rpc seed-turn-shim)
 for name in "${programs[@]}"; do cp "target/debug/$name" "$bins/"; done
 ```
 
+## Choose a build disk
+
+In Settings under Agent Builds, set **Build-volume directory** (`build_volume_dir`)
+to the absolute path of an existing disk directory you own. Use a real directory
+without symlinks or group or other write access. Leave worker isolation on
+`enforce` and restart the daemon. Set the path to empty and restart to restore
+the default sandbox locations. Changing the setting leaves existing output in place.
+
+The session shell and its jobs share `<build_volume_dir>/<session UUID>` as
+their Cargo target. Once the session and its jobs finish, you can remove that
+directory. The checkout and its edits stay in the sandbox.
+
+**Minimum free build space (GiB)** (`build_min_free_gib`) applies immediately
+on the selected disk, or the sandbox disk by default. Below that floor Seed
+refuses new launches, continuations and jobs. Running work continues. The
+default of zero disables this check. The sandbox allocation limit still applies.
+
 ## Verify the line
 
 From the root, run `scripts/seed/verify.sh` with jq and the build tools

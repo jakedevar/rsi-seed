@@ -13,6 +13,8 @@
 // #9664: Gate 5 & `on_terminal` hold on running child jobs, restart `running -> lost`, and
 // #9664: `probation_gate` scratch settlement with `source_db_untouched == true`.
 
+#[path = "../src/build_output.rs"]
+mod build_output;
 mod support;
 
 // #9664: Shared sibling-binary freshness probe fixing Kaizen #9645 stale target-pool binaries.
@@ -112,6 +114,11 @@ sid="${SEED_SESSION_ID:-unknown}"
 inv="${SEED_MODEL_INVOCATION_ID:-unknown}"
 printf '%s' "${SEED_SESSION_TOKEN:-}" > "$PWD/.s4a-token.txt"
 printf '%s' "$inv" > "$PWD/.s4a-inv.txt"
+printf '%s' "$CARGO_TARGET_DIR" > "$PWD/.shell-target"
+printf 'shell' > "$CARGO_TARGET_DIR/shell-output"
+if [ "$CARGO_TARGET_DIR" != "$PWD/target" ]; then
+  if (printf bad > "$CARGO_TARGET_DIR/../leak") || cat "$CARGO_TARGET_DIR/../repo-guard-cache/other"; then exit 1; fi
+fi
 native="seed-s4a-fenced-$sid"
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model","claude_code_version":"0.0.0-s4a"}\n' "$native"
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"s4a-fenced-ready"}]}}\n'
@@ -216,6 +223,9 @@ case "$pkg" in
     exit 0
     ;;
   fence_probe)
+    if [ -f "$CARGO_TARGET_DIR/shell-output" ]; then
+      if (printf bad > "$CARGO_TARGET_DIR/../leak") || cat "$CARGO_TARGET_DIR/../repo-guard-cache/other"; then exit 1; fi
+    fi
     receipt="$CARGO_TARGET_DIR/fence-receipt.txt"
     : > "$receipt"
     for var in SEED_SESSION_TOKEN SEED_HOME SEED_DAEMON_SOCKET_PATH SEED_SOCKET RSI_SESSION_TOKEN RSI_HOME; do
@@ -1527,6 +1537,17 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
         }
         return;
     }
+    check_build_output(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn external_build_output_is_private_and_disposable() {
+    check_build_output(true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_build_output(external: bool) {
     // #9664: Advisory 2 — Gate Landlock `enforce` proof on ABI >= 9 (matching `fence_floor`).
     if rsi_worker_fence::landlock::kernel_abi().unwrap_or(0) < 9 {
         return;
@@ -1535,6 +1556,31 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
     let root = disk_scratch();
     let repo = repository(&root.path().join("repo-s4a-fence"));
     let (mut instance, view) = with_peer_cgroup(root.path(), "daemon-s4a-fence");
+    let volume = root.path().join("builds");
+    if external {
+        fs::create_dir_all(volume.join("repo-guard-cache")).unwrap();
+        fs::write(volume.join("repo-guard-cache/other"), "private").unwrap();
+        let protected = instance.home.join("queue");
+        fs::create_dir_all(&protected).unwrap();
+        assert!(
+            instance
+                .client()
+                .call(
+                    "UpdateDaemonConfig",
+                    json!({"field":"build_volume_dir","value":protected})
+                )
+                .is_err()
+        );
+        instance
+            .client()
+            .call(
+                "UpdateDaemonConfig",
+                json!({"field":"build_volume_dir","value":volume}),
+            )
+            .unwrap();
+        assert!(instance.stop().success());
+        instance.spawn();
+    }
     write_master_login(&instance);
     instance.install_provider(S4A_FENCED_PROVIDER);
     install_fake_cargo(&instance);
@@ -1609,6 +1655,67 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
         cgroup: format!("0::/{}/{}\n", rsi_common::identity::SLICE_WORKERS, unit),
     };
 
+    let shell_target = if external {
+        volume.join(sid.to_string())
+    } else {
+        sandbox_root.join("target")
+    };
+    assert_eq!(
+        fs::read_to_string(sandbox_root.join(".shell-target")).unwrap(),
+        shell_target.to_str().unwrap()
+    );
+    assert!(shell_target.join("shell-output").is_file());
+    if external {
+        let set_floor = |floor: u64| {
+            set_peer_cgroup(&view, "0::/\n");
+            instance
+                .client()
+                .call(
+                    "UpdateDaemonConfig",
+                    json!({"field":"build_min_free_gib","value":floor}),
+                )
+                .unwrap();
+        };
+        set_floor(u64::from(u32::MAX));
+        let launch = instance
+            .client()
+            .call("LaunchSession", json!({"query":"low","working_dir":repo}))
+            .unwrap_err();
+        let job = call_as_worker(
+            &instance,
+            &view,
+            &worker,
+            "AgentSubmitJob",
+            json!({
+                "kind":"build","idempotency_key":"fence-probe-1","wake":"none",
+                "params":{"command":"check","package":"fence_probe"}
+            }),
+        )
+        .error
+        .unwrap();
+        for err in [launch, job] {
+            for needle in [
+                volume.to_str().unwrap(),
+                "bytes free",
+                "build_min_free_gib",
+                &u64::from(u32::MAX).to_string(),
+            ] {
+                assert!(err.message.contains(needle), "{err:?}");
+            }
+        }
+        assert_eq!(fs::read_dir(&volume).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_dir(sandbox_root.parent().unwrap())
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().path().is_dir())
+                .count(),
+            1
+        );
+        assert!(!instance.home.join("jobs").exists());
+        assert!(!shell_target.join("fence-receipt.txt").exists());
+        set_floor(0);
+    }
+
     let submitted = call_as_worker(
         &instance,
         &view,
@@ -1630,14 +1737,14 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
         json!("succeeded"),
         "fenced job failed: {settled}"
     );
-    let receipt = fs::read_to_string(
-        sandbox_root
-            .join(".rsi-tmp")
-            .join("seed-jobs")
-            .join("target")
-            .join("fence-receipt.txt"),
-    )
-    .expect("read fence receipt");
+    let expected_prefix = sandbox_root.join(".rsi-tmp/seed-jobs");
+    let job_target = if external {
+        shell_target.clone()
+    } else {
+        expected_prefix.join("target")
+    };
+    let receipt =
+        fs::read_to_string(job_target.join("fence-receipt.txt")).expect("read fence receipt");
     for needle in [
         "ENV_ABSENT_SEED_SESSION_TOKEN=ok",
         "ENV_ABSENT_SEED_HOME=ok",
@@ -1655,11 +1762,6 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
             "Landlock enforce confinement missing `{needle}`:\n{receipt}"
         );
     }
-    let expected_prefix = sandbox_root
-        .canonicalize()
-        .unwrap()
-        .join(".rsi-tmp")
-        .join("seed-jobs");
     assert!(
         receipt.contains(&format!(
             "HOME={}",
@@ -1667,11 +1769,8 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
         )) && receipt.contains(&format!(
             "TMPDIR={}",
             expected_prefix.join(format!("tmp-{job_id}")).display()
-        )) && receipt.contains(&format!(
-            "CARGO_TARGET_DIR={}",
-            expected_prefix.join("target").display()
-        )),
-        "child scratch env vars must live under <sandbox>/.rsi-tmp/seed-jobs:\n{receipt}"
+        )) && receipt.contains(&format!("CARGO_TARGET_DIR={}", job_target.display())),
+        "unexpected job environment:\n{receipt}"
     );
 
     // #9664: Verify per-job `tmp-<job_id>` and `home-<job_id>` scratch dirs were removed on settle.
@@ -1680,6 +1779,13 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
 
     fs::write(sandbox_root.join(".s4a-release"), "go\n").expect("release fenced worker");
     wait_for_status(&instance, &view, sid, SessionStatus::Completed);
+    if external {
+        assert!(!sandbox_root.join("target").exists());
+        assert!(!expected_prefix.join("target").exists());
+        assert!(!volume.join("leak").exists());
+        rsi_common::identity::remove_dir_all_owned(&shell_target).unwrap();
+        assert!(sandbox_root.join(".shell-target").is_file());
+    }
     assert!(instance.stop().success());
 }
 
@@ -2731,4 +2837,110 @@ fn an_unfenced_job_that_outlives_its_daemon_refuses_a_key_9680() {
     wait_for("the key to be accepted", || {
         set_harness_key(&instance, &view).ok()
     });
+}
+
+#[test]
+fn external_build_output_allocator_is_scoped_to_the_session() {
+    use rsid_core::build_volume::allocate_worker;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let base = root_path.join("sandboxes");
+    let volume = root_path.join("builds");
+    fs::create_dir(&volume).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let sandbox = base.join(&id);
+    fs::create_dir_all(&sandbox).unwrap();
+    assert_eq!(allocate_worker(&sandbox).unwrap(), sandbox.join("target"));
+    let runtime =
+        rsid_store::config::RuntimeConfig::from_config(&rsid_store::config::Config::default());
+    runtime
+        .update_field("worker_fs_isolation", &json!("enforce"))
+        .unwrap();
+    let check = |path: &Path| build_output::BuildDirectory::check(path.to_str().unwrap(), &base);
+    assert!(check(&base).is_err());
+    assert!(check(Path::new(rsi_common::identity::old_harness::BUILD_VOLUME)).is_err());
+    runtime
+        .update_field("build_min_free_gib", &json!(u32::MAX))
+        .unwrap();
+    assert!(
+        build_output::admit(&base, &runtime)
+            .unwrap_err()
+            .to_string()
+            .contains(base.to_str().unwrap())
+    );
+    fs::set_permissions(&volume, fs::Permissions::from_mode(0o2700)).unwrap();
+    check(&volume).unwrap().unwrap().install().unwrap();
+    let error = build_output::admit(&base, &runtime)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(volume.to_str().unwrap())
+            && error.contains("build_min_free_gib")
+            && error.contains("bytes free"),
+        "{error}"
+    );
+    assert!(!volume.join(&id).exists());
+    runtime
+        .update_field("build_min_free_gib", &json!(0))
+        .unwrap();
+    build_output::admit(&base, &runtime).unwrap();
+    let target = allocate_worker(&sandbox).unwrap();
+    assert_eq!(target, volume.join(&id));
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(allocate_worker(&sandbox).unwrap(), target);
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        build_output::job_directory(id.parse().unwrap(), false)
+            .unwrap()
+            .unwrap(),
+        target
+    );
+    assert!(target.is_dir());
+    assert!(allocate_worker(&base.join("not-a-session")).is_err());
+    fs::remove_dir(&target).unwrap();
+    assert_eq!(allocate_worker(&sandbox).unwrap(), target);
+    let peer = allocate_worker(&base.join(Uuid::new_v4().to_string())).unwrap();
+    #[cfg(target_os = "linux")]
+    if rsi_worker_fence::landlock::kernel_abi().unwrap_or(0) >= 9 {
+        use rsi_common::worker_fs_isolation::{HostAnchors, SessionFsPolicy};
+        use rsi_worker_fence::{host, landlock::LandlockFence};
+        let facts = host::SandboxFsFacts {
+            working_dir: sandbox.clone(),
+            cargo_target_dir: Some(target.clone()),
+            ..Default::default()
+        };
+        let inputs = host::launch_inputs(&host::HostFsFacts::default(), &facts, &|_| None, &[]);
+        let anchors = HostAnchors::for_this_host(base.clone()).unwrap();
+        let policy =
+            SessionFsPolicy::for_session_build(&inputs, &anchors, Some(&volume), Some(&target));
+        assert!(policy.required_refusal().is_none(), "{:?}", policy.refused);
+        fs::write(peer.join("data"), "private").unwrap();
+        LandlockFence::from_policy(&policy)
+            .unwrap()
+            .run_confined(|| {
+                fs::write(target.join("output"), "cache").unwrap();
+                fs::write(sandbox.join("edit"), "source").unwrap();
+                assert_eq!(
+                    fs::read(peer.join("data")).unwrap_err().kind(),
+                    ErrorKind::PermissionDenied
+                );
+                assert_eq!(
+                    fs::write(volume.join("outside"), "").unwrap_err().kind(),
+                    ErrorKind::PermissionDenied
+                );
+            })
+            .unwrap();
+        fs::remove_file(target.join("output")).unwrap();
+        assert!(sandbox.join("edit").is_file());
+    }
+    fs::remove_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&peer, &target).unwrap();
+    assert!(allocate_worker(&sandbox).is_err());
+    runtime
+        .update_field("worker_fs_isolation", &json!("off"))
+        .unwrap();
+    assert!(build_output::admit(&base, &runtime).is_err());
 }

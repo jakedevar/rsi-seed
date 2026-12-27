@@ -106,7 +106,12 @@ pub(crate) fn in_process_policy(
     host.provider_config_dir = None;
     host.provider_config_dir_shared = false;
     let launch = host::launch_inputs(&host, sandbox, &env, extra);
-    SessionFsPolicy::for_launch(&launch, anchors)
+    SessionFsPolicy::for_session_build(
+        &launch,
+        anchors,
+        rsid_core::build_volume::root().as_deref(),
+        sandbox.cargo_target_dir.as_deref(),
+    )
 }
 
 pub(crate) fn enforce_in_process(

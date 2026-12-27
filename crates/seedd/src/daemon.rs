@@ -265,6 +265,20 @@ impl Daemon {
         let store = Store::open_seed(&identity::database_path())?;
         let applied =
             rsid_store::store::daemon_settings::apply_persisted_runtime_config(&store, &runtime)?;
+        // The general settings loader warns and skips invalid rows. Never silently
+        // fall back to the sandbox disk or drop the operator's space reservation.
+        for field in ["build_volume_dir", "build_min_free_gib"] {
+            if let Some(raw) = store.get_daemon_setting(field)? {
+                let value = if field == "build_volume_dir" {
+                    serde_json::Value::String(raw)
+                } else {
+                    serde_json::from_str(&raw)?
+                };
+                runtime
+                    .stage_field(field, &value)
+                    .map_err(|why| format!("{field}: {why}"))?;
+            }
+        }
         // Outcome 5: every provider launch reads the fence mode from the
         // installed runtime; without this call a CLI launch is silently `off`.
         rsid_providers::worker_isolation::install_runtime(Arc::clone(&runtime));
@@ -293,6 +307,14 @@ impl Daemon {
         )?);
         // #9521: the sandbox base is checked and made before the socket exists.
         let sandboxes = crate::sandbox::Sandboxes::start(&bound.home, Arc::clone(&store))?;
+        if let Some(dir) = crate::build_output::BuildDirectory::check(
+            &runtime.build_volume_dir.read(),
+            sandboxes.base(),
+        )
+        .map_err(|err| format!("build_volume_dir: {err}"))?
+        {
+            dir.install()?;
+        }
         let persistence = PersistenceHandle::new(Arc::clone(&store));
         let settlements = ModelCallSettlementWorker::new(Arc::clone(&store), Arc::clone(&bus))?;
         let (config_watch, _) = tokio::sync::watch::channel(0_u64);

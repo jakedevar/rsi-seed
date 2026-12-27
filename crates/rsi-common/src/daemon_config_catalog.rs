@@ -340,6 +340,7 @@ pub static DAEMON_CONFIG_FIELDS: &[DaemonFieldSpec] = &[
     page("cold_archive_dir", LIVE),
     // Issue #1882: read when a seed starts a pool build and on every reclaim pass.
     page("build_volume_dir", DaemonRestart),
+    page("build_min_free_gib", LIVE),
     page("target_pool_keep", LIVE),
     // Issue #955: the purge worker reads the toggle at every 10-minute tick.
     page("archived_sandbox_purge_enabled", LIVE),
