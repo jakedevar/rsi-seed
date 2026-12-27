@@ -2732,3 +2732,168 @@ fn an_unfenced_job_that_outlives_its_daemon_refuses_a_key_9680() {
         set_harness_key(&instance, &view).ok()
     });
 }
+
+// A stand-in rustup. As `rustup` it answers `which --toolchain <channel> rustc`
+// for the channels marked installed. Its `cargo` proxy, a link to it as rustup
+// installs one, records how it was called.
+#[cfg(target_os = "linux")]
+const PIN_RUSTUP: &str = r#"#!/bin/sh
+dir="$(dirname "$0")"
+if [ "${0##*/}" = cargo ]; then
+  printf '%s\n' "$*" >> "$dir/proxy-calls"
+  exit 0
+fi
+if [ "$1 $2 $4" = "which --toolchain rustc" ] && [ -e "$dir/installed-$3" ]; then exit 0; fi
+printf "error: toolchain '%s' is not installed\n" "$3" >&2
+exit 1
+"#;
+
+#[cfg(target_os = "linux")]
+const PIN_CHANNEL: &str = "nightly-2001-02-03";
+
+/// A daemon whose PATH starts with a `cargo` that records that it ran, with the
+/// stand-in rustup where rustup installs itself (off PATH), and a provider that
+/// records what `cargo` its shell would run.
+#[cfg(target_os = "linux")]
+fn pin_daemon(root: &Path, name: &str) -> (Instance, PathBuf, PathBuf) {
+    let (mut instance, view) = with_peer_cgroup(root, name);
+    instance.install_provider(&S4A_PROVIDER.replacen(
+        '\n',
+        "\nprintf '%s %s' \"$(command -v cargo)\" \"${RUSTUP_TOOLCHAIN-unset}\" > \"$(dirname \"$0\")/shell-$SEED_SESSION_ID\"\n",
+        1,
+    ));
+    let first = instance.bin.join("cargo");
+    fs::write(
+        &first,
+        "#!/bin/sh\n: > \"$(dirname \"$0\")/first-cargo-ran\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(&first);
+    let proxies = instance.user_home.join(".cargo/bin");
+    fs::create_dir_all(&proxies).unwrap();
+    let rustup = proxies.join("rustup");
+    fs::write(&rustup, PIN_RUSTUP).unwrap();
+    fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(&rustup);
+    std::os::unix::fs::symlink("rustup", proxies.join("cargo")).unwrap();
+    // A stale override in the daemon's own environment must not beat a pin.
+    instance.stop();
+    instance
+        .env
+        .push(("RUSTUP_TOOLCHAIN".into(), "stale".into()));
+    instance.spawn();
+    run_unfenced(&instance, &view);
+    (instance, view, proxies)
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_repository(dir: &Path) -> PathBuf {
+    let repo = repository(dir);
+    fs::write(
+        repo.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{PIN_CHANNEL}\"\n"),
+    )
+    .unwrap();
+    support::git(&repo, &["add", "rust-toolchain.toml"]);
+    support::git(&repo, &["commit", "-q", "-m", "pin"]);
+    repo
+}
+
+/// Launch a session in `repo` and run one check job in its sandbox. Returns the
+/// terminal job and what the session's shell saw.
+#[cfg(target_os = "linux")]
+fn check_job(instance: &Instance, view: &Path, repo: &Path, key: &str) -> (Value, String) {
+    let worker = launch_root_worker(instance, view, repo, key);
+    let shell = fs::read_to_string(instance.bin.join(format!("shell-{}", worker.session_id)))
+        .expect("what the provider's shell runs");
+    let submitted = call_as_worker(
+        instance,
+        view,
+        &worker,
+        "AgentSubmitJob",
+        json!({
+            "kind": "build",
+            "idempotency_key": key,
+            "params": { "command": "check", "package": "pinned" },
+        }),
+    )
+    .result
+    .expect("submit the check job");
+    let id = submitted["id"].as_str().expect("job id");
+    let job = wait_for_job_terminal(instance, view, &worker, id);
+    release_worker(instance, view, &worker);
+    (job, shell)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pinned_project_builds_through_the_resolver_proxy_not_the_first_cargo_on_path() {
+    let root = disk_scratch();
+    let pinned = pinned_repository(&root.path().join("repo-pinned"));
+    let plain = repository(&root.path().join("repo-plain"));
+    let (instance, view, proxies) = pin_daemon(root.path(), "daemon-pin");
+    fs::write(proxies.join(format!("installed-{PIN_CHANNEL}")), "").unwrap();
+    let first_ran = instance.bin.join("first-cargo-ran");
+
+    let (job, shell) = check_job(&instance, &view, &pinned, "pin-ok");
+    assert_eq!(job["state"], json!("succeeded"), "{job}");
+    assert_eq!(
+        fs::read_to_string(proxies.join("proxy-calls")).unwrap_or_default(),
+        "check -p pinned\n",
+        "{job}"
+    );
+    assert!(!first_ran.exists(), "the first cargo on PATH ran");
+    assert_eq!(shell, format!("{} unset", proxies.join("cargo").display()));
+
+    // A project that pins nothing behaves as before.
+    let (job, shell) = check_job(&instance, &view, &plain, "pin-none");
+    assert_eq!(job["state"], json!("succeeded"), "{job}");
+    assert!(first_ran.exists(), "{job}");
+    assert_eq!(
+        shell,
+        format!("{} stale", instance.bin.join("cargo").display())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pin_that_cannot_be_resolved_fails_the_job_and_runs_no_other_compiler() {
+    let root = disk_scratch();
+    let pinned = pinned_repository(&root.path().join("repo-unresolved"));
+    let (mut instance, view, proxies) = pin_daemon(root.path(), "daemon-unresolved");
+    let assert_failed_naming = |instance: &Instance, job: &Value, tried: &str| {
+        assert_eq!(job["state"], json!("failed"), "{job}");
+        let error = job["result"]["error"].as_str().unwrap_or_default();
+        for part in [
+            "toolchain_pin_unresolved",
+            "rust-toolchain.toml",
+            PIN_CHANNEL,
+            tried,
+        ] {
+            assert!(error.contains(part), "no {part:?} in {job}");
+        }
+        assert!(!instance.bin.join("first-cargo-ran").exists(), "{job}");
+        assert!(!proxies.join("proxy-calls").exists(), "{job}");
+    };
+
+    // The toolchain is not installed.
+    let (job, _) = check_job(&instance, &view, &pinned, "pin-missing");
+    let asked = format!(
+        "{} which --toolchain {PIN_CHANNEL} rustc",
+        proxies.join("rustup").display()
+    );
+    assert_failed_naming(&instance, &job, &asked);
+
+    // The configured resolver does not exist: no other one is looked for.
+    fs::write(proxies.join(format!("installed-{PIN_CHANNEL}")), "").unwrap();
+    let absent = root.path().join("no-such-rustup");
+    instance.stop();
+    instance.env.push((
+        "SEED_TOOLCHAIN_RESOLVER".into(),
+        absent.display().to_string(),
+    ));
+    instance.spawn();
+    let (job, _) = check_job(&instance, &view, &pinned, "pin-no-resolver");
+    assert_failed_naming(&instance, &job, &absent.display().to_string());
+}
