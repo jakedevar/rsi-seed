@@ -2684,8 +2684,24 @@ echo ok
             )
         };
 
+        // `cc` is a C compiler's usual name: a build or the model may leave a
+        // file of that name in TMPDIR, and it must neither refuse the launch
+        // nor be touched.
+        let compiler = session_tmp.join("cc");
+        fs::write(&compiler, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+
         let mut claude = command();
         launch_claude(&mut claude).unwrap();
+        assert_eq!(fs::read_to_string(&compiler).unwrap(), "#!/bin/sh\n");
+        assert_eq!(
+            fs::symlink_metadata(&compiler)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o755
+        );
         let env = command_environment(&claude);
         let cli_tmp = PathBuf::from(&env[CLI_TMPDIR]);
         assert_eq!(cli_tmp.parent(), Some(session_tmp.as_path()), "{env:?}");
@@ -2715,6 +2731,11 @@ echo ok
         let home_mode = mode(&home);
         assert!(launch_claude(&mut command()).is_err());
         assert_eq!(mode(&home), home_mode);
+        fs::remove_file(&cli_tmp).unwrap();
+
+        // So does anything else at that name that is not a directory.
+        fs::write(&cli_tmp, "not a directory").unwrap();
+        assert!(launch_claude(&mut command()).is_err());
         fs::remove_file(&cli_tmp).unwrap();
 
         let mut codex = command();
