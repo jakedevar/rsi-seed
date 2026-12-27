@@ -174,7 +174,7 @@ pub struct ValidatedRunSession {
 }
 
 /// Single JSON object printed on stdout when a session has been launched.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSessionOutput {
     pub session_id: Uuid,
     pub status: SessionStatus,
@@ -187,6 +187,13 @@ pub struct RunSessionOutput {
     pub provider: SessionProvider,
     pub model: Option<String>,
     pub stop_reason: Option<String>,
+    pub num_turns: Option<u32>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub wall_time_ms: u64,
 }
 
 /// Offline provider metadata emitted by `--describe-provider`.
@@ -775,8 +782,22 @@ fn ensure_project_id(
         .map_err(|err| RunSessionError::Rpc(format!("CreateProject returned invalid id `{id_str}`: {err}")))
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SessionUsage {
+    num_turns: Option<u32>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_prompt_tokens: Option<u64>,
+    total_input_tokens: Option<u64>,
+    total_output_tokens: Option<u64>,
+    total_cache_creation_tokens: Option<u64>,
+    total_cache_read_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 struct ObservedSession {
+    usage: SessionUsage,
     status: SessionStatus,
     stop_reason: Option<String>,
     provider: SessionProvider,
@@ -823,6 +844,8 @@ fn fetch_session(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     Ok(ObservedSession {
+        usage: serde_json::from_value(value)
+            .map_err(|err| RunSessionError::Rpc(format!("GetSession returned invalid usage: {err}")))?,
         status,
         stop_reason,
         provider,
@@ -1109,6 +1132,7 @@ pub fn execute_with_stop_flag(
         launch_params.insert("effort".into(), json!(effort));
     }
 
+    let started = Instant::now();
     let launch_res = rpc_call(
         transport,
         "LaunchSession",
@@ -1127,6 +1151,7 @@ pub fn execute_with_stop_flag(
 
     let deadline = Instant::now() + req.timeout;
     let mut observed = ObservedSession {
+        usage: SessionUsage::default(),
         status: SessionStatus::Running,
         stop_reason: None,
         provider: req.provider,
@@ -1187,8 +1212,10 @@ pub fn execute_with_stop_flag(
         }
     };
 
+    let wall_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (last_reply, reply_status, reply_detail) = fetch_last_reply_outcome(transport, session_id);
     let (exit_code, reason, timed_out) = classify_outcome(&observed, stop_outcome);
+    let usage = observed.usage;
     let output = RunSessionOutput {
         session_id,
         status: observed.status,
@@ -1200,6 +1227,14 @@ pub fn execute_with_stop_flag(
         provider: observed.provider,
         model: observed.model.or_else(|| req.model.clone()),
         stop_reason: observed.stop_reason,
+        num_turns: usage.num_turns,
+        // Stream totals can survive interruption even without a final provider result.
+        input_tokens: usage.total_prompt_tokens.or(usage.input_tokens).or(usage.total_input_tokens),
+        output_tokens: usage.total_output_tokens.or(usage.output_tokens),
+        cache_creation_tokens: usage.total_cache_creation_tokens,
+        cache_read_tokens: usage.total_cache_read_tokens,
+        cost_usd: usage.cost_usd,
+        wall_time_ms,
     };
     Ok((exit_code, output))
 }
@@ -1393,7 +1428,7 @@ mod tests {
     fn temp_project() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("seed-run-unit-")
-            .tempdir_in("/tmp")
+            .tempdir()
             .expect("temp project dir")
     }
 
@@ -1518,7 +1553,11 @@ mod tests {
                 "status": "Completed",
                 "stop_reason": "end_turn",
                 "provider": "Antigravity",
-                "model": "gemini-4-neon-high"
+                "model": "gemini-4-neon-high",
+                "input_tokens": 101,
+                "output_tokens": 23,
+                "total_cache_creation_tokens": 17,
+                "total_cache_read_tokens": 0
             }),
             json!([
                 {
@@ -1559,6 +1598,14 @@ mod tests {
         let mut stderr = Vec::new();
         let code = run_with_transport(&req, &mut mock, None, &mut stdout, &mut stderr);
         assert_eq!(code, EXIT_COMPLETED, "stderr: {}", String::from_utf8_lossy(&stderr));
+        let result: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(result["input_tokens"], 101);
+        assert_eq!(result["output_tokens"], 23);
+        assert_eq!(result["cache_creation_tokens"], 17);
+        assert_eq!(result["cache_read_tokens"], 0);
+        assert_eq!(result.get("cost_usd"), Some(&Value::Null));
+        assert_eq!(result.get("num_turns"), Some(&Value::Null));
+        assert!(result["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
         let out: RunSessionOutput = serde_json::from_slice(&stdout).expect("json output");
         assert_eq!(out.session_id, sid);
         assert_eq!(out.status, SessionStatus::Completed);
@@ -1619,7 +1666,10 @@ mod tests {
             healthy_reply("provider_claude_available"),
             json!([{ "id": pid, "name": "proj", "path": base_req.project_dir }]),
             json!({ "session_id": sid_int }),
-            json!({ "id": sid_int, "status": "Interrupted", "stop_reason": "operator_interrupted", "provider": "Claude" }),
+            json!({
+                "id": sid_int, "status": "Interrupted", "stop_reason": "operator_interrupted",
+                "provider": "Claude", "total_prompt_tokens": 73, "total_output_tokens": 5
+            }),
             json!([]),
         ]);
         let (code_int, out_int) = execute(&base_req, &mut mock_int).expect("interrupted outcome");
@@ -1627,6 +1677,9 @@ mod tests {
         assert_eq!(out_int.status, SessionStatus::Interrupted);
         assert_eq!(out_int.reason, "operator_interrupted");
         assert!(!out_int.timed_out);
+        let interrupted = serde_json::to_value(out_int).unwrap();
+        assert_eq!(interrupted["input_tokens"], 73);
+        assert_eq!(interrupted["output_tokens"], 5);
 
         // Timed out (triggers InterruptSession)
         let sid_to = Uuid::new_v4();

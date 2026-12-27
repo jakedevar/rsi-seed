@@ -248,6 +248,46 @@ fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn standin_run_session_reports_usage_and_null_for_unreported_counters() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    let repo = repository(&scratch.path().join("repo"));
+    let provider = make_provider_script(
+        scratch.path(),
+        "usage-claude",
+        r#"#!/bin/sh
+case "$1" in
+    auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
+    --version) echo "0.0.0 (stand-in)"; exit 0 ;;
+esac
+id=11111111-2222-4333-8444-555555555555
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
+printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.125,"usage":{"input_tokens":41,"output_tokens":9},"result":"done","session_id":"%s"}\n' "$id"
+"#,
+    );
+    let out = base_command(Some(scratch.path()))
+        .args(["--stand-in", "--stand-in-provider"])
+        .arg(provider)
+        .arg("--bundle")
+        .arg(bundle)
+        .arg("--project-dir")
+        .arg(repo)
+        .args(["--prompt", "Report usage.", "--timeout", "45"])
+        .output()
+        .expect("run usage stand-in");
+    let result = parse_single_json_object(&out);
+    assert_eq!(out.status.code(), Some(EXIT_COMPLETED), "{result}");
+    assert_eq!(result["num_turns"], 3);
+    assert_eq!(result["input_tokens"], 41);
+    assert_eq!(result["output_tokens"], 9);
+    assert_eq!(result.get("cache_creation_tokens"), Some(&Value::Null));
+    assert_eq!(result.get("cache_read_tokens"), Some(&Value::Null));
+    assert_eq!(result["cost_usd"], 0.125);
+    assert!(result["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
+}
+
+#[test]
 fn standin_run_session_failed_exits_with_failed_code_and_named_reason() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
@@ -412,6 +452,11 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         "operator key leaked into output"
     );
     let json = parse_single_json_object(&out);
+    assert_eq!(json["num_turns"], 2, "json: {json}");
+    assert_eq!(json["cost_usd"], 0.0125);
+    assert_eq!(json.get("input_tokens"), Some(&Value::Null));
+    assert_eq!(json.get("output_tokens"), Some(&Value::Null));
+    assert!(json["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
     let first_sid = json["session_id"]
         .as_str()
         .expect("session_id")
