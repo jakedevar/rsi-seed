@@ -509,3 +509,115 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         .expect("attached daemon still alive after interrupt");
     inst.stop();
 }
+
+// #1678: the macOS CLI finds its login only when USER is set, so the scrubbed
+// real-mode environment has to keep the caller's value. Both checks stop before
+// a provider launch, which would copy the operator's login into a sandbox.
+#[cfg(target_os = "macos")]
+mod macos_real_mode_login {
+    use super::*;
+
+    const CALLER_USER: &str = "seed-login-probe";
+    const UNAVAILABLE: &str = "Claude login unavailable";
+
+    fn login_tools(scratch: &Path) -> PathBuf {
+        let tools = make_runs_dir(scratch, "login-tools");
+        make_provider_script(
+            &tools,
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+logged_in=false
+[ "${{USER-}}" = {CALLER_USER} ] && logged_in=true
+case "$1" in
+    auth) printf '{{"loggedIn":%s}}\n' "$logged_in" ;;
+    --version) echo "0.0.0 (stand-in)" ;;
+    *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        tools
+    }
+
+    // Real mode insists on the login HOME. Nothing else is inherited.
+    fn real_mode(script: &str, tools: &Path, user: Option<&str>) -> Command {
+        let mut cmd = Command::new(workspace_root().join("scripts/seed").join(script));
+        cmd.env_clear()
+            .env("HOME", std::env::var_os("HOME").expect("HOME"))
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("LANG", "C.UTF-8");
+        if let Some(user) = user {
+            cmd.env("USER", user);
+        }
+        cmd
+    }
+
+    #[test]
+    fn try_it_preflight_keeps_the_callers_user() {
+        let scratch = disk_scratch();
+        let bundle = stage_bundle(scratch.path());
+        let tools = login_tools(scratch.path());
+        let preflight = |demo: &str, user: Option<&str>| {
+            real_mode("try-it.sh", &tools, user)
+                .env("SEED_DEMO_ROOT", make_runs_dir(scratch.path(), demo))
+                .arg("--preflight")
+                .arg(&bundle)
+                .output()
+                .expect("run try-it.sh --preflight")
+        };
+
+        let kept = preflight("demo-user", Some(CALLER_USER));
+        assert!(
+            kept.status.success(),
+            "preflight with USER failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&kept.stdout),
+            String::from_utf8_lossy(&kept.stderr)
+        );
+
+        // No value is made up for a caller that has none.
+        let unset = preflight("demo-no-user", None);
+        let stderr = String::from_utf8_lossy(&unset.stderr);
+        assert!(
+            !unset.status.success() && stderr.contains(UNAVAILABLE),
+            "preflight without USER: {:?}\nstderr:\n{stderr}",
+            unset.status
+        );
+    }
+
+    #[test]
+    fn run_session_probe_keeps_the_callers_user() {
+        let scratch = disk_scratch();
+        let bundle = stage_bundle(scratch.path());
+        let tools = login_tools(scratch.path());
+        let project = make_runs_dir(scratch.path(), "no-git-project");
+        let runs_dir = make_runs_dir(scratch.path(), "login-runs");
+        let run = |user: Option<&str>| {
+            let out = real_mode("run-session.sh", &tools, user)
+                .env("SEED_RUN_TMPDIR", &runs_dir)
+                .arg("--bundle")
+                .arg(&bundle)
+                .arg("--project-dir")
+                .arg(&project)
+                .args(["--prompt", "PONG", "--provider", "Claude"])
+                .args(["--timeout", "45"])
+                .output()
+                .expect("run run-session.sh");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+
+        // Past the probe, the daemon refuses a project without a Git tree.
+        let kept = run(Some(CALLER_USER));
+        assert!(
+            !kept.contains(UNAVAILABLE) && kept.contains("CreateProject refused"),
+            "run-session with USER did not pass the login probe\nstderr:\n{kept}"
+        );
+
+        let unset = run(None);
+        assert!(
+            unset.contains(UNAVAILABLE),
+            "run-session without USER\nstderr:\n{unset}"
+        );
+        assert_dir_empty(&runs_dir);
+    }
+}
