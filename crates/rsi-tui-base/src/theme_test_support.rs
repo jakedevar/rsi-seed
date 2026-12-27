@@ -4,34 +4,92 @@
 //! implementation shared by base and dependent TUI tests.
 
 use std::cell::Cell;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-static THEME_TEST_GUARD: Mutex<()> = Mutex::new(());
+static THEME_TEST_GUARD: RwLock<()> = RwLock::new(());
 
 thread_local! {
-    static THEME_TEST_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static THEME_TEST_WRITE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static THEME_TEST_READ_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-fn scope_active() -> bool {
-    THEME_TEST_SCOPE_DEPTH.with(|depth| depth.get() > 0)
+fn write_scope_active() -> bool {
+    THEME_TEST_WRITE_DEPTH.with(|depth| depth.get() > 0)
 }
 
-/// Serialize rendering or App initialization with a pinned theme mutation.
-/// A pinned scope may render/initialize on the same thread without relocking.
-pub fn test_render_guard() -> Option<MutexGuard<'static, ()>> {
-    (!scope_active()).then(|| {
-        THEME_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+fn read_scope_active() -> bool {
+    THEME_TEST_READ_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Shared read guard excluding concurrent pinned theme mutations while
+/// allowing non-mutating theme readers to run in parallel.
+#[must_use = "the theme read guard stays held only while the guard lives"]
+pub struct ThemeReadGuard {
+    lock: Option<RwLockReadGuard<'static, ()>>,
+}
+
+impl Drop for ThemeReadGuard {
+    fn drop(&mut self) {
+        THEME_TEST_READ_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        drop(self.lock.take());
+    }
+}
+
+/// Exclusive write guard excluding concurrent theme readers and writers.
+#[must_use = "the theme write guard stays held only while the guard lives"]
+pub struct ThemeWriteGuard {
+    lock: Option<RwLockWriteGuard<'static, ()>>,
+}
+
+impl Drop for ThemeWriteGuard {
+    fn drop(&mut self) {
+        THEME_TEST_WRITE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        drop(self.lock.take());
+    }
+}
+
+/// Serialize theme reads and rendering against a pinned theme mutation.
+///
+/// A pinned scope or an enclosing read guard on the same thread returns `None`
+/// without relocking (avoiding recursive `RwLock::read` deadlock under
+/// writer-preferring locks).
+#[must_use]
+pub fn test_render_guard() -> Option<ThemeReadGuard> {
+    (!write_scope_active() && !read_scope_active()).then(|| {
+        let lock = THEME_TEST_GUARD
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        THEME_TEST_READ_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        ThemeReadGuard { lock: Some(lock) }
+    })
+}
+
+/// Serialize global theme writes (such as App initialization) against pinned
+/// scopes and concurrent readers.
+///
+/// A pinned scope on the same thread may write without relocking.
+#[must_use]
+pub fn test_write_guard() -> Option<ThemeWriteGuard> {
+    (!write_scope_active()).then(|| {
+        debug_assert!(
+            !read_scope_active(),
+            "cannot acquire a theme write guard while holding a theme read guard on the same thread"
+        );
+        let lock = THEME_TEST_GUARD
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        THEME_TEST_WRITE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        ThemeWriteGuard { lock: Some(lock) }
     })
 }
 
 /// Restores the outermost snapshot before releasing the shared lock.
 #[must_use = "the theme stays pinned only while the scope is held"]
 pub struct PinnedThemeState<S> {
-    lock: Option<MutexGuard<'static, ()>>,
+    lock: Option<ThemeWriteGuard>,
     restore: Option<S>,
     restore_state: fn(S),
+    nested: bool,
 }
 
 impl<S> Drop for PinnedThemeState<S> {
@@ -39,7 +97,9 @@ impl<S> Drop for PinnedThemeState<S> {
         if let Some(snapshot) = self.restore.take() {
             (self.restore_state)(snapshot);
         }
-        THEME_TEST_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        if self.nested {
+            THEME_TEST_WRITE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
         drop(self.lock.take());
     }
 }
@@ -49,14 +109,17 @@ pub fn pin_theme_state<S>(
     snapshot: impl FnOnce() -> S,
     restore_state: fn(S),
 ) -> PinnedThemeState<S> {
-    let nested = scope_active();
-    let lock = test_render_guard();
+    let nested = write_scope_active();
+    let lock = test_write_guard();
+    if nested {
+        THEME_TEST_WRITE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    }
     let restore = (!nested).then(snapshot);
-    THEME_TEST_SCOPE_DEPTH.with(|depth| depth.set(depth.get() + 1));
     PinnedThemeState {
         lock,
         restore,
         restore_state,
+        nested,
     }
 }
 
@@ -84,7 +147,11 @@ mod tests {
         drop(inner);
         assert_eq!(snapshot(), 19);
         assert!(matches!(
-            THEME_TEST_GUARD.try_lock(),
+            THEME_TEST_GUARD.try_write(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            THEME_TEST_GUARD.try_read(),
             Err(std::sync::TryLockError::WouldBlock)
         ));
         drop(outer);
@@ -112,7 +179,11 @@ mod tests {
             let (send, recv) = std::sync::mpsc::channel();
             let thread = threads.spawn(move || {
                 assert!(matches!(
-                    THEME_TEST_GUARD.try_lock(),
+                    THEME_TEST_GUARD.try_read(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                assert!(matches!(
+                    THEME_TEST_GUARD.try_write(),
                     Err(std::sync::TryLockError::WouldBlock)
                 ));
                 send.send(()).unwrap();
@@ -123,6 +194,29 @@ mod tests {
                 .unwrap();
             drop(scope);
             thread.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn nested_reads_do_not_deadlock_behind_a_waiting_writer() {
+        let outer = test_render_guard().unwrap();
+        assert!(test_render_guard().is_none());
+        std::thread::scope(|threads| {
+            // Even with a writer queued behind the active read guard, a nested
+            // read on the same thread must return `None` instead of blocking.
+            let (writer_started_tx, writer_started_rx) = std::sync::mpsc::channel();
+            let writer = threads.spawn(move || {
+                writer_started_tx.send(()).unwrap();
+                let _scope = pin_theme_state(snapshot, restore);
+            });
+            writer_started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(test_render_guard().is_none());
+
+            drop(outer);
+            writer.join().unwrap();
         });
     }
 }
