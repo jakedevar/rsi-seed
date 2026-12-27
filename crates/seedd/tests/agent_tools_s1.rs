@@ -582,6 +582,36 @@ fn token_checks_abc_dispatch_redaction_and_continue_replacement() {
     .result
     .expect("tokened GetDaemonCapabilities");
 
+    // The catalog above proves this worker token was admitted in its exact unit.
+    // Use well-formed operator parameters so invalid input cannot mask a route.
+    for (method, params) in [
+        ("GetModelControlStatus", json!({"recent_limit":12})),
+        (
+            "UpdateModelControlPolicy",
+            json!({"mode":"normal","interrupt_active":false,
+            "replace_policies":true,"policies":[{"scope_kind":"global","max_calls":1}]}),
+        ),
+    ] {
+        assert!(!listed_methods.contains(&method));
+        assert!(!SEED_VERBS.iter().any(|verb| verb.method == method));
+        assert!(!mcp_tools().any(|verb| verb.method == method));
+        for token in [None, Some(tok1.as_str())] {
+            let error = exchange_with_token(&instance.socket, method, params.clone(), token)
+                .error
+                .expect("operator method must be refused");
+            assert_eq!(
+                refusal_code(&error),
+                Some(REASON_WORKER_SCOPE_DENIED),
+                "{method}: {error:?}"
+            );
+        }
+        let alias = format!("Agent{method}");
+        let error = exchange_with_token(&instance.socket, &alias, params, Some(&tok1))
+            .error
+            .unwrap();
+        assert_eq!(refusal_code(&error), Some(AGENT_VERB_NOT_IN_SEED));
+    }
+
     // #9635: T-only dispatch: operator methods (including F3 reads and Launch/Interrupt) -> worker_scope_operator_rpc_denied.
     for op_method in [
         "GetSession",

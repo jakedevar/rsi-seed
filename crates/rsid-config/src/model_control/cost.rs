@@ -2,6 +2,7 @@ use rsi_common::model_control::ModelUsageConfidence;
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelCallUsage {
+    pub harness_price: Option<(ModelPrice, PriceBasis)>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_creation_tokens: Option<u64>,
@@ -635,7 +636,15 @@ fn estimate_from_tokens(
         let cached = cache_read.saturating_add(cache_creation);
         (input, input.saturating_add(cached))
     };
-    let Some(routed) = price_for_request(model, prompt_tokens) else {
+    let routed = usage
+        .harness_price
+        .map(|(price, basis)| RoutedPrice {
+            price,
+            basis,
+            route: PricingRoute::Direct,
+        })
+        .or_else(|| price_for_request(model, prompt_tokens));
+    let Some(routed) = routed else {
         return CostResolution::Unknown(UnpricedReason::NoDocumentedPrice);
     };
     let price = routed.price;
@@ -809,6 +818,31 @@ mod tests {
             output_tokens: Some(output),
             ..ModelCallUsage::default()
         }
+    }
+
+    #[test]
+    fn harness_settles_at_the_admitted_price_unless_the_provider_reports_cost_9671() {
+        let mut call = usage(1_000_000, 1_000_000);
+        let model = "minimax/minimax-m3";
+        let mut admitted = price_for_model(model).unwrap();
+        admitted.input_per_mtok = 0.125;
+        admitted.output_per_mtok = 0.25;
+        call.harness_price = Some((admitted, PriceBasis::Discovered));
+        assert_eq!(
+            resolve_cost("Harness", Some(model), None, &call),
+            CostResolution::Priced {
+                usd: 0.375,
+                source: PricingSource::Estimate {
+                    basis: PriceBasis::Discovered,
+                    route: PricingRoute::Direct
+                },
+            }
+        );
+        call.estimated_cost_usd = Some(0.2);
+        assert_eq!(
+            resolve_invocation_cost("Harness", Some(model), &call),
+            Some(0.2)
+        );
     }
 
     #[test]

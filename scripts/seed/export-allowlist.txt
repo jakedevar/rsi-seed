@@ -3,6 +3,11 @@
 # #9592: or an explicit directory prefix ending with '/'. Wildcards, '..',
 # #9592: leading '/', symlinks, and unlisted top-level directories are refused.
 
+# Repository onboarding
+.gitignore
+AGENTS.md
+README.md
+
 # #9592: Workspace manifests, Cargo config, toolchain pin, and legal notices.
 .cargo/config.toml
 Cargo.lock

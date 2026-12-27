@@ -286,12 +286,29 @@ pub fn cached_launch_refusal(
 pub struct SpendGuardedControl {
     inner: Arc<dyn ModelCallControl>,
     enforcer: SpendEnforcer<'static>,
+    refresh: bool,
 }
 
 impl SpendGuardedControl {
     #[must_use]
     pub fn new(inner: Arc<dyn ModelCallControl>, enforcer: SpendEnforcer<'static>) -> Self {
-        Self { inner, enforcer }
+        Self {
+            inner,
+            enforcer,
+            refresh: true,
+        }
+    }
+
+    // #9671: a Seed route cannot consult a second slot for an account probe.
+    pub(crate) fn cached(
+        inner: Arc<dyn ModelCallControl>,
+        enforcer: SpendEnforcer<'static>,
+    ) -> Self {
+        Self {
+            inner,
+            enforcer,
+            refresh: false,
+        }
     }
 }
 
@@ -304,7 +321,7 @@ impl ModelCallControl for SpendGuardedControl {
         fingerprint_hint: &str,
         retry_of_invocation_id: Option<Uuid>,
     ) -> Result<AdmittedModelCall> {
-        if let Some(refusal) = self.enforcer.call_refusal().await {
+        if let Err(refusal) = call_verdict(&self.enforcer.state(self.refresh).await) {
             // The invocation row carries the refusal's own class: a stale
             // probe is not a reached cap.
             let _ = self.inner.fail_pending(refusal.code).await;
@@ -618,7 +635,7 @@ mod tests {
                 &store,
                 "c1",
                 "session.launch.fresh",
-                "Harness",
+                "OpenRouter",
                 Some("s1"),
                 2.0,
                 after,
@@ -627,18 +644,25 @@ mod tests {
                 &store,
                 "c2",
                 "session.continue.resume",
-                "Harness",
+                "OpenRouter",
                 Some("s1"),
                 5.0,
                 after + chrono::Duration::seconds(1),
             );
             seed_invocation(&store, "m1", "model.call", "OpenRouter", None, 4.0, after);
+            // #9667: Harness rows are single requests: two of equal cost add both.
+            for (id, purpose) in [
+                ("h1", "session.launch.fresh"),
+                ("h2", "session.continue.resume"),
+            ] {
+                seed_invocation(&store, id, purpose, "Harness", Some("s2"), 1.0, after);
+            }
             // Not OpenRouter-billable: Claude CLI spend is not on this account.
             seed_invocation(&store, "other", "model.call", "Claude", None, 99.0, after);
         }
         let state = e.state(false).await;
-        assert!((state.spent_usd.unwrap() - 9.0).abs() < 1e-6, "{state:?}");
-        assert!((state.remaining_usd.unwrap() - 91.0).abs() < 1e-6);
+        assert!((state.spent_usd.unwrap() - 11.0).abs() < 1e-6, "{state:?}");
+        assert!((state.remaining_usd.unwrap() - 89.0).abs() < 1e-6);
         // A line crossed only by settled calls (no new probe) still stops the
         // next model call.
         {
@@ -668,7 +692,7 @@ mod tests {
                 &store,
                 "r1",
                 "session.launch.fresh",
-                "Harness",
+                "OpenRouter",
                 Some(&a),
                 1.5,
                 now,
@@ -677,7 +701,7 @@ mod tests {
                 &store,
                 "r2",
                 "session.continue.resume",
-                "Harness",
+                "OpenRouter",
                 Some(&a),
                 2.0,
                 now + chrono::Duration::seconds(1),
@@ -690,6 +714,16 @@ mod tests {
                 Some(&b),
                 7.0,
                 now,
+            );
+            // #9667: the other run is Harness requests, each its own cost.
+            seed_invocation(
+                &store,
+                "r4",
+                "session.continue.resume",
+                "Harness",
+                Some(&b),
+                7.0,
+                now + chrono::Duration::seconds(1),
             );
         }
         let run = [Uuid::parse_str(&a).unwrap()];
@@ -706,6 +740,9 @@ mod tests {
         let report = e.run_budget_report(3.0, &run).await.unwrap();
         assert!(report.admitted && !report.status.exhausted);
         assert!((report.status.remaining_usd - 1.0).abs() < 1e-9);
+        let harness = [Uuid::parse_str(&b).unwrap()];
+        let report = e.run_budget_report(20.0, &harness).await.unwrap();
+        assert!((report.status.spent_usd - 14.0).abs() < 1e-9, "{report:?}");
         let none = e.run_budget_report(3.0, &[]).await.unwrap();
         assert_eq!(none.status.spent_usd, 0.0);
     }

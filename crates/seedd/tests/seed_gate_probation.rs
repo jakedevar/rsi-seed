@@ -80,6 +80,8 @@ fn populate_l14_seed_db(db_path: &Path, repo: &Path) {
             session_id,
             repo.to_str().expect("utf-8 repo path"),
             Some(project.id),
+            false,
+            false,
         )
         .expect("record launch provenance");
 

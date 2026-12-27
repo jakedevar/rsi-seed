@@ -223,14 +223,19 @@ impl SeedMemoryState {
     }
 }
 
-/// #9598: immutable `(session_id, launch_working_dir, launch_project_id)` binding
-/// captured at `LaunchSession` admission and never mutated by `UpdateSessionProject`.
+/// #9598, #9668: immutable `(session_id, launch_working_dir, launch_project_id)`
+/// and independent operator `(model, effort)` pin provenance captured at launch
+/// admission and never mutated by `UpdateSessionProject` or later turns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeedSessionLaunchProvenance {
     pub session_id: Uuid,
     pub launch_working_dir: String,
     pub launch_project_id: Option<Uuid>,
     pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_pinned_by_operator: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_pinned_by_operator: Option<bool>,
 }
 
 /// #9598: one inspectable Seed `D2` memory record stored in `seed_memory_items`.

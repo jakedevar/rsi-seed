@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "routes": [
+    {
+      "id": "openrouter",
+      "display_name": "OpenRouter",
+      "dialect": "chat_completions",
+      "endpoint": "https://openrouter.ai/api/v1",
+      "slot": "openrouter"
+    }
+  ]
+}

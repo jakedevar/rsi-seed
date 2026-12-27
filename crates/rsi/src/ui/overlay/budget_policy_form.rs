@@ -66,7 +66,7 @@ pub(super) fn render_budget_policy_form(
     let fields: [(&str, String); 9] = [
         ("Scope", format!("{scope_kind_label}  ↑/↓ to cycle")),
         ("ScopeId", scope_id.to_string()),
-        ("Purpose", format!("{purpose} (blank = all)")),
+        ("Purpose", purpose.to_string()),
         ("Tier", format!("{model_tier_label}  ↑/↓ to cycle")),
         ("MaxTokens", max_total_tokens.to_string()),
         ("MaxConc", max_concurrency.to_string()),
@@ -90,9 +90,12 @@ pub(super) fn render_budget_policy_form(
         let value_style = Style::default().fg(theme::text());
         let mut spans = vec![Span::styled(format!("{label:>11}: "), label_style)];
         if is_focused {
-            spans.extend(crate::field_edit::draw(&value.clone(), value_style));
+            spans.extend(crate::field_edit::draw(value, value_style));
         } else {
             spans.push(Span::styled(value.clone(), value_style));
+        }
+        if i == crate::overlay::budget_policy_form::FIELD_PURPOSE {
+            spans.push(Span::styled(" (blank = all)", value_style));
         }
         let line = Line::from(spans);
         let row_area = Rect::new(inner.x, row_y, inner.width, 1);

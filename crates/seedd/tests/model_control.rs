@@ -133,13 +133,22 @@ fn discovery_reads_bundled_catalogs_without_writes_or_processes() {
         SessionProvider::Pioneer,
         SessionProvider::OpenRouter,
         SessionProvider::Bedrock,
-        SessionProvider::Harness,
     ] {
         let caps = discover(&mut client, provider);
         assert!(caps.models.is_empty(), "{provider:?}");
         assert!(caps.source.is_none());
         assert!(caps.unavailable.is_empty());
     }
+    // #9667: with no key the Harness menu is named, unavailable, with the launch's own refusal.
+    let harness = discover(&mut client, SessionProvider::Harness);
+    assert!(harness.models.is_empty());
+    assert_eq!(harness.source.as_deref(), Some("bundled"));
+    assert_eq!(
+        harness.unavailable,
+        unavailable(&rsid_providers::harness_loop::approved_models(), |_| {
+            "harness_credential_missing: no OpenRouter API key is configured".to_string()
+        })
+    );
     for params in [
         json!({"provider":"Unknown"}),
         json!({"include_capabilities":"yes"}),
@@ -304,6 +313,10 @@ fn discovery_unlaunchable_options() {
         (
             SessionProvider::Antigravity,
             rsid_providers::agy::fallback_models(),
+        ),
+        (
+            SessionProvider::Harness,
+            rsid_providers::harness_loop::approved_models(),
         ),
     ] {
         let caps = discover(&mut client, provider);
@@ -499,7 +512,6 @@ fn model_roles_persist_via_config_and_later_methods_stay_unserved() {
     for method in [
         "GetSessionModelSwitchOptions",
         "QueueSessionModelUpdate",
-        "UpdateModelControlPolicy",
         "CancelModelInvocation",
         "SetCustomProviderRoute",
         "ListCustomProviderRoutes",
@@ -912,4 +924,43 @@ fn invalid_ladders_and_indeterminate_efforts_are_refused_before_admission() {
     let error = client.call("ContinueSession", follow(id)).unwrap_err();
     assert_eq!(error.data.unwrap()["code"], "effort_required");
     assert!(one.stop().success());
+}
+
+// #9667: the daemon this file drives is the production one: it holds no way to point the Harness elsewhere.
+#[test]
+#[cfg(not(feature = "harness-fixture"))]
+fn the_production_daemon_knows_one_harness_endpoint_9667() {
+    let binary = fs::read(env!("CARGO_BIN_EXE_seedd")).unwrap();
+    let holds = |text: &str| {
+        binary
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    };
+    assert!(holds("https://openrouter.ai/api/v1"));
+    let fixture_profiles: Value = serde_json::from_slice(
+        &fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../rsid-providers/assets/harness/fixture/profiles.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let fixture_models: Vec<&str> = fixture_profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| profile["model"].as_str().unwrap())
+        .collect();
+    assert!(!fixture_models.is_empty());
+    for absent in [
+        "SEED_HARNESS_FIXTURE_URL",
+        "SEED_HARNESS_FIXTURE_ALT_URL",
+        "inert-harness-fixture-key",
+        "OPENROUTER_API_BASE_URL",
+    ]
+    .into_iter()
+    .chain(fixture_models)
+    {
+        assert!(!holds(absent), "{absent} is in the production daemon");
+    }
 }

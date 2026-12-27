@@ -91,6 +91,19 @@ pub(crate) const SEED_ADDITIVE_D2_OBJECTS: &[(&str, &str)] = &[
     ("trigger", "seed_memory_items_state_transitions"),
 ];
 
+// #9668: Additive nullable validated pin columns on `seed_session_launch_provenance`
+// keeping `SEED_SCHEMA_BASELINE_VERSION = 1`, `user_version = 1`, and 40 tables unchanged.
+pub(crate) const LAUNCH_PROVENANCE_MODEL_PIN_COLUMN: &str = "model_pinned_by_operator";
+pub(crate) const LAUNCH_PROVENANCE_EFFORT_PIN_COLUMN: &str = "effort_pinned_by_operator";
+
+const ALTER_ADD_MODEL_PIN_COLUMN_SQL: &str = "ALTER TABLE seed_session_launch_provenance \
+    ADD COLUMN model_pinned_by_operator INTEGER \
+    CHECK(model_pinned_by_operator IS NULL OR (typeof(model_pinned_by_operator) = 'integer' AND model_pinned_by_operator IN (0, 1)));";
+
+const ALTER_ADD_EFFORT_PIN_COLUMN_SQL: &str = "ALTER TABLE seed_session_launch_provenance \
+    ADD COLUMN effort_pinned_by_operator INTEGER \
+    CHECK(effort_pinned_by_operator IS NULL OR (typeof(effort_pinned_by_operator) = 'integer' AND effort_pinned_by_operator IN (0, 1)));";
+
 // #9598: backward-compatible additive DDL creating `seed_session_launch_provenance`
 // and `seed_memory_items` on both fresh `Store::open_seed` databases and existing
 // `seed_schema_baseline_version == "1"` / `L10`–`L13` databases without bumping
@@ -104,7 +117,11 @@ CREATE TABLE IF NOT EXISTS seed_session_launch_provenance (
               AND instr(launch_working_dir, char(0)) = 0),
     launch_project_id TEXT
         CHECK(launch_project_id IS NULL OR rsi_uuid_is_canonical(launch_project_id)),
-    recorded_at TEXT NOT NULL CHECK(rsi_rfc3339_nanos_is_canonical(recorded_at))
+    recorded_at TEXT NOT NULL CHECK(rsi_rfc3339_nanos_is_canonical(recorded_at)),
+    model_pinned_by_operator INTEGER
+        CHECK(model_pinned_by_operator IS NULL OR (typeof(model_pinned_by_operator) = 'integer' AND model_pinned_by_operator IN (0, 1))),
+    effort_pinned_by_operator INTEGER
+        CHECK(effort_pinned_by_operator IS NULL OR (typeof(effort_pinned_by_operator) = 'integer' AND effort_pinned_by_operator IN (0, 1)))
 );
 CREATE INDEX IF NOT EXISTS idx_seed_session_launch_provenance_project
     ON seed_session_launch_provenance(launch_project_id, session_id);
@@ -1759,6 +1776,57 @@ enum SeedOpenPlan {
     Ready,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchProvenancePinColumns {
+    Absent,
+    Present,
+}
+
+// #9668: Inspect `seed_session_launch_provenance` pin columns via `PRAGMA main.table_info`
+// so existing 4-column databases upgrade additively without rewriting rows, read-only
+// connections still read 4-column databases cleanly, and partial 1-column or incompatible
+// column metadata fails closed before any write or read.
+pub(crate) fn inspect_launch_provenance_pin_columns(
+    conn: &Connection,
+) -> Result<LaunchProvenancePinColumns> {
+    let mut stmt = conn.prepare("PRAGMA main.table_info(seed_session_launch_provenance)")?;
+    let mut has_model = false;
+    let mut has_effort = false;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name != LAUNCH_PROVENANCE_MODEL_PIN_COLUMN && name != LAUNCH_PROVENANCE_EFFORT_PIN_COLUMN
+        {
+            continue;
+        }
+        let col_type: String = row.get(2)?;
+        let notnull: i64 = row.get(3)?;
+        let dflt_value: Option<String> = row.get(4)?;
+        let pk: i64 = row.get(5)?;
+        let valid_type = col_type.trim().eq_ignore_ascii_case("INTEGER");
+        let valid_default = dflt_value
+            .as_deref()
+            .is_none_or(|v| v.trim().eq_ignore_ascii_case("NULL"));
+        if !valid_type || notnull != 0 || pk != 0 || !valid_default {
+            return Err(DaemonError::Store(format!(
+                "seed_session_launch_provenance.{name} has incompatible schema metadata (type={col_type:?}, notnull={notnull}, dflt={dflt_value:?}, pk={pk}); refusing to open without modifying database"
+            )));
+        }
+        if name == LAUNCH_PROVENANCE_MODEL_PIN_COLUMN {
+            has_model = true;
+        } else {
+            has_effort = true;
+        }
+    }
+    match (has_model, has_effort) {
+        (false, false) => Ok(LaunchProvenancePinColumns::Absent),
+        (true, true) => Ok(LaunchProvenancePinColumns::Present),
+        _ => Err(DaemonError::Store(format!(
+            "seed_session_launch_provenance has partial pin-column schema ({LAUNCH_PROVENANCE_MODEL_PIN_COLUMN}={has_model}, {LAUNCH_PROVENANCE_EFFORT_PIN_COLUMN}={has_effort}); refusing to open without modifying database"
+        ))),
+    }
+}
+
 fn has_all_additive_seed_d2_objects(conn: &Connection) -> Result<bool> {
     let mut stmt = conn.prepare(
         "SELECT type, name FROM main.sqlite_master
@@ -1883,7 +1951,14 @@ fn classify_seed_database(conn: &Connection) -> Result<SeedOpenPlan> {
             )));
         }
         verify_required_seed_tables(&tables)?;
-        if has_all_additive_seed_d2_objects(conn)? {
+        let pin_columns = if tables.contains("seed_session_launch_provenance") {
+            Some(inspect_launch_provenance_pin_columns(conn)?)
+        } else {
+            None
+        };
+        if has_all_additive_seed_d2_objects(conn)?
+            && pin_columns == Some(LaunchProvenancePinColumns::Present)
+        {
             return Ok(SeedOpenPlan::Ready);
         }
         return Ok(SeedOpenPlan::EnsureAdditiveObjects);
@@ -1905,6 +1980,9 @@ fn classify_seed_database(conn: &Connection) -> Result<SeedOpenPlan> {
     }
     if user_version == LATEST_SCHEMA_VERSION && has_sessions && has_daemon_settings {
         verify_required_seed_tables(&tables)?;
+        if tables.contains("seed_session_launch_provenance") {
+            let _ = inspect_launch_provenance_pin_columns(conn)?;
+        }
         return Ok(SeedOpenPlan::UpgradeLegacyLatest);
     }
     Err(DaemonError::Store(format!(
@@ -2646,6 +2724,17 @@ pub(crate) fn preflight_existing_store_open(path: &Path) -> Result<bool> {
     })
 }
 
+// #9668: Ensure D2 additive objects and both nullable validated pin columns exist inside
+// `init_or_verify_seed_schema`'s single `BEGIN IMMEDIATE` transaction without rewriting rows.
+fn ensure_additive_d2_memory_objects(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(SEED_ADDITIVE_D2_MEMORY_DDL)?;
+    if inspect_launch_provenance_pin_columns(tx)? == LaunchProvenancePinColumns::Absent {
+        tx.execute_batch(ALTER_ADD_MODEL_PIN_COLUMN_SQL)?;
+        tx.execute_batch(ALTER_ADD_EFFORT_PIN_COLUMN_SQL)?;
+    }
+    Ok(())
+}
+
 fn init_or_verify_seed_schema(conn: &Connection) -> Result<()> {
     // #9591: fast read-only check avoids taking a write lock on ordinary reopens.
     if classify_seed_database(conn)? == SeedOpenPlan::Ready {
@@ -2680,7 +2769,7 @@ fn init_or_verify_seed_schema(conn: &Connection) -> Result<()> {
         }
         SeedOpenPlan::UpgradeLegacyLatest => {
             let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-            tx.execute_batch(SEED_ADDITIVE_D2_MEMORY_DDL)?;
+            ensure_additive_d2_memory_objects(&tx)?;
             tx.execute(
                 "INSERT INTO daemon_settings (key, value, updated_at)
                  VALUES (?1, ?2, ?3)
@@ -2703,10 +2792,10 @@ fn init_or_verify_seed_schema(conn: &Connection) -> Result<()> {
             )?;
         }
         SeedOpenPlan::EnsureAdditiveObjects => {
-            // #9598: transparently add D2 memory tables/indexes/triggers on
-            // existing `seed_schema_baseline_version == "1"` databases while
-            // keeping `user_version` and `seed_schema_baseline_version` unchanged.
-            tx.execute_batch(SEED_ADDITIVE_D2_MEMORY_DDL)?;
+            // #9598, #9668: transparently add D2 memory objects and additive pin columns on
+            // existing `seed_schema_baseline_version == "1"` databases while keeping
+            // `user_version`, `seed_schema_baseline_version`, and existing rows unchanged.
+            ensure_additive_d2_memory_objects(&tx)?;
         }
     }
     tx.commit()?;

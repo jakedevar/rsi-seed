@@ -205,7 +205,12 @@ impl ProviderProcess {
     }
 
     pub fn prompt_transport_proven(&self) -> bool {
-        matches!(self, Self::Claude(p) | Self::Codex(p) | Self::Antigravity(p) if p.prompt_transport_proven())
+        match self {
+            Self::Claude(p) | Self::Codex(p) | Self::Antigravity(p) => p.prompt_transport_proven(),
+            // #9667: the loop holds its prompt before it reports `init`.
+            Self::Harness(_) => true,
+            _ => false,
+        }
     }
 
     /// Request graceful interruption of the process or task (`SIGINT` for CLI

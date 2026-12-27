@@ -62,6 +62,9 @@ default = []
 # it on; it is enabled only through dev-dependency edges (this crate's own and
 # `rsid`'s `test-seam`), and build.rs refuses it in a release build.
 test-seam = ["rsid-core/test-seam", "rsid-store/test-seam", "rsid-ops/test-seam"]
+# #9667: the Harness talks to a loopback model server with an inert key and can
+# reach neither OpenRouter nor a credential. build.rs refuses it in a release build.
+harness-fixture = []
 
 [lints]
 workspace = true

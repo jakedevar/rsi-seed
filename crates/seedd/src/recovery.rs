@@ -1097,6 +1097,7 @@ pub async fn recover_at_startup(daemon: &Arc<Daemon>) -> Result<()> {
     let (reconciled, still_active) = daemon
         .read(move |db| {
             let n = db.reconcile_running_model_invocations_preserving(&preserved)?;
+            db.refresh_harness_session_usage(None)?;
             Ok((n, load_active_invocations(db)?))
         })
         .await?;
@@ -1298,6 +1299,7 @@ pub async fn try_recover_preserved_session(
             others.remove(inv);
         }
         db.reconcile_running_model_invocations_preserving(&others)?;
+        db.refresh_harness_session_usage(Some(session_id))?;
         if load_active_invocations(db)?
             .by_session
             .contains_key(&session_id)

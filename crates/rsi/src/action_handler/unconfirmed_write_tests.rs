@@ -1465,3 +1465,35 @@ async fn the_status_read_of_a_reconnects_snapshot_that_started_after_a_lost_answ
         );
     }
 }
+
+#[tokio::test]
+async fn budget_form_enter_sends_typed_replacement_and_applies_reply_immediately() {
+    use KeyCode::{Char, Enter, Tab};
+    let (app, stub) = app_on_stub(status(ModelControlMode::Normal, vec![]), &[Write::Stored]).await;
+    let mut app = Box::new(app);
+    crate::overlay::open_budget_policy_form(&mut app, None);
+    // Enter alone must dispatch, without a later Settings key or push event.
+    for code in [Tab, Tab, Tab, Tab, Tab, Char('0'), Enter] {
+        crate::event::step_once(&mut app, KeyEvent::new(code, KeyModifiers::NONE)).await;
+    }
+    let writes = stub.writes();
+    assert_eq!(writes.len(), 1, "pending: {:?}", app.pending_lc_actions);
+    let policy: rsi_common::model_control::ModelBudgetPolicy = serde_json::from_value(
+        json!({"scope_kind":"global","scope_id":"global","max_concurrency":0}),
+    )
+    .unwrap();
+    assert_eq!(
+        writes[0].1["params"],
+        json!({
+            "mode":"normal","interrupt_active":false,"replace_policies":true,"policies":[policy]
+        })
+    );
+    assert_eq!(last_toast(&app), "Budget policy saved: global/global");
+    finish_the_usage_refresh(&mut app).await;
+    assert_one_write_and_one_status_read_of_its_own(&stub);
+    assert_eq!(
+        app.cached_model_control_status.as_ref().unwrap().policies,
+        [policy]
+    );
+    stub.task.abort();
+}

@@ -34,6 +34,8 @@ pub struct HarnessProcess {
     pub task_handle: tokio::task::JoinHandle<()>,
     pub cancel: tokio_util::sync::CancellationToken,
     pub launch_invocation_id: Uuid,
+    // #9667: shared with every running tool thread, which an aborted task cannot stop.
+    pub in_flight: Arc<()>,
 }
 
 impl HarnessProcess {
@@ -49,7 +51,7 @@ impl HarnessProcess {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.task_handle.is_finished()
+        self.task_handle.is_finished() && Arc::strong_count(&self.in_flight) == 1
     }
 }
 
@@ -270,6 +272,21 @@ pub fn spawn_provider_process<L: ProviderLauncher>(
             "unsupported provider for spawn: {other:?}"
         ))),
     }
+}
+
+// #9667: the Harness twin of `spawn_provider_process`: it takes the same witnesses and a turn whose checks all ran before its message was committed, so it admits nothing, builds no fence and has no error to return.
+pub fn start_harness_turn(
+    launcher: &FreshCliLauncher,
+    turn: crate::harness_loop::HarnessTurn,
+    config: &LaunchConfig,
+    _guard: &SpawnGuard,
+    _dispatch: &rsid_store::store::manager_resources::DispatchStamp,
+) -> (SpawnedProcess, mpsc::Receiver<StreamEvent>) {
+    if let Some(id) = config.rsi_session_id {
+        rsi_common::seat_mcp::begin_invocation(id, config.loop_knobs.evidence_only.is_some());
+    }
+    let (process, events) = crate::harness_loop::launch(launcher, turn, config);
+    (SpawnedProcess::Harness(process), events)
 }
 
 /// #3141: record the route an OpenRouter launch took for its session's monitor.
@@ -609,9 +626,8 @@ impl FreshCliLauncher {
 }
 
 /// #9520: the fresh CLI launcher is a complete launcher for a daemon that has
-/// no Harness loop of its own: the four client arms are the kept ones and the
-/// Harness arm refuses by name. `rsid`'s `FreshLauncher` wraps this struct and
-/// supplies the Harness arm from its session manager instead.
+/// no session manager: the four client arms are the kept ones and the Harness
+/// arm refuses by name, because [`start_harness_turn`] starts a prepared turn.
 impl ProviderLauncher for FreshCliLauncher {
     fn runtime_config(&self) -> &crate::config::RuntimeConfig {
         &self.runtime_config
@@ -649,8 +665,7 @@ impl ProviderLauncher for FreshCliLauncher {
         _config: &LaunchConfig,
     ) -> Result<(HarnessProcess, mpsc::Receiver<StreamEvent>)> {
         Err(DaemonError::InvalidParam(
-            "harness_loop_unavailable: this launcher starts command-line and local providers only"
-                .into(),
+            "harness_loop_unavailable: a Harness turn starts only once it is prepared".into(),
         ))
     }
 }

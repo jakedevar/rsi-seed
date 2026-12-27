@@ -2228,6 +2228,24 @@ impl Store {
         Ok(Some(total))
     }
 
+    // #9667: a Harness session totals its settled requests, so no stream record, interrupt or restart counts one twice; `None` is every session.
+    pub fn refresh_harness_session_usage(&self, session_id: Option<Uuid>) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE sessions SET
+                 (total_prompt_tokens, total_output_tokens, total_cache_creation_tokens,
+                  total_cache_read_tokens, cost_usd) =
+                 (SELECT SUM(mi.input_tokens), SUM(mi.output_tokens),
+                         SUM(mi.cache_creation_tokens), SUM(mi.cache_read_tokens),
+                         SUM(mi.estimated_cost_usd)
+                  FROM model_invocations mi
+                  WHERE mi.session_id = sessions.id AND mi.admission_status = 'admitted')
+             WHERE lower(provider) = 'harness' AND (?1 IS NULL OR id = ?1)
+               AND EXISTS (SELECT 1 FROM model_invocations mi
+                           WHERE mi.session_id = sessions.id AND mi.admission_status = 'admitted')",
+            params![session_id.map(|id| id.to_string())],
+        )?)
+    }
+
     pub fn mark_manager_question_cleanup_required(&self, invocation: Uuid) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let session: Option<String> = tx.query_row(
@@ -2270,7 +2288,7 @@ impl Store {
                     mi.error_class = 'manager_question_cleanup_required',
                     (mi.purpose='session.continue.resume' AND mi.trigger_source='continue_session'
                      AND (substr(mi.dedup_key,1,15)='manager.answer:' OR substr(mi.dedup_key,1,14)='remote.answer:')), mi.estimated_cost_usd,
-                    mi.purpose IN (SELECT value FROM json_each(?1)),
+                    mi.purpose IN (SELECT value FROM json_each(?1)) OR lower(mi.provider) IS 'harness',
                     s.cache_creation_5m_tokens, s.cache_creation_1h_tokens
              FROM model_invocations mi
              LEFT JOIN sessions s ON s.id = mi.session_id
@@ -2334,6 +2352,7 @@ impl Store {
             // own call: the owning Session's provider totals are not its usage,
             // so copying them double counts every sum over `model_invocations`
             // (#700). Its usage stays unknown.
+            // #9667: so is every Harness request, the first one included.
             let (
                 input_tokens,
                 output_tokens,
@@ -8795,6 +8814,96 @@ mod tests {
             .expect("total")
             .expect("priced total");
         assert!((total - sol).abs() < 1e-12, "{total}");
+    }
+
+    // #9667: every Harness request counts once: equal costs, a resumed turn and a crash included.
+    #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
+    #[test]
+    fn harness_requests_are_each_counted_once_across_turns_and_a_restart_9667() {
+        let store = Store::open_in_memory().expect("store");
+        let session_id = Uuid::new_v4();
+        let mut session = crate::test_support::test_session(session_id, "/tmp/usage-9667".into());
+        session.provider = rsi_common::types::SessionProvider::Harness;
+        // #9667: totals a stale row could offer to an unsettled request.
+        session.total_prompt_tokens = Some(900_000);
+        session.total_input_tokens = Some(900_000);
+        session.total_output_tokens = Some(90_000);
+        session.cost_usd = Some(77.0);
+        store.insert_session(&session).expect("session");
+        let admit = |purpose, key: &str| {
+            let mut admission = request(purpose, key, session_id);
+            admission.baseline_input_tokens = 0;
+            admission.baseline_output_tokens = 0;
+            admission.baseline_cache_creation_tokens = 0;
+            admission.baseline_cache_read_tokens = 0;
+            admission.baseline_wall_time_ms = 0;
+            admission.provider = Some("Harness".to_string());
+            admission.model = Some("z-ai/glm-5.3-flash".to_string());
+            admission.backend = Some("openai".to_string());
+            let registry = registry::lookup(purpose).copied().expect("registry");
+            match store
+                .admit_model_invocation(Uuid::new_v4(), registry, ModelTier::Standard, &admission)
+                .expect("admission")
+            {
+                StoreAdmissionOutcome::Admitted(id) => id,
+                other => panic!("unexpected admission: {other:?}"),
+            }
+        };
+        for (purpose, key) in [
+            (ModelInvocationPurpose::SessionLaunchFresh, "launch"),
+            (ModelInvocationPurpose::SessionHarnessTurn, "step"),
+            (ModelInvocationPurpose::SessionContinueResume, "resume"),
+            (ModelInvocationPurpose::SessionContinueResume, "resume-2"),
+        ] {
+            store
+                .complete_model_invocation(
+                    admit(purpose, key),
+                    &InvocationCompletion {
+                        input_tokens: Some(1_000),
+                        output_tokens: Some(100),
+                        estimated_cost_usd: Some(0.25),
+                        confidence: Some(ModelUsageConfidence::Measured),
+                        ..InvocationCompletion::default()
+                    },
+                )
+                .expect("completion");
+        }
+        let lost = admit(ModelInvocationPurpose::SessionContinueResume, "lost");
+        store
+            .reconcile_running_model_invocations()
+            .expect("restart");
+        let record = store
+            .load_model_invocation_record(lost)
+            .expect("record")
+            .expect("row");
+        assert_eq!(
+            (
+                record.usage.input_tokens,
+                record.usage.output_tokens,
+                record.usage.estimated_cost_usd
+            ),
+            (None, None, None),
+            "a lost request takes no total of its session"
+        );
+        let total = store
+            .session_model_invocation_cost_total(session_id)
+            .expect("sum")
+            .expect("priced");
+        assert!((total - 1.0).abs() < 1e-9, "four equal costs: {total}");
+        let billable = store
+            .openrouter_billable_spend_settled_since(Utc::now() - chrono::Duration::hours(1))
+            .expect("spend");
+        assert!((billable - 1.0).abs() < 1e-9, "{billable}");
+        for scope in [Some(session_id), None, Some(session_id)] {
+            assert_eq!(
+                store.refresh_harness_session_usage(scope).expect("refresh"),
+                1
+            );
+            let row = store.get_session(session_id).expect("read").expect("row");
+            assert_eq!(row.total_prompt_tokens, Some(4_000));
+            assert_eq!(row.total_output_tokens, Some(400));
+            assert!((row.cost_usd.expect("cost") - 1.0).abs() < 1e-9);
+        }
     }
 
     /// #6141: a Claude CLI session with several turns shows the sum of its

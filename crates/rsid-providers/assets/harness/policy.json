@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "enabled_routes": [
+    "openrouter"
+  ],
+  "denied_vendor_families": [],
+  "bound": {"input":0.5,"output":1.5}
+}

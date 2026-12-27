@@ -613,7 +613,7 @@ pub async fn handle_overlay_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         OverlayState::BudgetPolicyForm { .. } => {
-            budget_policy_form::handle_budget_policy_form_key(app, key);
+            budget_policy_form::handle_budget_policy_form_key(app, key).await;
             return true;
         }
         OverlayState::ProviderCredentialForm { .. } => {
@@ -2161,26 +2161,13 @@ fn paste_text_into_overlay(app: &mut App, text: &str) {
             }
             handled = true;
         }
-        OverlayState::BudgetPolicyForm {
-            focused_field,
-            scope_id,
-            purpose,
-            max_total_tokens,
-            max_concurrency,
-            max_calls_per_window,
-            rate_window_seconds,
-            alert_threshold_ratio,
-            ..
-        } => {
-            match *focused_field {
-                1 => scope_id.push_str(&normalized),
-                2 => purpose.push_str(&normalized),
-                4 => max_total_tokens.push_str(&normalized),
-                5 => max_concurrency.push_str(&normalized),
-                6 => max_calls_per_window.push_str(&normalized),
-                7 => rate_window_seconds.push_str(&normalized),
-                8 => alert_threshold_ratio.push_str(&normalized),
-                _ => {}
+        form @ OverlayState::BudgetPolicyForm { .. } => {
+            if let Some(text) = budget_policy_form::paste_target(form, &normalized) {
+                if standard {
+                    app.field_edit.paste(text, &normalized);
+                } else {
+                    text.push_str(&normalized);
+                }
             }
             handled = true;
         }

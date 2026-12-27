@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "routes": [
+    {
+      "id": "alternate",
+      "display_name": "Alternate",
+      "dialect": "chat_completions",
+      "endpoint": "http://127.0.0.1:0/api/v1",
+      "slot": null
+    }
+  ]
+}

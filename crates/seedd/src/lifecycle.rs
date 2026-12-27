@@ -323,7 +323,10 @@ pub async fn queue_operator_message(daemon: &Arc<Daemon>, params: &Value) -> Res
                 .ok_or(DaemonError::SessionNotFound(session_id))?;
             if !matches!(
                 session.provider,
-                SessionProvider::Claude | SessionProvider::Codex | SessionProvider::Antigravity
+                SessionProvider::Claude
+                    | SessionProvider::Codex
+                    | SessionProvider::Antigravity
+                    | SessionProvider::Harness
             ) {
                 return Err(refusal(
                     "provider_not_supported",

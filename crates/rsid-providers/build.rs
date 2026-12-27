@@ -15,6 +15,17 @@ fn refuse_test_seam_in_release() {
 }
 // SEAM-GUARD-END
 
+// #9667: the offline Harness endpoint has no release use and no opt-in.
+fn refuse_harness_fixture_in_release() {
+    let fixture = std::env::var_os("CARGO_FEATURE_HARNESS_FIXTURE").is_some();
+    let release = std::env::var("PROFILE").is_ok_and(|profile| profile == "release");
+    assert!(
+        !(fixture && release),
+        "the `harness-fixture` feature must never ship in a release build"
+    );
+}
+
 fn main() {
     refuse_test_seam_in_release();
+    refuse_harness_fixture_in_release();
 }

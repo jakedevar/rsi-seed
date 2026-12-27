@@ -206,6 +206,37 @@ fn walk_relative_paths(
 }
 
 #[test]
+fn fresh_export_commits_regular_root_onboarding_files() {
+    let Some(script) = require_rehearsal_script() else {
+        return;
+    };
+    let parent = tempfile::tempdir().expect("create export tempdir");
+    let out = parent.path().join("seed-export");
+    let output = run_cmd(
+        script.to_str().expect("utf8 script path"),
+        &["--out", out.to_str().expect("utf8 out path")],
+        Some(&workspace_root()),
+    );
+    assert!(
+        output.status.success(),
+        "rehearse-export.sh failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for name in ["README.md", "AGENTS.md", ".gitignore"] {
+        assert!(
+            out.join(name).symlink_metadata().is_ok_and(|m| m.is_file()),
+            "missing or non-regular root file in export: {name}"
+        );
+        let entry = git_stdout(&out, &["ls-tree", "HEAD", "--", name]);
+        assert!(
+            entry.starts_with("100644 blob ") || entry.starts_with("100755 blob "),
+            "missing or non-regular root file in export commit: {name}"
+        );
+    }
+}
+
+#[test]
 fn fresh_history_export_rehearsal_produces_clean_single_commit_seed_repo() {
     // #9627: skip script-invoking test only in standalone 2-crate workspaces lacking crates/seedd.
     let Some(script) = require_rehearsal_script() else {
@@ -278,6 +309,10 @@ fn fresh_history_export_rehearsal_produces_clean_single_commit_seed_repo() {
     );
 
     for path in &exported_paths {
+        if path == "AGENTS.md" {
+            assert!(out_dir.join(path).is_file());
+            continue;
+        }
         let first = path.split('/').next().unwrap_or("");
         assert!(
             !matches!(
@@ -485,6 +520,9 @@ fn negative_planted_forbidden_file_and_bad_allowlist_fail_closed() {
         String::from_utf8_lossy(&ok.stderr)
     );
 
+    std::fs::write(out_dir.join("AGENTS.md"), "unlisted").unwrap();
+    std::fs::write(out_dir.join("crates/seed-bins/AGENTS.md"), "nested").unwrap();
+
     // #9592: plant a forbidden .claude/secret.md inside the exported tree; both script and scanner must fail closed.
     std::fs::create_dir_all(out_dir.join(".claude")).expect("mkdir .claude");
     std::fs::write(out_dir.join(".claude/secret.md"), "internal notes\n").expect("plant secret");
@@ -508,12 +546,27 @@ fn negative_planted_forbidden_file_and_bad_allowlist_fail_closed() {
     );
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(
+        stderr.contains("unlisted file in exported tree: AGENTS.md"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "forbidden path component `AGENTS.md` in exported tree: crates/seed-bins/AGENTS.md"
+        ),
+        "{stderr}"
+    );
+    assert!(
         stderr.contains(".claude"),
         "expected diagnostic naming .claude, got: {stderr}"
     );
 
     let findings = scan_standalone_tree(&out_dir, &StandaloneOptions::for_seed_source_tree())
         .expect("scanner reads planted tree");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.path == "crates/seed-bins/AGENTS.md" && f.kind == Kind::ForbiddenPath)
+    );
     assert!(
         findings
             .iter()
@@ -527,6 +580,8 @@ fn negative_planted_forbidden_file_and_bad_allowlist_fail_closed() {
         ("leading_slash", "/etc/passwd\n"),
         ("wildcard", "crates/*\n"),
         ("forbidden_claude", ".claude/secret.md\n"),
+        ("nested_agents", "crates/seed-bins/AGENTS.md\n"),
+        ("agents_directory", "AGENTS.md/\n"),
         ("forbidden_docs", "docs/readme.md\n"),
     ] {
         let bad_allow = out_parent.path().join(format!("bad-{label}.txt"));

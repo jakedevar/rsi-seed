@@ -53,9 +53,6 @@ echo '0::/' >"$root/peer"
 # shellcheck disable=SC2016
 sed -i '2i for arg do case "$arg" in --unit=seed-worker-*.scope) echo "0::/seed-workers.slice/${arg#--unit=}" >/var/tmp/peer ;; esac; done' "$root/tools/systemd-run"
 mv "$root/tools/claude" "$root/tools/provider"
-# #9666: Claude passes --resume=ID, while try-it handles only the two-argument spelling.
-# shellcheck disable=SC2016
-sed -i '/--resume) id=/a\        --resume=*) id=${1#--resume=} ;;' "$root/tools/provider"
 cat >"$root/tools/claude" <<'PROVIDER'
 #!/bin/sh
 set -eu
@@ -253,12 +250,44 @@ pending() {
          FROM agent_jobs j JOIN scheduled_jobs w ON j.wake_job_id=w.id
          WHERE j.id='$pending_id' AND w.wake_mode='when'"
 }
-[[ $(pending) == 'lost||daemon_shutdown|1|0' ]]
+waiting='lost||daemon_shutdown|1|0'
+fired='lost||daemon_shutdown|0|1'
+[[ $(pending) == "$waiting" ]]
 echo "U4 pending job=$pending_id lost reason=daemon_shutdown exit=NULL wakes=0"
 gate /new /old
 start /old
+
+# #9678: Observe several dispatcher ticks. A daemon that evaluates "when"
+# disables the wake atomically with queueing it. Its turn may still be starting.
+deadline=$((SECONDS+5))
+while :; do
+    observed=$(pending)
+    [[ $observed == "$waiting" && $SECONDS -lt $deadline ]] || break
+    sleep .2
+done
+case "$observed" in
+    "$waiting") runs=0 ;;
+    "$fired") runs=1 ;;
+    *) echo "U4 unexpected pending job and wake: $observed" >&2; exit 1 ;;
+esac
+wakes=$((wakes+runs))
+pongs=$((pongs+runs))
+settled "$pongs"
 listed
-events | cmp upgraded -
+# A startup wake can append events before the first RPC. Preserve the exact
+# pre-stop prefix and check the lost-job report in the appended events.
+saved=$(jq length upgraded)
+events >reopened
+jq -c --argjson n "$saved" '.[:$n]' reopened | cmp upgraded -
+if (( runs )); then
+    check --argjson n "$saved" --arg id "$pending_id" '
+        [.[$n:][] | select(.metadata.delivery=="scheduled_wake")] |
+        length==1 and (.[0].content | split("\n") | any(.[]; fromjson? |
+            .timed_out==false and (.jobs | length==1) and
+            (.jobs[0] | .id==$id and .state=="lost" and has("exit_code") and .exit_code==null)))' reopened
+else
+    cmp upgraded reopened
+fi
 resume rollback "$((pongs+1))"
 # #9666: reject a busy rollback dispatcher using a full CPU second in two idle seconds.
 ticks() { awk '{print $14+$15}' "/proc/$daemon/stat"; }
@@ -266,14 +295,22 @@ idle_start=$(ticks)
 sleep 2
 (( $(ticks) - idle_start < $(getconf CLK_TCK) ))
 listed
-events | check --argjson n "$wakes" '[.[]|select(.metadata.delivery=="scheduled_wake")]|length==$n'
-[[ $(grep -Fc 'source="scheduled-wake"' "$sandbox/wake-prompts") == "$wakes" ]]
-[[ $(sql "SELECT count(*) FROM agent_jobs j JOIN scheduled_jobs w ON j.wake_job_id=w.id WHERE w.wake_mode='when' AND w.enabled=0 AND w.run_count=1") == "$wakes" ]]
+events >rolled_back
+jq -c --argjson n "$(jq length reopened)" '.[:$n]' rolled_back | cmp reopened -
+check --argjson n "$wakes" '[.[]|select(.metadata.delivery=="scheduled_wake")]|length==$n' rolled_back
 stop
-[[ $(pending) == 'lost||daemon_shutdown|1|0' ]]
+[[ $(grep -Fc 'source="scheduled-wake"' "$sandbox/wake-prompts") == "$wakes" ]]
+awk -v id="\"id\":\"$pending_id\"" -v runs="$runs" '
+    index($0, id) { matches++ }
+    END { exit (matches + 0 != runs) }
+' "$sandbox/wake-prompts"
+[[ $(sql "SELECT count(*) FROM agent_jobs j JOIN scheduled_jobs w ON j.wake_job_id=w.id
+          JOIN operator_messages m ON m.idempotency_key='seed_wake_fire:'||w.id AND m.session_id=j.owner_session_id
+          WHERE w.wake_mode='when' AND w.enabled=0 AND w.run_count=1 AND m.state='delivered'") == "$wakes" ]]
+[[ $(pending) == "$observed" ]]
 delivered "$wakes"
-awk '/ERROR|panicked|refused |failed evaluating|dispatch pass failed/ {print >"/dev/stderr"; exit 1}' daemon.log
-echo "U4 PASS old probation accepted, history preserved, PONG=$((pongs+1)), $wakes disabled wakes fired once each, pending wake enabled runs=0 job=lost (daemon_shutdown), clean stop"
+awk '/ERROR|panicked|refused |failed evaluating|evaluation pass failed|dispatch pass failed/ {print >"/dev/stderr"; exit 1}' daemon.log
+echo "U4 PASS old probation accepted, history preserved, PONG=$((pongs+1)), $wakes disabled wakes fired once each, pending wake enabled=$((1-runs)) runs=$runs job=lost (daemon_shutdown), clean stop"
 
 step=U5
 cp -a "$home" incompatible

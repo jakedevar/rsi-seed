@@ -315,10 +315,10 @@ fn a_session_is_launched_polled_settled_and_continued_over_the_socket() {
         refused.message
     );
     let mut bad = launch_params("x", &one.work);
-    bad["provider"] = json!(SessionProvider::Harness);
+    bad["provider"] = json!(SessionProvider::Local);
     let refused = client
         .call("LaunchSession", bad)
-        .expect_err("a Harness launch");
+        .expect_err("a Local launch");
     assert_eq!(
         refused.data.expect("data")["code"],
         "provider_not_supported"

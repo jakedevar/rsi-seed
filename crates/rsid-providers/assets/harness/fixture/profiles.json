@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "prompts": {
+    "audit": "Report only the contents of a single file."
+  },
+  "profiles": [
+    {
+      "id": "audit",
+      "model": "paper/lantern-9671",
+      "enabled": true,
+      "route": "alternate",
+      "prompt": "audit",
+      "tools": ["read_file"],
+      "tool_format": "native_function",
+      "token_field": "max_completion_tokens",
+      "context_tokens": 128000,
+      "compact_tokens": 128000,
+      "output_tokens": 713,
+      "recovery_output_tokens": 713,
+      "iterations": 150,
+      "tool_output_bytes": 65536,
+      "usd_per_mtok": {"input":0.27,"output":0.77,"cache_read":0.02},
+      "bound": {"input":0.5,"output":1.5}
+    }
+  ]
+}

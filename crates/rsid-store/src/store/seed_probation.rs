@@ -1590,6 +1590,8 @@ mod tests {
                 session.id,
                 "/var/tmp/probation-repo",
                 Some(project.id),
+                true,
+                false,
             )
             .expect("record launch provenance");
 
@@ -2143,5 +2145,121 @@ mod tests {
             probation_error_code(&err),
             Some(ERR_PROBATION_INTEGRITY_FAILED)
         );
+    }
+
+    #[test]
+    fn verify_probation_passes_across_four_column_to_six_column_launch_provenance_upgrade() {
+        let src_dir = private_tempdir();
+        let src_db = src_dir.path().join("seed-l32.db");
+        let (project_id, pre_session_id, _, _) = populate_core_seed_db(&src_db);
+
+        // #9668: Rewrite `seed_session_launch_provenance` on source DB to the exact L32 4-column DDL.
+        {
+            let conn = Connection::open(&src_db).expect("open source db");
+            Store::register_sql_functions(&conn).expect("register sql fns");
+            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+            conn.execute_batch(
+                "DROP TABLE seed_session_launch_provenance;
+                 CREATE TABLE seed_session_launch_provenance (
+                     session_id TEXT PRIMARY KEY NOT NULL CHECK(rsi_uuid_is_canonical(session_id))
+                         REFERENCES sessions(id) ON DELETE RESTRICT,
+                     launch_working_dir TEXT NOT NULL
+                         CHECK(length(CAST(launch_working_dir AS BLOB)) BETWEEN 1 AND 4096
+                               AND instr(launch_working_dir, char(0)) = 0),
+                     launch_project_id TEXT
+                         CHECK(launch_project_id IS NULL OR rsi_uuid_is_canonical(launch_project_id)),
+                     recorded_at TEXT NOT NULL CHECK(rsi_rfc3339_nanos_is_canonical(recorded_at))
+                 );
+                 CREATE INDEX idx_seed_session_launch_provenance_project
+                     ON seed_session_launch_provenance(launch_project_id, session_id);
+                 CREATE TRIGGER seed_session_launch_provenance_no_update
+                     BEFORE UPDATE ON seed_session_launch_provenance
+                     BEGIN SELECT RAISE(ABORT, 'seed session launch provenance is immutable'); END;
+                 CREATE TRIGGER seed_session_launch_provenance_no_delete
+                     BEFORE DELETE ON seed_session_launch_provenance
+                     BEGIN SELECT RAISE(ABORT, 'seed session launch provenance is retained'); END;",
+            )
+            .expect("recreate 4-column table");
+            conn.execute(
+                "INSERT INTO seed_session_launch_provenance \
+                 (session_id, launch_working_dir, launch_project_id, recorded_at) \
+                 VALUES (?1, '/var/tmp/probation-repo', ?2, ?3)",
+                params![pre_session_id.to_string(), project_id.to_string(), &now],
+            )
+            .expect("insert 4-column provenance row");
+        }
+
+        let canary_dir = private_tempdir();
+        let canary_db = canary_dir.path().join("seed.db");
+        let snapshot =
+            snapshot_seed_db_for_probation(&src_db, &canary_db).expect("snapshot 4-column db");
+        assert_eq!(
+            snapshot
+                .table_columns
+                .get("seed_session_launch_provenance")
+                .map(Vec::len),
+            Some(4)
+        );
+
+        let canary_session_id = {
+            let upgraded = Store::open_seed(&canary_db).expect("canary open_seed upgrades 4->6");
+            let pre_row = upgraded
+                .get_session_launch_provenance(pre_session_id)
+                .expect("read pre-existing provenance")
+                .expect("pre-existing row");
+            assert_eq!(pre_row.model_pinned_by_operator, None);
+            assert_eq!(pre_row.effort_pinned_by_operator, None);
+
+            let mut canary = make_test_session();
+            canary.project_id = Some(project_id);
+            canary.status = SessionStatus::Completed;
+            upgraded
+                .insert_session(&canary)
+                .expect("insert canary session");
+            let canary_prov = upgraded
+                .record_session_launch_provenance(
+                    canary.id,
+                    "/var/tmp/probation-canary",
+                    Some(project_id),
+                    true,
+                    false,
+                )
+                .expect("record 6-column canary provenance");
+            assert_eq!(canary_prov.model_pinned_by_operator, Some(true));
+            assert_eq!(canary_prov.effort_pinned_by_operator, Some(false));
+            canary.id
+        };
+
+        let report = verify_probation_backward_compatibility(&snapshot, &canary_db)
+            .expect("4-column -> 6-column upgrade must pass probation compatibility verifier");
+        assert!(report.integrity_ok);
+        assert_eq!(report.foreign_key_violations, 0);
+        assert_eq!(
+            report.post_canary_user_version,
+            SEED_SCHEMA_BASELINE_VERSION
+        );
+        assert_eq!(
+            report.post_canary_seed_version,
+            SEED_SCHEMA_BASELINE_VERSION
+        );
+        assert!(report.required_tables_intact);
+        assert!(report.required_triggers_intact);
+        assert!(report.preexisting_rows_intact);
+        assert!(report.known_good_reopen_ok);
+        assert!(report.rollback_probe_tx_ok);
+
+        let ro = Store::open_read_only_observer(&canary_db).expect("ro observer on canary");
+        let pre = ro
+            .get_session_launch_provenance(pre_session_id)
+            .expect("read pre")
+            .expect("pre row");
+        assert_eq!(pre.model_pinned_by_operator, None);
+        assert_eq!(pre.effort_pinned_by_operator, None);
+        let post = ro
+            .get_session_launch_provenance(canary_session_id)
+            .expect("read canary")
+            .expect("canary row");
+        assert_eq!(post.model_pinned_by_operator, Some(true));
+        assert_eq!(post.effort_pinned_by_operator, Some(false));
     }
 }

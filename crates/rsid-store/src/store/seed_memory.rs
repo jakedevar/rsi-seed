@@ -26,6 +26,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::Store;
+use super::seed_schema::{
+    LAUNCH_PROVENANCE_EFFORT_PIN_COLUMN, LAUNCH_PROVENANCE_MODEL_PIN_COLUMN,
+    LaunchProvenancePinColumns, inspect_launch_provenance_pin_columns,
+};
 use crate::error::{DaemonError, Result};
 
 const SEED_MEMORY_ITEM_COLUMNS: &str = "id, scope_kind, scope_project_id, kind, text, \
@@ -181,22 +185,96 @@ fn load_item_on(conn: &Connection, id: Uuid) -> Result<Option<SeedMemoryItem>> {
         .transpose()
 }
 
+// #9668: Strictly decode nullable INTEGER 0/1 pin flags via `ValueRef` so non-integer
+// or out-of-range values like `2` or `'1'` fail closed instead of coercing to `true`.
+fn decode_optional_pin_flag(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+    column: &'static str,
+) -> Result<Option<bool>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Integer(0) => Ok(Some(false)),
+        rusqlite::types::ValueRef::Integer(1) => Ok(Some(true)),
+        rusqlite::types::ValueRef::Integer(other) => Err(DaemonError::Store(format!(
+            "invalid seed_session_launch_provenance.{column} integer value {other}; expected NULL, 0, or 1"
+        ))),
+        other => Err(DaemonError::Store(format!(
+            "invalid seed_session_launch_provenance.{column} SQLite type {:?}; expected NULL or INTEGER 0/1",
+            other.data_type()
+        ))),
+    }
+}
+
+fn validate_pin_flag_pair(
+    model_pinned: Option<bool>,
+    effort_pinned: Option<bool>,
+) -> Result<(Option<bool>, Option<bool>)> {
+    match (model_pinned, effort_pinned) {
+        (None, None) | (Some(_), Some(_)) => Ok((model_pinned, effort_pinned)),
+        _ => Err(DaemonError::Store(format!(
+            "malformed seed_session_launch_provenance row with mixed NULL operator pin flags ({LAUNCH_PROVENANCE_MODEL_PIN_COLUMN}={model_pinned:?}, {LAUNCH_PROVENANCE_EFFORT_PIN_COLUMN}={effort_pinned:?})"
+        ))),
+    }
+}
+
 fn get_launch_provenance_on(
     conn: &Connection,
     session_id: Uuid,
 ) -> Result<Option<SeedSessionLaunchProvenance>> {
-    let row: Option<(String, String, Option<String>, String)> = conn
-        .query_row(
-            "SELECT session_id, launch_working_dir, launch_project_id, recorded_at
-             FROM seed_session_launch_provenance
-             WHERE session_id = ?1",
-            [session_id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    row.map(
-        |(sid_str, launch_working_dir, launch_project_id_str, recorded_at)| {
-            Ok(SeedSessionLaunchProvenance {
+    match inspect_launch_provenance_pin_columns(conn)? {
+        LaunchProvenancePinColumns::Absent => {
+            let row: Option<(String, String, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT session_id, launch_working_dir, launch_project_id, recorded_at
+                     FROM seed_session_launch_provenance
+                     WHERE session_id = ?1",
+                    [session_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            row.map(
+                |(sid_str, launch_working_dir, launch_project_id_str, recorded_at)| {
+                    Ok(SeedSessionLaunchProvenance {
+                        session_id: parse_uuid(
+                            &sid_str,
+                            "seed_session_launch_provenance.session_id",
+                        )?,
+                        launch_working_dir,
+                        launch_project_id: parse_opt_uuid(
+                            launch_project_id_str,
+                            "seed_session_launch_provenance.launch_project_id",
+                        )?,
+                        recorded_at,
+                        model_pinned_by_operator: None,
+                        effort_pinned_by_operator: None,
+                    })
+                },
+            )
+            .transpose()
+        }
+        LaunchProvenancePinColumns::Present => {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, launch_working_dir, launch_project_id, recorded_at,
+                        model_pinned_by_operator, effort_pinned_by_operator
+                 FROM seed_session_launch_provenance
+                 WHERE session_id = ?1",
+            )?;
+            let mut rows = stmt.query([session_id.to_string()])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let sid_str: String = row.get(0)?;
+            let launch_working_dir: String = row.get(1)?;
+            let launch_project_id_str: Option<String> = row.get(2)?;
+            let recorded_at: String = row.get(3)?;
+            let raw_model_pin =
+                decode_optional_pin_flag(row, 4, LAUNCH_PROVENANCE_MODEL_PIN_COLUMN)?;
+            let raw_effort_pin =
+                decode_optional_pin_flag(row, 5, LAUNCH_PROVENANCE_EFFORT_PIN_COLUMN)?;
+            let (model_pinned_by_operator, effort_pinned_by_operator) =
+                validate_pin_flag_pair(raw_model_pin, raw_effort_pin)?;
+            Ok(Some(SeedSessionLaunchProvenance {
                 session_id: parse_uuid(&sid_str, "seed_session_launch_provenance.session_id")?,
                 launch_working_dir,
                 launch_project_id: parse_opt_uuid(
@@ -204,10 +282,11 @@ fn get_launch_provenance_on(
                     "seed_session_launch_provenance.launch_project_id",
                 )?,
                 recorded_at,
-            })
-        },
-    )
-    .transpose()
+                model_pinned_by_operator,
+                effort_pinned_by_operator,
+            }))
+        }
+    }
 }
 
 fn load_project_path_on(conn: &Connection, project_id: Uuid) -> Result<Option<Option<PathBuf>>> {
@@ -391,19 +470,69 @@ fn kinds_json_filter(kinds: Option<&[SeedMemoryKind]>) -> Result<Option<String>>
     }
 }
 
+/// #9668: Insert immutable launch `(working_dir, project_id)` and paired operator
+/// `(model_pinned_by_operator, effort_pinned_by_operator)` provenance inside a
+/// caller-owned SQLite transaction so root and child launches share one validated write path.
+pub fn insert_session_launch_provenance_in_tx(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    launch_working_dir: &str,
+    launch_project_id: Option<Uuid>,
+    model_pinned_by_operator: bool,
+    effort_pinned_by_operator: bool,
+    now: DateTime<Utc>,
+) -> Result<SeedSessionLaunchProvenance> {
+    if launch_working_dir.is_empty()
+        || launch_working_dir.len() > 4096
+        || launch_working_dir.contains('\0')
+    {
+        return Err(DaemonError::InvalidParam(
+            "launch_working_dir must be non-empty, NUL-free, and <= 4096 bytes".into(),
+        ));
+    }
+    let recorded_at = canonical_now(now);
+    tx.execute(
+        "INSERT INTO seed_session_launch_provenance
+         (session_id, launch_working_dir, launch_project_id, recorded_at,
+          model_pinned_by_operator, effort_pinned_by_operator)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            session_id.to_string(),
+            launch_working_dir,
+            launch_project_id.map(|id| id.to_string()),
+            &recorded_at,
+            i64::from(model_pinned_by_operator),
+            i64::from(effort_pinned_by_operator),
+        ],
+    )?;
+    Ok(SeedSessionLaunchProvenance {
+        session_id,
+        launch_working_dir: launch_working_dir.to_string(),
+        launch_project_id,
+        recorded_at,
+        model_pinned_by_operator: Some(model_pinned_by_operator),
+        effort_pinned_by_operator: Some(effort_pinned_by_operator),
+    })
+}
+
 impl Store {
-    /// #9598: record immutable launch `(working_dir, project_id)` provenance at
+    /// #9598, #9668: record immutable launch `(working_dir, project_id)` and
+    /// paired operator `(model_pinned, effort_pinned)` provenance at
     /// `LaunchSession` admission. Never mutated by `UpdateSessionProject`.
     pub fn record_session_launch_provenance(
         &self,
         session_id: Uuid,
         launch_working_dir: &str,
         launch_project_id: Option<Uuid>,
+        model_pinned_by_operator: bool,
+        effort_pinned_by_operator: bool,
     ) -> Result<SeedSessionLaunchProvenance> {
         self.record_session_launch_provenance_at(
             session_id,
             launch_working_dir,
             launch_project_id,
+            model_pinned_by_operator,
+            effort_pinned_by_operator,
             Utc::now(),
         )
     }
@@ -413,36 +542,22 @@ impl Store {
         session_id: Uuid,
         launch_working_dir: &str,
         launch_project_id: Option<Uuid>,
+        model_pinned_by_operator: bool,
+        effort_pinned_by_operator: bool,
         now: DateTime<Utc>,
     ) -> Result<SeedSessionLaunchProvenance> {
-        if launch_working_dir.is_empty()
-            || launch_working_dir.len() > 4096
-            || launch_working_dir.contains('\0')
-        {
-            return Err(DaemonError::InvalidParam(
-                "launch_working_dir must be non-empty, NUL-free, and <= 4096 bytes".into(),
-            ));
-        }
-        let recorded_at = canonical_now(now);
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO seed_session_launch_provenance
-             (session_id, launch_working_dir, launch_project_id, recorded_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                session_id.to_string(),
-                launch_working_dir,
-                launch_project_id.map(|id| id.to_string()),
-                &recorded_at,
-            ],
+        let provenance = insert_session_launch_provenance_in_tx(
+            &tx,
+            session_id,
+            launch_working_dir,
+            launch_project_id,
+            model_pinned_by_operator,
+            effort_pinned_by_operator,
+            now,
         )?;
         tx.commit()?;
-        Ok(SeedSessionLaunchProvenance {
-            session_id,
-            launch_working_dir: launch_working_dir.to_string(),
-            launch_project_id,
-            recorded_at,
-        })
+        Ok(provenance)
     }
 
     /// #9598: load a session's immutable launch provenance (never reads mutable
@@ -1242,7 +1357,13 @@ mod tests {
         session.project_id = Some(proj_a.id);
         store.insert_session(&session).expect("insert session");
         store
-            .record_session_launch_provenance(session.id, "/var/tmp/proj-alpha", Some(proj_a.id))
+            .record_session_launch_provenance(
+                session.id,
+                "/var/tmp/proj-alpha",
+                Some(proj_a.id),
+                false,
+                false,
+            )
             .expect("record immutable launch provenance");
 
         // Direct SQL UPDATE/DELETE on provenance is blocked by immutable triggers.
@@ -1368,7 +1489,13 @@ mod tests {
         session_b.project_id = Some(proj_b.id);
         store.insert_session(&session_b).expect("insert session_b");
         store
-            .record_session_launch_provenance(session_b.id, "/var/tmp/proj-beta", Some(proj_b.id))
+            .record_session_launch_provenance(
+                session_b.id,
+                "/var/tmp/proj-beta",
+                Some(proj_b.id),
+                false,
+                false,
+            )
             .expect("record session_b provenance");
         let personal_pref = "Prefer concise bullet summaries in reviews.";
         store
@@ -1476,7 +1603,13 @@ mod tests {
         session.project_id = Some(proj.id);
         store.insert_session(&session).expect("insert session");
         store
-            .record_session_launch_provenance(session.id, "/var/tmp/proj-r1", Some(proj.id))
+            .record_session_launch_provenance(
+                session.id,
+                "/var/tmp/proj-r1",
+                Some(proj.id),
+                false,
+                false,
+            )
             .expect("record provenance");
 
         let full_msg = "Prefix: Pin rust edition 2024 in workspace.";
@@ -1880,5 +2013,146 @@ mod tests {
             )
             .expect_err("unreadable denylist correction must fail closed");
         assert_single_prefix_refusal(&unreadable_correct_err, ERR_PERSONAL_GUARD_UNREADABLE);
+    }
+
+    #[test]
+    fn launch_provenance_pin_flags_round_trip_decode_strictly_and_read_four_column_observer() {
+        let store = Store::open_seed_in_memory().expect("open_seed_in_memory");
+        for (model_pinned, effort_pinned) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let s = make_test_session();
+            store.insert_session(&s).expect("insert session");
+            let recorded = store
+                .record_session_launch_provenance(
+                    s.id,
+                    "/var/tmp/pin-test",
+                    None,
+                    model_pinned,
+                    effort_pinned,
+                )
+                .expect("record provenance");
+            assert_eq!(recorded.model_pinned_by_operator, Some(model_pinned));
+            assert_eq!(recorded.effort_pinned_by_operator, Some(effort_pinned));
+            let loaded = store
+                .get_session_launch_provenance(s.id)
+                .expect("load provenance")
+                .expect("provenance present");
+            assert_eq!(loaded, recorded);
+
+            // #9668: Immutability trigger blocks mutating pin columns after insert.
+            assert!(
+                store
+                    .conn
+                    .execute(
+                        "UPDATE seed_session_launch_provenance SET model_pinned_by_operator = ?1 WHERE session_id = ?2",
+                        params![i64::from(!model_pinned), s.id.to_string()],
+                    )
+                    .is_err()
+            );
+        }
+
+        // #9668: Strict `ValueRef` decoding rejects `2`, `-1`, `'x'`, `1.5`, blob, and mixed-NULL rows.
+        store
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .expect("disable check constraints for read-validation test");
+        for (label, insert_sql) in [
+            (
+                "model=2",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/bad', NULL, '2026-12-26T00:00:00.000000000Z', 2, 0)",
+            ),
+            (
+                "effort=-1",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/bad', NULL, '2026-12-26T00:00:00.000000000Z', 0, -1)",
+            ),
+            (
+                "model='x'",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/bad', NULL, '2026-12-26T00:00:00.000000000Z', 'x', 0)",
+            ),
+            (
+                "effort=1.5",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/bad', NULL, '2026-12-26T00:00:00.000000000Z', 0, 1.5)",
+            ),
+            (
+                "model=blob",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/bad', NULL, '2026-12-26T00:00:00.000000000Z', X'01', 0)",
+            ),
+            (
+                "mixed-null (1, NULL)",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/bad', NULL, '2026-12-26T00:00:00.000000000Z', 1, NULL)",
+            ),
+            (
+                "mixed-null (NULL, 0)",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/bad', NULL, '2026-12-26T00:00:00.000000000Z', NULL, 0)",
+            ),
+        ] {
+            let s = make_test_session();
+            store.insert_session(&s).expect("insert bad-row session");
+            store
+                .conn
+                .execute(insert_sql, [s.id.to_string()])
+                .unwrap_or_else(|e| panic!("insert {label}: {e}"));
+            let err = store
+                .get_session_launch_provenance(s.id)
+                .expect_err(&format!("{label} must fail closed on read"));
+            assert!(
+                matches!(err, DaemonError::Store(_)),
+                "{label}: expected DaemonError::Store, got {err:?}"
+            );
+        }
+
+        // #9668: 1-column partial schema fails closed on read, while 4-column read-only observer succeeds.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ro_path = dir.path().join("ro-4col.db");
+        let s_ro = make_test_session();
+        {
+            let disk = Store::open_seed(&ro_path).expect("open disk seed");
+            disk.insert_session(&s_ro).expect("insert ro session");
+            disk.conn
+                .execute_batch(
+                    "DROP TABLE seed_session_launch_provenance;
+                     CREATE TABLE seed_session_launch_provenance (
+                         session_id TEXT PRIMARY KEY NOT NULL CHECK(rsi_uuid_is_canonical(session_id))
+                             REFERENCES sessions(id) ON DELETE RESTRICT,
+                         launch_working_dir TEXT NOT NULL,
+                         launch_project_id TEXT,
+                         recorded_at TEXT NOT NULL
+                     );",
+                )
+                .expect("create 4-col table");
+            disk.conn
+                .execute(
+                    "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/ro', NULL, '2026-12-26T00:00:00.000000000Z')",
+                    [s_ro.id.to_string()],
+                )
+                .expect("insert 4-col row");
+        }
+        {
+            let observer = Store::open_read_only_observer(&ro_path).expect("open observer");
+            let prov = observer
+                .get_session_launch_provenance(s_ro.id)
+                .expect("read 4-col observer")
+                .expect("row");
+            assert_eq!(prov.model_pinned_by_operator, None);
+            assert_eq!(prov.effort_pinned_by_operator, None);
+            let json = serde_json::to_value(&prov).expect("serialize provenance");
+            assert!(json.get("model_pinned_by_operator").is_none());
+            assert!(json.get("effort_pinned_by_operator").is_none());
+        }
+
+        // #9668: Add only 1 of the 2 pin columns and verify read fails closed.
+        {
+            let conn = Connection::open(&ro_path).expect("raw open");
+            conn.execute_batch(
+                "ALTER TABLE seed_session_launch_provenance ADD COLUMN model_pinned_by_operator INTEGER;",
+            )
+            .expect("add 1 partial column");
+        }
+        let observer = Store::open_read_only_observer(&ro_path).expect("open partial observer");
+        let err = observer
+            .get_session_launch_provenance(s_ro.id)
+            .expect_err("1-column partial schema must fail closed on read");
+        assert!(matches!(err, DaemonError::Store(_)), "{err:?}");
     }
 }

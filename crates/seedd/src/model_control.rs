@@ -11,6 +11,7 @@ use rsi_common::rpc::RpcRequest;
 use rsi_common::types::SessionProvider;
 use rsid_core::error::{DaemonError, Result};
 use rsid_providers::claude::LaunchConfig;
+use rsid_providers::harness_loop;
 use rsid_providers::launch_admission::LaunchAdmissionFacts;
 use rsid_providers::launch_defaults::{
     admission_model_tier, launch_provider_label, provider_effective_model,
@@ -153,6 +154,8 @@ fn discover_models(runtime: &RuntimeConfig, provider: SessionProvider) -> Discov
         }
         SessionProvider::Codex => rsid_providers::codex::codex_fallback_models(),
         SessionProvider::Antigravity => rsid_providers::agy::fallback_models(),
+        // #9667: the approved ids only; no other id launches.
+        SessionProvider::Harness => harness_loop::approved_models(),
         _ => return DiscoveredModels::default(),
     };
     let mut answer = DiscoveredModels {
@@ -162,7 +165,15 @@ fn discover_models(runtime: &RuntimeConfig, provider: SessionProvider) -> Discov
     for (id, name) in catalog {
         // Match provider_spawn_preflight, including the exact refusal text.
         let effective = provider_effective_model(provider, Some(&id));
-        if let Some(reason) = runtime.launch_model_refusal(provider, effective.as_deref()) {
+        let refusal = runtime
+            .launch_model_refusal(provider, effective.as_deref())
+            .or_else(|| {
+                (provider == SessionProvider::Harness)
+                    .then(|| harness_loop::offer_refusal(runtime, effective.as_deref()?))
+                    .flatten()
+                    .map(|refused| refused.to_string())
+            });
+        if let Some(reason) = refusal {
             answer.unavailable.push(ModelAvailability {
                 model: id,
                 available: false,

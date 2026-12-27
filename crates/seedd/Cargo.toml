@@ -59,6 +59,13 @@ default = []
 # The test module of the lifted persistence.rs needs the store's test fixtures.
 # Off by default: the binary the tests drive must be the production one.
 persistence-tests = ["rsid-store/test-seam"]
+# #9667: for tests/harness_turn.rs only: a daemon whose Harness can talk to a
+# loopback model server and to nothing else. A release build refuses it.
+harness-fixture = ["rsid-providers/harness-fixture"]
+
+[[test]]
+name = "harness_turn"
+required-features = ["harness-fixture"]
 
 [lints]
 workspace = true

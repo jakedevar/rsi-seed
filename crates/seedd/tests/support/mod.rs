@@ -160,7 +160,11 @@ pub fn scratch() -> tempfile::TempDir {
 }
 
 pub fn seedd_command(path: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_seedd"));
+    command_for(Path::new(env!("CARGO_BIN_EXE_seedd")), path)
+}
+
+fn command_for(executable: &Path, path: &str) -> Command {
+    let mut command = Command::new(executable);
     command
         .env_clear()
         .env("PATH", path)
@@ -185,6 +189,7 @@ pub struct Instance {
     pub user_home: PathBuf,
     /// More environment for the daemon, set before [`Instance::spawn`].
     pub env: Vec<(String, String)>,
+    executable: PathBuf,
     stderr_path: PathBuf,
     child: Option<Child>,
 }
@@ -209,7 +214,22 @@ impl Instance {
         std::fs::write(&fake, FAKE_CLAUDE).expect("fake claude");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let home = root.join("seed-home");
+        let executable = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
+        // #1402: isolate_with masks the old harness home before exec. A
+        // supervised build can live under that mask. Stage only the built
+        // daemon in this fixture's private scratch, keeping the mask intact.
+        #[cfg(target_os = "linux")]
+        let executable = if rsi_common::identity::check_not_old_harness(&executable).is_err() {
+            let dir = tempfile::tempdir_in(&root).expect("private executable directory");
+            let copy = dir.path().join(rsi_common::identity::DAEMON_BINARY);
+            std::fs::copy(&executable, &copy).expect("stage isolated seedd");
+            let _ = dir.keep(); // owned and removed by the enclosing scratch fixture
+            copy
+        } else {
+            executable
+        };
         let mut instance = Self {
+            executable,
             socket: home.join("daemon.sock"),
             user_home: root.join("home"),
             env,
@@ -237,7 +257,7 @@ impl Instance {
             .open(&self.stderr_path)
             .expect("stderr file");
         let path = format!("{}:/usr/bin:/bin", self.bin.display());
-        let mut command = seedd_command(&path);
+        let mut command = command_for(&self.executable, &path);
         command
             .args(["--home", self.home.to_str().expect("utf-8 path")])
             .stdin(Stdio::null())

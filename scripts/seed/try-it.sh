@@ -367,10 +367,13 @@ case "$1" in
 esac
 model=stand-in
 id=$(/usr/bin/uuidgen | /usr/bin/tr '[:upper:]' '[:lower:]')
+# #1666: accept --resume=ID (claude.rs) and --resume ID, stopping option parsing at --.
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --) break ;;
         --model) model=$2; shift ;;
         --resume) id=$2; shift ;;
+        --resume=*) id=${1#--resume=} ;;
     esac
     shift
 done
@@ -387,10 +390,13 @@ case "$1" in
 esac
 model=stand-in
 id=$(cat /proc/sys/kernel/random/uuid)
+# #1666: accept --resume=ID (claude.rs) and --resume ID, stopping option parsing at --.
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --) break ;;
         --model) model=$2; shift ;;
         --resume) id=$2; shift ;;
+        --resume=*) id=${1#--resume=} ;;
     esac
     shift
 done

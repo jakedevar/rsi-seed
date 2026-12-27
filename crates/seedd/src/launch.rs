@@ -42,11 +42,13 @@ use std::time::{Duration, Instant};
 use rsi_common::model_control::{ModelInvocationPurpose, ModelUsageConfidence};
 use rsi_common::rpc::{ContinueSessionParams, INVALID_PARAMS, LaunchSessionParams, SeedIssueRef};
 use rsi_common::types::{
-    ContextUsageConfidence, ConversationEvent, EventType, Project, SandboxCustodyTransitionV1,
-    SandboxKind, SandboxSpec, Session, SessionKind, SessionProvider, SessionStatus, TurnMetric,
+    ContextUsageConfidence, ConversationEvent, EventType, Project, Role,
+    SandboxCustodyTransitionV1, SandboxKind, SandboxSpec, Session, SessionKind, SessionProvider,
+    SessionStatus, TurnMetric,
 };
 use rsid_core::error::{DaemonError, Result};
 use rsid_providers::claude::{LaunchConfig, StreamEvent};
+use rsid_providers::harness_loop::HarnessTurn;
 use rsid_providers::launch_admission::{LaunchAdmissionFacts, launch_admission_request};
 use rsid_providers::monitor::result_usage::{
     PromptTotals, ResultTurnMetric, add_cache_writes, amend_repeated_call, apply_result_usage,
@@ -68,7 +70,7 @@ use rsid_providers::provider_process::{
 };
 use rsid_providers::provider_spawn::{
     FreshCliLauncher, QuarantineCustody, SpawnedProcess, after_spawn_with_before_stop,
-    spawn_provider_process,
+    spawn_provider_process, start_harness_turn,
 };
 use rsid_providers::starting_session::build_starting_session;
 use rsid_store::model_control::{
@@ -371,19 +373,84 @@ impl Turns {
     }
 }
 
-/// What this daemon launches: the command-line providers. Every other route
-/// needs something this step does not have (the Harness loop, the app-server
-/// protocol, credentials routing) and is refused by name.
-pub(crate) fn require_cli_provider(provider: SessionProvider) -> Result<()> {
+/// What this daemon launches: the command-line providers and the native
+/// Harness loop. Every other route needs something this step does not have
+/// (the app-server protocol, credentials routing) and is refused by name.
+pub(crate) fn require_served_provider(provider: SessionProvider) -> Result<()> {
     match provider {
-        SessionProvider::Claude | SessionProvider::Codex | SessionProvider::Antigravity => Ok(()),
+        SessionProvider::Claude
+        | SessionProvider::Codex
+        | SessionProvider::Antigravity
+        | SessionProvider::Harness => Ok(()),
         other => Err(refusal(
             "provider_not_supported",
             format!(
-                "this daemon launches Claude, Codex and Antigravity command-line sessions; {other:?} is not served yet"
+                "this daemon launches Claude, Codex, Antigravity and Harness sessions; {other:?} is not served yet"
             ),
         )),
     }
+}
+
+fn require_harness_route(
+    daemon: &Daemon,
+    provider: SessionProvider,
+    model: Option<&str>,
+) -> Result<()> {
+    if provider != SessionProvider::Harness {
+        return Ok(());
+    }
+    rsid_providers::harness_loop::launch_refusal(&daemon.runtime, model)
+        .map_or(Ok(()), |refused| Err(refused.into_daemon_error()))
+}
+
+// #9667: the Harness acts inside this daemon, so it never runs in a directory that is not its own sandbox.
+fn require_harness_sandbox(
+    provider: SessionProvider,
+    allocated: Option<crate::sandbox::Allocated>,
+) -> Result<Option<crate::sandbox::Allocated>> {
+    if provider == SessionProvider::Harness && allocated.is_none() {
+        return Err(refusal(
+            "harness_sandbox_required",
+            "a Harness session needs a working directory in a Git repository, from which it gets its own sandbox",
+        ));
+    }
+    Ok(allocated)
+}
+
+// #9667: read before a continue commits its message, so the new prompt is never replayed as history.
+async fn harness_history(
+    daemon: &Daemon,
+    provider: SessionProvider,
+    config: &LaunchConfig,
+    session_id: Uuid,
+) -> Result<Option<Vec<ConversationEvent>>> {
+    if provider != SessionProvider::Harness || config.resume_session_id.is_none() {
+        return Ok(None);
+    }
+    daemon
+        .read(move |store| {
+            let session = store
+                .get_session(session_id)?
+                .ok_or(DaemonError::SessionNotFound(session_id))?;
+            // #9667: the first prompt is stored on the session row, not as an event.
+            let mut events = vec![ConversationEvent {
+                id: 0,
+                session_id,
+                sequence: 0,
+                event_type: EventType::Message,
+                role: Some(Role::User),
+                content: session.query,
+                tool_name: None,
+                tool_input: None,
+                created_at: session.created_at,
+                offload_id: None,
+                tool_use_id: None,
+                metadata: None,
+            }];
+            events.extend(store.load_events(session_id)?);
+            Ok(Some(events))
+        })
+        .await
 }
 
 /// Options of `LaunchSession` that belong to something this step does not
@@ -870,6 +937,17 @@ async fn spawn_checked(
                 "a spawn is already in flight for this session",
             )
         })?;
+        let events = harness_history(daemon, provider, config, session_id).await?;
+        let _config = daemon.config_update.lock().await;
+        check_runnable(daemon, session_id, permit, provider, config).await?;
+        // #9667: a Harness turn is refused before its message is committed, under the configuration it would start with.
+        let harness = (provider == SessionProvider::Harness)
+            .then(|| {
+                tokio::task::block_in_place(|| {
+                    HarnessTurn::prepare(&daemon.runtime, config, permit.clone(), events.as_deref())
+                })
+            })
+            .transpose()?;
         let launcher = FreshCliLauncher {
             runtime_config: Arc::clone(&daemon.runtime),
             history_state_dir: None,
@@ -877,14 +955,14 @@ async fn spawn_checked(
             event_bus: Arc::clone(&daemon.bus),
             model_call_settlements: daemon.settlements.handle()?,
         };
-        let _config = daemon.config_update.lock().await;
-        check_runnable(daemon, session_id, permit, provider, config).await?;
         if let Some((tx, is_agent_continue)) = commit_tx {
             seq = Some(run_continue_tx(daemon, tx, is_agent_continue, &mut tx_state).await?);
         }
         possible_start = true;
-        let out = tokio::task::block_in_place(|| {
-            spawn_provider_process(provider, config, &launcher, permit, guard, &stamp)
+        let out = tokio::task::block_in_place(|| match harness {
+            // #9667: the message is committed, so a prepared turn starts with nothing left to refuse.
+            Some(turn) => Ok(start_harness_turn(&launcher, turn, config, guard, &stamp)),
+            None => spawn_provider_process(provider, config, &launcher, permit, guard, &stamp),
         });
         // #1633: persist macOS provider pid/start_time/argv at spawn; fail closed by stopping/reaping or quarantining custody until ESRCH.
         // #9635: Revoke the minted session token before any macOS post-fork kill signal is sent.
@@ -1136,9 +1214,14 @@ async fn settle_row_full(
     d.persistence
         .update_final_session_metadata(s.clone())
         .await?;
-    let (sid, st) = (s.id, s.status);
-    d.write(move |db| db.settle_session_turn(sid, st, m, hold))
-        .await
+    let (sid, st, harness) = (s.id, s.status, s.provider == SessionProvider::Harness);
+    d.write(move |db| {
+        if harness {
+            db.refresh_harness_session_usage(Some(sid))?;
+        }
+        db.settle_session_turn(sid, st, m, hold)
+    })
+    .await
 }
 
 async fn apply_failed(d: &Daemon, FailedStart(_, _, permit, row, _, _): FailedStart) -> Result<()> {
@@ -1609,7 +1692,9 @@ async fn run_turn(
                 session.provider_cli_version = Some(version.to_string());
             }
         }
-        if let Some(usage) = extract_token_usage(&stream) {
+        // #9667: the loop repeats one cumulative usage on its last answer and its result; the result counts.
+        let repeated = process.is_in_process() && stream.event_type == "assistant";
+        if let Some(usage) = extract_token_usage(&stream).filter(|_| !repeated) {
             let step = prompt_totals.observe_step(
                 session.provider,
                 live_prompt_tokens,
@@ -2100,7 +2185,16 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     let params: LaunchSessionParams = serde_json::from_value(params.clone()).map_err(invalid)?;
     refuse_unsupported_options(&params)?;
     let provider = params.provider.unwrap_or(SessionProvider::Claude);
-    require_cli_provider(provider)?;
+    require_served_provider(provider)?;
+    require_harness_route(daemon, provider, params.model.as_deref())?;
+    if provider == SessionProvider::Harness
+        && let Some(refused) = rsid_providers::harness_loop::undurable_option(
+            params.system_prompt.as_deref(),
+            params.configured_context_window,
+        )
+    {
+        return Err(refused.into_daemon_error());
+    }
     let tags = validated_tags(&params.tags)?;
     // The sessions table has no project foreign key. Do not let a delete
     // detach the project's sessions before this one becomes visible.
@@ -2178,8 +2272,10 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
             provider,
             requested_model: config.model.clone(),
             requested_effort: config.effort.clone(),
-            model_pinned_by_operator,
-            effort_pinned_by_operator,
+            pin_source: policy::TurnPolicyPinSource::Explicit {
+                model_pinned: model_pinned_by_operator,
+                effort_pinned: effort_pinned_by_operator,
+            },
             query: &original_query,
         },
     )
@@ -2238,7 +2334,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                 "launch_option_not_supported",
                 "`sandbox` requires a working directory in a Git repository",
             )),
-            other => Ok(other),
+            other => require_harness_sandbox(provider, other),
         }) {
         Ok(allocated) => allocated,
         Err(error) => {
@@ -2295,21 +2391,19 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         drop(registration);
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
-    // #9603: Preserve launch-time operator pin state in memory so unpinned turn-1 policy
-    // #9603: recommendations do not falsely lock out turn-2+ policy recommendations.
-    policy::record_operator_pins(
-        &daemon.home,
-        session_id,
-        model_pinned_by_operator,
-        effort_pinned_by_operator,
-    );
-    // #9598: record immutable launch (working_dir, project_id) provenance at
-    // admission before dropping REGISTRATIONS or spawning the provider;
-    // UpdateSessionProject never mutates `seed_session_launch_provenance`.
+    // #9598, #9668: record immutable launch (working_dir, project_id) and operator
+    // pin provenance durably at admission before dropping REGISTRATIONS or spawning
+    // the provider (including when policy is absent/disabled).
     let provenance_recorded = {
         let store = daemon.store.lock().await;
         tokio::task::block_in_place(|| {
-            store.record_session_launch_provenance(session_id, &launch_working_dir, project_id)?;
+            store.record_session_launch_provenance(
+                session_id,
+                &launch_working_dir,
+                project_id,
+                model_pinned_by_operator,
+                effort_pinned_by_operator,
+            )?;
             // #9639: Record `seed_issue_binding:<session_id> -> <issue_uuid>` in `daemon_settings`
             // #9639: atomically with launch provenance before spawning the provider.
             if let (Some(pid), Some((issue_id, _))) = (project_id, bound_issue) {
@@ -2542,8 +2636,10 @@ pub(crate) async fn launch_child_session(
             provider: spec.provider,
             requested_model: config.model.clone(),
             requested_effort: config.effort.clone(),
-            model_pinned_by_operator: false,
-            effort_pinned_by_operator: false,
+            pin_source: policy::TurnPolicyPinSource::Explicit {
+                model_pinned: false,
+                effort_pinned: false,
+            },
             query: &original_query,
         },
     )
@@ -2551,6 +2647,7 @@ pub(crate) async fn launch_child_session(
     if let Some(evaluated) = policy_eval.as_ref() {
         policy::apply_plan_model_and_effort(daemon, spec.provider, &mut config, evaluated);
     }
+    require_harness_route(daemon, spec.provider, config.model.as_deref())?;
     ensure_worker_slice(daemon).await?;
     let facts = LaunchAdmissionFacts {
         session_id: child_session_id,
@@ -2593,6 +2690,7 @@ pub(crate) async fn launch_child_session(
             spec.project.as_ref().and_then(|p| p.path.as_deref()),
         )
         .await
+        .and_then(|allocated| require_harness_sandbox(spec.provider, allocated))
     {
         Ok(allocated) => allocated,
         Err(error) => {
@@ -2686,13 +2784,11 @@ pub(crate) async fn launch_child_session(
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
 
-    // #9646: Record false operator pins so agent-supplied model/effort never masquerade as operator pins.
-    policy::record_operator_pins(&daemon.home, child_session_id, false, false);
-
-    // #9646: Atomically recheck caller's current `sessions.project_id` (guarding against
-    // #9646: concurrent `UpdateSessionProject` during `Sandboxes::allocate` for both bound
-    // #9646: and unbound spawns), record launch provenance, optional reached `+issue` binding,
-    // #9646: and `"state": "pending"` idempotency receipt in one IMMEDIATE tx.
+    // #9646, #9668: Atomically recheck caller's current `sessions.project_id` (guarding against
+    // #9646, #9668: concurrent `UpdateSessionProject` during `Sandboxes::allocate` for both bound
+    // #9646, #9668: and unbound spawns), record durable launch provenance with `(0, 0)` operator
+    // #9646, #9668: pins via the shared transactional helper, optional reached `+issue` binding,
+    // #9646, #9668: and `"state": "pending"` idempotency receipt in one IMMEDIATE tx.
     let provenance_recorded = {
         let store = daemon.store.lock().await;
         let caller_id = spec.caller_session_id;
@@ -2706,14 +2802,6 @@ pub(crate) async fn launch_child_session(
         .to_string();
         tokio::task::block_in_place(|| -> Result<()> {
             use rusqlite::OptionalExtension;
-            if launch_working_dir.is_empty()
-                || launch_working_dir.len() > 4096
-                || launch_working_dir.contains('\0')
-            {
-                return Err(DaemonError::InvalidParam(
-                    "launch_working_dir must be non-empty, NUL-free, and <= 4096 bytes".into(),
-                ));
-            }
             let tx = rusqlite::Transaction::new_unchecked(
                 &store.conn,
                 rusqlite::TransactionBehavior::Immediate,
@@ -2740,17 +2828,16 @@ pub(crate) async fn launch_child_session(
                     "caller project changed during child launch",
                 ));
             }
-            let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
-            tx.execute(
-                "INSERT INTO seed_session_launch_provenance \
-                 (session_id, launch_working_dir, launch_project_id, recorded_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![
-                    child_session_id.to_string(),
-                    &launch_working_dir,
-                    spec.project_id.map(|id| id.to_string()),
-                    &now,
-                ],
+            let now_utc = chrono::Utc::now();
+            let now = rsid_store::store::canonical_timestamp(now_utc);
+            rsid_store::store::seed_memory::insert_session_launch_provenance_in_tx(
+                &tx,
+                child_session_id,
+                &launch_working_dir,
+                spec.project_id,
+                false,
+                false,
+                now_utc,
             )?;
             if let (Some(pid), Some((issue_id, _))) = (spec.project_id, spec.bound_issue) {
                 if crate::agent_issues::resolve_unarchived_issue_in_project(
@@ -2997,6 +3084,11 @@ async fn admit_continued(
 ) -> Result<AdmissionDecision> {
     crate::model_control::resolve_turn_choice(daemon, config, facts).await?;
     let mut request = launch_admission_request(config, facts);
+    // #9667: a Harness row is one request with its own usage, not a growing session total.
+    if facts.provider == SessionProvider::Harness {
+        return admit_launch_invocation_with_facts(&daemon.store, request, &daemon.bus, None, None)
+            .await;
+    }
     request.baseline_input_tokens = session_prompt_baseline(session);
     request.baseline_output_tokens = session.total_output_tokens.unwrap_or(0);
     request.baseline_cache_creation_tokens = session.total_cache_creation_tokens.unwrap_or(0);
@@ -3136,7 +3228,7 @@ pub async fn continue_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Va
         }
     }
     let provider = session.provider;
-    require_cli_provider(provider)?;
+    require_served_provider(provider)?;
     let Some(native_session) = session.claude_session_id.clone() else {
         return Err(refusal(
             "continue_without_provider_session",
@@ -3297,7 +3389,7 @@ pub(crate) async fn start_queued_operator_message_turn(
             .await;
         return QueuedMessageDispatchOutcome::PreSpawnDeferred("operator_paused".to_string());
     }
-    if require_cli_provider(session.provider).is_err() {
+    if require_served_provider(session.provider).is_err() {
         return QueuedMessageDispatchOutcome::PermanentUndeliverable(
             "provider_not_supported".to_string(),
         );
@@ -3544,15 +3636,9 @@ async fn start_continued_turn(
         inject_harness_preamble: false,
         ..LaunchConfig::for_query(provider_prompt.clone())
     };
-    // #9603: Evaluate constrained turn policy on continue/queued turns before admission
-    // #9603: and spawn. Recall uses immutable launch provenance; `provider_prompt`
-    // #9603: remains unaugmented for `conversation_events` and retry fingerprints.
-    let (model_pinned_by_operator, effort_pinned_by_operator) = policy::resolve_operator_pins(
-        &daemon.home,
-        session_id,
-        session.model.as_deref(),
-        session.effort.as_deref(),
-    );
+    // #9603, #9668: Evaluate constrained turn policy on continue/queued turns before admission
+    // #9603, #9668: and spawn. Pin provenance is resolved inside `evaluate_turn_policy` strictly
+    // #9603, #9668: after `prepare_turn_policy` returns `Some(_)` so disabled policy does zero store reads.
     let turn_number = u32::try_from(prior_turn_number)
         .unwrap_or(0)
         .saturating_add(1)
@@ -3569,8 +3655,7 @@ async fn start_continued_turn(
                 provider,
                 requested_model: config.model.clone(),
                 requested_effort: config.effort.clone(),
-                model_pinned_by_operator,
-                effort_pinned_by_operator,
+                pin_source: policy::TurnPolicyPinSource::DurableOrLegacyFallback,
                 query: &provider_prompt,
             },
         )

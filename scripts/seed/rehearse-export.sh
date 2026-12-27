@@ -580,7 +580,7 @@ validate_allowlist() {
             }
             n = split(raw, parts, "/")
             for (i = 1; i <= n; i++) {
-                if (parts[i] != "" && is_forbidden_component(parts[i])) {
+                if (raw != "AGENTS.md" && parts[i] != "" && is_forbidden_component(parts[i])) {
                     fail("forbidden path component `" parts[i] "` in " shown)
                 }
             }
@@ -1571,7 +1571,7 @@ verify_tree_contents() {
             if (p == "") {
                 next
             }
-            if (check_forbidden(p)) {
+            if (p != "AGENTS.md" && check_forbidden(p)) {
                 bad++
                 next
             }
@@ -1914,7 +1914,7 @@ git -C "$repo_root" -c core.quotePath=false ls-tree -r --full-tree HEAD | awk -v
         }
         n = split(path, parts, "/")
         for (i = 1; i <= n; i++) {
-            if (parts[i] != "" && is_forbidden_component(parts[i])) {
+            if (path != "AGENTS.md" && parts[i] != "" && is_forbidden_component(parts[i])) {
                 printf "rehearse-export: refused forbidden path component `%s` at %s\n", parts[i], shown > "/dev/stderr"
                 exit 1
             }

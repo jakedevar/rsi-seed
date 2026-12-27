@@ -28,6 +28,7 @@ mod lifecycle;
 mod live;
 mod memory; // #9598: inspectable Seed D2 memory RPC handlers.
 mod model_control;
+mod model_policy;
 mod probation_gate; // #9604: D3c seed-gate candidate & DB-copy probation verifier.
 mod projects;
 mod questions;

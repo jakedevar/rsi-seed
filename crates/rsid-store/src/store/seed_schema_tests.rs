@@ -1502,7 +1502,7 @@ fn l13_seed_database_upgrades_additively_to_d2_memory_keeping_baseline_v1() {
             .is_some()
     );
     let prov = upgraded
-        .record_session_launch_provenance(session_id, "/var/tmp/l13-repo", None)
+        .record_session_launch_provenance(session_id, "/var/tmp/l13-repo", None, false, false)
         .expect("record launch provenance on upgraded L13 DB");
     assert_eq!(prov.session_id, session_id);
     assert_eq!(
@@ -1951,4 +1951,256 @@ fn non_utf8_unix_paths_preflight_open_and_refuse_without_lossy_mistargeting() {
         !raw_future_shm.exists(),
         "non-UTF-8 refused DB must not create -shm sidecar"
     );
+}
+
+#[test]
+fn four_column_launch_provenance_upgrades_additively_validates_checks_and_refuses_tampering() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("seed-l32-4col.db");
+
+    let (session_id, extra_session_id, triggers_before) = {
+        let store = Store::open_seed(&db_path).expect("open_seed");
+        let s1 = make_test_session();
+        let s2 = make_test_session();
+        store.insert_session(&s1).expect("insert s1");
+        store.insert_session(&s2).expect("insert s2");
+        // #9668: Recreate the exact L32 4-column `seed_session_launch_provenance` schema.
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE seed_session_launch_provenance;
+                 CREATE TABLE seed_session_launch_provenance (
+                     session_id TEXT PRIMARY KEY NOT NULL CHECK(rsi_uuid_is_canonical(session_id))
+                         REFERENCES sessions(id) ON DELETE RESTRICT,
+                     launch_working_dir TEXT NOT NULL
+                         CHECK(length(CAST(launch_working_dir AS BLOB)) BETWEEN 1 AND 4096
+                               AND instr(launch_working_dir, char(0)) = 0),
+                     launch_project_id TEXT
+                         CHECK(launch_project_id IS NULL OR rsi_uuid_is_canonical(launch_project_id)),
+                     recorded_at TEXT NOT NULL CHECK(rsi_rfc3339_nanos_is_canonical(recorded_at))
+                 );
+                 CREATE INDEX idx_seed_session_launch_provenance_project
+                     ON seed_session_launch_provenance(launch_project_id, session_id);
+                 CREATE TRIGGER seed_session_launch_provenance_no_update
+                     BEFORE UPDATE ON seed_session_launch_provenance
+                     BEGIN SELECT RAISE(ABORT, 'seed session launch provenance is immutable'); END;
+                 CREATE TRIGGER seed_session_launch_provenance_no_delete
+                     BEFORE DELETE ON seed_session_launch_provenance
+                     BEGIN SELECT RAISE(ABORT, 'seed session launch provenance is retained'); END;",
+            )
+            .expect("recreate 4-column provenance table");
+        store
+            .conn
+            .execute(
+                "INSERT INTO seed_session_launch_provenance \
+                 (session_id, launch_working_dir, launch_project_id, recorded_at) \
+                 VALUES (?1, '/var/tmp/l32-repo', NULL, '2026-12-26T00:00:00.000000000Z')",
+                [s1.id.to_string()],
+            )
+            .expect("insert L32 4-column row");
+        let triggers = table_triggers(&store.conn, "seed_session_launch_provenance");
+        (s1.id, s2.id, triggers)
+    };
+
+    // #9668: Read-only observer reads un-upgraded 4-column DB cleanly without modifying it.
+    let bytes_before_ro = std::fs::read(&db_path).expect("read 4-col bytes");
+    {
+        let ro = Store::open_read_only_observer(&db_path).expect("ro open 4-column db");
+        let prov = ro
+            .get_session_launch_provenance(session_id)
+            .expect("read 4-column provenance")
+            .expect("row present");
+        assert_eq!(prov.session_id, session_id);
+        assert_eq!(prov.launch_working_dir, "/var/tmp/l32-repo");
+        assert_eq!(prov.model_pinned_by_operator, None);
+        assert_eq!(prov.effort_pinned_by_operator, None);
+    }
+    assert_eq!(
+        bytes_before_ro,
+        std::fs::read(&db_path).expect("read bytes after ro"),
+        "read-only observer must not mutate un-upgraded 4-column DB"
+    );
+
+    // #9668: `Store::open_seed` upgrades 4 -> 6 columns keeping version=1, 40 tables,
+    // #9668: exact trigger SQL, and `(NULL, NULL)` on pre-upgrade rows.
+    let upgraded = Store::open_seed(&db_path).expect("upgrade 4-column -> 6-column");
+    assert_eq!(
+        upgraded.schema_user_version().expect("user_version"),
+        i64::from(SEED_SCHEMA_BASELINE_VERSION)
+    );
+    assert_eq!(
+        upgraded
+            .get_daemon_setting(SEED_SCHEMA_BASELINE_VERSION_KEY)
+            .expect("baseline setting")
+            .as_deref(),
+        Some("1")
+    );
+    let table_count: i64 = upgraded
+        .conn
+        .query_row(
+            "SELECT count(*) FROM main.sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("table count");
+    assert_eq!(table_count, 40);
+    assert_eq!(
+        table_triggers(&upgraded.conn, "seed_session_launch_provenance"),
+        triggers_before
+    );
+    let existing = upgraded
+        .get_session_launch_provenance(session_id)
+        .expect("load upgraded row")
+        .expect("existing row");
+    assert_eq!(existing.model_pinned_by_operator, None);
+    assert_eq!(existing.effort_pinned_by_operator, None);
+
+    // #9668: L32-style 4-column INSERT still succeeds on the upgraded 6-column DB.
+    upgraded
+        .conn
+        .execute(
+            "INSERT INTO seed_session_launch_provenance \
+             (session_id, launch_working_dir, launch_project_id, recorded_at) \
+             VALUES (?1, '/var/tmp/rollback-repo', NULL, '2026-12-26T00:00:01.000000000Z')",
+            [extra_session_id.to_string()],
+        )
+        .expect("L32-style 4-column INSERT must succeed on 6-column DB");
+    let rollback_row = upgraded
+        .get_session_launch_provenance(extra_session_id)
+        .expect("read rollback-window row")
+        .expect("row present");
+    assert_eq!(rollback_row.model_pinned_by_operator, None);
+    assert_eq!(rollback_row.effort_pinned_by_operator, None);
+
+    // #9668: CHECK rejects `2`, `-1`, and `'x'` on BOTH upgraded and fresh 6-column DBs.
+    let fresh = Store::open_seed_in_memory().expect("fresh open_seed_in_memory");
+    for (label, store) in [("upgraded", &upgraded), ("fresh", &fresh)] {
+        let s = make_test_session();
+        store.insert_session(&s).expect("insert check session");
+        for (col_idx, bad_sql) in [
+            (
+                "model=2",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/a', NULL, '2026-12-26T00:00:02.000000000Z', 2, 0)",
+            ),
+            (
+                "model=-1",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/a', NULL, '2026-12-26T00:00:02.000000000Z', -1, 0)",
+            ),
+            (
+                "model='x'",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/a', NULL, '2026-12-26T00:00:02.000000000Z', 'x', 0)",
+            ),
+            (
+                "effort=2",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/a', NULL, '2026-12-26T00:00:02.000000000Z', 0, 2)",
+            ),
+            (
+                "effort=-1",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/a', NULL, '2026-12-26T00:00:02.000000000Z', 0, -1)",
+            ),
+            (
+                "effort='x'",
+                "INSERT INTO seed_session_launch_provenance VALUES (?1, '/tmp/a', NULL, '2026-12-26T00:00:02.000000000Z', 0, 'x')",
+            ),
+        ] {
+            assert!(
+                store.conn.execute(bad_sql, [s.id.to_string()]).is_err(),
+                "{label} DB CHECK must reject {col_idx}"
+            );
+        }
+    }
+    drop(upgraded);
+
+    // #9668: Malformed partial 1-column schema and incompatible pin column metadata
+    // #9668: are refused by `Store::open_seed` BEFORE any write or sidecar creation.
+    for (filename, alter_sql) in [
+        (
+            "partial-1col.db",
+            "ALTER TABLE seed_session_launch_provenance ADD COLUMN model_pinned_by_operator INTEGER;",
+        ),
+        (
+            "wrong-type.db",
+            "ALTER TABLE seed_session_launch_provenance ADD COLUMN model_pinned_by_operator TEXT;
+             ALTER TABLE seed_session_launch_provenance ADD COLUMN effort_pinned_by_operator INTEGER;",
+        ),
+        (
+            "wrong-notnull.db",
+            "ALTER TABLE seed_session_launch_provenance ADD COLUMN model_pinned_by_operator INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE seed_session_launch_provenance ADD COLUMN effort_pinned_by_operator INTEGER;",
+        ),
+    ] {
+        let bad_path = dir.path().join(filename);
+        {
+            let store = Store::open_seed(&bad_path).expect("init bad test db");
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE seed_session_launch_provenance;
+                     CREATE TABLE seed_session_launch_provenance (
+                         session_id TEXT PRIMARY KEY NOT NULL CHECK(rsi_uuid_is_canonical(session_id))
+                             REFERENCES sessions(id) ON DELETE RESTRICT,
+                         launch_working_dir TEXT NOT NULL,
+                         launch_project_id TEXT,
+                         recorded_at TEXT NOT NULL
+                     );
+                     CREATE INDEX idx_seed_session_launch_provenance_project
+                         ON seed_session_launch_provenance(launch_project_id, session_id);
+                     CREATE TRIGGER seed_session_launch_provenance_no_update
+                         BEFORE UPDATE ON seed_session_launch_provenance
+                         BEGIN SELECT RAISE(ABORT, 'seed session launch provenance is immutable'); END;
+                     CREATE TRIGGER seed_session_launch_provenance_no_delete
+                         BEFORE DELETE ON seed_session_launch_provenance
+                         BEGIN SELECT RAISE(ABORT, 'seed session launch provenance is retained'); END;",
+                )
+                .expect("build 4-column base");
+            store.conn.execute_batch(alter_sql).expect("apply tamper");
+        }
+        let before = std::fs::read(&bad_path).expect("read tampered bytes");
+        let err = match Store::open_seed(&bad_path) {
+            Ok(_) => panic!("{filename}: tampered pin schema must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, DaemonError::Store(_)),
+            "{filename}: expected Store error, got {err:?}"
+        );
+        assert_eq!(
+            before,
+            std::fs::read(&bad_path).expect("read tampered bytes after"),
+            "{filename}: refused open must not mutate database bytes"
+        );
+        assert!(
+            !sidecar_path(&bad_path, "-wal").exists() && !sidecar_path(&bad_path, "-shm").exists(),
+            "{filename}: refused open must not create WAL/SHM sidecars"
+        );
+    }
+
+    // #9668: Upgraded legacy L12 DB with a pre-existing 4-column table also upgrades cleanly.
+    let legacy_path = dir.path().join("legacy-l12-4col.db");
+    {
+        let legacy = Store::open(&legacy_path).expect("create legacy L12 db");
+        legacy
+            .conn
+            .execute_batch(
+                "CREATE TABLE seed_session_launch_provenance (
+                     session_id TEXT PRIMARY KEY NOT NULL CHECK(rsi_uuid_is_canonical(session_id))
+                         REFERENCES sessions(id) ON DELETE RESTRICT,
+                     launch_working_dir TEXT NOT NULL,
+                     launch_project_id TEXT,
+                     recorded_at TEXT NOT NULL
+                 );",
+            )
+            .expect("seed 4-column table on legacy L12 db");
+    }
+    let upgraded_legacy =
+        Store::open_seed(&legacy_path).expect("open_seed upgrades legacy L12 with 4-col table");
+    let legacy_cols: i64 = upgraded_legacy
+        .conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('seed_session_launch_provenance')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count legacy upgraded cols");
+    assert_eq!(legacy_cols, 6);
 }

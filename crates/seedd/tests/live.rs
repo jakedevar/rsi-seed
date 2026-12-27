@@ -340,6 +340,7 @@ fn served_methods_covers_both_dispatch_matches_and_every_listing_answers() {
         "UpdateDaemonConfig",
         "GetUsageStats",
         "GetModelControlStatus",
+        "UpdateModelControlPolicy",
         "DiscoverModels",
         "GetModelSegments",
         "GetEfficiencyMetrics",

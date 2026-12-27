@@ -36,8 +36,9 @@
 //! # The grants, per phase
 //!
 //! Every phase: read beneath the system's program and library directories
-//! ([`SYSTEM_TREES`]) and `/etc`, read and write of `/dev/null`, and execute
-//! of the system git ELF and its PT_INTERP loader alone. No grant on
+//! ([`SYSTEM_TREES`]) and `/etc`, read of `/dev/urandom`, read and write of
+//! `/dev/null`, and execute of the system git ELF and its PT_INTERP loader
+//! alone. No grant on
 //! git's exec directory, a shell, a general interpreter or the working tree.
 //!
 //! # The loader (#9533)
@@ -383,8 +384,9 @@ fn git_programs() -> Result<Vec<PathBuf>, String> {
     // Validate the reported installation, but grant no helpers in it.
     Ok(programs)
 }
-/// Read only (the loader's cache, the user database, the time zone).
-const SYSTEM_READ: &[&str] = &["/etc"];
+/// Read only (the loader's cache, the user database, the time zone, and the
+/// kernel's random device, which Ubuntu 24.04's git reads: #9672).
+const SYSTEM_READ: &[&str] = &["/etc", "/dev/urandom"];
 
 /// Why a domain could not be built. The launch or the turn is refused with
 /// it; no git runs (P6).
@@ -1483,6 +1485,19 @@ pub fn status() -> serde_json::Value {
 /// a host without confinement asks before it refuses a launch.
 pub fn has_repository(dir: &Path) -> bool {
     !matches!(Repository::of(dir), Ok(None))
+}
+
+// #9672: probes the ruleset itself, so the answer does not depend on which git the host has.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(
+    dead_code,
+    reason = "only tests/daemon_git.rs calls this helper, in its own copy of this module"
+)]
+pub(super) fn under_system_rules<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    let domain = Rules::system()
+        .and_then(|rules| rules.build("the system rules of every phase".into()))
+        .unwrap();
+    domain.fence.run_confined(work).unwrap()
 }
 
 /// Integration tests exercise the actual rules, independently of git's

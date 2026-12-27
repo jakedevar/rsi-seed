@@ -155,6 +155,7 @@ fn daemon_error_response(request: &RpcRequest, error: &DaemonError) -> RpcRespon
 async fn respond(
     daemon: &Arc<Daemon>,
     request: &RpcRequest,
+    frame: &str,
     access: Access,
     subscription: &mut Option<crate::live::Subscription>,
     claim_handoff: Option<Arc<std::sync::Mutex<crate::agent_boundary_mail::ClaimReplyHandoff>>>,
@@ -197,11 +198,30 @@ async fn respond(
             ),
         };
     }
+    // Keep both operations operator-only even if the public read list grows.
+    if access != Access::Operator
+        && matches!(
+            request.method.as_str(),
+            "GetModelControlStatus" | "UpdateModelControlPolicy"
+        )
+    {
+        return daemon_error_response(
+            request,
+            &crate::launch::refusal(
+                "operator_key_required",
+                "model control requires operator authority",
+            ),
+        );
+    }
     // A launch answers when its provider has started or it was refused; each
     // step of it is bounded by the kept code it calls (the fence canary is the
     // longest), so it is not cut at the read deadline, which would leave a
     // provider running behind an error.
     let outcome = match request.method.as_str() {
+        // A store write may finish after a read timeout. Await its actual outcome.
+        "UpdateModelControlPolicy" => Ok(Some(
+            crate::model_policy::update(daemon, &request.params, frame).await,
+        )),
         "LaunchSession" => Ok(Some(
             crate::launch::launch_session(daemon, &request.params).await,
         )),
@@ -328,7 +348,7 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerIde
                     ));
                 }
                 let handoff = claim_guard.as_ref().map(|guard| guard.handoff());
-                respond(&daemon, &request, access, &mut subscription, handoff).await
+                respond(&daemon, &request, line, access, &mut subscription, handoff).await
             }
             Err(refusal) => refusal,
         };

@@ -890,7 +890,7 @@ pub fn scan_standalone_path(relative: &Path) -> Vec<Kind> {
             std::path::Component::CurDir => {}
         }
     }
-    if parts.is_empty() {
+    if parts.is_empty() || relative.as_os_str() == "AGENTS.md" {
         return Vec::new();
     }
     let first = parts[0].as_str();
@@ -1125,6 +1125,9 @@ fn walk_standalone(
         let rel_str = relative.to_string_lossy().replace('\\', "/");
         let mut kinds: BTreeSet<Kind> = BTreeSet::new();
         kinds.extend(scan_standalone_path(relative));
+        if relative == Path::new("AGENTS.md") && !file_type.is_file() {
+            kinds.insert(Kind::ForbiddenPath);
+        }
         kinds.extend(scan_text_with(
             &rel_str,
             &options.redactions,

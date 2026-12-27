@@ -39,7 +39,7 @@ use crate::agent_reads::{parse_canonical_uuid, resolve_controlled_target_id, ses
 use crate::daemon::Daemon;
 use crate::launch::{
     AgentChildLaunchSpec, checked_directory, launch_child_session, lock,
-    refuse_old_harness_directory, require_cli_provider, reserve_resume, resumable,
+    refuse_old_harness_directory, require_served_provider, reserve_resume, resumable,
     start_agent_continued_turn,
 };
 
@@ -527,7 +527,7 @@ async fn spawn_child_inner(
                 .transpose()?
                 .unwrap_or(SessionProvider::Claude);
             let child_provider = req_provider.unwrap_or(caller_provider);
-            require_cli_provider(child_provider)?;
+            require_served_provider(child_provider)?;
 
             // #9646: Compute bearer-lifetime-invariant SHA-256 fingerprint over raw validated
             // #9646: fields (one-way digest; never stores plaintext and survives bearer retirement).
@@ -820,7 +820,7 @@ async fn continue_child_inner(
             format!("session {target_id} is paused by operator"),
         ));
     }
-    require_cli_provider(session.provider)?;
+    require_served_provider(session.provider)?;
     let Some(native_session) = session.claude_session_id.clone() else {
         return Err(structured_refusal(
             "continue_without_provider_session",
@@ -1171,7 +1171,7 @@ async fn send_message_inner(
                     format!("session {target_id} is not a leaf session"),
                 ));
             }
-            require_cli_provider(provider)?;
+            require_served_provider(provider)?;
 
             // #9652: Never lift, mutate, or queue behind an active `OperatorPause` (`Hard`/`Soft`/`answer_hold`).
             if is_target_operator_paused_tx(&tx, target_id)? {

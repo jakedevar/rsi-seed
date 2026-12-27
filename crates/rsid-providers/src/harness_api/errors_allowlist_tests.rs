@@ -510,6 +510,7 @@ async fn check_sinks(
             completion_gates: None,
             completion_gates_enabled: false,
             cache: Default::default(),
+            session_tag: None,
         },
         tx,
         CancellationToken::new(),

@@ -22,6 +22,7 @@ macro_rules! cost_increment_for_ids_sql {
         WHERE admission_status = 'admitted' AND session_id IN (SELECT id FROM ids)
           AND estimated_cost_usd IS NOT NULL
           AND +purpose IN ('session.launch.fresh', 'session.continue.resume', 'session.rotate.child')
+          AND lower(provider) IS NOT 'harness'
           AND (lower(provider) IS NOT 'claude' OR created_at < '2026-11-06T19:20')
      ) l ON l.id = m.id
      WHERE m.session_id IN (SELECT id FROM ids)"

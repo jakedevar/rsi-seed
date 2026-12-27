@@ -4,16 +4,14 @@
 //! Included from `crates/seedd/src/launch.rs` via `#[path = "policy.rs"] mod policy;`
 //! to keep `crates/seedd/src/main.rs` untouched.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use rsi_common::claude_catalog::CLAUDE_MODEL_MENU;
 use rsi_common::model_utils::{
     id_pinned_effort, known_effort_ladder, session_switch_effort_levels,
 };
 use rsi_common::provider_profile::{AWS_ONLY_MODELS, ProviderProfile};
-use rsi_common::seed_memory::SeedMemoryRecallParams;
+use rsi_common::seed_memory::{SeedMemoryRecallParams, SeedSessionLaunchProvenance};
 use rsi_common::seed_policy::{
     SeedPolicySnapshotV1, ValidatedSeedPolicyPlan, compose_policy_tail_prompt,
 };
@@ -29,49 +27,14 @@ use uuid::Uuid;
 use crate::daemon::Daemon;
 use crate::launch::refusal;
 
-// #9603: Track whether the operator explicitly pinned model/effort at `LaunchSession`
-// #9603: per `(daemon_home, session_id)` so turn-1 unpinned policy recommendations
-// #9603: persisted to `sessions.model`/`effort` do not falsely lock out turn-2+ plans.
-static OPERATOR_PINS: OnceLock<Mutex<HashMap<(PathBuf, Uuid), (bool, bool)>>> = OnceLock::new();
-
-fn operator_pins() -> &'static Mutex<HashMap<(PathBuf, Uuid), (bool, bool)>> {
-    OPERATOR_PINS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// #9603: Record the operator's launch-time `(model_pinned, effort_pinned)` flags for a session.
-pub(super) fn record_operator_pins(
-    home: &Path,
-    session_id: Uuid,
-    model_pinned: bool,
-    effort_pinned: bool,
-) {
-    let mut map = operator_pins()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.insert(
-        (home.to_path_buf(), session_id),
-        (model_pinned, effort_pinned),
-    );
-}
-
-/// #9603: Resolve `(model_pinned_by_operator, effort_pinned_by_operator)` for a resumed turn,
-/// falling back to persisted `session.model`/`session.effort` presence only after a restart.
-pub(super) fn resolve_operator_pins(
-    home: &Path,
-    session_id: Uuid,
-    session_model: Option<&str>,
-    session_effort: Option<&str>,
-) -> (bool, bool) {
-    let map = operator_pins()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&pins) = map.get(&(home.to_path_buf(), session_id)) {
-        return pins;
-    }
-    (
-        session_model.map(str::trim).is_some_and(|s| !s.is_empty()),
-        session_effort.map(str::trim).is_some_and(|s| !s.is_empty()),
-    )
+/// #9668: Source of `(model_pinned_by_operator, effort_pinned_by_operator)` resolved
+/// inside [`evaluate_turn_policy`] only after `prepare_turn_policy` returns `Some(_)`.
+pub(super) enum TurnPolicyPinSource {
+    Explicit {
+        model_pinned: bool,
+        effort_pinned: bool,
+    },
+    DurableOrLegacyFallback,
 }
 
 /// #9603: Turn inputs used to build the credential-free [`SeedPolicySnapshotV1`].
@@ -84,9 +47,25 @@ pub(super) struct TurnPolicyInput<'a> {
     pub provider: SessionProvider,
     pub requested_model: Option<String>,
     pub requested_effort: Option<String>,
-    pub model_pinned_by_operator: bool,
-    pub effort_pinned_by_operator: bool,
+    pub pin_source: TurnPolicyPinSource,
     pub query: &'a str,
+}
+
+fn resolve_durable_pins(
+    provenance: Option<&SeedSessionLaunchProvenance>,
+    session_model: Option<&str>,
+    session_effort: Option<&str>,
+) -> Result<(bool, bool)> {
+    match provenance.map(|row| (row.model_pinned_by_operator, row.effort_pinned_by_operator)) {
+        Some((Some(model_pinned), Some(effort_pinned))) => Ok((model_pinned, effort_pinned)),
+        None | Some((None, None)) => Ok((
+            session_model.map(str::trim).is_some_and(|s| !s.is_empty()),
+            session_effort.map(str::trim).is_some_and(|s| !s.is_empty()),
+        )),
+        Some((model_pinned, effort_pinned)) => Err(DaemonError::Store(format!(
+            "malformed seed_session_launch_provenance row with mixed NULL operator pin flags (model_pinned_by_operator={model_pinned:?}, effort_pinned_by_operator={effort_pinned:?})"
+        ))),
+    }
 }
 
 /// #9603: Validated policy plan plus resolved immutable launch project ID and pin flags.
@@ -123,13 +102,37 @@ pub(super) async fn evaluate_turn_policy(
     };
 
     let session_id = input.session_id;
-    let launch_project_id = if input.use_immutable_provenance_for_snapshot {
-        let prov = daemon
+    let need_provenance = input.use_immutable_provenance_for_snapshot
+        || matches!(
+            input.pin_source,
+            TurnPolicyPinSource::DurableOrLegacyFallback
+        );
+    let provenance = if need_provenance {
+        daemon
             .read(move |store| store.get_session_launch_provenance(session_id))
-            .await?;
-        prov.map_or(input.fallback_project_id, |row| row.launch_project_id)
+            .await?
+    } else {
+        None
+    };
+
+    let launch_project_id = if input.use_immutable_provenance_for_snapshot {
+        provenance
+            .as_ref()
+            .map_or(input.fallback_project_id, |row| row.launch_project_id)
     } else {
         input.fallback_project_id
+    };
+
+    let (model_pinned_by_operator, effort_pinned_by_operator) = match input.pin_source {
+        TurnPolicyPinSource::Explicit {
+            model_pinned,
+            effort_pinned,
+        } => (model_pinned, effort_pinned),
+        TurnPolicyPinSource::DurableOrLegacyFallback => resolve_durable_pins(
+            provenance.as_ref(),
+            input.requested_model.as_deref(),
+            input.requested_effort.as_deref(),
+        )?,
     };
 
     let home_for_digest = daemon.home.clone();
@@ -148,8 +151,8 @@ pub(super) async fn evaluate_turn_policy(
         input.provider,
         input.requested_model,
         input.requested_effort,
-        input.model_pinned_by_operator,
-        input.effort_pinned_by_operator,
+        model_pinned_by_operator,
+        effort_pinned_by_operator,
         grown_instructions_digest,
         input.query,
     );
@@ -172,8 +175,8 @@ pub(super) async fn evaluate_turn_policy(
     Ok(Some(EvaluatedTurnPolicy {
         plan,
         launch_project_id,
-        model_pinned_by_operator: input.model_pinned_by_operator,
-        effort_pinned_by_operator: input.effort_pinned_by_operator,
+        model_pinned_by_operator,
+        effort_pinned_by_operator,
     }))
 }
 
@@ -193,6 +196,12 @@ fn is_valid_model_for_provider(
         SessionProvider::Codex => rsid_providers::codex::codex_fallback_models()
             .iter()
             .any(|(id, _)| id == model),
+        SessionProvider::Harness => {
+            rsid_providers::harness_loop::approved_models()
+                .iter()
+                .any(|(id, _)| id == model)
+                && rsid_providers::harness_loop::launch_refusal(runtime, Some(model)).is_none()
+        }
         SessionProvider::Antigravity => rsid_providers::agy::fallback_models()
             .iter()
             .any(|(id, _)| id == model),

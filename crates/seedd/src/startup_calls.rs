@@ -179,7 +179,7 @@ pub async fn health(daemon: &Arc<Daemon>) -> Result<Value> {
         provider_local_available: false,
         provider_antigravity_available: found("agy"),
         provider_codex_app_server_available: false,
-        provider_harness_available: false,
+        provider_harness_available: rsid_providers::harness_loop::available(&daemon.runtime),
         provider_clis_missing: rsid_leaf::provider_cli::missing_provider_clis(),
         rate_limits,
         latest_daemon_restart: None,

@@ -17,6 +17,7 @@
 // #7799: a lifecycle row's tokens and wall time are its own; its cost is too only for a Claude CLI row created since 2026-11-06T19:20Z (#6137), else a session running total.
 // #330: the whole-store window is only the test oracle for the session-scoped variants below.
 // #7799: only running-total rows are differenced; a row outside the predecessor window counts its own value.
+// #9667: a Harness row is one model request, so it is never differenced: two calls of equal cost are two costs.
 #[cfg(any(test, feature = "test-seam"))]
 macro_rules! cost_increment_sql {
     () => {
@@ -32,6 +33,7 @@ macro_rules! cost_increment_sql {
         WHERE admission_status = 'admitted' AND session_id IS NOT NULL
           AND estimated_cost_usd IS NOT NULL
           AND purpose IN ('session.launch.fresh', 'session.continue.resume', 'session.rotate.child')
+          AND lower(provider) IS NOT 'harness'
           AND (lower(provider) IS NOT 'claude' OR created_at < '2026-11-06T19:20')
      ) l ON l.id = m.id"
     };
@@ -66,6 +68,7 @@ macro_rules! cost_increment_for_session_sql {
         WHERE admission_status = 'admitted' AND session_id IN (?1)
           AND estimated_cost_usd IS NOT NULL
           AND +purpose IN ('session.launch.fresh', 'session.continue.resume', 'session.rotate.child')
+          AND lower(provider) IS NOT 'harness'
           AND (lower(provider) IS NOT 'claude' OR created_at < '2026-11-06T19:20')
      ) l ON l.id = m.id
      WHERE m.session_id IN (?1)"
@@ -92,6 +95,7 @@ macro_rules! cost_increment_for_ids_sql {
         WHERE admission_status = 'admitted' AND session_id IN (SELECT id FROM ids)
           AND estimated_cost_usd IS NOT NULL
           AND +purpose IN ('session.launch.fresh', 'session.continue.resume', 'session.rotate.child')
+          AND lower(provider) IS NOT 'harness'
           AND (lower(provider) IS NOT 'claude' OR created_at < '2026-11-06T19:20')
      ) l ON l.id = m.id
      WHERE m.session_id IN (SELECT id FROM ids)"

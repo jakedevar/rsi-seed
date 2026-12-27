@@ -58,6 +58,8 @@ pub struct LoopParams {
     pub completion_gates_enabled: bool,
     /// #7510: the profile's cache seam; `Base` sends what it sent before.
     pub cache: crate::profile::CachePreference,
+    // #9667: the native id a resumed session must report again; `None` makes a new one per run.
+    pub session_tag: Option<String>,
 }
 
 /// Stream event carrying one auto-compaction record (#796); persisted as a
@@ -858,6 +860,7 @@ async fn send_handoff_gate(
 }
 
 /// The output-token cap for one request over `history`.
+#[cfg(test)]
 fn request_max_tokens_for(
     history: &[ChatMessage],
     token_limit: u64,
@@ -865,9 +868,25 @@ fn request_max_tokens_for(
     final_answer_retry_turn: bool,
     length_act_retry_cap: Option<u64>,
 ) -> u64 {
+    request_max_tokens_with_caps(
+        history,
+        token_limit,
+        step_output_cap,
+        final_answer_retry_turn.then_some(FINAL_ANSWER_RETRY_MAX_TOKENS),
+        length_act_retry_cap,
+    )
+}
+
+fn request_max_tokens_with_caps(
+    history: &[ChatMessage],
+    token_limit: u64,
+    step_output_cap: u64,
+    final_answer_retry_cap: Option<u64>,
+    length_act_retry_cap: Option<u64>,
+) -> u64 {
     let effective_max_tokens = estimate_remaining_tokens(history, token_limit);
-    if final_answer_retry_turn {
-        effective_max_tokens.min(FINAL_ANSWER_RETRY_MAX_TOKENS)
+    if let Some(cap) = final_answer_retry_cap {
+        effective_max_tokens.min(cap)
     } else if let Some(cap) = length_act_retry_cap {
         // #4028: never below the normal ceiling, so the retry is a real increase.
         effective_max_tokens.min(cap.max(step_output_cap))
@@ -945,9 +964,10 @@ pub async fn run_loop(
         completion_gates,
         completion_gates_enabled,
         cache,
+        session_tag,
     } = params;
     let cache = crate::cache_hygiene::CacheHygiene::of(cache);
-    let session_tag = uuid::Uuid::new_v4().to_string();
+    let session_tag = session_tag.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let _process_turn = tools.process_turn_guard().await;
 
     // Phase A: Initialize conversation history
@@ -1036,7 +1056,16 @@ pub async fn run_loop(
     // and a lower reasoning effort.
     let mut length_act_retries = 0_u32;
     let mut length_act_retry_pending = false;
-    let recovery_cap = recovery_call_output_cap(tools.recovery_max_output_tokens());
+    let profile_output_caps = provider.output_token_caps();
+    let recovery_cap = match (tools.recovery_max_output_tokens(), profile_output_caps) {
+        (Some(knob), _) => u64::from(knob),
+        (None, Some((_, recovery))) => u64::from(recovery),
+        (None, None) => recovery_call_output_cap(None),
+    };
+    let final_answer_cap = profile_output_caps
+        .map_or(FINAL_ANSWER_RETRY_MAX_TOKENS, |(_, recovery)| {
+            u64::from(recovery)
+        });
     let mut gate_retry_pending = false;
     let mut completion_gate_attempts = 0_u32;
     let mut last_completion_gate_failure: Option<CompletionGateFailure> = None;
@@ -1356,11 +1385,15 @@ pub async fn run_loop(
                 tool_specs.clear();
             }
         }
-        let mut step_output_cap = call_output_token_cap(provider);
+        let mut step_output_cap = profile_output_caps.map_or_else(
+            || call_output_token_cap(provider),
+            |(normal, _)| u64::from(normal),
+        );
         if !tool_specs.is_empty()
             && !tool_choice_none
             && !refuse_every_tool
             && reset_recap.is_none()
+            && profile_output_caps.is_none()
         {
             step_output_cap =
                 tool_step_output_token_cap(step_output_cap, &provider.provider_name(), &model);
@@ -1368,11 +1401,11 @@ pub async fn run_loop(
         let recap_cap = reset_recap
             .and_then(|_| crate::compaction_reset::recap_max_tokens(&compaction, &model));
         let request_max_tokens = |history: &[ChatMessage]| {
-            let max_tokens = request_max_tokens_for(
+            let max_tokens = request_max_tokens_with_caps(
                 history,
                 token_limit,
                 step_output_cap,
-                final_answer_retry_turn,
+                final_answer_retry_turn.then_some(final_answer_cap),
                 length_act_retry_turn.then_some(recovery_cap),
             );
             recap_cap.map_or(max_tokens, |cap| max_tokens.min(u64::from(cap))) as u32
@@ -3428,6 +3461,7 @@ pub(crate) mod port_tests {
         /// #7504: every front an admission recorded, in order.
         fronts: Arc<Mutex<Vec<CallTelemetry>>>,
         single_request: bool,
+        output_token_caps: Option<(u32, u32)>,
     }
 
     struct ScriptedAdmission {
@@ -3479,6 +3513,9 @@ pub(crate) mod port_tests {
         }
         fn default_max_output_tokens(&self) -> Option<u32> {
             None
+        }
+        fn output_token_caps(&self) -> Option<(u32, u32)> {
+            self.output_token_caps
         }
         fn hosted_capabilities(&self, model: &str) -> HostedCapabilities {
             use crate::route_capabilities::RouteCapabilities;
@@ -3775,6 +3812,7 @@ pub(crate) mod port_tests {
             completion_gates: None,
             completion_gates_enabled: true,
             cache: Default::default(),
+            session_tag: None,
         }
     }
 
@@ -3952,6 +3990,7 @@ pub(crate) mod port_tests {
             summary,
             fronts: Arc::default(),
             single_request: false,
+            output_token_caps: None,
         };
         let (tx, mut rx) = mpsc::channel(256);
         let outcome = run_loop(&model, tools, params, tx, cancel, None).await;
@@ -4681,6 +4720,7 @@ pub(crate) mod port_tests {
             summary: None,
             fronts: Arc::clone(&fronts),
             single_request: false,
+            output_token_caps: None,
         };
         let (tx, _rx) = mpsc::channel(256);
         run_loop(&model, tools, params(), tx, CancellationToken::new(), None)
@@ -5083,6 +5123,7 @@ pub(crate) mod port_tests {
             summary: None,
             fronts: Arc::default(),
             single_request: true,
+            output_token_caps: None,
         };
         let (tx, mut rx) = mpsc::channel(256);
         run_loop(
@@ -5109,6 +5150,54 @@ pub(crate) mod port_tests {
             result.data["stop_reason"],
             rsi_common::bench_profile::EVIDENCE_ONLY_NO_ANSWER
         );
+    }
+
+    // #9671: profile output caps control normal, length-stop recovery and final-answer retry calls, including values below 8,192 or above 32,768.
+    #[tokio::test]
+    async fn profile_output_token_caps_govern_normal_recovery_and_final_answer_calls_9671() {
+        for (caps, expected_normal, expected_recovery) in [
+            ((713, 713), 713, 713),
+            ((4_096, 16_384), 4_096, 16_384),
+            ((8_192, 65_536), 8_192, 65_536),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let model = ScriptedModel {
+                results: Mutex::new(
+                    vec![
+                        Ok(length_stop("")),
+                        Ok(length_stop("")),
+                        Ok(length_stop("")),
+                        Ok(response("done", Vec::new())),
+                    ]
+                    .into(),
+                ),
+                partials: None,
+                requests: Arc::clone(&requests),
+                settled: Arc::new(Mutex::new(Vec::new())),
+                journal: Arc::new(Mutex::new(Vec::new())),
+                summary: None,
+                fronts: Arc::default(),
+                single_request: false,
+                output_token_caps: Some(caps),
+            };
+            let (tx, _rx) = mpsc::channel(256);
+            run_loop(
+                &model,
+                Arc::new(EchoTools::default()),
+                params(),
+                tx,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 4, "{caps:?}");
+            assert_eq!(sent[0].max_tokens, Some(expected_normal), "{caps:?}");
+            assert_eq!(sent[1].max_tokens, Some(expected_recovery), "{caps:?}");
+            assert_eq!(sent[2].max_tokens, Some(expected_recovery), "{caps:?}");
+            assert_eq!(sent[3].max_tokens, Some(expected_recovery), "{caps:?}");
+        }
     }
 
     /// #4028: recoveries are bounded; a tool call resets the count, and once the
@@ -6659,6 +6748,7 @@ pub(crate) mod port_tests {
             summary: Some("never asked".into()),
             fronts: Arc::clone(&fronts),
             single_request: false,
+            output_token_caps: None,
         };
         let mut params = params();
         params.max_iterations = 10;
@@ -6800,6 +6890,7 @@ pub(crate) mod port_tests {
             summary: Some("never asked".into()),
             fronts: Arc::clone(&fronts),
             single_request: false,
+            output_token_caps: None,
         };
         let mut params = params();
         params.model = model_id.into();
@@ -7097,6 +7188,7 @@ pub(crate) mod port_tests {
             summary: Some("never asked".into()),
             fronts: Arc::new(Mutex::new(Vec::new())),
             single_request: false,
+            output_token_caps: None,
         };
         let mut params = params();
         params.max_iterations = 10;

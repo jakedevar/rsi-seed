@@ -30,6 +30,8 @@ pub struct OpenAiApiProvider {
     /// #7510: OpenRouter's cache hints (`session_id`, `cache_control`), dropped
     /// once the route refuses one. `None` on every other route.
     cache_hints: Option<errors::FieldLatch>,
+    // #9671: profile hard ceiling on every request sent through a catalog route.
+    max_output_tokens_ceiling: Option<u32>,
 }
 
 /// #7510: OpenRouter refused a cache hint in this daemon process.
@@ -92,11 +94,15 @@ impl OpenAiApiProvider {
             .header("content-type", "application/json")
             .json(&body)
             .timeout(crate::harness_api::net::total_timeout(request.stream));
-        let key = self.credential.current().ok_or_else(|| {
-            DaemonError::OpenAiApiError("OpenRouter credential unavailable".to_string())
-        })?;
-        let fingerprint = key.fingerprint();
-        req = req.bearer_auth(key.expose());
+        let key = self.credential.current();
+        let fingerprint = key.as_ref().map(crate::vault::SecretString::fingerprint);
+        if let Some(key) = key {
+            req = req.bearer_auth(key.expose());
+        } else if !matches!(self.credential, ApiCredential::None) {
+            return Err(DaemonError::OpenAiApiError(
+                "route credential unavailable".into(),
+            ));
+        }
         let response = execution
             .bind_http(
                 rsid_store::model_control::registry::RuntimeExecutionRoute::SessionHarnessOpenRouterHttp,
@@ -105,7 +111,7 @@ impl OpenAiApiProvider {
             .send("OpenRouter")
             .await
             .map_err(errors::transport)?;
-        Ok((response, Some(fingerprint), cache_hints))
+        Ok((response, fingerprint, cache_hints))
     }
     pub fn new(explicit_key: Option<&str>) -> Result<Self> {
         let credential = ApiCredential::for_slot(explicit_key, Some(crate::vault::Slot::Openai));
@@ -122,6 +128,7 @@ impl OpenAiApiProvider {
                 rsid_store::model_control::registry::RuntimeExecutionRoute::SessionHarnessOpenAiHttp,
             replay_reasoning: false,
             cache_hints: None,
+            max_output_tokens_ceiling: None,
             quirks: ProviderQuirks {
                 native_tools: true,
                 ..Default::default()
@@ -147,6 +154,7 @@ impl OpenAiApiProvider {
                 rsid_store::model_control::registry::RuntimeExecutionRoute::SessionHarnessOpenAiHttp,
             replay_reasoning: false,
             cache_hints: None,
+            max_output_tokens_ceiling: None,
         })
     }
 
@@ -168,19 +176,66 @@ impl OpenAiApiProvider {
     }
 
     pub fn openrouter() -> Result<Self> {
-        let mut provider = Self::with_config(
+        Self::openrouter_with(
             crate::openrouter::OPENROUTER_API_BASE_URL.to_string(),
             ApiCredential::for_slot_only(crate::vault::Slot::Openrouter),
+        )
+    }
+
+    pub(crate) fn catalog_route(
+        base_url: String,
+        credential: ApiCredential,
+        quirks: ProviderQuirks,
+        max_output_tokens: u32,
+    ) -> Result<Self> {
+        use crate::harness_api::net::{CONNECT_TIMEOUT, OVERALL_CAP};
+        let http = rsi_common::http_client::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(OVERALL_CAP)
+            .build()
+            .map_err(|e| DaemonError::Process(format!("HTTP client build error: {e}")))?;
+        Ok(Self::chat_completions(
+            http,
+            base_url,
+            credential,
+            quirks,
+            Some(max_output_tokens),
+        ))
+    }
+
+    fn openrouter_with(base_url: String, credential: ApiCredential) -> Result<Self> {
+        Ok(Self::chat_completions(
+            crate::harness_api::net::client()?,
+            base_url,
+            credential,
             ProviderQuirks {
                 native_tools: true,
                 ..Default::default()
             },
-        )?;
-        provider.execution_route =
-            rsid_store::model_control::registry::RuntimeExecutionRoute::SessionHarnessOpenRouterHttp;
-        provider.replay_reasoning = true;
-        provider.cache_hints = Some(openrouter_cache_hints(&OPENROUTER_CACHE_HINTS_REFUSED));
-        Ok(provider)
+            None,
+        ))
+    }
+
+    fn chat_completions(
+        http: reqwest::Client,
+        base_url: String,
+        credential: ApiCredential,
+        quirks: ProviderQuirks,
+        max_output_tokens_ceiling: Option<u32>,
+    ) -> Self {
+        Self {
+            http,
+            credential,
+            base_url,
+            quirks,
+            execution_route:
+                rsid_store::model_control::registry::RuntimeExecutionRoute::SessionHarnessOpenRouterHttp,
+            replay_reasoning: true,
+            cache_hints: Some(openrouter_cache_hints(&OPENROUTER_CACHE_HINTS_REFUSED)),
+            max_output_tokens_ceiling,
+        }
     }
 
     /// #5962: the route's reasoning field. OpenRouter normalises it under
@@ -232,7 +287,7 @@ impl OpenAiApiProvider {
         } else {
             ReasoningEffortWire::None
         };
-        let body = openai_wire::build_request_body(
+        let mut body = openai_wire::build_request_body(
             request,
             &openai_wire::ChatCompletionsWire {
                 merge_system_into_user: self.quirks.merge_system_into_user,
@@ -247,6 +302,14 @@ impl OpenAiApiProvider {
                 reasoning_effort_wire: &|effort| reasoning_effort.wire_value(effort),
             },
         );
+        if let Some(ceiling) = self.max_output_tokens_ceiling {
+            let field = self.quirks.max_tokens_field.field_name();
+            let requested = request
+                .max_tokens
+                .or(self.quirks.default_max_output_tokens)
+                .unwrap_or(ceiling);
+            body[field] = serde_json::json!(requested.min(ceiling));
+        }
         rsid_harness::effort_trace::trace_effort_on_wire(
             if route.reasoning == ReasoningField::OpenRouterReasoning {
                 rsid_harness::effort_trace::EffortRoute::OpenRouter
@@ -323,7 +386,10 @@ impl ApiProvider for OpenAiApiProvider {
             &chunk_tx,
             cancel,
             StreamBudget::for_max_output_tokens(
-                request.max_tokens.or(self.default_max_output_tokens()),
+                request
+                    .max_tokens
+                    .or(self.default_max_output_tokens())
+                    .map(|n| self.max_output_tokens_ceiling.map_or(n, |cap| n.min(cap))),
             ),
         )
         .await?;
@@ -779,6 +845,47 @@ mod route_tests {
         assert!(plain.build_request_body(&req).get("tool_choice").is_none());
         assert_eq!(mercury.default_max_output_tokens(), Some(16_384));
         assert_eq!(plain.default_max_output_tokens(), None);
+    }
+
+    // #9671: a catalog route lets recovery calls reach its ceiling while keeping smaller-capped profiles bounded.
+    #[test]
+    fn catalog_route_allows_recovery_ceiling_and_clamps_above_it_9671() {
+        let shipped = OpenAiApiProvider::catalog_route(
+            "http://127.0.0.1:1/api/v1".into(),
+            ApiCredential::None,
+            ProviderQuirks {
+                native_tools: true,
+                default_max_output_tokens: Some(8_192),
+                ..Default::default()
+            },
+            32_768,
+        )
+        .unwrap();
+        let mut req = request(vec![ChatMessage::user("go")]);
+        req.max_tokens = Some(8_192);
+        assert_eq!(shipped.build_request_body(&req)["max_tokens"], 8_192);
+        req.max_tokens = Some(32_768);
+        assert_eq!(shipped.build_request_body(&req)["max_tokens"], 32_768);
+        req.max_tokens = Some(65_536);
+        assert_eq!(shipped.build_request_body(&req)["max_tokens"], 32_768);
+
+        let bounded = OpenAiApiProvider::catalog_route(
+            "http://127.0.0.1:1/api/v1".into(),
+            ApiCredential::None,
+            ProviderQuirks {
+                native_tools: true,
+                max_tokens_field:
+                    rsid_store::store_support::compatible_table::MaxTokensField::MaxCompletionTokens,
+                default_max_output_tokens: Some(713),
+                ..Default::default()
+            },
+            713,
+        )
+        .unwrap();
+        req.max_tokens = Some(32_768);
+        let body = bounded.build_request_body(&req);
+        assert_eq!(body["max_completion_tokens"], 713);
+        assert!(body.get("max_tokens").is_none());
     }
 
     #[test]

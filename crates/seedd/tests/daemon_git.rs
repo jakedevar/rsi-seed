@@ -18,6 +18,8 @@ mod support;
 #[allow(dead_code)]
 mod daemon_git;
 
+#[cfg(target_os = "linux")]
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -61,6 +63,45 @@ fn daemon_git_in(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Out
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
+}
+
+// #9672: Ubuntu 24.04's git reads /dev/urandom before it can work in a repository.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_daemons_git_may_read_the_kernels_random_device() {
+    let read = || {
+        let mut bytes = [0_u8; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)
+    };
+    read().expect("the host has a readable random device");
+    daemon_git::under_system_rules(read).expect("the confinement lets git read /dev/urandom");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_daemons_git_gets_nothing_else_from_the_device_directory() {
+    fn write(path: &str) -> std::io::Result<()> {
+        std::fs::OpenOptions::new().write(true).open(path).map(drop)
+    }
+    fn read(path: &str) -> std::io::Result<()> {
+        std::fs::File::open(path).map(drop)
+    }
+    fn list(path: &str) -> std::io::Result<()> {
+        std::fs::read_dir(path).map(drop)
+    }
+    let refused: [(fn(&str) -> std::io::Result<()>, &str); 5] = [
+        (write, "/dev/urandom"),
+        (read, "/dev/random"),
+        (read, "/dev/zero"),
+        (write, "/dev/zero"),
+        (list, "/dev"),
+    ];
+    for (attempt, path) in refused {
+        attempt(path).expect("the host itself allows it");
+        let error = daemon_git::under_system_rules(|| attempt(path))
+            .expect_err("the confinement refuses it");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{path}");
+    }
 }
 
 #[test]

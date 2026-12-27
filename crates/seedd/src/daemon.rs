@@ -252,6 +252,7 @@ impl Daemon {
         identity::initialize_process_ownership_namespace(&bound.socket)?;
 
         let config = Config::from_env();
+        rsid_providers::harness_loop::initialize();
         let runtime = RuntimeConfig::from_config(&config);
         // #9591: open `seed.db` via the Seed-owned baseline schema entrypoint
         // so `seedd` skips the 238 legacy startup migrations and catalog validators.

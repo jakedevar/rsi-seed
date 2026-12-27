@@ -215,6 +215,10 @@ pub trait ModelPort: SummaryTransport {
     fn supports_streaming(&self) -> bool;
     fn accepts_tool_choice_none(&self) -> bool;
     fn default_max_output_tokens(&self) -> Option<u32>;
+    // #9671: profile-declared (normal, recovery/final-answer) output caps; `None` keeps loop defaults.
+    fn output_token_caps(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn hosted_capabilities(&self, model: &str) -> HostedCapabilities;
     /// #7536: the route declares hidden tools with `defer_loading` and expands a
     /// `tool_search` hit from a `tool_reference` block
