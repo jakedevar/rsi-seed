@@ -91,6 +91,7 @@ pub fn stage_bundle_with<'a>(
         let dst = bundle.join(name);
         fs::copy(source.join(name), &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        super::staged::ready(&dst);
         let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
         sums.push_str(&format!("{digest}  {name}\n"));
     }

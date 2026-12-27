@@ -966,7 +966,7 @@ fn launch_params(query: &str, working_dir: &Path) -> Value {
 }
 
 fn settled(client: &mut support::Client, session_id: Uuid, turns: u32) -> Session {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let session: Session = client.read("GetSession", json!({ "session_id": session_id }));
         if session.status == SessionStatus::Completed && session.num_turns.unwrap_or(0) >= turns {

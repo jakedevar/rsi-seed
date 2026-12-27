@@ -8,6 +8,7 @@
 #![allow(dead_code)] // each test file uses part of it
 
 pub mod bundle;
+pub mod staged;
 
 #[path = "../../../rsi-common/tests/support/isolate.rs"]
 #[cfg(target_os = "linux")]
@@ -16,6 +17,7 @@ pub mod isolate;
 #[path = "isolate_unsupported.rs"]
 pub mod isolate;
 
+use staged::StagedCommand;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -25,6 +27,50 @@ use std::time::{Duration, Instant};
 
 use rsi_common::rpc::{RpcError, RpcRequest, RpcResponse};
 use serde_json::Value;
+
+// Loaded hosts can take longer than a minute to start a daemon. Successful
+// probes return immediately. Timing assertions keep their own limits.
+pub const DAEMON_WAIT: Duration = Duration::from_secs(120);
+
+/// A launcher can fail before it creates the socket or starts a session.
+pub fn check_launcher(child: &mut Child) {
+    if let Some(status) = child.try_wait().expect("poll launcher") {
+        let stderr = child
+            .stderr
+            .take()
+            .and_then(|pipe| std::io::read_to_string(pipe).ok());
+        panic!(
+            "launcher exited during startup ({status}):\n{}",
+            stderr.unwrap_or_default()
+        );
+    }
+}
+
+pub fn wait_for_socket(socket: &Path, stderr: &Path, mut exited: impl FnMut() -> Option<String>) {
+    let deadline = Instant::now() + DAEMON_WAIT;
+    while UnixStream::connect(socket).is_err() {
+        if let Some(status) = exited() {
+            panic!(
+                "seedd exited before listening on {} ({status}):\n{}",
+                socket.display(),
+                std::fs::read_to_string(stderr).unwrap_or_default()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "seedd did not listen on {} within {DAEMON_WAIT:?}:\n{}",
+            socket.display(),
+            std::fs::read_to_string(stderr).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn wait_for_daemon(child: &mut Child, socket: &Path, stderr: &Path) {
+    wait_for_socket(socket, stderr, || {
+        child.try_wait().expect("poll seedd").map(|s| s.to_string())
+    });
+}
 
 /// A stand-in `claude`: it records how it was called, then prints one turn of
 /// the stream-json protocol. With `--resume <id>` it continues that native
@@ -215,6 +261,7 @@ impl Instance {
         let fake = bin.join("claude");
         std::fs::write(&fake, FAKE_CLAUDE).expect("fake claude");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        staged::ready(&fake);
         let home = root.join("seed-home");
         let executable = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
         // #1402: isolate_with masks the old harness home before exec. A
@@ -274,27 +321,9 @@ impl Instance {
         let isolated = isolate::isolate_with(&mut command, &self.root, true, own)
             .expect("the private namespace");
         assert_eq!(isolated.root, self.root, "the scratch root is canonical");
-        let child = command.spawn().expect("spawn seedd");
-        self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if UnixStream::connect(&self.socket).is_ok() {
-                return;
-            }
-            if let Some(status) = self
-                .child
-                .as_mut()
-                .and_then(|child| child.try_wait().ok().flatten())
-            {
-                panic!("seedd exited at start-up ({status}):\n{}", self.stderr());
-            }
-            assert!(
-                Instant::now() < deadline,
-                "seedd did not listen within 60 s:\n{}",
-                self.stderr()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let child = command.spawn_staged().expect("spawn seedd");
+        let child = self.child.insert(child);
+        wait_for_daemon(child, &self.socket, &self.stderr_path);
     }
 
     pub fn pid(&self) -> u32 {
@@ -320,9 +349,10 @@ impl Instance {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).expect("signal seedd");
     }
 
-    fn wait(&mut self, within: Duration) -> ExitStatus {
+    /// Wait for a daemon that was already signalled externally to exit.
+    pub fn wait_exit(&mut self) -> ExitStatus {
         let mut child = self.child.take().expect("running");
-        let deadline = Instant::now() + within;
+        let deadline = Instant::now() + DAEMON_WAIT;
         loop {
             if let Some(status) = child.try_wait().expect("wait for seedd") {
                 return status;
@@ -330,7 +360,10 @@ impl Instance {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("seedd did not stop within {within:?}:\n{}", self.stderr());
+                panic!(
+                    "seedd did not stop within {DAEMON_WAIT:?}:\n{}",
+                    self.stderr()
+                );
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -339,18 +372,13 @@ impl Instance {
     /// A termination signal, as an operator or a service manager sends it.
     pub fn stop(&mut self) -> ExitStatus {
         self.signal(nix::sys::signal::Signal::SIGTERM);
-        self.wait(Duration::from_secs(30))
-    }
-
-    /// Wait for a daemon that was already signalled externally to exit.
-    pub fn wait_exit(&mut self, within: Duration) -> ExitStatus {
-        self.wait(within)
+        self.wait_exit()
     }
 
     /// The daemon dies without any chance to settle anything.
     pub fn kill_hard(&mut self) -> ExitStatus {
         self.signal(nix::sys::signal::Signal::SIGKILL);
-        self.wait(Duration::from_secs(30))
+        self.wait_exit()
     }
 }
 
@@ -381,9 +409,8 @@ impl Client {
 
     pub fn keyless(socket: &Path) -> Self {
         let stream = UnixStream::connect(socket).expect("connect to the seed socket");
-        // The terminal gives up a start-up step after 10 s of silence.
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(DAEMON_WAIT))
             .expect("read timeout");
         Self {
             stream: BufReader::new(stream),
@@ -400,10 +427,12 @@ impl Client {
         stream.write_all(b"\n").expect("write newline");
         stream.flush().expect("flush");
         let mut reply = String::new();
-        let read = self
-            .stream
-            .read_line(&mut reply)
-            .unwrap_or_else(|error| panic!("no reply to {} within 10 s: {error}", request.method));
+        let read = self.stream.read_line(&mut reply).unwrap_or_else(|error| {
+            panic!(
+                "no reply to {} within {DAEMON_WAIT:?}: {error}",
+                request.method
+            )
+        });
         assert!(
             read > 0,
             "the daemon closed the connection on {}",
@@ -534,6 +563,7 @@ impl Instance {
         let fake = self.bin.join("claude");
         std::fs::write(&fake, script).expect("stand-in provider");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        staged::ready(&fake);
     }
 }
 
@@ -629,16 +659,16 @@ pub fn on_memory_filesystem(path: &Path) -> bool {
 }
 
 /// Run a command that is expected to end by itself: its output, or `None`
-/// (and the process killed) when it is still running after `within`. For a
+/// (and the process killed) when it is still running after `DAEMON_WAIT`. For a
 /// daemon that must refuse to start.
-pub fn run_until_exit(command: &mut Command, within: Duration) -> Option<std::process::Output> {
+pub fn run_until_exit(command: &mut Command) -> Option<std::process::Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_staged()
         .expect("spawn");
-    let deadline = Instant::now() + within;
+    let deadline = Instant::now() + DAEMON_WAIT;
     loop {
         if child.try_wait().expect("wait").is_some() {
             return Some(child.wait_with_output().expect("output"));

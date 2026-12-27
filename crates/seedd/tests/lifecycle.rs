@@ -126,7 +126,7 @@ fn poll(client: &mut Client, session_id: Uuid, since: Option<i32>) -> Vec<Conver
 }
 
 fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(found) = probe() {
             return found;
@@ -956,7 +956,7 @@ fn event_store_error_stops_provider_and_closes_post_spawn_error_and_abort_window
     let db_for_lock = db_path.clone();
     let daemon_pid = one.pid();
     let locker = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + support::DAEMON_WAIT;
         while !pid5_path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -993,12 +993,84 @@ fn event_store_error_stops_provider_and_closes_post_spawn_error_and_abort_window
     let _ = caller.join();
     drop(client);
     // Reap seedd (SIGTERM was already sent by locker).
-    let status = one.wait_exit(Duration::from_secs(30));
+    let status = one.wait_exit();
     assert!(status.success(), "seedd exit: {status}: {}", one.stderr());
     let pid5 = read_file(&one.bin, &pid_abort_name);
     wait_for(
         "review warning 3: aborted post-spawn provider to be dead",
         || (!process_alive(&pid5)).then_some(()),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn staged_start_waits_for_inherited_writer() {
+    let scratch = scratch();
+    let program = scratch.path().join("program");
+    std::fs::copy("/bin/true", &program).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&program)
+        .unwrap();
+    // The child holds the inherited write descriptor until we close its stdin.
+    let mut holder = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .spawn()
+        .unwrap();
+    let mut attempts = 0;
+    let started = support::staged::start(|| {
+        attempts += 1;
+        let result = Command::new(&program).spawn();
+        if attempts == 1 {
+            drop(holder.stdin.take());
+            assert_eq!(
+                result.as_ref().unwrap_err().kind(),
+                std::io::ErrorKind::ExecutableFileBusy
+            );
+        }
+        result
+    });
+    assert!(holder.wait().unwrap().success());
+    assert!(
+        started
+            .expect("start staged program")
+            .wait()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn wait_socket(dir: &Path) {
+    let pid = read_file(dir, "daemon.pid");
+    let sock = dir.join("home/daemon.sock");
+    support::wait_for_socket(&sock, &dir.join("seedd.stderr"), || {
+        (!process_alive(&pid)).then(|| format!("pid {}", pid.trim()))
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_wait_reports_early_exit() {
+    let scratch = scratch();
+    let dir = scratch.path();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "echo 'stand-in failed before listen' >&2; exit 1"])
+        .stderr(std::fs::File::create(dir.join("seedd.stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    std::fs::write(dir.join("daemon.pid"), child.id().to_string()).unwrap();
+    assert!(!child.wait().unwrap().success());
+    let panic = std::panic::catch_unwind(|| wait_socket(dir)).expect_err("dead daemon");
+    let message = panic.downcast_ref::<String>().expect("startup diagnostic");
+    assert!(
+        message.contains("seedd exited before listening"),
+        "{message}"
+    );
+    assert!(
+        message.contains("stand-in failed before listen"),
+        "{message}"
     );
 }
 
@@ -1024,6 +1096,7 @@ fn startup_recovery_stops_live_provider_and_closes_warning_2_without_touching_si
     let seedd_bin = base.join("seedd-bin");
     std::fs::copy(env!("CARGO_BIN_EXE_seedd"), &seedd_bin).expect("copy seedd");
     std::fs::set_permissions(&seedd_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    support::staged::ready(&seedd_bin);
 
     // Prepare fake cgroup-view and scope-aware systemd-run / systemctl stubs.
     let cgroup_view = base.join("cgroup-view");
@@ -1107,6 +1180,8 @@ exit 0
         .expect("chmod");
     std::fs::set_permissions(&systemctl_stub, std::fs::Permissions::from_mode(0o755))
         .expect("chmod");
+    support::staged::ready(&systemd_run_stub);
+    support::staged::ready(&systemctl_stub);
 
     // Set up homes A and B.
     for name in ["a", "b"] {
@@ -1116,6 +1191,7 @@ exit 0
         let fake = dir.join("bin/claude");
         std::fs::write(&fake, FAKE_CLAUDE).expect("fake claude");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        support::staged::ready(&fake);
     }
 
     let cgroup_text = std::fs::read_to_string("/proc/self/cgroup").expect("cgroup");
@@ -1162,7 +1238,6 @@ done
         seedd = seedd_bin.display()
     );
     std::fs::write(&ctl_script, ctl_body).expect("controller");
-    std::fs::set_permissions(&ctl_script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let mut bwrap = Command::new("/usr/bin/bwrap");
     bwrap
@@ -1201,6 +1276,7 @@ done
         .arg(&systemctl_stub)
         .arg("/usr/bin/systemctl")
         .arg("--")
+        .arg("/bin/sh")
         .arg(&ctl_script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1218,14 +1294,6 @@ done
         reply
     };
 
-    let wait_socket = |sock: &Path| {
-        wait_for(&format!("socket {}", sock.display()), || {
-            std::os::unix::net::UnixStream::connect(sock)
-                .ok()
-                .map(|_| ())
-        });
-    };
-
     let a_dir = base.join("a");
     let b_dir = base.join("b");
     let a_sock = a_dir.join("home/daemon.sock");
@@ -1234,8 +1302,8 @@ done
     // Start both A and B inside the shared masked namespace.
     assert!(send_ctl("start a").starts_with("STARTED a "));
     assert!(send_ctl("start b").starts_with("STARTED b "));
-    wait_socket(&a_sock);
-    wait_socket(&b_sock);
+    wait_socket(&a_dir);
+    wait_socket(&b_dir);
 
     let mut client_a = Client::connect(&a_sock);
     let mut client_b = Client::connect(&b_sock);
@@ -1274,7 +1342,7 @@ done
 
     // Restart A: Outcome 5 stops scope A + kills pid_a, settles sid_a, does NOT touch B!
     assert!(send_ctl("start a").starts_with("STARTED a "));
-    wait_socket(&a_sock);
+    wait_socket(&a_dir);
     let mut client_a = Client::connect(&a_sock);
 
     wait_for("provider A stopped by startup recovery", || {
@@ -1351,7 +1419,7 @@ done
     // Restart A: recovery must find inv_w2 from `model_invocations`, stop its scope + kill pid_w2,
     // and close inv_w2!
     assert!(send_ctl("start a").starts_with("STARTED a "));
-    wait_socket(&a_sock);
+    wait_socket(&a_dir);
     let mut client_a = Client::connect(&a_sock);
     wait_for(
         "review warning 2: provider stopped even though sessions.status was Completed",
@@ -1389,7 +1457,7 @@ done
     drop(client_a);
     assert!(send_ctl("stop a").starts_with("STOPPED a "));
     assert!(send_ctl("start a").starts_with("STARTED a "));
-    wait_socket(&a_sock);
+    wait_socket(&a_dir);
     let mut client_a = Client::connect(&a_sock);
     let mc_stuck: ModelControlStatusReport =
         client_a.read("GetModelControlStatus", json!({ "recent_limit": 8 }));
@@ -2032,6 +2100,7 @@ fn copied_live_home_preserves_foreign_scope_and_uninvoked_and_refuses_hard_recov
     let seedd_bin = base.join("seedd-bin");
     std::fs::copy(env!("CARGO_BIN_EXE_seedd"), &seedd_bin).expect("copy seedd");
     std::fs::set_permissions(&seedd_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    support::staged::ready(&seedd_bin);
 
     let cgroup_view = base.join("cgroup-view");
     let slice_dir = cgroup_view
@@ -2117,6 +2186,8 @@ exit 0
         .expect("chmod");
     std::fs::set_permissions(&systemctl_stub, std::fs::Permissions::from_mode(0o755))
         .expect("chmod");
+    support::staged::ready(&systemd_run_stub);
+    support::staged::ready(&systemctl_stub);
 
     for name in ["a", "b", "c", "d"] {
         let dir = base.join(name);
@@ -2125,6 +2196,7 @@ exit 0
         let fake = dir.join("bin/claude");
         std::fs::write(&fake, FAKE_CLAUDE).expect("fake claude");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        support::staged::ready(&fake);
     }
 
     let cgroup_text = std::fs::read_to_string("/proc/self/cgroup").expect("cgroup");
@@ -2166,7 +2238,6 @@ done
         seedd = seedd_bin.display()
     );
     std::fs::write(&ctl_script, ctl_body).expect("ctl");
-    std::fs::set_permissions(&ctl_script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let mut bwrap = Command::new("/usr/bin/bwrap");
     bwrap
@@ -2205,6 +2276,7 @@ done
         .arg(&systemctl_stub)
         .arg("/usr/bin/systemctl")
         .arg("--")
+        .arg("/bin/sh")
         .arg(&ctl_script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2221,13 +2293,6 @@ done
         ctl_out.read_line(&mut reply).expect("read ctl");
         reply
     };
-    let wait_socket = |sock: &Path| {
-        wait_for(&format!("socket {}", sock.display()), || {
-            std::os::unix::net::UnixStream::connect(sock)
-                .ok()
-                .map(|_| ())
-        });
-    };
 
     let a_dir = base.join("a");
     let b_dir = base.join("b");
@@ -2239,7 +2304,7 @@ done
 
     // 1. Start live Daemon A and launch a holding turn (creating real scope + DB rows).
     assert!(send_ctl("start a").starts_with("STARTED a "));
-    wait_socket(&a_sock);
+    wait_socket(&a_dir);
     let mut client_a = Client::connect(&a_sock);
     run_unfenced(&mut client_a);
     let sid_a = launch(
@@ -2270,7 +2335,7 @@ done
 
     // Start Daemon C on the copied home: MUST NOT kill A's scope, MUST preserve s_a & inv_a!
     assert!(send_ctl("start c").starts_with("STARTED c "));
-    wait_socket(&c_sock);
+    wait_socket(&c_dir);
     let mut client_c = Client::connect(&c_sock);
 
     assert!(
@@ -2440,7 +2505,7 @@ done
     // 3. W2: Starting/Running row with model_invocation_id = NULL is NOT settled
     //    when a live foreign scope carries SEED_SESSION_ID == sid_b.
     assert!(send_ctl("start b").starts_with("STARTED b "));
-    wait_socket(&b_sock);
+    wait_socket(&b_dir);
     let mut client_b = Client::connect(&b_sock);
     run_unfenced(&mut client_b);
     let sid_b = launch(
@@ -2475,7 +2540,7 @@ done
         assert_eq!(store.session_model_invocation_id(sid_b).unwrap(), None);
     }
     assert!(send_ctl("start c").starts_with("STARTED c "));
-    wait_socket(&c_sock);
+    wait_socket(&c_dir);
     let mut client_c = Client::connect(&c_sock);
     assert!(
         process_alive(&pid_b),

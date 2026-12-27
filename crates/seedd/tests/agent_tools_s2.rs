@@ -3,8 +3,6 @@
 // #9639: durable idempotency, `BoardCommit`, `Agent{GetIssue,ListIssues,CreateIssue,UpdateIssue,UpdateIssueStatus}`,
 // #9639: and `seed-agent-mcp --seed` 6-tool catalog parity.
 
-// #9639: Gate `support` under `target_os = "linux"` so Darwin builds emit zero unused warnings.
-#[cfg(target_os = "linux")]
 mod support;
 
 // #9649: Shared sibling-binary probe fixing Kaizen #9645 stale target-pool MCP binaries.
@@ -106,7 +104,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -290,7 +288,7 @@ fn subscribe_board(instance: &Instance, view: &Path) -> BufReader<UnixStream> {
     set_peer_cgroup(view, "0::/\n");
     let mut stream = UnixStream::connect(&instance.socket).expect("connect subscribe");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("set read timeout");
     let request = instance.operator_request(
         "Subscribe",

@@ -177,7 +177,7 @@ fn a_launch_whose_repository_is_kept_in_the_old_harness_is_refused_before_anythi
         session_id: Uuid,
     }
     let launched: Launched = client.read("LaunchSession", launch_params("say pong", &ordinary));
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let session: Session =
             client.read("GetSession", json!({ "session_id": launched.session_id }));
@@ -217,7 +217,6 @@ fn a_sandbox_base_that_leaves_the_seed_home_is_refused_before_anything_is_made()
                 "SEED_SANDBOX_BASE",
                 home.join("..").join("outside").to_str().expect("utf-8"),
             ),
-        Duration::from_secs(15),
     )
     .expect("a daemon whose sandbox base leaves its home must not start");
     let stderr = text(&run.stderr);
@@ -234,7 +233,6 @@ fn a_sandbox_base_that_leaves_the_seed_home_is_refused_before_anything_is_made()
     std::os::unix::fs::symlink(&target, home.join("sandboxes")).expect("link");
     let run = run_until_exit(
         seedd_command("/usr/bin:/bin").args(["--home", home.to_str().expect("utf-8")]),
-        Duration::from_secs(15),
     )
     .expect("a daemon whose sandbox base is a link must not start");
     let stderr = text(&run.stderr);
@@ -277,8 +275,8 @@ fn a_daemon_inside_its_own_worker_slice_refuses_to_start() {
     command.args(["--home", home.to_str().expect("utf-8")]);
     support::isolate::isolate_with(&mut command, &base, false, Some(&inside))
         .expect("the private namespace");
-    let run = run_until_exit(&mut command, Duration::from_secs(15))
-        .expect("a daemon inside its worker slice must not start");
+    let run =
+        run_until_exit(&mut command).expect("a daemon inside its worker slice must not start");
     let stderr = text(&run.stderr);
     assert!(!run.status.success(), "{stderr}");
     assert!(stderr.contains("worker slice"), "{stderr}");
@@ -533,7 +531,7 @@ fn launches_and_settles(client: &mut support::Client, what: &str, dir: &Path) ->
         session_id: Uuid,
     }
     let launched: Launched = client.read("LaunchSession", launch_params("say pong", dir));
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let session: Session =
             client.read("GetSession", json!({ "session_id": launched.session_id }));

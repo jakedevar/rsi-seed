@@ -34,6 +34,7 @@ use rsi_common::types::{
 use rsid_store::store::Store;
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use support::staged::StagedCommand;
 use support::{Client, disk_scratch, isolate, old_harness_env, repository};
 use uuid::Uuid;
 
@@ -259,6 +260,7 @@ fn stage_binary(src: &Path, dst: &Path) {
     fs::copy(src, dst)
         .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", src.display(), dst.display()));
     fs::set_permissions(dst, fs::Permissions::from_mode(0o755)).expect("chmod staged binary");
+    support::staged::ready(dst);
 }
 
 // #9658: Running `seedd` instance staged into a canonical directory outside `/srv/rsi-build`
@@ -312,6 +314,7 @@ impl StagedInstance {
             let p = bin.join(name);
             fs::write(&p, provider_script).expect("write stand-in provider");
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod provider");
+            support::staged::ready(&p);
         }
         fs::write(
             bin.join(".s6d-probe-rpc-path"),
@@ -370,7 +373,7 @@ impl StagedInstance {
         let isolated =
             isolate::isolate_with(&mut command, &root, true, None).expect("isolate staged seedd");
         assert_eq!(isolated.root, root);
-        let child = command.spawn().expect("spawn staged seedd");
+        let child = command.spawn_staged().expect("spawn staged seedd");
         let socket = home.join("daemon.sock");
         let mut instance = Self {
             install_dir,
@@ -383,28 +386,12 @@ impl StagedInstance {
             stderr_path,
             child: Some(child),
         };
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if UnixStream::connect(&instance.socket).is_ok() {
-                return instance;
-            }
-            if let Some(status) = instance
-                .child
-                .as_mut()
-                .and_then(|c| c.try_wait().ok().flatten())
-            {
-                panic!(
-                    "staged seedd exited at start-up ({status}):\n{}",
-                    instance.stderr()
-                );
-            }
-            assert!(
-                Instant::now() < deadline,
-                "staged seedd did not listen within 60 s:\n{}",
-                instance.stderr()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        support::wait_for_daemon(
+            instance.child.as_mut().expect("running"),
+            &instance.socket,
+            &instance.stderr_path,
+        );
+        instance
     }
 
     fn client(&self) -> Client {
@@ -447,7 +434,7 @@ impl StagedInstance {
             nix::sys::signal::Signal::SIGTERM,
         )
         .expect("SIGTERM staged seedd");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + support::DAEMON_WAIT;
         loop {
             if let Some(status) = child.try_wait().expect("wait staged seedd") {
                 return status;
@@ -493,7 +480,7 @@ fn run_unfenced(instance: &StagedInstance) {
 }
 
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -575,7 +562,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),
@@ -692,7 +679,7 @@ fn run_extracted_hook_command(
                     let mut upstream =
                         UnixStream::connect(&daemon_socket).expect("connect seedd from bridge");
                     upstream
-                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .set_read_timeout(Some(support::DAEMON_WAIT))
                         .expect("bridge read timeout");
                     upstream
                         .write_all(req_line.as_bytes())
@@ -1588,7 +1575,7 @@ fn run_in_fence_unix_to_tcp_proxy(sock: &Path, tcp_addr: &str, stop_marker: &Pat
     listener
         .set_nonblocking(true)
         .expect("set in-fence unix proxy nonblocking");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     while !stop_marker.exists() && Instant::now() < deadline {
         match listener.accept() {
             Ok((mut client, _)) => {
@@ -1605,7 +1592,7 @@ fn run_in_fence_unix_to_tcp_proxy(sock: &Path, tcp_addr: &str, stop_marker: &Pat
                 let mut upstream =
                     std::net::TcpStream::connect(tcp_addr).expect("connect test tcp bridge");
                 upstream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .set_read_timeout(Some(support::DAEMON_WAIT))
                     .expect("tcp bridge read timeout");
                 upstream
                     .write_all(req_line.as_bytes())
@@ -1778,7 +1765,7 @@ fn fenced_landlock_trusted_0700_installs_and_runs_hook_while_0777_skips_and_deni
                     let mut upstream =
                         UnixStream::connect(&daemon_socket).expect("connect seedd from bridge");
                     upstream
-                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .set_read_timeout(Some(support::DAEMON_WAIT))
                         .expect("bridge read timeout");
                     upstream
                         .write_all(req_line.as_bytes())

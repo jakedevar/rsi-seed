@@ -36,6 +36,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "linux")]
+#[path = "script.rs"]
+mod script;
 
 #[cfg(target_os = "linux")]
 use nix::mount::{MsFlags, mount};
@@ -155,7 +158,7 @@ pub fn isolate_with(
             ("systemctl.stub", SYSTEMCTL_STUB, SYSTEMCTL),
         ] {
             let stub = root.join(name);
-            fs::write(&stub, body)?;
+            script::write(&stub, body)?;
             fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
             binds.push((c_path(&stub)?, c_path(Path::new(target))?));
         }

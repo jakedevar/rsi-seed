@@ -44,6 +44,7 @@ fn make_provider_script(scratch: &Path, name: &str, body: &str) -> PathBuf {
     let path = scratch.join(name);
     fs::write(&path, body).expect("write custom stand-in provider");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    support::staged::ready(&path);
     path.canonicalize().expect("canonical provider path")
 }
 
@@ -434,7 +435,7 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
 
     // 2) Attach mode with external InterruptSession -> exits 11 with named reason, daemon stays alive.
     let key_file_2 = fs::File::open(&key_path).expect("open key for stdin #2");
-    let child = base_command(None)
+    let mut child = base_command(None)
         .args([
             "--attach",
             "--socket",
@@ -457,8 +458,9 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         .expect("spawn attach interrupt child");
 
     // Wait for the second session to become Running, then interrupt it.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     let interrupted_sid = loop {
+        support::check_launcher(&mut child);
         assert!(
             Instant::now() < deadline,
             "timed out waiting for held attach session to start"

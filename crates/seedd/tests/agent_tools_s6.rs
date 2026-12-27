@@ -4,9 +4,6 @@
 // #9646: pre-persistence exhaustive bearer redaction, race-free `OperatorPause` preservation,
 // #9646: wake withdrawal (`disabled_by_halt`), self-halt non-deadlock, and 11-tool MCP parity.
 
-// #9646: Gate `support` and Linux-only helpers/imports so Darwin `check --workspace --all-targets`
-// #9646: emits zero unused warnings (mirroring `agent_tools_s1/s2/s3.rs`).
-#[cfg(target_os = "linux")]
 mod support;
 
 // #9649: Shared sibling-binary probe fixing Kaizen #9645 stale target-pool MCP binaries.
@@ -135,7 +132,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -199,7 +196,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),

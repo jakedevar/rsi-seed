@@ -78,7 +78,7 @@ fn starts(one: &Instance, id: Uuid) -> Vec<u32> {
 }
 
 fn wait(what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + support::DAEMON_WAIT;
     while Instant::now() < end {
         if f() {
             return;
@@ -100,7 +100,7 @@ fn send(one: &Instance, method: &str, params: Value) -> UnixStream {
 }
 
 fn reply(s: UnixStream) -> Value {
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).unwrap();
     serde_json::from_str(&line).unwrap()

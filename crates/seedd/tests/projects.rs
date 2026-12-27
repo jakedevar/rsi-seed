@@ -198,7 +198,7 @@ fn session(client: &mut Client, id: Uuid) -> Session {
 }
 
 fn wait_for(client: &mut Client, id: Uuid, status: SessionStatus) -> Session {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let row = session(client, id);
         if row.status == status {

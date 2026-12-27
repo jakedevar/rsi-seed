@@ -153,7 +153,7 @@ fn assert_policy_refusal(err: &RpcError, expected_code: &str) {
 }
 
 fn wait_for_status(client: &mut Client, session_id: Uuid, target: SessionStatus) -> Session {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let session: Session = client.read("GetSession", json!({ "session_id": session_id }));
         if session.status == target {
@@ -721,7 +721,7 @@ esac
         )
         .expect("queue operator message");
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     while provider_calls(&one) < 3 {
         assert!(
             Instant::now() < deadline,

@@ -219,7 +219,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_m
         .call("LaunchSession", launch_params(one, model))
         .expect("launch listed model");
     let id: Uuid = serde_json::from_value(result["session_id"].clone()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let row: Session = client.read("GetSession", json!({"session_id":id}));
         if row.status.is_terminal() {
@@ -629,6 +629,7 @@ fn choice_instance(root: &std::path::Path) -> Instance {
     one.install_provider(CHOICE_PROVIDER);
     for name in ["agy", "codex"] {
         fs::copy(one.bin.join("claude"), one.bin.join(name)).unwrap();
+        support::staged::ready(&one.bin.join(name));
     }
     // Synthetic, scratch-only login files for the enforced CLI adapters.
     let agy = one.user_home.join(".gemini/antigravity-cli");
@@ -705,7 +706,7 @@ fn check_turn(
         (model, effort)
     );
     fs::write(root.join("release-turn"), "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let settled: Session = client.read("GetSession", json!({"session_id":id}));
         if settled.status.is_terminal() {

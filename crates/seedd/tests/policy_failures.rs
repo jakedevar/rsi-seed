@@ -122,7 +122,7 @@ fn read_bin_file(instance: &Instance, name: &str) -> String {
 }
 
 fn completed(client: &mut Client, session_id: Uuid) -> Session {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let session: Session = client.read("GetSession", json!({ "session_id": session_id }));
         if session.status == SessionStatus::Completed {
@@ -625,7 +625,7 @@ impl Family {
         let mut request = params(&checkout, Some("claude-sonnet-5"), Some("high"));
         request["query"] = json!("HOLD_TURN root");
         let root = launch(&mut client, &request);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + support::DAEMON_WAIT;
         let (token, unit) = loop {
             let token = fs::read_to_string(one.bin.join("token")).unwrap_or_default();
             let invocation = fs::read_to_string(one.bin.join("inv")).unwrap_or_default();
@@ -968,6 +968,7 @@ fn a_model_id_is_checked_as_admission_normalizes_it() {
     let codex = one.bin.join("codex");
     fs::write(&codex, CODEX_STUB).expect("codex stand-in");
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).expect("chmod codex");
+    support::staged::ready(&codex);
     let login = one.user_home.join(".codex");
     fs::create_dir_all(&login).expect("codex home");
     fs::write(login.join("auth.json"), "{}").expect("codex auth");
@@ -1236,7 +1237,7 @@ fn open_circuit(instance: &Instance) {
 
 /// The turn that held the probe closes the circuit when it succeeds.
 fn assert_circuit_closes(instance: &Instance) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let circuits = store(instance).list_model_circuits().expect("circuits");
         if circuits.len() == 1 && circuits[0].state == "closed" {

@@ -4,6 +4,7 @@
 
 #![allow(dead_code)] // #9649: Each integration test binary uses a subset of sibling binary probes.
 
+use crate::support::staged::StagedCommand;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -131,7 +132,7 @@ fn run_output_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_staged()
         .map_err(|err| format!("spawn failed: {err}"))?;
     let mut stdout_pipe = child
         .stdout
@@ -210,7 +211,7 @@ pub fn probe_sibling_mcp_with_timeout(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_staged()
     {
         Ok(child) => child,
         Err(err) => {
@@ -1260,7 +1261,7 @@ pub fn probe_sibling_rpc_with_timeout(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_staged()
         {
             Ok(child) => child,
             Err(err) => {

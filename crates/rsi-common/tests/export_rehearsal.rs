@@ -2,6 +2,9 @@
 //! pure-Bash fresh-history export rehearsal script, and registry-independent
 //! standalone export scanner.
 
+#[path = "support/script.rs"]
+mod script;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2355,7 +2358,7 @@ fn write_fake_cargo_shim_1653(shim_dir: &Path) -> PathBuf {
 
     std::fs::create_dir_all(shim_dir).expect("mkdir cargo shim bin");
     let cargo_shim = shim_dir.join("cargo");
-    std::fs::write(
+    script::write(
         &cargo_shim,
         "#!/bin/sh\n\
          set -eu\n\
@@ -3026,7 +3029,7 @@ fn verify_cargo_check_and_test_run_in_staged_cwd_and_keep_out_clean_1653() {
     let forged_tar_dir = tmp_root.join("shim-tar-cargo-test");
     std::fs::create_dir_all(&forged_tar_dir).expect("mkdir forged_tar_dir");
     let tar_shim = forged_tar_dir.join("tar");
-    std::fs::write(
+    script::write(
         &tar_shim,
         format!(
             "#!/bin/sh\n\
@@ -3387,7 +3390,7 @@ fn regression_symlinked_ancestors_and_raw_mktemp_symlink_refused_1653() {
     let mktemp_shim_dir = root.join("mktemp-shim-bin");
     std::fs::create_dir_all(&mktemp_shim_dir).expect("mkdir mktemp shim dir");
     let mktemp_shim = mktemp_shim_dir.join("mktemp");
-    std::fs::write(
+    script::write(
         &mktemp_shim,
         format!(
             "#!/bin/sh\n\
@@ -3722,7 +3725,7 @@ fn regression_ancestor_cargo_config_refused_in_staged_verification_1654() {
     let mktemp_shim_dir = root.join("mktemp-shim-bin");
     std::fs::create_dir_all(&mktemp_shim_dir).expect("mkdir mktemp shim dir");
     let mktemp_shim = mktemp_shim_dir.join("mktemp");
-    std::fs::write(
+    script::write(
         &mktemp_shim,
         format!(
             "#!/bin/sh\n\

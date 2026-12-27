@@ -6,7 +6,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use rsi_common::issue_workspace::CreateIssueV2RequestV1;
@@ -175,8 +174,7 @@ fn run_probation_gate(isolate_root: &Path, candidate: &Path, home: &Path) -> Out
     let isolated =
         isolate::isolate_with(&mut command, isolate_root, true, None).expect("private namespace");
     assert_eq!(isolated.root, isolate_root.canonicalize().expect("canon"));
-    run_until_exit(&mut command, Duration::from_secs(90))
-        .expect("seedd --probation-gate must finish within 90s")
+    run_until_exit(&mut command).expect("seedd --probation-gate must finish")
 }
 
 fn parse_receipt(output: &Output, label: &str) -> Value {

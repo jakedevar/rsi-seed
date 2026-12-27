@@ -24,6 +24,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use support::bundle::{stage_bundle, stage_bundle_with};
+use support::staged::StagedCommand;
 use support::{Instance, disk_scratch, repository};
 use uuid::Uuid;
 
@@ -58,6 +59,7 @@ fn make_exec_script(scratch: &Path, name: &str, body: &str) -> PathBuf {
     let path = scratch.join(name);
     fs::write(&path, body).expect("write script");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    support::staged::ready(&path);
     path.canonicalize().expect("canonical script")
 }
 
@@ -151,6 +153,7 @@ fn f1_unrelated_worker_unit_does_not_fail_completed_run() {
         let dst = scripts_dir.join(name);
         fs::copy(workspace_root().join("scripts/seed").join(name), &dst).expect("copy script");
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        support::staged::ready(&dst);
     }
 
     // Generate the stand-in tools & slice fixture via seed-env.sh.
@@ -281,7 +284,7 @@ fn f2_paused_daemon_across_timeout_returns_12_json_and_interrupts() {
     let key_path = inst.home.join(rsi_common::identity::OPERATOR_KEY_FILENAME);
 
     let key_file = fs::File::open(&key_path).expect("open operator key");
-    let child = clean_run_cmd(&run_session_script(), None)
+    let mut child = clean_run_cmd(&run_session_script(), None)
         .args([
             "--attach",
             "--socket",
@@ -304,8 +307,9 @@ fn f2_paused_daemon_across_timeout_returns_12_json_and_interrupts() {
         .expect("spawn attach runner");
 
     // Wait for the session to be Running.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     let sid = loop {
+        support::check_launcher(&mut child);
         assert!(Instant::now() < deadline, "session never became Running");
         let sessions = inst
             .client()
@@ -366,7 +370,7 @@ fn f2_sigterm_to_attached_client_interrupts_session_and_prints_json() {
     let key_path = inst.home.join(rsi_common::identity::OPERATOR_KEY_FILENAME);
 
     let key_file = fs::File::open(&key_path).expect("open operator key");
-    let child = clean_run_cmd(&run_session_script(), None)
+    let mut child = clean_run_cmd(&run_session_script(), None)
         .args([
             "--attach",
             "--socket",
@@ -388,8 +392,9 @@ fn f2_sigterm_to_attached_client_interrupts_session_and_prints_json() {
         .spawn()
         .expect("spawn attach runner");
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     let sid = loop {
+        support::check_launcher(&mut child);
         assert!(Instant::now() < deadline, "session never became Running");
         let sessions = inst
             .client()
@@ -569,8 +574,9 @@ sleep 120
     // Wait until seedd has started inside runs_dir (a temp root with seedd.log appears).
     let wait_start = Instant::now();
     loop {
+        support::check_launcher(&mut child);
         assert!(
-            wait_start.elapsed() < Duration::from_secs(15),
+            wait_start.elapsed() < support::DAEMON_WAIT,
             "run-session.sh never created its run root"
         );
         let ready = fs::read_dir(&runs_dir)
@@ -621,6 +627,7 @@ fn f6_failing_smoke_session_prints_result_and_exits_nonzero() {
         let dst = smoke_dir.join(name);
         fs::copy(workspace_root().join("scripts/seed").join(name), &dst).expect("copy script");
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        support::staged::ready(&dst);
     }
     let stub_runner = smoke_dir.join("run-session.sh");
     fs::write(
@@ -629,10 +636,11 @@ fn f6_failing_smoke_session_prints_result_and_exits_nonzero() {
     )
     .expect("write stub runner");
     fs::set_permissions(&stub_runner, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    support::staged::ready(&stub_runner);
 
     let out = clean_run_cmd(&smoke_dir.join("smoke-session.sh"), None)
         .arg(&bundle)
-        .output()
+        .output_staged()
         .expect("run failing smoke-session.sh");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -744,7 +752,7 @@ fn f11a_standin_masks_agy_from_data() {
             "--provider",
             "Antigravity",
         ])
-        .output()
+        .output_staged()
         .expect("run seed-rpc run-session --describe-provider");
 
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -782,6 +790,7 @@ fn f11b_try_it_starts_through_symlink() {
         let dst = real_scripts.join(name);
         fs::copy(workspace_root().join("scripts/seed").join(name), &dst).expect("copy script");
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        support::staged::ready(&dst);
     }
     let sym = link_dir.join("try-seed");
     symlink(real_scripts.join("try-it.sh"), &sym).expect("create symlink to try-it.sh");
@@ -796,7 +805,7 @@ fn f11b_try_it_starts_through_symlink() {
         .env_remove("SEED_SESSION_ID")
         .env("SEED_DEMO_ROOT", &demo_root)
         .env("LANG", "C.UTF-8")
-        .output()
+        .output_staged()
         .expect("run symlinked try-it.sh --stand-in --preflight");
 
     let stdout = String::from_utf8_lossy(&out.stdout);

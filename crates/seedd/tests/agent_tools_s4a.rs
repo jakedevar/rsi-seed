@@ -13,9 +13,6 @@
 // #9664: Gate 5 & `on_terminal` hold on running child jobs, restart `running -> lost`, and
 // #9664: `probation_gate` scratch settlement with `source_db_untouched == true`.
 
-// #9664: Gate `support` and Linux-only helpers/imports so Darwin `check --workspace --all-targets`
-// #9664: emits zero unused warnings (mirroring `agent_tools_s1/s2/s2b/s3/s4b/s6/s6b/s6c.rs`).
-#[cfg(target_os = "linux")]
 mod support;
 
 // #9664: Shared sibling-binary freshness probe fixing Kaizen #9645 stale target-pool binaries.
@@ -289,6 +286,7 @@ fn install_fake_cargo(instance: &Instance) {
     let cargo_path = instance.bin.join("cargo");
     fs::write(&cargo_path, S4A_CARGO).expect("write stand-in cargo");
     fs::set_permissions(&cargo_path, fs::Permissions::from_mode(0o755)).expect("chmod cargo");
+    support::staged::ready(&cargo_path);
 }
 
 #[cfg(target_os = "linux")]
@@ -318,7 +316,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -377,7 +375,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),
@@ -1560,6 +1558,7 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
     fs::copy(std::env::current_exe().expect("current_exe"), &probe_dst)
         .expect("copy sock probe bin");
     fs::set_permissions(&probe_dst, fs::Permissions::from_mode(0o755)).expect("chmod sock probe");
+    support::staged::ready(&probe_dst);
     fs::write(
         instance.bin.join("probe-seed-home.txt"),
         instance.home.to_string_lossy().as_bytes(),
@@ -2547,7 +2546,7 @@ fn s4a_i4_pgid_cancel_timeout_log_cap_wakes_archive_gate_restart_and_probation()
         .arg("--home")
         .arg(&instance.home);
     let _isolated = isolate::isolate_with(&mut cmd, &iso_root, true, None).expect("isolate");
-    let output = run_until_exit(&mut cmd, Duration::from_secs(90)).expect("probation gate finish");
+    let output = run_until_exit(&mut cmd).expect("probation gate finish");
     assert!(
         output.status.success(),
         "probation-gate must pass with running agent_jobs row:\nstdout:\n{}\nstderr:\n{}",

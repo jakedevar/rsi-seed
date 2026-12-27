@@ -52,7 +52,7 @@ fn launch(one: &Instance, query: &str, model: &str) -> Uuid {
 }
 
 fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     while !ready() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -105,9 +105,7 @@ fn assert_idle(client: &mut Client, id: Uuid) {
 
 fn send(one: &Instance, method: &str, params: Value) -> UnixStream {
     let mut stream = UnixStream::connect(&one.socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
     writeln!(
         stream,
         "{}",

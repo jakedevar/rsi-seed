@@ -128,7 +128,7 @@ fn policy_failures(client: &mut Client, session_id: Uuid) -> Vec<String> {
 }
 
 fn wait_for_status(client: &mut Client, session_id: Uuid, target: SessionStatus) -> Session {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let session: Session = client.read("GetSession", json!({ "session_id": session_id }));
         if session.status == target {
@@ -278,7 +278,7 @@ esac
         }),
     );
     let msg_id = queued["id"].as_str().expect("queued msg id").to_string();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let list: Vec<Value> =
             client.read("ListOperatorMessages", json!({ "session_id": session_id }));
@@ -618,7 +618,7 @@ struct LiveWorker {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -677,7 +677,7 @@ fn call_as_worker(
     set_peer_cgroup(view, &worker.cgroup);
     let mut stream = std::os::unix::net::UnixStream::connect(&instance.socket).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),
@@ -1228,7 +1228,7 @@ fn pre_upgrade_four_column_fixture_upgrades_and_falls_back_per_field() {
         }),
     );
     let qid = queued["id"].as_str().expect("queued id").to_string();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         let list: Vec<Value> =
             client.read("ListOperatorMessages", json!({ "session_id": s_malformed }));

@@ -3,9 +3,6 @@
 // #9642: pre-truncation exhaustive bearer redaction across byte-512 and char-2,000 boundaries,
 // #9642: cohort-scoped prefix resolution, uniform `session_not_found` refusal, and 8-tool MCP parity.
 
-// #9642: Gate `support` and Linux-only helpers/imports so Darwin `check --workspace --all-targets`
-// #9642: emits zero unused warnings (mirroring `agent_tools_s1.rs` and `agent_tools_s2.rs`).
-#[cfg(target_os = "linux")]
 mod support;
 
 // #9649: Shared sibling-binary probe fixing Kaizen #9645 stale target-pool MCP binaries.
@@ -107,7 +104,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;

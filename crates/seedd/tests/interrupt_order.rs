@@ -79,19 +79,14 @@ fn alive(pid: u32) -> bool {
 fn wait(what: &str, mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "waiting for {what}"
-        );
+        assert!(start.elapsed() < support::DAEMON_WAIT, "waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 fn send(one: &Instance, method: &str, params: Value) -> UnixStream {
     let mut stream = UnixStream::connect(&one.socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(21)))
-        .unwrap();
+    stream.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
     let request = one.operator_request(method, params);
     writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
     stream

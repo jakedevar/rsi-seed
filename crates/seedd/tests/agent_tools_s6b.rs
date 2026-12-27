@@ -6,9 +6,6 @@
 // #9652: tx-boundary revoked-token recheck under held store lock, bottom-up descendant archiving,
 // #9652: and proof that archiving started children never resets the root's <=8 spawn cap.
 
-// #9652: Gate `support` and Linux-only helpers/imports so Darwin `check --workspace --all-targets`
-// #9652: emits zero unused warnings (mirroring `agent_tools_s1/s2/s2b/s3/s6.rs`).
-#[cfg(target_os = "linux")]
 mod support;
 
 // #9652: Shared sibling-binary freshness probe fixing Kaizen #9645 stale target-pool binaries.
@@ -133,7 +130,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -192,7 +189,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),

@@ -3,9 +3,6 @@
 // #9649: `AgentArchiveIssue`, `AgentRestoreIssue`) under `Reach` / `CreatorReach`, plus
 // #9649: permanent Kaizen #9645 stale sibling binary probe verification.
 
-// #9649: Gate `support` and Linux-only helpers/imports so Darwin `check --workspace --all-targets`
-// #9649: emits zero unused warnings (mirroring `agent_tools_s1/s2/s3/s6.rs`).
-#[cfg(target_os = "linux")]
 mod support;
 
 // #9649: Shared sibling-binary freshness probe fixing Kaizen #9645.
@@ -120,7 +117,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -328,7 +325,7 @@ fn subscribe_board_events(instance: &Instance, view: &Path) -> BufReader<UnixStr
     set_peer_cgroup(view, "0::/\n");
     let mut stream = UnixStream::connect(&instance.socket).expect("connect subscribe stream");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("set subscribe timeout");
     let req = instance.operator_request(
         "Subscribe",
@@ -346,7 +343,7 @@ fn subscribe_board_events(instance: &Instance, view: &Path) -> BufReader<UnixStr
 
 #[cfg(target_os = "linux")]
 fn wait_for_issue_board_changed(reader: &mut BufReader<UnixStream>, project_id: Uuid) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     while Instant::now() < deadline {
         let mut line = String::new();
         reader.read_line(&mut line).expect("read bus line");

@@ -1,8 +1,6 @@
 // #9635: Comprehensive S1 integration and unit tests for Seed agent token lifecycle,
 // #9635: peer-bound R1/R2 authority, `SEED_VERBS` catalog = dispatch, and source invariants.
 
-// #9639: Gate `support` and Linux-only imports so Darwin builds emit zero unused warnings.
-#[cfg(target_os = "linux")]
 mod support;
 
 #[path = "../src/agent_controls.rs"]
@@ -100,7 +98,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;

@@ -1,5 +1,8 @@
 // #1649: Integration tests for the standalone D1c split export rehearsal script and allowlists.
 
+#[path = "support/script.rs"]
+mod script;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1436,7 +1439,7 @@ fn regression_cleanup_ownership_marker_preserves_preexisting_dirs_on_failure_165
         let write_mv_shim = |dir: &Path, body: &str| {
             std::fs::create_dir_all(dir).expect("mkdir shim_bin");
             let shim = dir.join("mv");
-            std::fs::write(&shim, body).expect("write mv shim");
+            script::write(&shim, body).expect("write mv shim");
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod mv shim");
         };
@@ -1605,7 +1608,7 @@ fn regression_cleanup_ownership_marker_preserves_preexisting_dirs_on_failure_165
         let pre_mv_shim_dir = tmp_root.join("shim-tar-mismatch");
         std::fs::create_dir_all(&pre_mv_shim_dir).expect("mkdir pre_mv_shim_dir");
         let tar_shim = pre_mv_shim_dir.join("tar");
-        std::fs::write(
+        script::write(
             &tar_shim,
             format!(
                 "#!/bin/sh\n\
@@ -2196,7 +2199,7 @@ fn verify_cargo_test_cli_validation_and_wiring_1651() {
         let shim_dir = tmp_root.join("cargo-shim-bin");
         std::fs::create_dir_all(&shim_dir).expect("mkdir cargo shim bin");
         let cargo_shim = shim_dir.join("cargo");
-        std::fs::write(
+        script::write(
             &cargo_shim,
             "#!/bin/sh\n\
              set -eu\n\
@@ -2728,7 +2731,7 @@ fn verify_cargo_test_cli_validation_and_wiring_1651() {
         let forged_tar_dir = tmp_root.join("shim-tar-cargo-test");
         std::fs::create_dir_all(&forged_tar_dir).expect("mkdir forged_tar_dir");
         let tar_shim = forged_tar_dir.join("tar");
-        std::fs::write(
+        script::write(
             &tar_shim,
             format!(
                 "#!/bin/sh\n\
@@ -2924,7 +2927,7 @@ fn regression_ancestor_cargo_config_and_poisoned_tmpdir_in_split_staging_1654() 
     let cargo_shim_dir = root.join("cargo-shim-bin");
     std::fs::create_dir_all(&cargo_shim_dir).expect("mkdir cargo shim bin");
     let cargo_shim = cargo_shim_dir.join("cargo");
-    std::fs::write(
+    script::write(
         &cargo_shim,
         "#!/bin/sh\n\
          set -eu\n\
@@ -2969,7 +2972,7 @@ fn regression_ancestor_cargo_config_and_poisoned_tmpdir_in_split_staging_1654() 
     let mktemp_shim_dir = root.join("mktemp-shim-bin");
     std::fs::create_dir_all(&mktemp_shim_dir).expect("mkdir mktemp shim dir");
     let mktemp_shim = mktemp_shim_dir.join("mktemp");
-    std::fs::write(
+    script::write(
         &mktemp_shim,
         format!(
             "#!/bin/sh\n\

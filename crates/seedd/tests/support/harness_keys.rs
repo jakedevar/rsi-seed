@@ -594,6 +594,7 @@ fn a_daemon_that_cannot_filter_core_dumps_refuses_keys_9680() {
     ];
     let mut daemon = run_daemon(&bwrap, &one.home, &one.env);
     wait_for("the socket", || {
+        support::check_launcher(&mut daemon);
         std::os::unix::net::UnixStream::connect(&one.socket).ok()
     });
     let mut op = one.client();

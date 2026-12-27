@@ -26,6 +26,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use support::bundle::stage_bundle;
+use support::staged::StagedCommand;
 use support::{Instance, disk_scratch, repository};
 
 const EXIT_COMPLETED: i32 = 0;
@@ -55,6 +56,7 @@ fn make_exec_script(scratch: &Path, name: &str, body: &str) -> PathBuf {
     let path = scratch.join(name);
     fs::write(&path, body).expect("write script");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    support::staged::ready(&path);
     path.canonicalize().expect("canonical script")
 }
 
@@ -63,6 +65,7 @@ fn copy_scripts(dest: &Path, names: &[&str]) {
         let dst = dest.join(name);
         fs::copy(workspace_root().join("scripts/seed").join(name), &dst).expect("copy script");
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        support::staged::ready(&dst);
     }
 }
 
@@ -368,6 +371,7 @@ sleep 120
     )
     .expect("write slow claude");
     fs::set_permissions(&slow_claude, fs::Permissions::from_mode(0o700)).expect("chmod");
+    support::staged::ready(&slow_claude);
 
     let (account, manager, runtime) = linux_user_paths();
     let script_pid_file = state_dir.join("script.pid");
@@ -404,8 +408,9 @@ sleep 120
     let mut bwrap_guard = ChildGuard(Some(child));
 
     // Wait for run-session.sh PID and seedd listening PID in seedd.log.
-    let wait_deadline = Instant::now() + Duration::from_secs(20);
+    let wait_deadline = Instant::now() + support::DAEMON_WAIT;
     let (script_pid, seedd_pid) = loop {
+        support::check_launcher(bwrap_guard.0.as_mut().unwrap());
         assert!(Instant::now() < wait_deadline, "R1: seedd never started");
         let spid = fs::read_to_string(&script_pid_file)
             .ok()
@@ -475,7 +480,7 @@ fn r2_sighup_and_sigquit_to_attached_client_interrupt_session_and_print_json() {
     let mut seen_ids = std::collections::BTreeSet::new();
     for (label, sig) in [("SIGHUP", Signal::SIGHUP), ("SIGQUIT", Signal::SIGQUIT)] {
         let key_file = fs::File::open(&key_path).expect("open operator key");
-        let child = clean_cmd(&run_session_script(), None)
+        let mut child = clean_cmd(&run_session_script(), None)
             .args([
                 "--attach",
                 "--socket",
@@ -497,9 +502,13 @@ fn r2_sighup_and_sigquit_to_attached_client_interrupt_session_and_print_json() {
             .spawn()
             .expect("spawn attach runner");
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + support::DAEMON_WAIT;
         let sid = loop {
-            assert!(Instant::now() < deadline, "R2 {label}: session never Running");
+            support::check_launcher(&mut child);
+            assert!(
+                Instant::now() < deadline,
+                "R2 {label}: session never Running"
+            );
             let sessions = inst
                 .client()
                 .call("ListSessions", Value::Null)
@@ -633,10 +642,11 @@ fn r4_cleanup_failure_preserves_session_exit_code_marks_json_and_fails_smoke() {
     )
     .unwrap();
     fs::set_permissions(&stub_runner, fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(&stub_runner);
 
     let smoke_out = clean_cmd(&smoke_dir.join("smoke-session.sh"), None)
         .arg(&bundle)
-        .output()
+        .output_staged()
         .expect("run smoke-session.sh with cleanup_ok=false");
     assert_eq!(
         smoke_out.status.code(),
@@ -674,12 +684,13 @@ fn r5_sigterm_to_smoke_session_pid_stops_promptly_and_cleans_up() {
     )
     .unwrap();
     fs::set_permissions(&stub_runner, fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(&stub_runner);
 
     let mut child = clean_cmd(&smoke_dir.join("smoke-session.sh"), Some(&runs_dir))
         .arg(&bundle)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_staged()
         .expect("spawn smoke-session.sh");
 
     std::thread::sleep(Duration::from_millis(600));

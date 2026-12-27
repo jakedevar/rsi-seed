@@ -22,8 +22,8 @@ fn pending(daemon: &Instance, project: Uuid) -> UnixStream {
 }
 
 #[track_caller]
-fn within(bound: Duration, mut ready: impl FnMut() -> bool) {
-    let end = Instant::now() + bound;
+fn within(mut ready: impl FnMut() -> bool) {
+    let end = Instant::now() + support::DAEMON_WAIT;
     while !ready() {
         assert!(Instant::now() < end, "store did not reach expected state");
         std::thread::sleep(Duration::from_millis(10));
@@ -54,7 +54,7 @@ impl Lease {
 
     #[track_caller]
     fn wait_for_reader(&self) {
-        within(Duration::from_secs(4), || {
+        within(|| {
             // SAFETY: F_GETLEASE needs only this live file descriptor.
             let requested = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETLEASE) };
             // A reader asks for a downgrade, a writer for a complete break.
@@ -114,7 +114,14 @@ fn interrupted_store_and_background_launch_retry() {
     events.add_watch(&dir, AddWatchFlags::IN_CREATE).unwrap();
     let first_request = pending(&daemon, id);
     let mut wait = [PollFd::new(events.as_fd(), PollFlags::POLLIN)];
-    assert_eq!(poll(&mut wait, 5000u16).unwrap(), 1);
+    assert_eq!(
+        poll(
+            &mut wait,
+            nix::poll::PollTimeout::try_from(support::DAEMON_WAIT).unwrap()
+        )
+        .unwrap(),
+        1
+    );
     daemon.kill_hard();
     drop(first_request);
     let repo = dir.join("repo");
@@ -136,7 +143,7 @@ fn interrupted_store_and_background_launch_retry() {
     assert!(children.len() >= 2, "both transfer children: {children:?}");
     daemon.kill_hard();
     drop(transfer);
-    within(Duration::from_secs(3), || {
+    within(|| {
         children.iter().all(|path| {
             fs::read_to_string(path.join("status"))
                 .map_or(true, |status| status.contains("State:\tZ"))
@@ -179,7 +186,7 @@ fn interrupted_store_and_background_launch_retry() {
     let lock = fs::File::open(&dir).unwrap();
     assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
     drop(lease);
-    within(Duration::from_secs(10), || lock.try_lock().is_ok());
+    within(|| lock.try_lock().is_ok());
     // Completion before retry. Retain the lock to force the read-only path.
     git(&repo, &["cat-file", "-e", &head]);
     let retry: LaunchSessionResult = client.read("LaunchSession", launch(Some(id), None, "retry"));

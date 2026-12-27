@@ -10,9 +10,6 @@
 // #9661: `InterruptSession` / `AgentHalt` withdrawal, `AgentArchiveChild` Safety Gate 5, and
 // #9661: `owner_inactive` retirement).
 
-// #9661: Gate `support` and Linux-only helpers/imports so Darwin `check --workspace --all-targets`
-// #9661: emits zero unused warnings (mirroring `agent_tools_s1/s2/s2b/s3/s6/s6b/s6c.rs`).
-#[cfg(target_os = "linux")]
 mod support;
 
 // #9661: Shared sibling-binary freshness probe fixing Kaizen #9645 stale target-pool binaries.
@@ -142,7 +139,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(value) = f() {
             return value;
@@ -201,7 +198,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),
@@ -2681,8 +2678,7 @@ fn s4b_round2_probation_gate_holds_copied_db_due_wakes_without_mutating_source()
         .arg(&home);
     let _isolated =
         isolate::isolate_with(&mut cmd, &isolate_root, true, None).expect("private namespace");
-    let output =
-        run_until_exit(&mut cmd, Duration::from_secs(90)).expect("seedd --probation-gate run");
+    let output = run_until_exit(&mut cmd).expect("seedd --probation-gate run");
     let stdout = text(&output.stdout);
     let stderr = text(&output.stderr);
     let receipt: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {

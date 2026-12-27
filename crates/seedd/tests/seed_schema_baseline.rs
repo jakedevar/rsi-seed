@@ -103,7 +103,7 @@ fn write_master_login(one: &Instance) {
 }
 
 fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     while Instant::now() < deadline {
         if predicate() {
             return;
@@ -126,7 +126,7 @@ fn send(one: &Instance, method: &str, params: Value) -> UnixStream {
 
 fn reply(stream: UnixStream) -> Value {
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(support::DAEMON_WAIT))
         .expect("set timeout");
     let mut line = String::new();
     BufReader::new(stream)
@@ -561,8 +561,7 @@ fn seedd_refuses_newer_schema_versions_before_mutating_database() {
             isolate::isolate_with(&mut command, &root, true, None).expect("private namespace");
         assert_eq!(isolated.root, root);
 
-        let output = run_until_exit(&mut command, Duration::from_secs(20))
-            .expect("seedd must exit quickly on newer schema");
+        let output = run_until_exit(&mut command).expect("seedd must exit quickly on newer schema");
         assert!(
             !output.status.success(),
             "{case_name}: seedd must fail closed on newer schema"

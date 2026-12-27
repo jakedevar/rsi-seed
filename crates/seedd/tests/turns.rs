@@ -87,7 +87,7 @@ fn poll(client: &mut Client, session_id: Uuid, since: Option<i32>) -> Vec<Conver
 }
 
 fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + support::DAEMON_WAIT;
     loop {
         if let Some(found) = probe() {
             return found;
@@ -1539,13 +1539,14 @@ fn assert_stand_in_guard_refusals_1627(base: &Path) {
         std::fs::set_permissions(&claude_script, std::fs::Permissions::from_mode(0o755))
             .expect("chmod helper claude");
         let stop_file = bin.join("stop-helper");
+        use support::staged::StagedCommand;
         let mut helper = ChildCleanup {
             child: Command::new(&claude_script)
                 .arg(&bin)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()
+                .spawn_staged()
                 .expect("spawn helper claude in runner pgid"),
             stop_file: Some(stop_file),
         };
