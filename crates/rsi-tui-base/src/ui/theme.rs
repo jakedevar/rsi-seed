@@ -1385,6 +1385,8 @@ pub fn set_theme_by_index(index: usize) {
     if THEME_DEFINITIONS.is_empty() {
         return;
     }
+    #[cfg(any(test, feature = "test-support"))]
+    let _guard = crate::theme_test_support::test_write_guard();
     let clamped = index.min(THEME_DEFINITIONS.len() - 1) as u8;
     ACTIVE_THEME_INDEX.store(clamped, Ordering::Relaxed);
 }
@@ -1425,6 +1427,8 @@ pub fn theme_key(index: usize) -> &'static str {
 
 /// Current active theme index.
 pub fn active_theme_index() -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    let _guard = test_render_guard();
     ACTIVE_THEME_INDEX.load(Ordering::Relaxed) as usize
 }
 
@@ -1494,6 +1498,8 @@ fn decode_rgb(raw: u32) -> [u8; 3] {
 }
 
 pub fn set_theme_role_override(role: ThemeRole, rgb: Option<[u8; 3]>) {
+    #[cfg(any(test, feature = "test-support"))]
+    let _guard = crate::theme_test_support::test_write_guard();
     let raw = rgb.map(encode_rgb).unwrap_or(NO_THEME_ROLE_OVERRIDE);
     THEME_ROLE_OVERRIDES[role as usize].store(raw, Ordering::Relaxed);
     COMMITTED_THEME_ROLE_OVERRIDES[role as usize].store(raw, Ordering::Relaxed);
@@ -1501,6 +1507,8 @@ pub fn set_theme_role_override(role: ThemeRole, rgb: Option<[u8; 3]>) {
 
 /// Apply an uncommitted live-preview value. Persistence never reads this slot.
 pub fn set_theme_role_preview(role: ThemeRole, rgb: Option<[u8; 3]>) {
+    #[cfg(any(test, feature = "test-support"))]
+    let _guard = crate::theme_test_support::test_write_guard();
     THEME_ROLE_OVERRIDES[role as usize].store(
         rgb.map(encode_rgb).unwrap_or(NO_THEME_ROLE_OVERRIDE),
         Ordering::Relaxed,
@@ -1508,6 +1516,8 @@ pub fn set_theme_role_preview(role: ThemeRole, rgb: Option<[u8; 3]>) {
 }
 
 pub fn get_theme_role_override(role: ThemeRole) -> Option<[u8; 3]> {
+    #[cfg(any(test, feature = "test-support"))]
+    let _guard = test_render_guard();
     let raw = THEME_ROLE_OVERRIDES[role as usize].load(Ordering::Relaxed);
     (raw != NO_THEME_ROLE_OVERRIDE).then(|| decode_rgb(raw))
 }
@@ -1519,6 +1529,8 @@ pub fn clear_theme_role_overrides() {
 }
 
 pub fn snapshot_theme_role_overrides() -> Vec<(ThemeRole, [u8; 3])> {
+    #[cfg(any(test, feature = "test-support"))]
+    let _guard = test_render_guard();
     ThemeRole::ALL
         .into_iter()
         .filter_map(|role| {
@@ -2120,12 +2132,12 @@ pub fn toast_text() -> Color {
 // Shared test synchronization is available to base tests and rsi's development
 // dependency. Production theme resolution and startup remain lock-free.
 #[cfg(any(test, feature = "test-support"))]
-fn test_app_initialization_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
-    crate::theme_test_support::test_render_guard()
+fn test_app_initialization_guard() -> Option<crate::theme_test_support::ThemeWriteGuard> {
+    crate::theme_test_support::test_write_guard()
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn test_render_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+pub fn test_render_guard() -> Option<crate::theme_test_support::ThemeReadGuard> {
     crate::theme_test_support::test_render_guard()
 }
 
@@ -2137,13 +2149,10 @@ pub struct ThemeSnapshot {
 
 /// RAII scope pinning every global theme value for as long as it is held.
 ///
-/// The render-time guard ([`test_render_guard`]) only covers the render call
-/// itself.  A test that renders a color and then compares it against a
-/// `theme::*()` call reads the globals *twice*, and a concurrent theme-mutating
-/// test can land between those two reads — the render sees theme A, the
-/// expected value sees theme B, and the assertion fails on a correct
-/// implementation.  Holding this scope for the whole test body makes both reads
-/// observe the same theme.
+/// Global theme reads take the shared read side of the same guard, so tests
+/// running concurrently with a theme-switching test wait until this scope
+/// restores the previous theme and overrides on drop. Holding this scope for
+/// a theme-mutating test gives it exclusive access and guarantees restoration.
 #[cfg(any(test, feature = "test-support"))]
 pub type PinnedThemeState = crate::theme_test_support::PinnedThemeState<ThemeSnapshot>;
 
