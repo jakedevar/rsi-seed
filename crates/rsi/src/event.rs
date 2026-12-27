@@ -317,6 +317,7 @@ async fn step_once_with_clock<C: EventClock>(
     key: KeyEvent,
     clock: &C,
 ) -> KeyStepResult {
+    use crate::key_tables::{HARNESS_KEY_FORM, HarnessKeyEffect, HarnessKeyGuard};
     use crossterm::event::KeyEventKind;
     use keybindings::BindingMachine;
     use modalkit::key::TerminalKey;
@@ -344,7 +345,10 @@ async fn step_once_with_clock<C: EventClock>(
 
     // Consume secret entry before global bindings, editors, macros or clipboard history.
     if app.harness_keys.is_some()
-        || (key.code == crossterm::event::KeyCode::F(8) && !app.any_overlay_active())
+        || crate::key_tables::lookup(HARNESS_KEY_FORM, key, |guard| match guard {
+            HarnessKeyGuard::NoOverlay => !app.any_overlay_active(),
+        })
+        .is_some_and(|entry| entry.effect == HarnessKeyEffect::OpenForm)
     {
         // Some terminals report the paste chord only as a release.
         let pasting = crate::key_tables::lookup(crate::key_tables::PASTE_KEYS, key, |_| {

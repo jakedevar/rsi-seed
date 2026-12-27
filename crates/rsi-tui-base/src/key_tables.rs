@@ -116,6 +116,31 @@ const fn code(code: KeyCode, mods: ModMatch, display: &'static str) -> Chord {
 /// pressed, so it is not a table row.
 pub const MODALKIT_RESET_KEY: KeyCode = KeyCode::Esc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HarnessKeyGuard {
+    NoOverlay,
+}
+
+impl GuardLabel for HarnessKeyGuard {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoOverlay => "no overlay active",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HarnessKeyEffect {
+    OpenForm,
+}
+
+pub static HARNESS_KEY_FORM: &[KeyEntry<HarnessKeyGuard, HarnessKeyEffect>] = &[KeyEntry {
+    chord: code(KeyCode::F(8), ModMatch::Any, "F8"),
+    guard: HarnessKeyGuard::NoOverlay,
+    effect: HarnessKeyEffect::OpenForm,
+    label: "open the Harness key form",
+}];
+
 // ---------------------------------------------------------------------------
 // Clipboard paste (runs before the press-only filter)
 // ---------------------------------------------------------------------------
@@ -776,9 +801,15 @@ fn rows_of<G: GuardLabel, E: Copy>(table: &'static [KeyEntry<G, E>]) -> Vec<KeyT
 /// Every raw-key dispatch table, in the order the event loop consults them.
 pub static KEY_TABLES: &[KeyTable] = &[
     KeyTable {
+        id: "harness-key-form",
+        title: "Harness keys",
+        summary: "While the form is open, it receives all keys before global bindings and editors.",
+        rows: || rows_of(HARNESS_KEY_FORM),
+    },
+    KeyTable {
         id: "paste",
         title: "Clipboard paste",
-        summary: "Checked before anything else, on key press or release.",
+        summary: "Checked on key press or release, before global bindings.",
         rows: || rows_of(PASTE_KEYS),
     },
     KeyTable {
