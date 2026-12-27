@@ -434,7 +434,7 @@ impl StagedInstance {
             nix::sys::signal::Signal::SIGTERM,
         )
         .expect("SIGTERM staged seedd");
-        let deadline = Instant::now() + support::DAEMON_WAIT;
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = child.try_wait().expect("wait staged seedd") {
                 return status;
@@ -480,7 +480,7 @@ fn run_unfenced(instance: &StagedInstance) {
 }
 
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(value) = f() {
             return value;
@@ -562,7 +562,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),
@@ -679,7 +679,7 @@ fn run_extracted_hook_command(
                     let mut upstream =
                         UnixStream::connect(&daemon_socket).expect("connect seedd from bridge");
                     upstream
-                        .set_read_timeout(Some(support::DAEMON_WAIT))
+                        .set_read_timeout(Some(Duration::from_secs(10)))
                         .expect("bridge read timeout");
                     upstream
                         .write_all(req_line.as_bytes())
@@ -1575,7 +1575,7 @@ fn run_in_fence_unix_to_tcp_proxy(sock: &Path, tcp_addr: &str, stop_marker: &Pat
     listener
         .set_nonblocking(true)
         .expect("set in-fence unix proxy nonblocking");
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !stop_marker.exists() && Instant::now() < deadline {
         match listener.accept() {
             Ok((mut client, _)) => {
@@ -1592,7 +1592,7 @@ fn run_in_fence_unix_to_tcp_proxy(sock: &Path, tcp_addr: &str, stop_marker: &Pat
                 let mut upstream =
                     std::net::TcpStream::connect(tcp_addr).expect("connect test tcp bridge");
                 upstream
-                    .set_read_timeout(Some(support::DAEMON_WAIT))
+                    .set_read_timeout(Some(Duration::from_secs(10)))
                     .expect("tcp bridge read timeout");
                 upstream
                     .write_all(req_line.as_bytes())
@@ -1765,7 +1765,7 @@ fn fenced_landlock_trusted_0700_installs_and_runs_hook_while_0777_skips_and_deni
                     let mut upstream =
                         UnixStream::connect(&daemon_socket).expect("connect seedd from bridge");
                     upstream
-                        .set_read_timeout(Some(support::DAEMON_WAIT))
+                        .set_read_timeout(Some(Duration::from_secs(10)))
                         .expect("bridge read timeout");
                     upstream
                         .write_all(req_line.as_bytes())

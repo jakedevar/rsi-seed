@@ -349,10 +349,9 @@ impl Instance {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).expect("signal seedd");
     }
 
-    /// Wait for a daemon that was already signalled externally to exit.
-    pub fn wait_exit(&mut self) -> ExitStatus {
+    fn wait(&mut self, within: Duration) -> ExitStatus {
         let mut child = self.child.take().expect("running");
-        let deadline = Instant::now() + DAEMON_WAIT;
+        let deadline = Instant::now() + within;
         loop {
             if let Some(status) = child.try_wait().expect("wait for seedd") {
                 return status;
@@ -360,10 +359,7 @@ impl Instance {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!(
-                    "seedd did not stop within {DAEMON_WAIT:?}:\n{}",
-                    self.stderr()
-                );
+                panic!("seedd did not stop within {within:?}:\n{}", self.stderr());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -372,13 +368,18 @@ impl Instance {
     /// A termination signal, as an operator or a service manager sends it.
     pub fn stop(&mut self) -> ExitStatus {
         self.signal(nix::sys::signal::Signal::SIGTERM);
-        self.wait_exit()
+        self.wait(Duration::from_secs(30))
+    }
+
+    /// Wait for a daemon that was already signalled externally to exit.
+    pub fn wait_exit(&mut self, within: Duration) -> ExitStatus {
+        self.wait(within)
     }
 
     /// The daemon dies without any chance to settle anything.
     pub fn kill_hard(&mut self) -> ExitStatus {
         self.signal(nix::sys::signal::Signal::SIGKILL);
-        self.wait_exit()
+        self.wait(Duration::from_secs(30))
     }
 }
 
@@ -409,8 +410,9 @@ impl Client {
 
     pub fn keyless(socket: &Path) -> Self {
         let stream = UnixStream::connect(socket).expect("connect to the seed socket");
+        // The terminal gives up a start-up step after 10 s of silence.
         stream
-            .set_read_timeout(Some(DAEMON_WAIT))
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("read timeout");
         Self {
             stream: BufReader::new(stream),
@@ -427,12 +429,10 @@ impl Client {
         stream.write_all(b"\n").expect("write newline");
         stream.flush().expect("flush");
         let mut reply = String::new();
-        let read = self.stream.read_line(&mut reply).unwrap_or_else(|error| {
-            panic!(
-                "no reply to {} within {DAEMON_WAIT:?}: {error}",
-                request.method
-            )
-        });
+        let read = self
+            .stream
+            .read_line(&mut reply)
+            .unwrap_or_else(|error| panic!("no reply to {} within 10 s: {error}", request.method));
         assert!(
             read > 0,
             "the daemon closed the connection on {}",
@@ -659,16 +659,16 @@ pub fn on_memory_filesystem(path: &Path) -> bool {
 }
 
 /// Run a command that is expected to end by itself: its output, or `None`
-/// (and the process killed) when it is still running after `DAEMON_WAIT`. For a
+/// (and the process killed) when it is still running after `within`. For a
 /// daemon that must refuse to start.
-pub fn run_until_exit(command: &mut Command) -> Option<std::process::Output> {
+pub fn run_until_exit(command: &mut Command, within: Duration) -> Option<std::process::Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_staged()
         .expect("spawn");
-    let deadline = Instant::now() + DAEMON_WAIT;
+    let deadline = Instant::now() + within;
     loop {
         if child.try_wait().expect("wait").is_some() {
             return Some(child.wait_with_output().expect("output"));

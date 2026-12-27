@@ -408,7 +408,7 @@ sleep 120
     let mut bwrap_guard = ChildGuard(Some(child));
 
     // Wait for run-session.sh PID and seedd listening PID in seedd.log.
-    let wait_deadline = Instant::now() + support::DAEMON_WAIT;
+    let wait_deadline = Instant::now() + Duration::from_secs(20);
     let (script_pid, seedd_pid) = loop {
         support::check_launcher(bwrap_guard.0.as_mut().unwrap());
         assert!(Instant::now() < wait_deadline, "R1: seedd never started");
@@ -502,7 +502,7 @@ fn r2_sighup_and_sigquit_to_attached_client_interrupt_session_and_print_json() {
             .spawn()
             .expect("spawn attach runner");
 
-        let deadline = Instant::now() + support::DAEMON_WAIT;
+        let deadline = Instant::now() + Duration::from_secs(20);
         let sid = loop {
             support::check_launcher(&mut child);
             assert!(

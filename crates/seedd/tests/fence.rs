@@ -63,7 +63,7 @@ fn session(client: &mut Client, session_id: Uuid) -> Session {
 }
 
 fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(found) = probe() {
             return found;
@@ -1222,9 +1222,8 @@ fn simultaneous_preserved_interrupts_cannot_reap_a_new_continue() {
         events: nix::libc::POLLIN,
         revents: 0,
     };
-    let timeout = i32::try_from(support::DAEMON_WAIT.as_millis()).unwrap();
     // SAFETY: one valid pollfd. Leave this response unread until the new turn.
-    assert_eq!(unsafe { nix::libc::poll(&mut poll, 1, timeout) }, 1);
+    assert_eq!(unsafe { nix::libc::poll(&mut poll, 1, 5000) }, 1);
     assert_eq!(session(&mut client, sid).status, SessionStatus::Running);
     drop(writer);
     recovery.join().unwrap().unwrap();
@@ -1310,7 +1309,9 @@ fn uncoded_store_error_at_recheck_never_redelivers() {
             1
         );
         drop(settings);
-        stream.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();

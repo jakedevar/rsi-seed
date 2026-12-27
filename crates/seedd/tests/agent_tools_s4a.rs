@@ -316,7 +316,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(value) = f() {
             return value;
@@ -375,7 +375,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),
@@ -2546,7 +2546,7 @@ fn s4a_i4_pgid_cancel_timeout_log_cap_wakes_archive_gate_restart_and_probation()
         .arg("--home")
         .arg(&instance.home);
     let _isolated = isolate::isolate_with(&mut cmd, &iso_root, true, None).expect("isolate");
-    let output = run_until_exit(&mut cmd).expect("probation gate finish");
+    let output = run_until_exit(&mut cmd, Duration::from_secs(90)).expect("probation gate finish");
     assert!(
         output.status.success(),
         "probation-gate must pass with running agent_jobs row:\nstdout:\n{}\nstderr:\n{}",

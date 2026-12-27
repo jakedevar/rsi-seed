@@ -126,7 +126,7 @@ fn idle_edits_survive_restart() {
 }
 
 fn wait_for(rpc: &mut Client, id: Uuid, ready: impl Fn(&Session) -> bool) -> Session {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let row = get(rpc, id);
         if ready(&row) {
@@ -253,7 +253,9 @@ fn live_edits_survive_settlement_and_restart() {
 // Client::call always includes params, even for Value::Null.
 fn without_params(daemon: &Instance, method: &str) -> Vec<Session> {
     let mut socket = UnixStream::connect(&daemon.socket).unwrap();
-    socket.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let mut request = serde_json::to_value(daemon.operator_request(method, Value::Null)).unwrap();
     request["id"] = json!(1);
     request.as_object_mut().unwrap().remove("params");

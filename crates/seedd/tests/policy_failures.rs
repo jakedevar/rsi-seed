@@ -122,7 +122,7 @@ fn read_bin_file(instance: &Instance, name: &str) -> String {
 }
 
 fn completed(client: &mut Client, session_id: Uuid) -> Session {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let session: Session = client.read("GetSession", json!({ "session_id": session_id }));
         if session.status == SessionStatus::Completed {
@@ -625,7 +625,7 @@ impl Family {
         let mut request = params(&checkout, Some("claude-sonnet-5"), Some("high"));
         request["query"] = json!("HOLD_TURN root");
         let root = launch(&mut client, &request);
-        let deadline = Instant::now() + support::DAEMON_WAIT;
+        let deadline = Instant::now() + Duration::from_secs(30);
         let (token, unit) = loop {
             let token = fs::read_to_string(one.bin.join("token")).unwrap_or_default();
             let invocation = fs::read_to_string(one.bin.join("inv")).unwrap_or_default();
@@ -1237,7 +1237,7 @@ fn open_circuit(instance: &Instance) {
 
 /// The turn that held the probe closes the circuit when it succeeds.
 fn assert_circuit_closes(instance: &Instance) {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let circuits = store(instance).list_model_circuits().expect("circuits");
         if circuits.len() == 1 && circuits[0].state == "closed" {

@@ -184,7 +184,7 @@ fn starts(one: &Instance, id: Uuid) -> usize {
 }
 
 fn wait(what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + support::DAEMON_WAIT;
+    let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {
         if f() {
             return;
@@ -206,7 +206,7 @@ fn send(one: &Instance, method: &str, params: Value) -> UnixStream {
 }
 
 fn reply(s: UnixStream) -> Value {
-    s.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).unwrap();
     serde_json::from_str(&line).unwrap()
@@ -1325,7 +1325,7 @@ fn part13_escalated_completed_answer_keeps_mail_hold() {
     let msg_id: Uuid = serde_json::from_value(qm["result"]["id"].clone()).unwrap();
 
     // Wait up to 45s for EXIT_GRACE (30s) + escalate_kill -> Completed.
-    let end = Instant::now() + support::DAEMON_WAIT;
+    let end = Instant::now() + Duration::from_secs(45);
     while Instant::now() < end {
         if store.get_session(sid).unwrap().unwrap().status == SessionStatus::Completed {
             break;

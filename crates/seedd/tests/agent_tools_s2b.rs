@@ -117,7 +117,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(value) = f() {
             return value;
@@ -325,7 +325,7 @@ fn subscribe_board_events(instance: &Instance, view: &Path) -> BufReader<UnixStr
     set_peer_cgroup(view, "0::/\n");
     let mut stream = UnixStream::connect(&instance.socket).expect("connect subscribe stream");
     stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set subscribe timeout");
     let req = instance.operator_request(
         "Subscribe",
@@ -343,7 +343,7 @@ fn subscribe_board_events(instance: &Instance, view: &Path) -> BufReader<UnixStr
 
 #[cfg(target_os = "linux")]
 fn wait_for_issue_board_changed(reader: &mut BufReader<UnixStream>, project_id: Uuid) {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let mut line = String::new();
         reader.read_line(&mut line).expect("read bus line");

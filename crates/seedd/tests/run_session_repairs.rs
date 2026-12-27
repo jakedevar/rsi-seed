@@ -307,7 +307,7 @@ fn f2_paused_daemon_across_timeout_returns_12_json_and_interrupts() {
         .expect("spawn attach runner");
 
     // Wait for the session to be Running.
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     let sid = loop {
         support::check_launcher(&mut child);
         assert!(Instant::now() < deadline, "session never became Running");
@@ -392,7 +392,7 @@ fn f2_sigterm_to_attached_client_interrupts_session_and_prints_json() {
         .spawn()
         .expect("spawn attach runner");
 
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     let sid = loop {
         support::check_launcher(&mut child);
         assert!(Instant::now() < deadline, "session never became Running");
@@ -576,7 +576,7 @@ sleep 120
     loop {
         support::check_launcher(&mut child);
         assert!(
-            wait_start.elapsed() < support::DAEMON_WAIT,
+            wait_start.elapsed() < Duration::from_secs(15),
             "run-session.sh never created its run root"
         );
         let ready = fs::read_dir(&runs_dir)

@@ -139,7 +139,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(value) = f() {
             return value;
@@ -198,7 +198,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),
@@ -2678,7 +2678,8 @@ fn s4b_round2_probation_gate_holds_copied_db_due_wakes_without_mutating_source()
         .arg(&home);
     let _isolated =
         isolate::isolate_with(&mut cmd, &isolate_root, true, None).expect("private namespace");
-    let output = run_until_exit(&mut cmd).expect("seedd --probation-gate run");
+    let output =
+        run_until_exit(&mut cmd, Duration::from_secs(90)).expect("seedd --probation-gate run");
     let stdout = text(&output.stdout);
     let stderr = text(&output.stderr);
     let receipt: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {

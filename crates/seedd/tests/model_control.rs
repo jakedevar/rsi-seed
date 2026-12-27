@@ -219,7 +219,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_m
         .call("LaunchSession", launch_params(one, model))
         .expect("launch listed model");
     let id: Uuid = serde_json::from_value(result["session_id"].clone()).unwrap();
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let row: Session = client.read("GetSession", json!({"session_id":id}));
         if row.status.is_terminal() {
@@ -706,7 +706,7 @@ fn check_turn(
         (model, effort)
     );
     fs::write(root.join("release-turn"), "").unwrap();
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let settled: Session = client.read("GetSession", json!({"session_id":id}));
         if settled.status.is_terminal() {

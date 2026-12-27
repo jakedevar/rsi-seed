@@ -76,7 +76,7 @@ fn form_save_survives_restart_and_blocks_before_provider() {
     client.read::<ModelControlPolicyUpdateReport>(UPDATE, replace(json!([])));
     assert!(status(&mut client).policies.is_empty());
     let launch = client.call("LaunchSession", params).unwrap();
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let row: Session = client.read("GetSession", json!({"session_id":launch["session_id"]}));
         if row.status.is_terminal() {
@@ -283,7 +283,9 @@ fn repeated_wire_fields_cannot_silently_override_limits_or_mode() {
     );
     let line = serde_json::to_string(&request).unwrap();
     let mut socket = UnixStream::connect(&one.socket).unwrap();
-    socket.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let mut reader = BufReader::new(socket.try_clone().unwrap());
     for (field, duplicate) in [
         (r#""max_calls":1"#, r#""max_calls":9,"max_calls":1"#),

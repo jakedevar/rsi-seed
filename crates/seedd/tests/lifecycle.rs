@@ -126,7 +126,7 @@ fn poll(client: &mut Client, session_id: Uuid, since: Option<i32>) -> Vec<Conver
 }
 
 fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(found) = probe() {
             return found;
@@ -956,7 +956,7 @@ fn event_store_error_stops_provider_and_closes_post_spawn_error_and_abort_window
     let db_for_lock = db_path.clone();
     let daemon_pid = one.pid();
     let locker = std::thread::spawn(move || {
-        let deadline = Instant::now() + support::DAEMON_WAIT;
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !pid5_path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -993,7 +993,7 @@ fn event_store_error_stops_provider_and_closes_post_spawn_error_and_abort_window
     let _ = caller.join();
     drop(client);
     // Reap seedd (SIGTERM was already sent by locker).
-    let status = one.wait_exit();
+    let status = one.wait_exit(Duration::from_secs(30));
     assert!(status.success(), "seedd exit: {status}: {}", one.stderr());
     let pid5 = read_file(&one.bin, &pid_abort_name);
     wait_for(

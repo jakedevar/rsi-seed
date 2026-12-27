@@ -104,7 +104,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(value) = f() {
             return value;
@@ -288,7 +288,7 @@ fn subscribe_board(instance: &Instance, view: &Path) -> BufReader<UnixStream> {
     set_peer_cgroup(view, "0::/\n");
     let mut stream = UnixStream::connect(&instance.socket).expect("connect subscribe");
     stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set read timeout");
     let request = instance.operator_request(
         "Subscribe",

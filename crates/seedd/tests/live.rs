@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 fn subscribe(instance: &Instance, params: Value) -> BufReader<UnixStream> {
     let mut stream = UnixStream::connect(&instance.socket).unwrap();
-    stream.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
     let request = instance.operator_request("Subscribe", params);
     writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
     let mut reader = BufReader::new(stream);
@@ -492,7 +494,7 @@ fn connection_limit_reaps_finished_tasks_before_admitting_queued_clients() {
     drop(clients.pop().unwrap());
     reader
         .get_ref()
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -563,7 +565,9 @@ fn old_harness_worker_shares_the_restricted_pool_only() {
         held.push(peer);
     }
     let ninth = UnixStream::connect(&instance.socket).unwrap();
-    ninth.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    ninth
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     assert!(BufReader::new(ninth).fill_buf().unwrap().is_empty());
 
     std::fs::write(&view, "0::/").unwrap();
@@ -601,7 +605,9 @@ fn full_restricted_pool_preserves_operator_health_and_interrupt() {
         idle.push(client);
     }
     let excess = UnixStream::connect(&instance.socket).unwrap();
-    excess.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    excess
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     assert!(BufReader::new(excess).fill_buf().unwrap().is_empty());
 
     // Prove that no restricted connection took even one operator slot.
@@ -628,9 +634,11 @@ fn full_restricted_pool_preserves_operator_health_and_interrupt() {
 fn large_exchange(instance: &Instance, size: usize) -> BufReader<UnixStream> {
     let mut stream = UnixStream::connect(&instance.socket).unwrap();
     stream
-        .set_write_timeout(Some(support::DAEMON_WAIT))
+        .set_write_timeout(Some(Duration::from_secs(12)))
         .unwrap();
-    stream.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
     let mut line = br#"{"jsonrpc":"2.0","method":"GetDaemonCapabilities","id":""#.to_vec();
     line.resize(size - 3, b'x');
     line.extend_from_slice(b"\"}\n");
@@ -698,7 +706,7 @@ fn blanks_and_refusals_cannot_renew_a_restricted_connection() {
     std::fs::write(&view, "0::/seed-workers.slice/worker.scope").unwrap();
     let mut peer = BufReader::new(UnixStream::connect(&instance.socket).unwrap());
     peer.get_ref()
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(19)))
         .unwrap();
     let denied = serde_json::to_string(&RpcRequest::new("GetDaemonInfo", Value::Null)).unwrap();
     let mut refuse = || {
@@ -958,10 +966,10 @@ fn restricted_peer_frame_cap_refuses_too_large_while_operator_succeeds() {
     std::fs::write(&view, "0::/").unwrap();
     let mut op_stream = UnixStream::connect(&instance.socket).unwrap();
     op_stream
-        .set_write_timeout(Some(support::DAEMON_WAIT))
+        .set_write_timeout(Some(Duration::from_secs(12)))
         .unwrap();
     op_stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(12)))
         .unwrap();
     let mut op_req = instance.operator_request("GetDaemonInfo", Value::Null);
     op_req.id = Some(json!("x".repeat(MAX_RESTRICTED_RPC_FRAME + 1024)));

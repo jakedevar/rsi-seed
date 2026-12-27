@@ -70,7 +70,7 @@ fn write_master_login(one: &Instance) {
 }
 
 fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if predicate() {
             return;
@@ -93,7 +93,7 @@ fn send(one: &Instance, method: &str, params: Value) -> UnixStream {
 
 fn reply(stream: UnixStream) -> Value {
     stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("set timeout");
     let mut line = String::new();
     BufReader::new(stream)

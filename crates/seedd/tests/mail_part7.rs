@@ -220,7 +220,7 @@ fn starts(one: &Instance, id: Uuid) -> usize {
 }
 
 fn wait(what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + support::DAEMON_WAIT;
+    let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {
         if f() {
             return;
@@ -242,7 +242,7 @@ fn send(one: &Instance, method: &str, params: Value) -> UnixStream {
 }
 
 fn reply(s: UnixStream) -> Value {
-    s.set_read_timeout(Some(support::DAEMON_WAIT)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).unwrap();
     serde_json::from_str(&line).unwrap()
@@ -307,7 +307,7 @@ fn launch_claude(one: &Instance, guard: &mut StartsGuard, query: &str) -> Uuid {
 }
 
 fn settled(one: &Instance, store: &Store, id: Uuid, want: SessionStatus) {
-    let end = Instant::now() + support::DAEMON_WAIT;
+    let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {
         if store.get_session(id).unwrap().map(|s| s.status) == Some(want) {
             return;

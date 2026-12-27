@@ -132,7 +132,7 @@ fn refusal_code(err: &RpcError) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(value) = f() {
             return value;
@@ -196,7 +196,7 @@ fn exchange_with_token(
 ) -> RpcResponse {
     let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect seedd");
     stream
-        .set_read_timeout(Some(support::DAEMON_WAIT))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("read timeout");
     let request = RpcRequest {
         jsonrpc: "2.0".into(),

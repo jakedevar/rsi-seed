@@ -87,7 +87,7 @@ fn poll(client: &mut Client, session_id: Uuid, since: Option<i32>) -> Vec<Conver
 }
 
 fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(found) = probe() {
             return found;

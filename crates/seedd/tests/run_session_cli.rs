@@ -458,7 +458,7 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         .expect("spawn attach interrupt child");
 
     // Wait for the second session to become Running, then interrupt it.
-    let deadline = Instant::now() + support::DAEMON_WAIT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     let interrupted_sid = loop {
         support::check_launcher(&mut child);
         assert!(
