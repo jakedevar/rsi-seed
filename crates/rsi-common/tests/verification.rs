@@ -49,7 +49,6 @@ struct Package {
 struct Target {
     name: String,
     kind: Vec<String>,
-    test: bool,
     #[serde(default, rename = "required-features")]
     features: Vec<String>,
 }
@@ -71,14 +70,12 @@ fn unlisted(root: &Path, plan: &Plan) -> Vec<String> {
         for target in package.targets {
             let kind = if target.kind.iter().any(|k| k == "test") {
                 "test"
-            } else if target.test
-                && target.kind.iter().any(|k| {
-                    matches!(
-                        k.as_str(),
-                        "lib" | "rlib" | "dylib" | "staticlib" | "cdylib" | "proc-macro"
-                    )
-                })
-            {
+            } else if target.kind.iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "lib" | "rlib" | "dylib" | "staticlib" | "cdylib" | "proc-macro"
+                )
+            }) {
                 "lib"
             } else {
                 continue;
@@ -122,7 +119,7 @@ fn adding_an_unlisted_target_breaks_coverage() {
     let root = temp.path();
     fs::write(
         root.join("Cargo.toml"),
-        "[workspace]\n[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n",
+        "[workspace]\n[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n[lib]\ntest=false\n",
     )
     .unwrap();
     fs::create_dir(root.join("src")).unwrap();
@@ -198,6 +195,11 @@ fn listed_commands_match_the_plan_and_collect_all_failures() {
             .collect();
         assert_eq!(args[0], "cargo");
         assert!(args.contains(&"--locked"));
+        if step["kind"] == "lib" {
+            // Targets with test = false need --lib on Cargo's side of the separator.
+            let cargo_args = args.split(|arg| *arg == "--").next().unwrap();
+            assert!(cargo_args.contains(&"--lib"), "{step}");
+        }
         assert!(args.iter().all(|a| !Path::new(a).is_absolute()));
         if step["name"] == "helpers" {
             assert!(args.windows(2).any(|w| w == ["--bin", "seed-rpc"]));

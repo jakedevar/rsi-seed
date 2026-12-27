@@ -10,6 +10,11 @@ repository.workspace = true
 # crates/rsid/tests/it/store_crate_seal.rs).
 publish = false
 
+[lib]
+# The library suite exceeds the merge gate's time limit. The full line
+# runs it in bounded steps with --lib via scripts/seed/verify.sh.
+test = false
+
 [dependencies]
 rsi-common = { path = "../rsi-common", features = ["reqwest-client"] }
 rsid-core = { path = "../rsid-core" }

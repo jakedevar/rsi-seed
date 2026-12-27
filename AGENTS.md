@@ -20,8 +20,16 @@ Use the pinned toolchain from the repository root. For a bug fix, add a
 focused regression check first. Run it and confirm it fails for the expected
 reason. Make the smallest fix, rerun the check, then test affected callers.
 
-Run `scripts/seed/verify.sh` for the full line. The export rehearsal reads
-committed HEAD, so commit intended export files first. For bounded jobs,
+Plain `cargo test` is the quick tier and skips the store's library suite,
+so run `scripts/seed/verify.sh` or its list as jobs for the full line.
+Until the merge gate runs the store's library suite again, a change that
+touches `crates/rsid-store` lands only after all sixteen store steps of the
+verification list (`rsid-store-lib-1` to `rsid-store-lib-16`) ran green at
+the exact commit that lands. Changes to migrations or crates that
+rsid-store depends on should run those steps too.
+
+The export rehearsal reads committed HEAD, so commit intended export
+files first. For bounded jobs,
 use `scripts/seed/verify.sh --list`. Read one JSON step per line and run
 its `argv` from the workspace root after its `requires` steps complete.
 Keep [the list](scripts/seed/verify.json) current when adding suites.
