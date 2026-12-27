@@ -2610,6 +2610,133 @@ echo ok
         }
     }
 
+    /// #9736: the CLI keeps per-user files under `/tmp/claude-<uid>`, which the
+    /// fence denies, unless `CLAUDE_CODE_TMPDIR` names another directory. A
+    /// fenced Claude launch names a private one inside the session's own
+    /// TMPDIR, whatever the caller set; another provider's launch names none.
+    #[cfg(unix)]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+    #[test]
+    fn an_enforced_claude_launch_keeps_cli_temp_files_in_the_session_tmpdir_9736() {
+        use crate::worker_isolation::{FenceProvider, enforce_claude, enforce_codex};
+        use base64::Engine as _;
+        use rsi_common::identity::ENV_TMPDIR;
+        use rsi_common::worker_fs_isolation::HostAnchors;
+        use rsid_leaf::worker_fs_isolation::host::SandboxFsFacts;
+        use std::os::unix::fs::PermissionsExt;
+        const CLI_TMPDIR: &str = "CLAUDE_CODE_TMPDIR";
+
+        let (root, scratch) = execution_scratch_fixture();
+        let sandbox = fs::canonicalize(root.path()).unwrap();
+        let session_tmp = fs::canonicalize(scratch.temp()).unwrap();
+        let home_dir = rsid_store::test_support::disk_backed_tempdir("rsi-9736-home-");
+        let home = fs::canonicalize(home_dir.path()).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let claims =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":32503680000}"#);
+        let login = serde_json::json!({
+            "tokens": {
+                "access_token": format!("h.{claims}.s"),
+                "refresh_token": "synthetic-refresh",
+            },
+        });
+        fs::write(home.join(".codex/auth.json"), login.to_string()).unwrap();
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: home.join(".rsi-seed"),
+            sandbox_base: sandbox.parent().unwrap().to_path_buf(),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        let facts = SandboxFsFacts {
+            working_dir: sandbox.clone(),
+            tmpdir: Some(session_tmp.clone()),
+            ..SandboxFsFacts::default()
+        };
+        let mut config = launch_config_for_provider_test("cli temp");
+        config.working_dir = Some(sandbox);
+        config.execution_scratch = Some(scratch.clone());
+        let cli = Path::new("/bin/sh");
+        let command = || {
+            let mut cmd = Command::new(cli);
+            stamp_execution_environment(&mut cmd, &config, uuid::Uuid::new_v4()).unwrap();
+            cmd.env("HOME", &home)
+                .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+                .env("CODEX_HOME", home.join(".codex"))
+                // What a caller's environment might carry.
+                .env(CLI_TMPDIR, "/tmp");
+            cmd
+        };
+        let launch_claude = |cmd: &mut Command| {
+            enforce_claude(
+                FenceProvider::ClaudeCli,
+                &config,
+                cli,
+                cmd,
+                anchors.clone(),
+                facts.clone(),
+                Arc::default(),
+            )
+        };
+
+        let mut claude = command();
+        launch_claude(&mut claude).unwrap();
+        let env = command_environment(&claude);
+        let cli_tmp = PathBuf::from(&env[CLI_TMPDIR]);
+        assert_eq!(cli_tmp.parent(), Some(session_tmp.as_path()), "{env:?}");
+        assert_eq!(
+            fs::canonicalize(&env[ENV_TMPDIR]).unwrap(),
+            session_tmp,
+            "TMPDIR itself is unchanged"
+        );
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert!(fs::symlink_metadata(&cli_tmp).unwrap().is_dir());
+        assert_eq!(mode(&cli_tmp), 0o700);
+        // macOS holds a socket name in 104 bytes, its NUL included. The longest
+        // the CLI appends is its daemon's, here with the widest uid.
+        if cfg!(target_os = "macos") {
+            let socket = cli_tmp.join("cc-daemon-4294967295/01234567/control.sock");
+            assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+        }
+
+        // A later turn finds the directory there, and closes it again.
+        fs::set_permissions(&cli_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        launch_claude(&mut command()).unwrap();
+        assert_eq!(mode(&cli_tmp), 0o700);
+
+        // A link an earlier turn planted there refuses the launch.
+        fs::remove_dir_all(&cli_tmp).unwrap();
+        std::os::unix::fs::symlink(&home, &cli_tmp).unwrap();
+        let home_mode = mode(&home);
+        assert!(launch_claude(&mut command()).is_err());
+        assert_eq!(mode(&home), home_mode);
+        fs::remove_file(&cli_tmp).unwrap();
+
+        let mut codex = command();
+        codex.env_remove(CLI_TMPDIR);
+        enforce_codex(
+            FenceProvider::CodexCli,
+            &config,
+            cli,
+            &mut codex,
+            anchors.clone(),
+            facts.clone(),
+            Arc::default(),
+        )
+        .unwrap();
+        assert!(!command_environment(&codex).contains_key(CLI_TMPDIR));
+        assert!(!cli_tmp.exists());
+
+        if rsi_common::identity::SESSION_TEMP_IS_EXTERNAL {
+            let _ = fs::remove_dir_all(scratch.temp());
+        }
+    }
+
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     #[test]
     fn claude_cli_environment_scrubs_every_provider_credential() {

@@ -1136,6 +1136,24 @@ pub(crate) fn enforce_claude(
         }
     }
     cmd.env("CLAUDE_CONFIG_DIR", &config_dir);
+    // #9736: inside the granted session TMPDIR, so the fence needs no new grant.
+    // Opened without following a link: an earlier turn can write there.
+    if let Some(session_tmp) = sandbox.tmpdir.as_deref() {
+        let cli_tmp = session_tmp.join(claude_config::CLI_TMPDIR_NAME);
+        claude_config::fs::open_chain(session_tmp, &[], Some(claude_config::CLI_TMPDIR_NAME))
+            .map_err(|detail| {
+                refuse_launch(
+                    config,
+                    provider,
+                    REASON_UNSUPPORTED,
+                    format!(
+                        "cannot prepare the Claude CLI temp dir {}: {detail}",
+                        cli_tmp.display()
+                    ),
+                )
+            })?;
+        cmd.env(claude_config::CLI_TMPDIR_ENV, &cli_tmp);
+    }
     let env = env_snapshot(cmd);
     let mut host = host::gather_host(&anchors, &|name| lookup(&env, name), Some(binary));
     // #9635: Grant the verified daemon sibling helper directory for Seed MCP under enforce.
