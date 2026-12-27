@@ -22,7 +22,7 @@ reason. Make the smallest fix, rerun the check, then test affected callers.
 
 Plain `cargo test` is the quick tier and skips the store's library suite.
 While you work, run the tests of the packages you changed and of their
-direct callers. Do not run the full list inside a session: it takes hours.
+direct callers. Do not run the full list inside a session: it takes over an hour.
 Name what you did not run in your report.
 
 Whoever lands the change runs `scripts/seed/verify.sh` or its list as jobs
