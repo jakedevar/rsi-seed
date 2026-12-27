@@ -9,33 +9,16 @@ use crate::app::app_test_helpers as helpers;
 use crate::seed_memory::fixtures::{PROJECT, item, one_of_each};
 use crate::seed_memory_stub::{MemoryStub, Write};
 use crate::types::OverlayState;
-use chrono::{Duration, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use rsi_common::seed_memory::{SeedMemoryItem, SeedMemoryKind};
+use rsi_common::seed_memory::SeedMemoryKind;
 use serde_json::{Value, json};
 
 const FILTER_HINTS: &str = "s scope  ·  t kind  ·  h history  ·  r read again";
 const MOVE_HINTS: &str = "j/k select  ·  a new note  ·  c correct  ·  d delete  ·  Esc close";
 const WIDE_MOVE_HINTS: &str =
     "j/k select  ·  Ctrl-D/U scroll  ·  a new note  ·  c correct  ·  d delete  ·  Esc close";
-
-/// One item of each kind and state, with the times of the two unverified
-/// ones counted from now: nine days left, and expired a day ago.
-fn items_now() -> Vec<SeedMemoryItem> {
-    let now = Utc::now();
-    let mut items = one_of_each();
-    items[1].expires_at = Some((now + Duration::days(9) + Duration::hours(12)).to_rfc3339());
-    items[2].expires_at = Some((now - Duration::days(1)).to_rfc3339());
-    items
-}
-
-async fn stub_with(items: Vec<SeedMemoryItem>) -> MemoryStub {
-    let stub = MemoryStub::start(items).await;
-    stub.set_now(Utc::now());
-    stub
-}
 
 fn project(name: &str) -> rsi_common::types::Project {
     serde_json::from_value(json!({
@@ -54,6 +37,7 @@ fn project(name: &str) -> rsi_common::types::Project {
 /// and stands in no project.
 async fn app_on(stub: &MemoryStub) -> App {
     let mut app = helpers::with_session_list(1);
+    app.clock.utc = Some(crate::seed_memory_stub::now());
     app.client = stub.client();
     app.client.connect().await.expect("connect client");
     app.poll.connected = true;
@@ -188,7 +172,7 @@ fn request(scope: Option<Value>, kinds: Option<Value>, history: bool) -> Value {
 
 #[tokio::test]
 async fn the_pop_up_lists_one_item_of_each_kind_and_state_and_reads_the_selected_one_whole() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = app_on(&stub).await;
     open(&mut app).await;
     assert_eq!(view(&mut app, (80, 24))[1], "Reading the list…");
@@ -250,7 +234,7 @@ async fn the_pop_up_lists_one_item_of_each_kind_and_state_and_reads_the_selected
 
 #[tokio::test]
 async fn the_keys_move_the_selection_scroll_the_selected_item_and_close() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = app_on(&stub).await;
     open(&mut app).await;
     assert!(settle(&mut app).await);
@@ -333,7 +317,7 @@ async fn the_keys_move_the_selection_scroll_the_selected_item_and_close() {
 
 #[tokio::test]
 async fn each_filter_key_shows_its_filter_and_reads_the_list_with_it() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = app_on(&stub).await;
     stand_in_the_project(&mut app);
     open(&mut app).await;
@@ -390,7 +374,7 @@ async fn each_filter_key_shows_its_filter_and_reads_the_list_with_it() {
 
 #[tokio::test]
 async fn without_a_current_project_the_scope_is_all_or_personal_and_the_selection_keeps_its_item() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = app_on(&stub).await;
     open(&mut app).await;
     assert!(settle(&mut app).await);
@@ -415,7 +399,7 @@ async fn without_a_current_project_the_scope_is_all_or_personal_and_the_selectio
         view(&mut app, (80, 24))[4],
         "▸ [decision]    unverified, 9d left  seedling"
     );
-    let mut with_a_newer_one = items_now();
+    let mut with_a_newer_one = one_of_each();
     with_a_newer_one.insert(0, item(0x9999 << 112, SeedMemoryKind::Fact, "A newer fact"));
     stub.set_items(with_a_newer_one);
     press_char(&mut app, 'r').await;
@@ -452,7 +436,7 @@ async fn without_a_current_project_the_scope_is_all_or_personal_and_the_selectio
 
 #[tokio::test]
 async fn an_empty_list_says_so_with_its_filters() {
-    let stub = stub_with(Vec::new()).await;
+    let stub = MemoryStub::start(Vec::new()).await;
     let mut app = app_on(&stub).await;
     open(&mut app).await;
     assert!(settle(&mut app).await);
@@ -474,7 +458,7 @@ async fn an_empty_list_says_so_with_its_filters() {
 
 #[tokio::test]
 async fn a_read_that_failed_says_so_in_the_daemons_words_and_keeps_what_was_shown() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.refuse_lists(1);
     let mut app = app_on(&stub).await;
     open(&mut app).await;
@@ -515,7 +499,7 @@ async fn a_read_that_failed_says_so_in_the_daemons_words_and_keeps_what_was_show
 
 #[tokio::test]
 async fn an_answer_older_than_the_newest_request_is_dropped() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let gate = stub.hold_next_list();
     let mut app = app_on(&stub).await;
     open(&mut app).await;
@@ -556,7 +540,7 @@ async fn a_list_the_daemon_cut_says_so() {
     let many = (1..=101u128)
         .map(|n| item(n << 96, SeedMemoryKind::Fact, &format!("fact {n}")))
         .collect();
-    let stub = stub_with(many).await;
+    let stub = MemoryStub::start(many).await;
     let mut app = app_on(&stub).await;
     open(&mut app).await;
     assert!(settle(&mut app).await);
@@ -578,7 +562,7 @@ async fn a_list_the_daemon_cut_says_so() {
 async fn at_60_columns_a_long_row_ends_with_its_mark_and_the_text_is_read_whole() {
     let text = "The seed keeps one memory layer for the operator and one for each project, \
                 and an agent's note stays unverified until the operator confirms it.";
-    let stub = stub_with(vec![item(0xabcd << 112, SeedMemoryKind::Decision, text)]).await;
+    let stub = MemoryStub::start(vec![item(0xabcd << 112, SeedMemoryKind::Decision, text)]).await;
     let mut app = app_on(&stub).await;
     open(&mut app).await;
     assert!(settle(&mut app).await);
@@ -608,7 +592,7 @@ async fn at_60_columns_a_long_row_ends_with_its_mark_and_the_text_is_read_whole(
 
 #[tokio::test]
 async fn a_daemon_that_does_not_serve_the_memory_gets_the_not_served_notice_and_no_request() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.serve_only(Some(&["GetDaemonCapabilities", "ListProjects"]));
     let mut app = app_on(&stub).await;
     app.client
@@ -682,7 +666,7 @@ fn deletions(stub: &MemoryStub) -> Vec<Value> {
 
 #[tokio::test]
 async fn a_correction_sends_the_id_and_the_text_and_the_selection_goes_to_the_new_item() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
     press_char(&mut app, 'c').await;
     let form = view(&mut app, (80, 24));
@@ -734,7 +718,7 @@ async fn a_correction_sends_the_id_and_the_text_and_the_selection_goes_to_the_ne
 
 #[tokio::test]
 async fn a_correction_the_daemon_refuses_keeps_the_form_open_with_the_daemons_words() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.script(&[
         Write::Refused(
             "memory_text_invalid",
@@ -787,7 +771,7 @@ async fn a_correction_the_daemon_refuses_keeps_the_form_open_with_the_daemons_wo
 #[tokio::test]
 async fn a_blank_text_and_one_over_the_bound_are_not_sent_and_say_why() {
     let long = "x".repeat(4090);
-    let stub = stub_with(vec![
+    let stub = MemoryStub::start(vec![
         item(0x1111 << 112, SeedMemoryKind::Fact, "Short fact"),
         item(0x2222 << 112, SeedMemoryKind::Fact, &long),
     ])
@@ -814,7 +798,7 @@ async fn a_blank_text_and_one_over_the_bound_are_not_sent_and_say_why() {
 
 #[tokio::test]
 async fn a_correction_whose_answer_is_lost_is_not_sent_again_and_the_list_settles_it() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.script(&[Write::StoredThenLost]);
     let mut app = opened_on(&stub).await;
     press_char(&mut app, 'c').await;
@@ -867,7 +851,7 @@ async fn a_correction_whose_answer_is_lost_is_not_sent_again_and_the_list_settle
 
 #[tokio::test]
 async fn a_lost_correction_the_daemon_did_not_store_can_be_sent_again_once_the_list_shows_it() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.script(&[Write::Lost]);
     let mut app = opened_on(&stub).await;
     press_char(&mut app, 'c').await;
@@ -899,7 +883,7 @@ async fn a_lost_correction_the_daemon_did_not_store_can_be_sent_again_once_the_l
 
 #[tokio::test]
 async fn a_deletion_asks_first_and_only_yes_sends_it() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
     press_char(&mut app, 'd').await;
     assert_eq!(
@@ -957,9 +941,9 @@ async fn a_deletion_asks_first_and_only_yes_sends_it() {
 
 #[tokio::test]
 async fn a_deletion_says_when_the_item_was_already_deleted_and_when_no_answer_came() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
-    let mut held = items_now();
+    let mut held = one_of_each();
     held[0] = one_of_each().remove(4);
     held[0].id = one_of_each()[0].id;
     stub.set_items(held);
@@ -986,7 +970,7 @@ async fn a_deletion_says_when_the_item_was_already_deleted_and_when_no_answer_ca
 
 #[tokio::test]
 async fn a_superseded_or_deleted_item_says_why_it_cannot_be_corrected_and_sends_nothing() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
     press_char(&mut app, 'h').await;
     assert!(settle(&mut app).await);
@@ -1022,7 +1006,7 @@ async fn a_superseded_or_deleted_item_says_why_it_cannot_be_corrected_and_sends_
 
 #[tokio::test]
 async fn neither_key_does_anything_while_the_list_is_read_for_the_first_time() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let gate = stub.hold_next_list();
     let mut app = app_on(&stub).await;
     open(&mut app).await;
@@ -1060,7 +1044,7 @@ async fn chord(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
 /// An app on a stub that holds the one fact `alpha beta gamma`, in the
 /// editing mode `mode`, with the pop-up opened by `:memory` and its list read.
 async fn opened_in(mode: &str) -> (MemoryStub, App) {
-    let stub = stub_with(vec![item(
+    let stub = MemoryStub::start(vec![item(
         0x1111 << 112,
         SeedMemoryKind::Fact,
         "alpha beta gamma",
@@ -1372,7 +1356,7 @@ async fn opened_in_the_project(stub: &MemoryStub) -> App {
 
 #[tokio::test]
 async fn a_opens_the_new_note_form_before_the_first_list_is_read_and_on_an_empty_list() {
-    let stub = stub_with(Vec::new()).await;
+    let stub = MemoryStub::start(Vec::new()).await;
     let mut app = app_on(&stub).await;
     open(&mut app).await;
     assert_eq!(view(&mut app, (80, 24))[1], "Reading the list…");
@@ -1407,7 +1391,7 @@ async fn a_opens_the_new_note_form_before_the_first_list_is_read_and_on_an_empty
 
 #[tokio::test]
 async fn the_new_note_starts_on_the_lists_project_scope_and_on_its_kind_filter() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_in_the_project(&stub).await;
     for key in ['s', 's', 't', 't'] {
         press_char(&mut app, key).await;
@@ -1447,7 +1431,7 @@ async fn the_new_note_starts_on_the_lists_project_scope_and_on_its_kind_filter()
 
 #[tokio::test]
 async fn in_vim_mode_tab_moves_the_focus_left_and_right_choose_and_the_lists_keys_are_letters() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_in_the_project(&stub).await;
     press_char(&mut app, 'a').await;
     type_text(&mut app, "acdqsthjk").await;
@@ -1757,7 +1741,7 @@ async fn in_vim_mode_tab_stays_in_the_new_notes_open_command_line_and_moves_the_
 
 #[tokio::test]
 async fn a_new_note_typed_and_saved_through_the_overlay_key_handler_is_sent_once_and_selected() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
     let mut keys = vec![KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)];
     keys.extend(
@@ -1806,7 +1790,7 @@ async fn a_new_note_typed_and_saved_through_the_overlay_key_handler_is_sent_once
 
 #[tokio::test]
 async fn a_saved_note_the_lists_filters_would_leave_out_sets_them_to_all_and_says_so() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_in_the_project(&stub).await;
     for key in ['s', 't', 'h'] {
         press_char(&mut app, key).await;
@@ -1907,7 +1891,7 @@ fn only_a_filter_that_would_leave_the_note_out_goes_to_all() {
 
 #[tokio::test]
 async fn a_blank_new_note_and_one_over_the_bound_are_not_sent_and_say_why() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
     press_char(&mut app, 'a').await;
     ctrl(&mut app, 's').await;
@@ -1936,7 +1920,7 @@ async fn a_blank_new_note_and_one_over_the_bound_are_not_sent_and_say_why() {
 
 #[tokio::test]
 async fn a_paste_goes_into_the_new_notes_text_from_a_choice_row_and_the_focus_follows() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_in_the_project(&stub).await;
     press_char(&mut app, 'a').await;
     press(&mut app, KeyCode::Tab).await;
@@ -1953,7 +1937,7 @@ async fn a_paste_goes_into_the_new_notes_text_from_a_choice_row_and_the_focus_fo
 
 #[tokio::test]
 async fn a_refused_new_note_keeps_the_form_and_names_the_scope_row_after_the_personal_refusal() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.script(&[
         Write::Refused(
             "personal_memory_contains_project_content",
@@ -2002,7 +1986,7 @@ async fn a_refused_new_note_keeps_the_form_and_names_the_scope_row_after_the_per
 
 #[tokio::test]
 async fn without_a_project_the_personal_refusal_is_the_daemons_code_and_words_alone() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.script(&[Write::Refused(
         "personal_memory_contains_project_content",
         PERSONAL_REFUSAL_DETAIL,
@@ -2022,7 +2006,7 @@ async fn without_a_project_the_personal_refusal_is_the_daemons_code_and_words_al
 
 #[tokio::test]
 async fn a_new_note_whose_answer_is_lost_is_not_sent_again_and_the_list_settles_it() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.script(&[Write::StoredThenLost]);
     let mut app = opened_on(&stub).await;
     for key in ['t', 't'] {
@@ -2090,7 +2074,7 @@ async fn a_new_note_whose_answer_is_lost_is_not_sent_again_and_the_list_settles_
 
 #[tokio::test]
 async fn a_lost_new_note_the_daemon_did_not_store_can_be_sent_again_once_a_list_shows_it() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
     stub.script(&[Write::Lost]);
     stub.refuse_lists(1);
@@ -2127,7 +2111,7 @@ async fn a_lost_new_note_the_daemon_did_not_store_can_be_sent_again_once_a_list_
 
 #[tokio::test]
 async fn a_daemon_that_serves_the_memory_without_the_note_opens_no_form_and_says_so() {
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     stub.serve_only(Some(&[
         "GetDaemonCapabilities",
         "ListProjects",
@@ -2159,7 +2143,7 @@ async fn the_help_is_the_new_notes_own_route_while_the_form_is_open() {
         HelpRouting, OverlayHelpClass as C, OverlayHelpRole, overlay_help_route,
         overlay_help_routing,
     };
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_on(&stub).await;
     assert_eq!(
         overlay_help_routing(&app.overlay),
@@ -2817,7 +2801,7 @@ async fn on_a_narrow_screen_left_and_right_choose_as_on_a_wide_one_and_the_chose
  {
     use crate::types::SeedMemoryNoteRow;
     let narrow = (24, 10);
-    let stub = stub_with(items_now()).await;
+    let stub = MemoryStub::start(one_of_each()).await;
     let mut app = opened_in_the_project(&stub).await;
     press_char(&mut app, 'a').await;
     assert_eq!(

@@ -14,9 +14,7 @@
 //! `SessionRowViewModel::placeholder(session_id)` so call sites consume a
 //! single shape.
 //!
-//! Wall-clock dependency: `compute_session_row` reads `chrono::Utc::now()`
-//! through the promoted `ui::session::compute_time_display` and
-//! `compute_heat_color` helpers.
+//! The age and heat color of a row share the same timestamp.
 //!
 //! Em-dash convention `"—"` styled `theme::overlay0()` for missing data is
 //! owned by the renderer, not encoded in the VM (matches SVR-003).
@@ -351,6 +349,24 @@ pub fn compute_session_row_for_state_with_focus(
     settings: &UserSettings,
     focus: Option<&SessionFocusEntry>,
 ) -> SessionRowViewModel {
+    compute_session_row_at(
+        state,
+        sessions,
+        projects,
+        settings,
+        focus,
+        chrono::Utc::now(),
+    )
+}
+
+pub(crate) fn compute_session_row_at(
+    state: &SessionState,
+    sessions: &HashMap<Uuid, SessionState>,
+    projects: &[Project],
+    settings: &UserSettings,
+    focus: Option<&SessionFocusEntry>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> SessionRowViewModel {
     let session = &state.session;
     let is_active = matches!(
         session.status,
@@ -404,7 +420,7 @@ pub fn compute_session_row_for_state_with_focus(
         };
 
     // ---- Time ----
-    let (time_text, time_color) = compute_time_display(session);
+    let (time_text, time_color) = compute_time_display(session, now);
     let time = TimeCell::Value {
         text: time_text,
         color: time_color,
@@ -412,7 +428,7 @@ pub fn compute_session_row_for_state_with_focus(
 
     // ---- Heat color ----
     let heat_color = if settings.is_card_field_enabled(CardField::HeatColor) {
-        compute_heat_color(session.updated_at)
+        compute_heat_color(session.updated_at, now)
     } else {
         theme::text()
     };
@@ -965,10 +981,17 @@ mod tests {
         let (mut app, session_id) = one_session_app();
         mutate_session(&mut app, session_id, |s| {
             s.status = SessionStatus::Running;
-            s.created_at = Utc::now() - Duration::seconds(3600); // long-running
-            s.updated_at = Utc::now() - Duration::seconds(125); // last event ~2m ago
+            s.created_at = chrono::DateTime::UNIX_EPOCH - Duration::seconds(3600);
+            s.updated_at = chrono::DateTime::UNIX_EPOCH - Duration::seconds(125);
         });
-        let row = compute_session_row(&app, session_id, &app.settings);
+        let row = compute_session_row_at(
+            &app.sessions[&session_id],
+            &app.sessions,
+            &app.projects,
+            &app.settings,
+            None,
+            chrono::DateTime::UNIX_EPOCH,
+        );
         match row.time {
             TimeCell::Value { text, .. } => {
                 assert!(
@@ -1253,26 +1276,23 @@ mod tests {
                     state.is_stalled = stalled;
                     state.last_seen_events_generation = 1;
                     state.events_generation = if unread { 2 } else { 1 };
-                    // The row reads the clock for its age: a tick between two
-                    // rows is no difference of the session, so the row with
-                    // the counts is taken between two equal rows without, in
-                    // at most a few tries.
-                    let (without, with) = (0..8)
-                        .find_map(|_| {
-                            let before = compute_session_row(&app, session_id, &app.settings);
-                            mutate_session(&mut app, session_id, |s| {
-                                s.retry_attempt = Some(attempt);
-                                s.max_retries = Some(max);
-                            });
-                            let with = compute_session_row(&app, session_id, &app.settings);
-                            mutate_session(&mut app, session_id, |s| {
-                                s.retry_attempt = None;
-                                s.max_retries = None;
-                            });
-                            let after = compute_session_row(&app, session_id, &app.settings);
-                            (before == after).then_some((before, with))
-                        })
-                        .expect("two equal rows of the session without the counts");
+                    let now = state.session.updated_at;
+                    let row = |app: &App| {
+                        compute_session_row_at(
+                            &app.sessions[&session_id],
+                            &app.sessions,
+                            &app.projects,
+                            &app.settings,
+                            None,
+                            now,
+                        )
+                    };
+                    let without = row(&app);
+                    mutate_session(&mut app, session_id, |s| {
+                        s.retry_attempt = Some(attempt);
+                        s.max_retries = Some(max);
+                    });
+                    let with = row(&app);
                     let case = format!(
                         "{status:?}, stalled {stalled}, unread {unread}, retry {attempt} of {max}"
                     );

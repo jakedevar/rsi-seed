@@ -461,11 +461,6 @@ impl MemoryStub {
     pub(crate) fn set_items(&self, items: Vec<SeedMemoryItem>) {
         lock(&self.held).items = items;
     }
-
-    /// The time the stub reads expiry at and stamps its writes with.
-    pub(crate) fn set_now(&self, now: DateTime<Utc>) {
-        lock(&self.held).now = now;
-    }
 }
 
 async fn serve(stream: tokio::net::UnixStream, held: Arc<Mutex<Held>>, connection: usize) {

@@ -142,7 +142,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let focused_pane = app.tabs[app.active_tab].focused_pane;
     render_split_node(frame, main_area, &mut layout_node, focused_pane, app);
 
-    app.model_segment_rect = render_top_chrome(frame, status_area, app);
+    let now = app.clock.instant();
+    app.model_segment_rect = render_top_chrome_at(frame, status_area, app, now);
     if let Some(banner) = build_banner {
         frame.render_widget(banner, areas[1]);
     }
@@ -162,7 +163,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else {
         area
     };
-    overlay::render_overlay(frame, overlay_area, app);
+    overlay::render_overlay_at(frame, overlay_area, app, now);
     crate::editing_mode_prompt::render(frame, frame.area(), app);
     if let Some(form) = &app.harness_keys {
         form.render(frame);
@@ -217,7 +218,17 @@ fn split_tree_contains_detail(node: &SplitNode) -> bool {
     }
 }
 
+#[cfg(test)]
 fn render_top_chrome(frame: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
+    render_top_chrome_at(frame, area, app, app.clock.instant())
+}
+
+fn render_top_chrome_at(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    now: std::time::Instant,
+) -> Option<Rect> {
     if area.width == 0 || area.height == 0 {
         return None;
     }
@@ -283,7 +294,8 @@ fn render_top_chrome(frame: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
     ));
     // A live toast needs its whole message in the lane (a copied Issue UUID is
     // 50+ cells), so it outranks the chip as well as the fixed minimum (#3231).
-    let toast_lane_needed = active_transient_notification(app)
+    let toast = app.active_transient_notification_at(now);
+    let toast_lane_needed = toast
         .map(|notification| {
             let width = toast_cells_wanted(&notification.message);
             u16::try_from(width).unwrap_or(u16::MAX)
@@ -315,10 +327,10 @@ fn render_top_chrome(frame: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
         ),
     );
 
-    let report_drawn = render_report_toast(frame, content_area, left_width, right_width, app, bg);
+    let report_drawn = render_report_toast(frame, content_area, left_width, right_width, toast, bg);
     let lane = centered_top_lane(content_area, left_width, right_width).filter(|_| !report_drawn);
     if let Some(notification_area) = lane {
-        if let Some(notification) = active_transient_notification(app) {
+        if let Some(notification) = toast {
             use crate::types::NotificationPriority;
             let fg = match notification.priority {
                 NotificationPriority::High => theme::error_status(),
@@ -482,11 +494,11 @@ fn render_report_toast(
     content_area: Rect,
     left_width: u16,
     right_width: u16,
-    app: &App,
+    toast: Option<&crate::types::Notification>,
     bg: Color,
 ) -> bool {
     use crate::types::NotificationPriority;
-    let Some(notification) = active_transient_notification(app) else {
+    let Some(notification) = toast else {
         return false;
     };
     let (x, width) = wide_toast_cells(content_area, left_width, right_width);
@@ -1341,15 +1353,6 @@ fn render_left_session_list(
         session::SessionListSurface::Embedded,
         Some(viewed_session_id),
     );
-}
-
-fn active_transient_notification(app: &App) -> Option<&crate::types::Notification> {
-    use crate::types::NotificationPriority;
-    app.notifications.iter().rev().find(|notification| {
-        !notification.dismissed
-            && notification.created_at.elapsed() < notification.ttl
-            && notification.priority >= NotificationPriority::Medium
-    })
 }
 
 fn should_render_root_footer(app: &App) -> bool {

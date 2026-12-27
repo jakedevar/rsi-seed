@@ -136,18 +136,19 @@ fn event_bubble_bg(event: &ConversationEvent, settings: &crate::settings::UserSe
 /// uniform meaning consumed by every density tier and the last-event column.
 pub(crate) fn compute_time_display(
     session: &rsi_common::types::Session,
+    now: DateTime<Utc>,
 ) -> (String, ratatui::style::Color) {
     let color = status_color(session.status);
-    let text = format_relative_time(session.updated_at);
+    let text = format_relative_time_at(session.updated_at, now);
     (text, color)
 }
 
 /// Map session recency to a title color for heat visualization.
-pub(crate) fn compute_heat_color(updated_at: DateTime<Utc>) -> ratatui::style::Color {
-    let secs = Utc::now()
-        .signed_duration_since(updated_at)
-        .num_seconds()
-        .max(0);
+pub(crate) fn compute_heat_color(
+    updated_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ratatui::style::Color {
+    let secs = now.signed_duration_since(updated_at).num_seconds().max(0);
     if secs < 300 {
         theme::text()
     } else if secs < 3600 {
@@ -2004,6 +2005,17 @@ fn render_session_inspector(
     source_session: Option<&Session>,
     bg: Color,
 ) {
+    render_session_inspector_at(frame, area, inspector, source_session, bg, Utc::now());
+}
+
+fn render_session_inspector_at(
+    frame: &mut Frame,
+    area: Rect,
+    inspector: Option<&SessionInspectorViewModel>,
+    source_session: Option<&Session>,
+    bg: Color,
+    now: DateTime<Utc>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -2049,7 +2061,7 @@ fn render_session_inspector(
     push_startup_preserved_rows(&mut lines, inspector, width, bg);
     lines.push(Line::default());
 
-    render_inspector_facts(&mut lines, inspector, width, bg);
+    render_inspector_facts(&mut lines, inspector, width, bg, now);
     lines.push(Line::default());
     render_inspector_body(&mut lines, &inspector.body, width, bg);
 
@@ -2736,6 +2748,7 @@ fn render_inspector_facts(
     inspector: &SessionInspectorViewModel,
     width: usize,
     bg: Color,
+    now: DateTime<Utc>,
 ) {
     let runtime = &inspector.runtime;
     let glyph_style = Style::default().fg(theme::subtext0()).bg(bg);
@@ -2791,9 +2804,9 @@ fn render_inspector_facts(
     chips.push(vec![
         Span::styled(format!("{} ", glyphs::UPDATED), glyph_style),
         Span::styled(
-            format_relative_time(runtime.updated_at),
+            format_relative_time_at(runtime.updated_at, now),
             Style::default()
-                .fg(recency_color(runtime.updated_at))
+                .fg(recency_color(runtime.updated_at, now))
                 .bg(bg),
         ),
     ]);
@@ -2846,11 +2859,8 @@ fn render_inspector_facts(
 
 /// Last-update recency: live green within five minutes, the time role within
 /// the hour, then muted.
-fn recency_color(updated_at: DateTime<Utc>) -> Color {
-    let secs = Utc::now()
-        .signed_duration_since(updated_at)
-        .num_seconds()
-        .max(0);
+fn recency_color(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> Color {
+    let secs = now.signed_duration_since(updated_at).num_seconds().max(0);
     if secs < 300 {
         theme::status_running()
     } else if secs < 3600 {
@@ -3592,6 +3602,7 @@ fn running_lines(
 /// Failed for over a day, with the age and the error.
 fn codegraph_health_lines(
     notices: &[rsi_common::codegraph::CodegraphHealthNoticeV1],
+    now: DateTime<Utc>,
     bg: Color,
 ) -> Vec<Line<'static>> {
     let warn = Style::default()
@@ -3604,9 +3615,7 @@ fn codegraph_health_lines(
             let age = chrono::DateTime::parse_from_rfc3339(&notice.unhealthy_since)
                 .ok()
                 .map(|since| {
-                    let hours = (chrono::Utc::now() - since.with_timezone(&chrono::Utc))
-                        .num_hours()
-                        .max(0);
+                    let hours = (now - since.with_timezone(&chrono::Utc)).num_hours().max(0);
                     if hours >= 48 {
                         format!(" {}d", hours / 24)
                     } else {
@@ -3660,7 +3669,11 @@ fn daemon_resource_lines(
         lines.push(Line::from(Span::styled("fix: make release-install", warn)));
     }
 
-    lines.extend(codegraph_health_lines(&sample.codegraph_unhealthy, bg));
+    lines.extend(codegraph_health_lines(
+        &sample.codegraph_unhealthy,
+        Utc::now(),
+        bg,
+    ));
 
     let mut cpu = vec![Span::styled("cpu   ", dim)];
     if let Some(percent) = view.cpu_percent {
@@ -5666,7 +5679,10 @@ fn render_compact_tool_event(
 
 /// Format a DateTime<Utc> as a relative time string (e.g., "5m ago", "2h ago").
 pub(crate) fn format_relative_time(dt: DateTime<Utc>) -> String {
-    let now = Utc::now();
+    format_relative_time_at(dt, Utc::now())
+}
+
+fn format_relative_time_at(dt: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let duration = now.signed_duration_since(dt);
     let secs = duration.num_seconds();
     if secs < 0 {
@@ -7617,8 +7633,9 @@ mod tests {
 
     #[test]
     fn unhealthy_codegraph_shows_phase_age_and_error_in_the_rsid_section_2246() {
-        let since = (chrono::Utc::now() - chrono::Duration::hours(72))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let now = DateTime::UNIX_EPOCH;
+        let since =
+            (now - chrono::Duration::hours(72)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let notices = vec![rsi_common::codegraph::CodegraphHealthNoticeV1 {
             project_id: uuid::Uuid::new_v4(),
             workspace_id: uuid::Uuid::new_v4(),
@@ -7627,12 +7644,12 @@ mod tests {
             last_error: Some("source path is a symlink".into()),
             failed_runs: 1590,
         }];
-        let text = codegraph_health_lines(&notices, Color::Reset)
+        let text = codegraph_health_lines(&notices, now, Color::Reset)
             .iter()
             .map(Line::to_string)
             .collect::<Vec<_>>();
         assert_eq!(text, vec!["graph failed 3d: source path is a symlink"]);
-        assert!(codegraph_health_lines(&[], Color::Reset).is_empty());
+        assert!(codegraph_health_lines(&[], now, Color::Reset).is_empty());
     }
 
     #[test]
@@ -9386,23 +9403,17 @@ mod tests {
                 let (plain_sessions, retried_sessions) = (state_of(&session), state_of(&retried));
                 for settings in &layouts {
                     let row_of = |sessions: &HashMap<uuid::Uuid, SessionState>| {
-                        crate::types::row::compute_session_row_for_state(
-                            sessions.get(&id).expect("state"),
+                        crate::types::row::compute_session_row_at(
+                            &sessions[&id],
                             sessions,
                             &[],
                             settings,
+                            None,
+                            session.updated_at,
                         )
                     };
-                    // The row reads the clock for its age: the row with the
-                    // counts is taken between two equal rows without them,
-                    // in at most a few tries.
-                    let (plain_row, retried_row) = (0..8)
-                        .find_map(|_| {
-                            let before = row_of(&plain_sessions);
-                            let with = row_of(&retried_sessions);
-                            (before == row_of(&plain_sessions)).then_some((before, with))
-                        })
-                        .expect("two equal rows of the session without the counts");
+                    let plain_row = row_of(&plain_sessions);
+                    let retried_row = row_of(&retried_sessions);
                     let case = format!(
                         "{status:?}, stalled {stalled}, unread {unread}, {:?}, columns {:?}",
                         settings.navigator_preset, settings.navigator_optional_columns
@@ -10126,21 +10137,21 @@ mod tests {
 
     #[test]
     fn test_format_relative_time() {
-        let now = Utc::now();
+        let now = DateTime::UNIX_EPOCH;
         assert_eq!(
-            format_relative_time(now - chrono::Duration::seconds(30)),
+            format_relative_time_at(now - chrono::Duration::seconds(30), now),
             "<1m ago"
         );
         assert_eq!(
-            format_relative_time(now - chrono::Duration::minutes(5)),
+            format_relative_time_at(now - chrono::Duration::minutes(5), now),
             "5m ago"
         );
         assert_eq!(
-            format_relative_time(now - chrono::Duration::hours(2)),
+            format_relative_time_at(now - chrono::Duration::hours(2), now),
             "2h ago"
         );
         assert_eq!(
-            format_relative_time(now - chrono::Duration::days(3)),
+            format_relative_time_at(now - chrono::Duration::days(3), now),
             "3d ago"
         );
     }
@@ -11353,12 +11364,13 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("inspector");
             terminal
                 .draw(|frame| {
-                    render_session_inspector(
+                    render_session_inspector_at(
                         frame,
                         Rect::new(0, 0, 120, 32),
                         Some(&inspector),
                         app.sessions.get(&session_id).map(|state| &state.session),
                         theme::tier_panel(),
+                        hold,
                     );
                 })
                 .expect("inspector render");
@@ -11371,20 +11383,11 @@ mod tests {
                 .filter(|row| !row.is_empty())
                 .collect::<Vec<_>>()
         };
-        // The inspector reads the clock for its ages: the rows with the
-        // counts are taken between two equal drawings without them, in at
-        // most a few tries.
-        let mut with_and_without = |status: SessionStatus,
-                                    held_until: Option<chrono::DateTime<chrono::Utc>>,
-                                    stalled: bool| {
-            (0..8)
-                .find_map(|_| {
-                    let before = rows(status, false, held_until, stalled);
-                    let with = rows(status, true, held_until, stalled);
-                    let after = rows(status, false, held_until, stalled);
-                    (before == after).then_some((with, before))
-                })
-                .expect("two equal drawings of the session without the counts")
+        let mut with_and_without = |status, held_until, stalled| {
+            (
+                rows(status, true, held_until, stalled),
+                rows(status, false, held_until, stalled),
+            )
         };
 
         let (failed_with, failed) = with_and_without(SessionStatus::Failed, None, false);

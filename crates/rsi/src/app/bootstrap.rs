@@ -1658,7 +1658,7 @@ impl App {
                                     Instant::now() + Duration::from_secs(3);
                                 self.announce_daemon_restart(
                                     status.latest_daemon_restart.as_ref(),
-                                    Utc::now(),
+                                    self.clock.utc(),
                                 );
                                 self.provider_availability_pending = true;
                                 self.apply_provider_availability(
@@ -3076,12 +3076,14 @@ mod tests {
         assert!(coordinator.config_refresh_raced_write(6));
     }
 
+    const RESTART_NOW: chrono::DateTime<Utc> = chrono::DateTime::UNIX_EPOCH;
+
     fn restart_record(age: chrono::Duration) -> rsi_common::rpc::DaemonRestartRecordV1 {
-        let observed_at = Utc::now() - age;
+        let observed_at = RESTART_NOW - age;
         rsi_common::rpc::DaemonRestartRecordV1 {
             id: Uuid::new_v4(),
             observed_at,
-            last_healthy_at: observed_at - chrono::Duration::minutes(3), // test-host-dependencies: allow offsets are minutes to days from the 1 h window, far beyond test runtime
+            last_healthy_at: observed_at - chrono::Duration::minutes(3),
             failed_probes: vec!["store_probe_timeout".to_string()],
         }
     }
@@ -3091,6 +3093,7 @@ mod tests {
         app: &mut App,
         restart: Option<&rsi_common::rpc::DaemonRestartRecordV1>,
     ) {
+        app.clock.utc = Some(RESTART_NOW);
         let health: HealthStatusResponse = serde_json::from_value(serde_json::json!({
             "persistence_queue_depth": 0,
             "persistence_queue_capacity": 1,
@@ -3184,7 +3187,7 @@ mod tests {
     async fn a_restart_after_the_last_healthy_sighting_is_news_even_beyond_the_window() {
         let mut app = unreachable_app();
         // This TUI saw a healthy daemon (no restart yet) three hours ago.
-        app.last_healthy_daemon_seen_at = Some(Utc::now() - chrono::Duration::hours(3)); // test-host-dependencies: allow production reads Utc::now at bootstrap; margins are hours
+        app.last_healthy_daemon_seen_at = Some(RESTART_NOW - chrono::Duration::hours(3));
         let restart = restart_record(chrono::Duration::hours(2));
         handshake_with_restart(&mut app, Some(&restart));
 
@@ -3197,7 +3200,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_older_than_the_last_healthy_sighting_is_not_news() {
         let mut app = unreachable_app();
-        app.last_healthy_daemon_seen_at = Some(Utc::now() - chrono::Duration::minutes(10)); // test-host-dependencies: allow production reads Utc::now at bootstrap; margins are hours
+        app.last_healthy_daemon_seen_at = Some(RESTART_NOW - chrono::Duration::minutes(10));
         let restart = restart_record(chrono::Duration::hours(2));
         handshake_with_restart(&mut app, Some(&restart));
 

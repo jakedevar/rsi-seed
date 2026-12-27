@@ -4583,9 +4583,11 @@ mod tests {
         };
         let mut app = crate::app::app_test_helpers::with_session_list(0);
         app.settings_state.section = SettingsSection::ProviderKeys;
-        let at = chrono::Utc::now() - chrono::Duration::minutes(4);
+        let now = chrono::DateTime::UNIX_EPOCH;
+        app.clock.utc = Some(now);
+        let at = now - chrono::Duration::minutes(4);
         app.cached_provider_contract = Some(ProviderContractStateResultV1 {
-            generated_at: chrono::Utc::now(),
+            generated_at: now,
             canary_enabled: true,
             codex_refuse_untrusted_custody_hook: true,
             providers: vec![

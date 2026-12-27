@@ -433,19 +433,28 @@ pub(crate) fn apply_geometry_deltas(base: Rect, geom: &ModalGeometry, viewport: 
 /// Render the active overlay on top of the main layout.
 /// Call this LAST in the render function (painter's algorithm).
 pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
+    render_overlay_at(frame, area, app, app.clock.instant());
+}
+
+pub(super) fn render_overlay_at(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    now: std::time::Instant,
+) {
     // --- Input overlay stack (multiple Blank prompts) ---
     if !app.input_overlays.is_empty()
         && !matches!(app.overlay, OverlayState::KeybindingsHelp { .. })
     {
         // If a regular overlay is also active, paint it first (behind the input modal).
         if !matches!(app.overlay, OverlayState::None) {
-            render_regular_overlay(frame, area, app);
+            render_regular_overlay(frame, area, app, now);
         }
         render_input_overlay_stack(frame, area, app);
         return;
     }
 
-    render_regular_overlay(frame, area, app);
+    render_regular_overlay(frame, area, app, now);
 }
 
 pub(crate) fn file_explorer_drawer_width(area_width: u16, preferred: Option<u16>) -> u16 {
@@ -597,15 +606,22 @@ fn render_input_overlay_stack(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// Render overlays that live in `app.overlay` (everything except the input overlay stack).
-fn render_regular_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
+fn render_regular_overlay(frame: &mut Frame, area: Rect, app: &mut App, now: std::time::Instant) {
     let geometry = App::regular_overlay_geometry_key(&app.overlay)
         // These three renderers already apply their own geometry.
         .filter(|key| !matches!(*key, "NotificationBrowser" | "Terminal"))
         .and_then(|key| app.modal_geometries.get(key).cloned());
-    with_paint_geometry(geometry, || render_regular_overlay_inner(frame, area, app));
+    with_paint_geometry(geometry, || {
+        render_regular_overlay_inner(frame, area, app, now)
+    });
 }
 
-fn render_regular_overlay_inner(frame: &mut Frame, area: Rect, app: &mut App) {
+fn render_regular_overlay_inner(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    now: std::time::Instant,
+) {
     // The explorer records its rendered geometry and scroll position, so it
     // renders from a mutable borrow before the shared-borrow match below.
     if matches!(app.overlay, OverlayState::FileExplorer(..)) {
@@ -625,7 +641,7 @@ fn render_regular_overlay_inner(frame: &mut Frame, area: Rect, app: &mut App) {
     // item, which only the drawn size decides.
     if let OverlayState::SeedMemory(inspector) = &mut app.overlay {
         let projects = crate::seed_memory::known_projects(&app.projects);
-        seed_memory::render_seed_memory(frame, area, inspector, &projects, chrono::Utc::now());
+        seed_memory::render_seed_memory(frame, area, inspector, &projects, app.clock.utc());
         return;
     }
     // The notification list's scroll is bounded by the report it draws, which
@@ -828,6 +844,7 @@ fn render_regular_overlay_inner(frame: &mut Frame, area: Rect, app: &mut App) {
                 *selected_index,
                 *scroll_offset,
                 &geom,
+                now,
             );
         }
         OverlayState::ProjectForm {

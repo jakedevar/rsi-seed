@@ -473,12 +473,15 @@ mod tests {
 
     #[test]
     fn rows_name_the_variant_its_patch_the_digest_prefix_and_the_age() {
-        let text = row_text(&variant("xp-medium", VariantStateV1::Proposed), Utc::now());
+        let mut row = variant("xp-medium", VariantStateV1::Proposed);
+        let now = DateTime::UNIX_EPOCH;
+        row.proposed_at = (now - chrono::Duration::seconds(17)).to_rfc3339();
+        let text = row_text(&row, now);
         assert!(text.contains("xp-medium"), "{text}");
         assert!(text.contains("proposed"), "{text}");
         assert!(text.contains("params: implement effort=medium"), "{text}");
         assert!(text.contains("abababababababab"), "{text}");
-        assert!(text.contains("0s") || text.contains("1s"), "{text}");
+        assert!(text.ends_with(" · 17s"), "{text}");
     }
 
     fn drifted_manager_approved() -> TopologyVariantV1 {

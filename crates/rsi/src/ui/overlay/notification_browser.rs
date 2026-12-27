@@ -1,5 +1,7 @@
 //! Notification browser rendering.
 
+use std::time::Instant;
+
 use crate::app::App;
 use crate::types::{
     ModalGeometry, Notification, NotificationKind, NotificationPriority, OverlayState,
@@ -68,8 +70,10 @@ fn icon(kind: NotificationKind) -> &'static str {
     }
 }
 
-fn age(notification: &Notification) -> String {
-    let seconds = notification.created_at.elapsed().as_secs();
+fn age(notification: &Notification, now: Instant) -> String {
+    let seconds = now
+        .saturating_duration_since(notification.created_at)
+        .as_secs();
     if seconds < 60 {
         format!("{seconds}s ago")
     } else if seconds < 3600 {
@@ -273,6 +277,7 @@ fn render_meta_row(
     (notice, active): (&Notification, bool),
     selected_row: bool,
     note: &str,
+    now: Instant,
 ) {
     let (row_style, message_color) = card_colors(notice, active, selected_row);
     let status = if active { "ACTIVE" } else { "HISTORY" };
@@ -297,7 +302,7 @@ fn render_meta_row(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  ·  {}{target}{note}", age(notice)),
+            format!("  ·  {}{target}{note}", age(notice, now)),
             Style::default().fg(theme::subtext0()),
         ),
     ]);
@@ -336,9 +341,9 @@ fn render_report_list(
     content: Rect,
     (body_y, body_height): (u16, u16),
     app: &App,
-    selected: usize,
+    (selected, scroll_offset): (usize, usize),
     view: &ReportView,
-    scroll_offset: usize,
+    now: Instant,
 ) {
     if body_height < 2 {
         return;
@@ -362,11 +367,11 @@ fn render_report_list(
         .take(view.before)
         .zip((body_y..).step_by(usize::from(CARD_ROWS)));
     for (notice, row_y) in earlier {
-        render_meta_row(frame, content, row_y, notice, false, "");
+        render_meta_row(frame, content, row_y, notice, false, "", now);
         render_one_row_message(frame, content, row_y + 1, notice, false);
     }
     let meta_y = body_y + view.before as u16 * CARD_ROWS;
-    render_meta_row(frame, content, meta_y, report, true, &position);
+    render_meta_row(frame, content, meta_y, report, true, &position, now);
     let (row_style, message_color) = card_colors(report.0, report.1, true);
     let text_y = meta_y + 1;
     for (offset, row) in view.rows.iter().skip(scroll).take(view.shown).enumerate() {
@@ -381,7 +386,7 @@ fn render_report_list(
         .skip(selected + 1)
         .zip((first_after..bottom.saturating_sub(1)).step_by(usize::from(CARD_ROWS)));
     for (notice, row_y) in cards {
-        render_meta_row(frame, content, row_y, notice, false, "");
+        render_meta_row(frame, content, row_y, notice, false, "", now);
         render_one_row_message(frame, content, row_y + 1, notice, false);
     }
 }
@@ -452,6 +457,7 @@ pub(super) fn render_notification_browser(
     selected_index: usize,
     scroll_offset: usize,
     geom: &ModalGeometry,
+    now: Instant,
 ) {
     let active_count = app.notifications.len();
     let history_count = app.notification_history.len();
@@ -494,9 +500,9 @@ pub(super) fn render_notification_browser(
             content,
             (body_y, body_height),
             app,
-            selected_index.min(count - 1),
+            (selected_index.min(count - 1), scroll_offset),
             view,
-            scroll_offset,
+            now,
         );
     } else if body_height >= 2 {
         let card_height = if body_height >= 3 { CARD_ROWS } else { 2 };
@@ -507,7 +513,7 @@ pub(super) fn render_notification_browser(
         for (offset, notice) in listed(app).skip(start).take(visible).enumerate() {
             let row_y = body_y + offset as u16 * card_height;
             let selected_row = start + offset == selected;
-            render_meta_row(frame, content, row_y, notice, selected_row, "");
+            render_meta_row(frame, content, row_y, notice, selected_row, "", now);
             render_one_row_message(frame, content, row_y + 1, notice, selected_row);
         }
     }
@@ -545,6 +551,12 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    fn test_app() -> App {
+        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        app.clock.instant = Some(Instant::now());
+        app
+    }
+
     #[test]
     fn popup_uses_prompt_geometry_rules() {
         let viewport = Rect::new(0, 0, 100, 30);
@@ -568,7 +580,7 @@ mod tests {
 
     #[test]
     fn renders_newest_first_with_spaced_rows_and_session_cue() {
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         let first = uuid::Uuid::new_v4();
         let second = uuid::Uuid::new_v4();
         app.push_notification(
@@ -593,6 +605,7 @@ mod tests {
                     0,
                     0,
                     &ModalGeometry::default(),
+                    app.clock.instant() + std::time::Duration::from_secs(7),
                 );
             })
             .unwrap();
@@ -609,7 +622,7 @@ mod tests {
             .position(|row| row.contains("older notice"))
             .unwrap();
         assert_eq!(older_row, newer_row + 3);
-        assert!(rows[newer_row - 1].contains("↗ session"));
+        assert!(rows[newer_row - 1].contains("7s ago  ↗ session"));
         assert!(rows.iter().any(|row| row.contains("Ctrl+Arrow move")));
     }
 
@@ -775,7 +788,7 @@ mod tests {
         ];
         for (raise, top_bar, whole) in cases {
             for ((width, height), top_bar) in [(80u16, 24u16), (100, 30)].into_iter().zip(top_bar) {
-                let mut app = crate::app::app_test_helpers::with_session_list(0);
+                let mut app = test_app();
                 raise(&mut app);
                 let rows = frame(&mut app, (width, height));
                 assert_eq!(
@@ -1062,8 +1075,8 @@ mod tests {
         ];
         for (kind, session, first, second) in cases {
             for (width, height) in [(80u16, 24u16), (100, 30)] {
-                let mut app = crate::app::app_test_helpers::with_session_list(0);
-                let one_instant = std::time::Instant::now();
+                let mut app = test_app();
+                let one_instant = app.clock.instant();
                 let raise = |app: &mut App, text: &str| {
                     app.push_notification_at(
                         one_instant,
@@ -1154,14 +1167,14 @@ mod tests {
         let replaced = [format!("(2) {NEXT_OF_ITS_KIND}")];
 
         // Before any bar was drawn the rule is the one of the text alone.
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         assert_eq!(app.notice_room_in_the_bar.get(), u16::MAX);
         app.notify(CUT_AT_60_COLUMNS);
         raise_the_next_within_the_window(&mut app);
         assert_eq!(notification_texts(&app), replaced, "before any draw");
 
         // A bar of 60 columns cuts the notice: the next of its kind leaves it.
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         app.notify(CUT_AT_60_COLUMNS);
         let bar = frame(&mut app, (60, 24));
         assert_eq!(
@@ -1194,7 +1207,7 @@ mod tests {
         );
 
         // A bar of 80 columns shows the notice whole: replaced, as before.
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         app.notify(CUT_AT_60_COLUMNS);
         let bar = frame(&mut app, (80, 24));
         assert_eq!(
@@ -1213,7 +1226,7 @@ mod tests {
         );
 
         // After a resize the rule is the one of the bar that was drawn last.
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         frame(&mut app, (60, 24));
         assert_eq!(
             app.notice_room_in_the_bar.get(),
@@ -1227,7 +1240,7 @@ mod tests {
         assert_eq!(notification_texts(&app), replaced, "from 60 to 100 columns");
 
         // And the other way: drawn last at 60 columns, the notice is kept.
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         frame(&mut app, (100, 30));
         frame(&mut app, (60, 24));
         app.notify(CUT_AT_60_COLUMNS);
@@ -1243,7 +1256,7 @@ mod tests {
     async fn the_list_at_60_columns_has_both_notices_the_narrow_bar_kept_and_the_selected_one_whole()
      {
         use crate::app::app_test_helpers::notification_texts;
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         app.notify(CUT_AT_60_COLUMNS);
         frame(&mut app, (60, 24));
         raise_the_next_within_the_window(&mut app);
@@ -1314,7 +1327,7 @@ mod tests {
         let mut app = if active {
             app_with_the_list_open().await
         } else {
-            crate::app::app_test_helpers::with_session_list(0)
+            test_app()
         };
         raise(&mut app);
         if !active {
@@ -1717,7 +1730,7 @@ mod tests {
     /// no notice: every notice a test raises arrives while the list is open,
     /// as it must to stay active there (opening the list is a screen change).
     async fn app_with_the_list_open() -> App {
-        let mut app = crate::app::app_test_helpers::with_session_list(0);
+        let mut app = test_app();
         tick(&mut app);
         open_the_list_with_the_named_key(&mut app).await;
         tick(&mut app);

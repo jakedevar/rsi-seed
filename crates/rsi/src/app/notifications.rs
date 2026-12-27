@@ -128,13 +128,7 @@ impl App {
         message: String,
         session_id: Option<uuid::Uuid>,
     ) {
-        self.push_notification_at(
-            std::time::Instant::now(),
-            kind,
-            priority,
-            message,
-            session_id,
-        );
+        self.push_notification_at(self.clock.instant(), kind, priority, message, session_id);
     }
 
     /// [`App::push_notification`] at the instant `now`: every time the queue
@@ -330,11 +324,12 @@ impl App {
         // The previous frame may still show a just-expired item, so compare
         // the queue's visible candidate before TTL pruning with the live one
         // after pruning rather than filtering the old candidate by TTL first.
+        let now = self.clock.instant();
         let active_before = self.queued_transient_notification_id();
         let selected = self.selected_notice_of_the_open_list();
         let mut expired = Vec::new();
         self.notifications.retain(|n| {
-            if n.dismissed || n.created_at.elapsed() >= n.ttl {
+            if n.dismissed || now.saturating_duration_since(n.created_at) >= n.ttl {
                 expired.push(n.clone());
                 false
             } else {
@@ -354,7 +349,7 @@ impl App {
         }
 
         let list_changed = self.keep_the_selection_on_its_notice(selected, &expired_ids);
-        active_before != self.active_transient_notification_id() || list_changed
+        active_before != self.queued_transient_notification_id() || list_changed
     }
 
     /// Every notice in the order the notification list shows them, newest
@@ -454,12 +449,18 @@ impl App {
     }
 
     pub fn active_transient_notification_id(&self) -> Option<u64> {
-        use crate::types::NotificationPriority;
-        self.notifications.iter().rev().find_map(|notification| {
-            (!notification.dismissed
-                && notification.created_at.elapsed() < notification.ttl
-                && notification.priority >= NotificationPriority::Medium)
-                .then_some(notification.id)
+        self.active_transient_notification_at(self.clock.instant())
+            .map(|n| n.id)
+    }
+
+    pub(crate) fn active_transient_notification_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<&crate::types::Notification> {
+        self.notifications.iter().rev().find(|n| {
+            !n.dismissed
+                && now.saturating_duration_since(n.created_at) < n.ttl
+                && n.priority >= crate::types::NotificationPriority::Medium
         })
     }
 

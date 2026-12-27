@@ -92,15 +92,15 @@ pub(crate) fn format_credit(credit: Option<f64>) -> String {
 /// class+age, credit remaining, route, and CLI exposure — the exact field
 /// set `ListProviderCredentials` returns for the slot (#694 design note,
 /// "K: Key vault" / "TUI" bullet).
-pub(crate) fn format_credential_value(meta: &ProviderCredentialMetadata) -> String {
+pub(crate) fn format_credential_value(
+    meta: &ProviderCredentialMetadata,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
     let credit = meta.check.as_ref().and_then(|c| c.credit_remaining);
     [
         state_label(meta.state).to_string(),
         format!("fp:{}", format_fingerprint(meta.fingerprint.as_deref())),
-        format!(
-            "check:{}",
-            format_check(meta.check.as_ref(), chrono::Utc::now())
-        ),
+        format!("check:{}", format_check(meta.check.as_ref(), now)),
         format!("credit:{}", format_credit(credit)),
         format!("route:{}", route_label(meta.route)),
         format!("cli:{}", cli_exposure_label(meta.cli_exposure)),
@@ -314,14 +314,14 @@ pub(crate) fn provider_keys_live_count(app: &App) -> usize {
 /// if a slot is somehow missing from it), the row shows a loading placeholder
 /// instead of asserting any real state.
 pub(crate) fn provider_credential_rows(app: &App) -> Vec<(String, String)> {
-    let now = chrono::Utc::now();
+    let now = app.clock.utc();
     ProviderCredentialSlot::ALL
         .iter()
         .map(|slot| {
             let label = slot.as_str().to_string();
             let value = credential_metadata(app, *slot).map_or_else(
                 || awaiting(app, "ListProviderCredentials"),
-                format_credential_value,
+                |meta| format_credential_value(meta, now),
             );
             (label, value)
         })
@@ -347,13 +347,10 @@ mod tests {
     };
     use rsi_common::provider_login::login_remedy;
 
-    /// `format_credential_value` always reads the real wall clock (it has no
-    /// injected-`now` parameter — only the lower-level `format_check` does),
-    /// so this helper anchors `check.at` off real "now" rather than a fixed
-    /// timestamp to keep the age assertion below correct regardless of when
-    /// the suite runs.
+    const NOW: chrono::DateTime<chrono::Utc> = chrono::DateTime::UNIX_EPOCH;
+
     fn vault_meta(slot: ProviderCredentialSlot) -> ProviderCredentialMetadata {
-        let now = chrono::Utc::now();
+        let now = NOW;
         ProviderCredentialMetadata {
             slot,
             state: CredentialState::Vault,
@@ -381,7 +378,7 @@ mod tests {
     #[test]
     fn format_credential_value_shows_positive_state_fingerprint_and_exposure() {
         let meta = vault_meta(ProviderCredentialSlot::Openrouter);
-        let value = format_credential_value(&meta);
+        let value = format_credential_value(&meta, NOW);
         assert!(value.contains("vault"), "{value}");
         assert!(value.contains("fp:ab12ef34"), "{value}");
         assert!(value.contains("check:valid(2m)"), "{value}");
@@ -405,7 +402,7 @@ mod tests {
             cli_exposure: CliExposure::None,
             last_cli_exposure_at: None,
         };
-        let value = format_credential_value(&meta);
+        let value = format_credential_value(&meta, NOW);
         assert!(value.contains("absent"), "{value}");
         assert!(value.contains("fp:-"), "{value}");
         assert!(value.contains("check:no check"), "{value}");
@@ -440,7 +437,7 @@ mod tests {
             login: rsi_common::provider_login::ProviderLoginV1 {
                 state,
                 method,
-                checked_at: Some(chrono::Utc::now() - chrono::Duration::minutes(3)),
+                checked_at: Some(NOW - chrono::Duration::minutes(3)),
                 hosts,
             },
             remedy: login_remedy(provider).to_string(),
@@ -453,7 +450,8 @@ mod tests {
             ProviderHostLoginV1, ProviderLoginMethod, ProviderLoginStateResultV1,
         };
         let mut app = crate::app::app_test_helpers::with_session_list(0);
-        let now = chrono::Utc::now();
+        let now = NOW;
+        app.clock.utc = Some(now);
         app.cached_provider_login = Some(ProviderLoginStateResultV1 {
             generated_at: now,
             cache_ttl_secs: 60,

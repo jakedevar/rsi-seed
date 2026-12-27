@@ -431,6 +431,8 @@ pub struct App {
     /// Draw counts by dirty reason (#332); always on, bounded, no payloads.
     pub draw_stats: crate::draw_stats::DrawStats,
 
+    pub(crate) clock: AppClock,
+
     // --- Notification System ---
     /// Active notifications (newest at back). TTL-expired entries pruned each render frame.
     pub notifications: std::collections::VecDeque<crate::types::Notification>,
@@ -1048,6 +1050,32 @@ pub(crate) fn daemon_provider_availability(
     ])
 }
 
+#[derive(Default)]
+pub(crate) struct AppClock {
+    #[cfg(test)]
+    pub instant: Option<std::time::Instant>,
+    #[cfg(test)]
+    pub utc: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl AppClock {
+    pub fn instant(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(now) = self.instant {
+            return now;
+        }
+        std::time::Instant::now()
+    }
+
+    pub fn utc(&self) -> chrono::DateTime<chrono::Utc> {
+        #[cfg(test)]
+        if let Some(now) = self.utc {
+            return now;
+        }
+        chrono::Utc::now()
+    }
+}
+
 impl App {
     /// Track global dispatch without confusing a nested key with its leader.
     pub fn update_vim_machine_pending(&mut self, key: crossterm::event::KeyEvent, pending: bool) {
@@ -1295,6 +1323,7 @@ impl App {
             search_match_cursor: 0,
             metrics: AppMetrics::default(),
             draw_stats: crate::draw_stats::DrawStats::new(),
+            clock: AppClock::default(),
             notifications: std::collections::VecDeque::new(),
             next_notification_id: 0,
             notice_screen: None,
