@@ -381,9 +381,11 @@ rehearse() {
     fi
     local -a demo_root_env=()
     if [[ -n ${SEED_DEMO_ROOT:-} ]]; then demo_root_env=(SEED_DEMO_ROOT="$root"); fi
+    local -a seed_optional_mask=()
+    seed_optional_mask_args /srv/rsi-build
     bwrap --dev-bind / / --die-with-parent --unshare-net --unshare-pid --proc /proc \
         --tmpfs "$account" --tmpfs "$account/.rsi" --tmpfs "$account/rsi" \
-        --tmpfs "$account/.cargo" --tmpfs /srv/rsi-build --tmpfs "$runtime" --tmpfs /tmp \
+        --tmpfs "$account/.cargo" ${seed_optional_mask[@]+"${seed_optional_mask[@]}"} --tmpfs "$runtime" --tmpfs /tmp \
         --ro-bind "$tools/systemctl" /usr/bin/systemctl \
         --ro-bind "$tools/systemd-run" /usr/bin/systemd-run \
         --ro-bind "$tools/view" "$manager" \
@@ -421,11 +423,12 @@ if [[ $mode == stand-in ]]; then
         if [[ $0 != "$runtime/try-it.sh" ]]; then rehearse; fi
         [[ $HOME == "$demo/user" && ${DEMO_TOOLS:-} == "$demo"/tools.* && ! -e $runtime/bus ]] ||
             die "Missing stand-in mask"
-        for mount in "$account/.rsi" "$account/rsi" "$account/.cargo" /srv/rsi-build; do
+        for mount in "$account/.rsi" "$account/rsi" "$account/.cargo"; do
             [[ $(stat -f -c %T "$mount") == tmpfs ]] || die "Not tmpfs: $mount"
             mountpoint -q "$mount" ||
                 die "Missing mask on $mount"
         done
+        seed_check_optional_mask /srv/rsi-build
         cli=$DEMO_TOOLS/claude
     fi
 else
