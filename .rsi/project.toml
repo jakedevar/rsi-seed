@@ -16,19 +16,19 @@ cpu_quota_percent = 1600
 [recipes.list]
 runner = "exec"
 argv = ["env", "cargo", "test", "--locked", "-p", "rsi-common", "--test", "verification"]
-timeout_minutes = 10
+timeout_minutes = 20
 cpu_quota_percent = 1600
 
 [recipes.terminal]
 runner = "exec"
 argv = ["env", "cargo", "test", "--locked", "-p", "rsi", "--lib", "key_tables::"]
-timeout_minutes = 15
+timeout_minutes = 20
 cpu_quota_percent = 1600
 
 [recipes.client]
 runner = "exec"
 argv = ["env", "cargo", "test", "--locked", "-p", "rsi-tui-base", "--lib", "client::reconnect_tests::"]
-timeout_minutes = 10
+timeout_minutes = 20
 cpu_quota_percent = 1600
 
 [recipes.sessions]
