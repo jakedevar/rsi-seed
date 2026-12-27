@@ -14,17 +14,63 @@
     {"name":"rsid-ops-lib", "package":"rsid-ops", "kind":"lib", "features":[]},
     {"name":"rsid-providers-lib", "package":"rsid-providers", "kind":"lib", "features":[]},
     {"name":"rsid-store-lib-1", "package":"rsid-store", "kind":"lib", "features":[],
-      "filters":["store::m"]},
+      "filters":[
+        "store::manager_a", "store::manager_b", "store::manager_c", "store::manager_d",
+        "store::manager_e", "store::manager_f", "store::manager_g", "store::manager_h",
+        "store::manager_i", "store::manager_j", "store::manager_k", "store::manager_l",
+        "store::manager_m"
+      ]},
     {"name":"rsid-store-lib-2", "package":"rsid-store", "kind":"lib", "features":[],
-      "filters":["store::p", "store::r", "store::t"]},
+      "filters":[
+        "store::manager_n", "store::manager_o", "store::manager_p", "store::manager_q",
+        "store::manager_r", "store::manager_s", "store::manager_t", "store::manager_u",
+        "store::manager_v", "store::manager_w", "store::manager_x", "store::manager_y",
+        "store::manager_z", "store::mi", "store::mo", "model_control::"
+      ]},
     {"name":"rsid-store-lib-3", "package":"rsid-store", "kind":"lib", "features":[],
-      "filters":["store::a", "store::c", "store::h", "store::s"]},
+      "filters":[
+        "store::p", "store::r", "store::ta", "store::to", "store::tr", "store::tu"
+      ]},
     {"name":"rsid-store-lib-4", "package":"rsid-store", "kind":"lib", "features":[],
       "filters":[
-        "sandbox::", "config_store_tests::", "model_control::", "store_support::", "test_support::",
-        "ticket_budget_ports::", "store::_", "store::b", "store::d", "store::e", "store::f", "store::g",
-        "store::i", "store::j", "store::k", "store::l", "store::n", "store::o", "store::q", "store::u",
-        "store::v", "store::w", "store::x", "store::y", "store::z"
+        "store::a", "store::c", "store::h"
+      ]},
+    {"name":"rsid-store-lib-5", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::s", "store::b", "store::d", "store::e", "store::f", "store::g", "store::i",
+        "store::j", "store::k", "store::l", "store::n", "store::o", "store::q", "store::u",
+        "store::v", "store::w", "store::x", "store::y", "store::z", "store::_"
+      ]},
+    {"name":"rsid-store-lib-6", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "sandbox::", "config_store_tests::", "store_support::", "test_support::",
+        "ticket_budget_ports::"
+      ]},
+    {"name":"rsid-store-lib-7", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::h1_v8"
+      ]},
+    {"name":"rsid-store-lib-8", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::v", "store::tests::h1_v1", "store::tests::h1_v9", "store::tests::h1_f",
+        "store::tests::h1_q", "store::tests::h1_r", "store::tests::h1_t", "store::tests::ha",
+        "store::tests::he", "store::tests::hi", "store::tests::ho", "store::tests::hu"
+      ]},
+    {"name":"rsid-store-lib-9", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::ad", "store::tests::ag", "store::tests::al", "store::tests::ap",
+        "store::tests::ar", "store::tests::as", "store::tests::au", "store::tests::b",
+        "store::tests::c", "store::tests::d", "store::tests::e", "store::tests::f",
+        "store::tests::g"
+      ]},
+    {"name":"rsid-store-lib-10", "package":"rsid-store", "kind":"lib", "features":[],
+      "filters":[
+        "store::tests::in_", "store::tests::ini", "store::tests::is", "store::tests::j",
+        "store::tests::l", "store::tests::m", "store::tests::n", "store::tests::o",
+        "store::tests::p", "store::tests::q", "store::tests::r", "store::tests::s",
+        "store::tests::ta", "store::tests::te", "store::tests::to", "store::tests::tr",
+        "store::tests::u", "store::tests::w", "store::tests::x", "store::tests::y",
+        "store::tests::z", "store::tests::_"
       ]},
     {"name":"rsid-store-archive-lib", "package":"rsid-store-archive", "kind":"lib", "features":[]},
     {"name":"rsid-store-dag-lib", "package":"rsid-store-dag", "kind":"lib", "features":[]},
