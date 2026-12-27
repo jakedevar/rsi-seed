@@ -131,51 +131,17 @@ fn assert_no_process_matching(needle: &Path) {
 fn assert_no_process_matching(_needle: &Path) {}
 
 // The host cache cleanup keeps a whole build directory when it does not know
-// one of its top-level entries. Hidden files are locks and records that the
-// tools running a build leave there.
+// one of its top-level entries, so the plain programs go below Cargo's `tmp/`.
+// Judge the directory this build returns: what older builds left beside it
+// says nothing about this one.
 #[test]
 fn plain_programs_leave_only_cargo_entries_in_the_build_directory() {
-    let seedd = Path::new(env!("CARGO_BIN_EXE_seedd"));
-    let programs = support::bundle::plain_programs(seedd);
-    assert_ne!(
-        Some(programs),
-        seedd.parent(),
-        "built into the unified output"
-    );
-
-    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
-    let targets = Command::new(rustc)
-        .args(["--print", "target-list"])
-        .output()
-        .expect("list the Rust targets");
-    assert!(targets.status.success(), "{targets:?}");
-    let targets = String::from_utf8(targets.stdout).expect("utf-8 target list");
-    let build_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .parent()
-        .expect("Cargo build directory");
-
-    let unexpected: Vec<String> = fs::read_dir(build_dir)
-        .expect("list the build directory")
-        .map(|entry| entry.expect("build directory entry"))
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let known = if entry.file_type().expect("entry type").is_dir() {
-                matches!(
-                    &*name,
-                    "debug" | "release" | "tmp" | "doc" | "package" | "cargo-timings" | "nextest"
-                ) || targets.lines().any(|target| target == name)
-            } else {
-                name == "CACHEDIR.TAG" || name.starts_with('.')
-            };
-            !known
-        })
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+    let programs = support::bundle::plain_programs(Path::new(env!("CARGO_BIN_EXE_seedd")));
+    let tmp = env!("CARGO_TARGET_TMPDIR");
     assert!(
-        unexpected.is_empty(),
-        "{} holds entries a plain Cargo build does not make: {unexpected:?}",
-        build_dir.display()
+        programs.starts_with(tmp),
+        "plain programs built outside {tmp}: {}",
+        programs.display()
     );
 }
 
