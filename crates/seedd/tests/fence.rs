@@ -584,6 +584,8 @@ fn with_the_fence_off_the_health_answer_counts_the_unfenced_session() {
     assert_eq!(row.sandbox_root.as_deref(), Some(root.as_path()));
     assert_eq!(fact(&lines, "cwd"), root.display().to_string());
     // ...and no fence: what the kernel refused above is open here.
+    #[cfg(target_os = "macos")]
+    assert_eq!(fact(&lines, "seatbelt"), "open");
     for (op, path) in reads {
         assert_allowed(&lines, op, path);
     }
