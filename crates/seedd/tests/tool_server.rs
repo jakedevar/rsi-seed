@@ -133,7 +133,7 @@ fn session(
         .call(
             "LaunchSession",
             json!({"query": "call one tool", "working_dir": repo,
-                   "provider": provider, "model": model}),
+                   "provider": provider, "model": model, "tags": ["tool-server"]}),
         )
         .expect("LaunchSession");
     let id: Uuid = serde_json::from_value(launched["session_id"].clone()).expect("session id");
