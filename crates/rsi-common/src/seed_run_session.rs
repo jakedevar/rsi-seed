@@ -1428,7 +1428,7 @@ mod tests {
     fn temp_project() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("seed-run-unit-")
-            .tempdir()
+            .tempdir_in("/tmp")
             .expect("temp project dir")
     }
 
