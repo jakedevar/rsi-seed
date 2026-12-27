@@ -286,6 +286,12 @@ pub fn scoped_shell_command(
     for (key, value) in &env {
         cmd.env(key, value);
     }
+    // A pinned project's shell builds with the pinned toolchain.
+    let path = env.iter().find(|(key, _)| key == "PATH");
+    let path = path.map(|(_, value)| std::ffi::OsStr::new(value));
+    if let Some(path) = rsid_leaf::toolchain::session_path(working_dir, path) {
+        cmd.env("PATH", path).env_remove("RUSTUP_TOOLCHAIN");
+    }
     if let (Some(session_id), Some(_)) = (identity.session_id, &identity.execution_scratch) {
         let git_env = env
             .iter()

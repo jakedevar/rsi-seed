@@ -252,6 +252,10 @@ impl Daemon {
         identity::initialize_process_ownership_namespace(&bound.socket)?;
 
         let config = Config::from_env();
+        rsid_leaf::toolchain::install(
+            rsid_leaf::toolchain::ToolchainResolver::from_env()
+                .map_err(DaemonError::InvalidParam)?,
+        );
         let memory_excluded = rsi_common::harness_keys::disable_core_dumps()?;
         if !memory_excluded {
             tracing::warn!(

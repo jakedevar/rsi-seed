@@ -4470,6 +4470,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "uuid",
  "which",
