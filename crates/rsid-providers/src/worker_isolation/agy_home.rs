@@ -583,7 +583,10 @@ mod tests {
 
     impl Fixture {
         fn new(expires_at_ms: i64) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            Self::in_dir(tempfile::tempdir().unwrap(), expires_at_ms)
+        }
+
+        fn in_dir(dir: tempfile::TempDir, expires_at_ms: i64) -> Self {
             let root = std::fs::canonicalize(dir.path()).unwrap();
             let operator_cli = operator_cli_dir(&root.join("operator"));
             let sandbox = root.join("sandbox");
@@ -936,7 +939,12 @@ mod tests {
     // agy starts a tool server with its own environment, `HOME` included, and lays the entry's `env` on top.
     #[test]
     fn the_seed_tool_server_accepts_a_seed_home_that_holds_the_agy_home() {
-        let fixture = Fixture::new(NOW_MS + 3_600_000);
+        // A job's TMPDIR can be inside the old harness, where check_home must refuse.
+        let dir = ["/tmp", "/var/tmp", "/dev/shm"]
+            .into_iter()
+            .find_map(|base| tempfile::tempdir_in(base).ok())
+            .expect("scratch outside the harness");
+        let fixture = Fixture::in_dir(dir, NOW_MS + 3_600_000);
         fixture
             .seed_with_mode(None, Some(Path::new("/example/seed-agent-mcp")), true)
             .unwrap();

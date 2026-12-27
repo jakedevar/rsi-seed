@@ -835,20 +835,30 @@ pub(crate) mod fs {
             }
         }
 
-        /// The bytes of the regular file `name`, `None` when it is missing,
-        /// not a regular file (a symlink included) or larger than `cap`.
-        pub(crate) fn read(&self, name: &str, cap: u64) -> Result<Option<Vec<u8>>, String> {
+        pub(crate) fn open_regular(
+            &self,
+            name: &str,
+        ) -> Result<Option<(std::fs::File, u64)>, String> {
             let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
             let fd = match openat(&self.fd, name, flags, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(Errno::ENOENT | Errno::ELOOP | Errno::ENXIO) => return Ok(None),
                 Err(error) => return Err(describe(&self.child_label(name), error)),
             };
-            let mut file = std::fs::File::from(fd);
+            let file = std::fs::File::from(fd);
             let meta = file
                 .metadata()
                 .map_err(|error| format!("{}: {error}", self.child_label(name)))?;
-            if !meta.is_file() || meta.len() > cap {
+            Ok(meta.is_file().then_some((file, meta.len())))
+        }
+
+        /// The bytes of the regular file `name`, `None` when it is missing,
+        /// not a regular file (a symlink included) or larger than `cap`.
+        pub(crate) fn read(&self, name: &str, cap: u64) -> Result<Option<Vec<u8>>, String> {
+            let Some((mut file, len)) = self.open_regular(name)? else {
+                return Ok(None);
+            };
+            if len > cap {
                 return Ok(None);
             }
             let mut bytes = Vec::new();

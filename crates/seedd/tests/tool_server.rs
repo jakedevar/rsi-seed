@@ -2,28 +2,37 @@
 //! configuration its real counterpart reads. The daemon and the server are the
 //! plain bundle programs: a test-seam build does not check its home.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
+#[cfg(target_os = "linux")]
 mod support;
 
 #[path = "../src/tool_server.rs"]
 mod tool_server;
 
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 use rsi_common::identity;
+#[cfg(target_os = "linux")]
 use rsi_common::types::{ConversationEvent, EventType, Session, SessionProvider, SessionStatus};
+#[cfg(target_os = "linux")]
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
 use support::bundle::stage_bundle;
+#[cfg(target_os = "linux")]
 use support::{DAEMON_WAIT, Instance, disk_scratch, git, repository, staged};
+#[cfg(target_os = "linux")]
 use uuid::Uuid;
 
 /// Stands in for `claude`, `codex` and `agy`. It starts the configured server
 /// with its own environment and the entry's `env` on top, as `agy` 1.6.4 does,
 /// keeps none of its stderr, calls one tool and says what came back. A sandbox
 /// holding `moved-home` gets the server a `HOME` inside the seed home.
+#[cfg(target_os = "linux")]
 const STAND_IN: &str = r#"#!/bin/sh
 case "${1:-}" in
   --help) echo '--output-format --input-format --dangerously-skip-permissions --print-timeout --model --effort --conversation'; exit 0 ;;
@@ -87,11 +96,15 @@ case "$name" in
 esac
 "#;
 
+#[cfg(target_os = "linux")]
 const CLAUDE: (SessionProvider, &str) = (SessionProvider::Claude, "claude-opus-4-6");
+#[cfg(target_os = "linux")]
 const CODEX: (SessionProvider, &str) = (SessionProvider::Codex, "gpt-5.4");
+#[cfg(target_os = "linux")]
 const ANTIGRAVITY: (SessionProvider, &str) = (SessionProvider::Antigravity, "gemini-4-neon-medium");
 
 /// A fenced daemon from a staged bundle, with the stand-ins and decoy logins.
+#[cfg(target_os = "linux")]
 fn daemon(scratch: &Path) -> Instance {
     let bundle = stage_bundle(scratch);
     let one = Instance::start_program(scratch, "tools", bundle.join(identity::DAEMON_BINARY));
@@ -123,6 +136,7 @@ fn daemon(scratch: &Path) -> Instance {
 }
 
 /// Run one session to its end and return what it recorded.
+#[cfg(target_os = "linux")]
 fn session(
     one: &Instance,
     (provider, model): (SessionProvider, &str),
@@ -157,6 +171,7 @@ fn session(
 }
 
 /// What the stand-in was told by its tool server.
+#[cfg(target_os = "linux")]
 fn answer(events: &[ConversationEvent]) -> Value {
     events
         .iter()
@@ -168,6 +183,7 @@ fn answer(events: &[ConversationEvent]) -> Value {
         .unwrap_or_else(|| panic!("no tool answer: {events:#?}"))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_fenced_antigravity_tool_call_is_answered_as_a_claude_one() {
     let scratch = disk_scratch();
@@ -190,6 +206,7 @@ fn a_fenced_antigravity_tool_call_is_answered_as_a_claude_one() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn why_a_tool_server_refused_to_start_is_recorded_in_the_session() {
     let scratch = disk_scratch();
@@ -237,4 +254,26 @@ fn a_refusal_record_is_taken_once_as_one_line_and_no_link_is_followed() {
     std::os::unix::fs::symlink(&other, &record).expect("planted link");
     assert_eq!(take(), None);
     assert_eq!(fs::read_to_string(&other).expect("other file"), "kept");
+
+    nix::unistd::mkfifo(&record, nix::sys::stat::Mode::S_IRWXU).expect("pipe");
+    assert_eq!(take(), None);
+    fs::remove_dir(&temp).expect("empty session temp");
+}
+
+#[test]
+fn a_refusal_in_a_linked_session_temp_directory_is_left_alone() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let outside = tempfile::tempdir().expect("separate directory");
+    let record = outside.path().join(identity::REFUSAL_RECORD_FILENAME);
+    fs::write(&record, "outside").expect("outside record");
+    let temp = identity::session_temp_root(root.path());
+    std::os::unix::fs::symlink(outside.path(), &temp).expect("linked session temp");
+
+    let result = tool_server::take_refusal(root.path());
+    fs::remove_file(temp).expect("remove directory link");
+    assert_eq!(result, None);
+    assert_eq!(
+        fs::read_to_string(record).expect("outside record"),
+        "outside"
+    );
 }
