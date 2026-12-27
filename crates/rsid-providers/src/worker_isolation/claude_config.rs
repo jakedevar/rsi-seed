@@ -63,8 +63,9 @@ pub(crate) const SCRATCH_NAME: &str = ".rsi-tmp";
 /// and outside the fence, unless this names another directory (#9736).
 pub(crate) const CLI_TMPDIR_ENV: &str = "CLAUDE_CODE_TMPDIR";
 /// The directory [`CLI_TMPDIR_ENV`] names inside the session's `TMPDIR`,
-/// short because the CLI puts Unix sockets below it.
-pub(crate) const CLI_TMPDIR_NAME: &str = "cc";
+/// short because the CLI puts Unix sockets below it, and a name no build or
+/// model makes by accident: a file there refuses the launch.
+pub(crate) const CLI_TMPDIR_NAME: &str = ".rsi-cc";
 
 pub(crate) const CREDENTIALS: &str = ".credentials.json";
 /// Written by the seed next to an access-only login copy (hub #6933): this
