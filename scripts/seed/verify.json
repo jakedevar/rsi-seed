@@ -121,9 +121,9 @@
       "targets":[
         "command_validator_portability", "contract_validator", "export_rehearsal",
         "handoff_cli", "handoff_corpus", "handoff_skill_blocker", "known_failure_cli",
-        "manifest_corpus", "manifest_dir_guard", "research_cli", "research_consumer_fallback",
-        "research_corpus", "rpc_cli", "rpc_snapshots", "run_session_driver_repairs", "seed_names",
-        "split_export_rehearsal",
+        "manifest_corpus", "manifest_dir_guard", "prove_upgrade_cleanup", "research_cli",
+        "research_consumer_fallback", "research_corpus", "rpc_cli", "rpc_snapshots",
+        "run_session_driver_repairs", "seed_names", "split_export_rehearsal",
         "try_it_standin"
       ]},
     {"name":"rsi-graph-tests", "package":"rsi-graph", "kind":"test", "features":[], "targets":["integration"]},

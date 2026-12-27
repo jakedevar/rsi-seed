@@ -27,7 +27,7 @@ root=$(mktemp -d /var/tmp/seed-upgrade.XXXXXXXX)
 cleanup() {
     local rc=$?
     trap - EXIT
-    if rm -r -- "$root" && [[ ! -e $root ]] && after=$(snapshot) && [[ $after == "$before" ]]; then
+    if rm -rf -- "$root" && [[ ! -e $root ]] && after=$(snapshot) && [[ $after == "$before" ]]; then
         echo 'U6 PASS PID namespace closed, systemd masked, root removed, both bundles and ~/try-seed unchanged'
     else
         echo 'U6 FAIL cleanup or SHA256 comparison'
