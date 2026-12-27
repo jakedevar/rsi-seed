@@ -1,9 +1,6 @@
 // #9649: Shared sibling-binary freshness probe fixing Kaizen #9645 across `agent_tools_s*` tests.
-// #9649: Recycled build target directories can hold an older `debug/seed-agent-mcp` or
-// #9649: `debug/seed-rpc` binary when `cargo test -p seedd` runs without rebuilding `rsi-common`
-// #9649: binaries. Unless `SEED_REQUIRE_SIBLING_BINS=1`, probe the sibling binary first (with a
-// #9649: bounded subprocess + pipe-reader deadline AND offline Round-2 behavioral validation)
-// #9649: and skip missing or stale binaries cleanly while keeping strict in-process `SEED_VERBS` parity.
+// Real programs come from the plain bundle build. The probes also exercise
+// intentionally stale fixtures and check protocol parity offline.
 
 #![allow(dead_code)] // #9649: Each integration test binary uses a subset of sibling binary probes.
 
@@ -76,12 +73,9 @@ pub fn require_sibling_bins() -> bool {
     std::env::var_os(ENV_REQUIRE_SIBLING_BINS).is_some_and(|val| val == "1")
 }
 
-// #9649: Resolve sibling helper binary path next to `CARGO_BIN_EXE_seedd`.
+// Real parity probes and staged fences use the same plain programs as the launchers.
 pub fn sibling_bin_path(seedd_bin: &Path, binary_name: &str) -> PathBuf {
-    seedd_bin
-        .parent()
-        .expect("seedd binary has parent dir")
-        .join(binary_name)
+    crate::support::bundle::plain_programs(seedd_bin).join(binary_name)
 }
 
 // #9649: Wait for a spawned probe child until `deadline`, killing and reaping it on timeout.

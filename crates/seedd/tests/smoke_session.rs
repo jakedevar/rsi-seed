@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use support::bundle::stage_bundle;
 use support::disk_scratch;
 use uuid::Uuid;
 
@@ -20,48 +20,6 @@ fn workspace_root() -> PathBuf {
         .nth(2)
         .expect("workspace root is two levels above crates/seedd")
         .to_path_buf()
-}
-
-fn stage_bundle(scratch: &Path) -> PathBuf {
-    let bundle = scratch.join("bundle");
-    fs::create_dir_all(&bundle).expect("create bundle dir");
-    let seedd_src = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
-    let target_dir = seedd_src
-        .parent()
-        .expect("seedd binary has a parent directory");
-    let required = ["seedd", "seed-rpc"];
-    let optional = ["seed-agent-mcp", "seed-turn-shim", "seed"];
-    let mut sums = String::new();
-
-    for name in required {
-        let src = if name == "seedd" {
-            seedd_src.clone()
-        } else {
-            target_dir.join(name)
-        };
-        assert!(
-            src.is_file(),
-            "missing required helper binary `{name}` at {}",
-            src.display()
-        );
-        let dst = bundle.join(name);
-        fs::copy(&src, &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
-        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
-        let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
-        sums.push_str(&format!("{digest}  {name}\n"));
-    }
-    for name in optional {
-        let src = target_dir.join(name);
-        if src.is_file() {
-            let dst = bundle.join(name);
-            fs::copy(&src, &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
-            fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
-            let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
-            sums.push_str(&format!("{digest}  {name}\n"));
-        }
-    }
-    fs::write(bundle.join("SHA256SUMS"), sums).expect("write SHA256SUMS");
-    bundle.canonicalize().expect("canonical bundle dir")
 }
 
 #[test]

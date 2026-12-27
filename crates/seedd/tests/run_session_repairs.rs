@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use support::bundle::{stage_bundle, stage_bundle_with};
 use support::{Instance, disk_scratch, repository};
 use uuid::Uuid;
 
@@ -45,43 +45,6 @@ fn run_session_script() -> PathBuf {
 
 fn smoke_session_script() -> PathBuf {
     workspace_root().join("scripts/seed/smoke-session.sh")
-}
-
-fn stage_bundle_with(scratch: &Path, dir_name: &str, programs: &[&str]) -> PathBuf {
-    let bundle = scratch.join(dir_name);
-    fs::create_dir_all(&bundle).expect("create bundle dir");
-    let seedd_src = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
-    let target_dir = seedd_src
-        .parent()
-        .expect("seedd binary has a parent directory");
-    let mut sums = String::new();
-    for name in programs {
-        let src = if *name == "seedd" {
-            seedd_src.clone()
-        } else {
-            target_dir.join(name)
-        };
-        assert!(
-            src.is_file(),
-            "missing binary `{name}` at {} (build all 5 plain Seed binaries first)",
-            src.display()
-        );
-        let dst = bundle.join(name);
-        fs::copy(&src, &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
-        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
-        let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
-        sums.push_str(&format!("{digest}  {name}\n"));
-    }
-    fs::write(bundle.join("SHA256SUMS"), sums).expect("write SHA256SUMS");
-    bundle.canonicalize().expect("canonical bundle dir")
-}
-
-fn stage_full_bundle(scratch: &Path) -> PathBuf {
-    stage_bundle_with(
-        scratch,
-        "bundle-full",
-        &["seed", "seedd", "seed-agent-mcp", "seed-rpc", "seed-turn-shim"],
-    )
 }
 
 fn make_private_dir(scratch: &Path, name: &str) -> PathBuf {
@@ -176,7 +139,7 @@ fn assert_no_process_matching(_needle: &Path) {}
 #[test]
 fn f1_unrelated_worker_unit_does_not_fail_completed_run() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
     let runs_dir = make_private_dir(scratch.path(), "f1-runs");
     let tools_dir = make_private_dir(scratch.path(), "f1-tools");
@@ -312,7 +275,7 @@ exit 0
 #[test]
 fn f2_paused_daemon_across_timeout_returns_12_json_and_interrupts() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
     let mut inst = Instance::start(scratch.path(), "f2-paused");
     let key_path = inst.home.join(rsi_common::identity::OPERATOR_KEY_FILENAME);
@@ -397,7 +360,7 @@ fn f2_paused_daemon_across_timeout_returns_12_json_and_interrupts() {
 #[test]
 fn f2_sigterm_to_attached_client_interrupts_session_and_prints_json() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
     let mut inst = Instance::start(scratch.path(), "f2-sigterm");
     let key_path = inst.home.join(rsi_common::identity::OPERATOR_KEY_FILENAME);
@@ -484,7 +447,7 @@ fn f2_sigterm_to_attached_client_interrupts_session_and_prints_json() {
 #[test]
 fn f4_config_provider_is_honoured_and_unknown_provider_is_refused() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
     let runs_dir = make_private_dir(scratch.path(), "f4-runs");
 
@@ -565,7 +528,7 @@ fn f4_config_provider_is_honoured_and_unknown_provider_is_refused() {
 #[test]
 fn f5_sigterm_to_run_session_pid_stops_promptly_and_cleans_up() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
     let runs_dir = make_private_dir(scratch.path(), "f5-runs");
     let slow_provider = make_exec_script(
@@ -650,7 +613,7 @@ sleep 120
 #[test]
 fn f6_failing_smoke_session_prints_result_and_exits_nonzero() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let smoke_dir = make_private_dir(scratch.path(), "f6-smoke");
 
     // Copy smoke-session.sh and seed-env.sh alongside a stubbed failing run-session.sh.
@@ -686,7 +649,7 @@ fn f6_failing_smoke_session_prints_result_and_exits_nonzero() {
 #[test]
 fn f7_smoke_session_refuses_incomplete_bundle() {
     let scratch = disk_scratch();
-    let incomplete = stage_bundle_with(scratch.path(), "bundle-incomplete", &["seedd", "seed-rpc"]);
+    let incomplete = stage_bundle_with(scratch.path(), "bundle-incomplete", ["seedd", "seed-rpc"]);
     let runs_dir = make_private_dir(scratch.path(), "f7-runs");
 
     let out = clean_run_cmd(&smoke_session_script(), Some(&runs_dir))
@@ -714,7 +677,7 @@ fn f7_smoke_session_refuses_incomplete_bundle() {
 #[test]
 fn f9_stale_socket_and_key_with_home_succeeds_on_next_run() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
     let runs_dir = make_private_dir(scratch.path(), "f9-runs");
     let home = make_private_dir(scratch.path(), "f9-home");
@@ -771,7 +734,7 @@ fn f9_stale_socket_and_key_with_home_succeeds_on_next_run() {
 #[test]
 fn f11a_standin_masks_agy_from_data() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let seed_rpc = bundle.join("seed-rpc");
 
     let out = Command::new(&seed_rpc)
@@ -810,7 +773,7 @@ fn f11a_standin_masks_agy_from_data() {
 #[test]
 fn f11b_try_it_starts_through_symlink() {
     let scratch = disk_scratch();
-    let bundle = stage_full_bundle(scratch.path());
+    let bundle = stage_bundle(scratch.path());
     let real_scripts = make_private_dir(scratch.path(), "real-scripts");
     let link_dir = make_private_dir(scratch.path(), "link-dir");
     let demo_root = make_private_dir(scratch.path(), "demo-root");

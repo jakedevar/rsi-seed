@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use support::bundle::stage_bundle;
 use support::{Instance, disk_scratch, repository};
 use uuid::Uuid;
 
@@ -31,50 +31,6 @@ fn workspace_root() -> PathBuf {
 
 fn run_session_script() -> PathBuf {
     workspace_root().join("scripts/seed/run-session.sh")
-}
-
-/// Stage a physical bundle directory containing `seedd`, `seed-rpc`, any built
-/// sibling Seed helpers beside `CARGO_BIN_EXE_seedd`, and a valid `SHA256SUMS`.
-fn stage_bundle(scratch: &Path) -> PathBuf {
-    let bundle = scratch.join("bundle");
-    fs::create_dir_all(&bundle).expect("create bundle dir");
-    let seedd_src = PathBuf::from(env!("CARGO_BIN_EXE_seedd"));
-    let target_dir = seedd_src
-        .parent()
-        .expect("seedd binary has a parent directory");
-    let required = ["seedd", "seed-rpc"];
-    let optional = ["seed-agent-mcp", "seed-turn-shim", "seed"];
-    let mut sums = String::new();
-
-    for name in required {
-        let src = if name == "seedd" {
-            seedd_src.clone()
-        } else {
-            target_dir.join(name)
-        };
-        assert!(
-            src.is_file(),
-            "missing required helper binary `{name}` beside seedd at {} (build rsi-common helper binaries first)",
-            src.display()
-        );
-        let dst = bundle.join(name);
-        fs::copy(&src, &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
-        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
-        let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
-        sums.push_str(&format!("{digest}  {name}\n"));
-    }
-    for name in optional {
-        let src = target_dir.join(name);
-        if src.is_file() {
-            let dst = bundle.join(name);
-            fs::copy(&src, &dst).unwrap_or_else(|err| panic!("copy {name}: {err}"));
-            fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
-            let digest = hex::encode(Sha256::digest(fs::read(&dst).expect("read staged binary")));
-            sums.push_str(&format!("{digest}  {name}\n"));
-        }
-    }
-    fs::write(bundle.join("SHA256SUMS"), sums).expect("write SHA256SUMS");
-    bundle.canonicalize().expect("canonical bundle dir")
 }
 
 fn make_runs_dir(scratch: &Path, name: &str) -> PathBuf {
@@ -172,6 +128,26 @@ fn assert_no_process_matching(needle: &Path) {
 
 #[cfg(not(target_os = "linux"))]
 fn assert_no_process_matching(_needle: &Path) {}
+
+#[test]
+fn bundle_probe_rejects_a_test_seam_before_staging() {
+    let scratch = disk_scratch();
+    make_provider_script(
+        scratch.path(),
+        rsi_common::identity::CLI_BINARY,
+        r#"#!/bin/sh
+if [ -n "${CARGO_MANIFEST_DIR-}${NEXTEST-}${SEED_TEST_SEAM_BINARY-}" ]; then exit 2; fi
+echo 'refusing to start: this binary was built with the test seam' >&2
+exit 78
+"#,
+    );
+    let mut build = Command::new("cargo");
+    build.args(["build", "--all-targets"]);
+    let err = support::bundle::verify_programs(scratch.path(), &build).unwrap_err();
+    for detail in ["/seed ", "--all-targets", "test seam", "78"] {
+        assert!(err.contains(detail), "missing {detail:?} in {err}");
+    }
+}
 
 #[test]
 fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
