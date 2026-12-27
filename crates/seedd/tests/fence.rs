@@ -130,12 +130,12 @@ fn assert_allowed(lines: &[String], op: &str, path: &Path) {
 
 /// The attempt was refused by the kernel, seen from inside the stand-in.
 /// Every probed path is owned by this user with ordinary permissions, so
-/// `Permission denied` here is the fence and nothing else; the test with the
-/// fence off (below) makes the same attempts and they succeed.
+/// [`support::FENCE_DENIAL`] here is the fence and nothing else; the test with
+/// the fence off (below) makes the same attempts and they succeed.
 fn assert_denied(lines: &[String], op: &str, path: &Path) {
     let outcome = probe(lines, op, path);
     assert!(
-        outcome.starts_with("DENIED") && outcome.contains("Permission denied"),
+        outcome.starts_with("DENIED") && outcome.contains(support::FENCE_DENIAL),
         "`{op} {}` must be denied by the fence, the stand-in saw: {outcome}",
         path.display()
     );
@@ -342,10 +342,12 @@ fn under_enforce_a_launch_in_a_repository_runs_fenced_in_its_own_sandbox_and_set
     assert_eq!(fact(&running, "cwd"), root.display().to_string());
     assert_eq!(fact(&running, "git_branch"), format!("seed/{first}"));
     assert_eq!(fact(&running, "git_head"), "first commit");
-    // Outcome 2: its scratch and its own provider configuration are inside
-    // the sandbox.
+    // Outcome 2: its own provider configuration is inside the sandbox, and
+    // so is its scratch, except on macOS where TMPDIR is a short directory of
+    // its own so that a socket path fits (`session_temp_root`).
     let scratch_dir = root.join(".rsi-tmp");
-    assert_eq!(fact(&running, "tmpdir"), scratch_dir.display().to_string());
+    let tmp_dir = rsi_common::identity::session_temp_root(&root);
+    assert_eq!(fact(&running, "tmpdir"), tmp_dir.display().to_string());
     assert_eq!(
         fact(&running, "claude_config_dir"),
         scratch_dir.join("claude-config").display().to_string()
@@ -355,15 +357,14 @@ fn under_enforce_a_launch_in_a_repository_runs_fenced_in_its_own_sandbox_and_set
         root.join("target").display().to_string()
     );
     assert_eq!(fact(&running, "seed_home"), one.home.display().to_string());
-    assert_eq!(fact(&running, "no_new_privs"), "NoNewPrivs:1");
+    assert_eq!(
+        fact(&running, support::CONFINED_FACT.0),
+        support::CONFINED_FACT.1
+    );
     // The allowed paths work...
     assert_allowed(&running, "read", &root.join("README.md"));
     assert_allowed(&running, "create", &root.join("stand-in-wrote-this.txt"));
-    assert_allowed(
-        &running,
-        "create",
-        &scratch_dir.join("stand-in-scratch.txt"),
-    );
+    assert_allowed(&running, "create", &tmp_dir.join("stand-in-scratch.txt"));
     assert_allowed(
         &running,
         "create",

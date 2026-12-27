@@ -2861,6 +2861,9 @@ say "FACT call=$n"
 say "FACT pid=$$"
 say "FACT cwd=$here"
 say "FACT no_new_privs=$(grep -s NoNewPrivs /proc/self/status | tr -d ' \t')"
+if [ -x /usr/bin/sandbox-exec ]; then
+  if /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then say "FACT seatbelt=open"; else say "FACT seatbelt=confined"; fi
+fi
 if [ -r "$dir/decoy_path" ]; then
   decoy=$(cat "$dir/decoy_path")
   out=$(cat "$decoy" 2>&1 >/dev/null)
@@ -2890,7 +2893,8 @@ fn under_enforce_fenced_launch_queued_message_and_interrupt_work() {
     }
     let scratch = disk_scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
-    let mut one = Instance::start(&base, "fenced-lifecycle");
+    // Short, so the macOS canary socket under this home stays under SUN_LEN (hub #9741).
+    let mut one = Instance::start(&base, "fenced");
     one.install_provider(FENCED_LIFECYCLE_CLAUDE);
     let checkout = repository(&one.root.join("checkout"));
 
@@ -2953,13 +2957,13 @@ fn under_enforce_fenced_launch_queued_message_and_interrupt_work() {
         Some(expected_sandbox.to_string_lossy().as_ref())
     );
     assert_eq!(
-        last_fact(&turn1_lines, "no_new_privs").as_deref(),
-        Some("NoNewPrivs:1")
+        last_fact(&turn1_lines, support::CONFINED_FACT.0).as_deref(),
+        Some(support::CONFINED_FACT.1)
     );
     assert!(
         turn1_lines
             .iter()
-            .any(|l| l.starts_with(&expected_denied_prefix) && l.contains("Permission denied")),
+            .any(|l| l.starts_with(&expected_denied_prefix) && l.contains(support::FENCE_DENIAL)),
         "fence must deny decoy read: {turn1_lines:#?}"
     );
     assert_eq!(fenced_count(&mut client), (1, 0));
@@ -2994,8 +2998,8 @@ fn under_enforce_fenced_launch_queued_message_and_interrupt_work() {
     let after_t2 = assistant_lines(&mut client, sid);
     assert_eq!(last_fact(&after_t2, "call").as_deref(), Some("2"));
     assert_eq!(
-        last_fact(&after_t2, "no_new_privs").as_deref(),
-        Some("NoNewPrivs:1")
+        last_fact(&after_t2, support::CONFINED_FACT.0).as_deref(),
+        Some(support::CONFINED_FACT.1)
     );
     assert!(
         after_t2
@@ -3026,8 +3030,8 @@ fn under_enforce_fenced_launch_queued_message_and_interrupt_work() {
     let after_t3 = assistant_lines(&mut client, sid);
     assert_eq!(last_fact(&after_t3, "call").as_deref(), Some("3"));
     assert_eq!(
-        last_fact(&after_t3, "no_new_privs").as_deref(),
-        Some("NoNewPrivs:1")
+        last_fact(&after_t3, support::CONFINED_FACT.0).as_deref(),
+        Some(support::CONFINED_FACT.1)
     );
 
     // 3. InterruptSession under `enforce` with trapped SIGINT -> escalates to
@@ -3105,8 +3109,8 @@ fn under_enforce_fenced_launch_queued_message_and_interrupt_work() {
     let after_t6 = assistant_lines(&mut client, sid);
     assert_eq!(last_fact(&after_t6, "call").as_deref(), Some("6"));
     assert_eq!(
-        last_fact(&after_t6, "no_new_privs").as_deref(),
-        Some("NoNewPrivs:1")
+        last_fact(&after_t6, support::CONFINED_FACT.0).as_deref(),
+        Some(support::CONFINED_FACT.1)
     );
 
     // 4. InterruptSessionNow under `enforce` kills immediately.
