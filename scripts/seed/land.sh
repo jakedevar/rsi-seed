@@ -24,7 +24,7 @@ finish() { # STATUS EXIT [MESSAGE-OR-FILE-LINES]
          + if $detail == "" then {} elif $status == "error" then {error: $detail}
            else {files: ($detail | split("\n"))} end'
     [ -z "$child" ] || kill_tree "$child"
-    git -C "$root" worktree remove --force "$tree" 2>/dev/null || true
+    cd "$root" && git worktree remove --force "$tree" 2>/dev/null || true
     rm -rf "$tmp"
     exit "$2"
 }
