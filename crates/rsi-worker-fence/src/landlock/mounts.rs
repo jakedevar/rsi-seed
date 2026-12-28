@@ -1,32 +1,59 @@
 // #9025: opening a PTY slave by path (Go) needs a `/dev/pts` rule, so the tree gets its own instance, never the host's.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 
 use nix::libc;
 
 const DEVPTS: &CStr = c"/dev/pts";
 
-pub(crate) struct PrivateDevpts {
+pub(crate) struct PrivateMounts {
     uid_map: String,
     gid_map: String,
-    rights: u64,
+    pub(super) rights: Option<u64>,
+    pub(super) tmp: Option<Arc<File>>,
+    source: Option<CString>,
 }
 
-impl PrivateDevpts {
-    pub(crate) fn new(rights: u64) -> Self {
+impl PrivateMounts {
+    pub(crate) fn new(rights: Option<u64>, tmp: Option<Arc<File>>) -> Self {
         // SAFETY: plain queries of the process credentials.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         Self {
             uid_map: format!("{uid} {uid} 1\n"),
             gid_map: format!("{gid} {gid} 1\n"),
             rights,
+            source: tmp
+                .as_ref()
+                .map(|dir| CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap()),
+            tmp,
         }
     }
 
-    pub(crate) fn rights(&self) -> u64 {
-        self.rights
+    pub(super) fn probe(self: &Arc<Self>) -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        let entering = Arc::clone(self);
+        let mut probe = std::process::Command::new("/bin/sh");
+        probe
+            .args(["-c", ":"])
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: enter performs raw system calls only.
+        unsafe {
+            probe.pre_exec(move || entering.enter());
+        }
+        let status = probe.status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "the namespace probe ended {status}"
+            )));
+        }
+        Ok(())
     }
 
     // #9025: `unshare` of a user namespace needs a single-threaded caller: a forked child or the helper.
@@ -41,20 +68,39 @@ impl PrivateDevpts {
                 std::ptr::null(),
                 c"/".as_ptr(),
                 std::ptr::null(),
-                libc::MS_REC | libc::MS_SLAVE,
+                libc::MS_REC | libc::MS_PRIVATE,
                 std::ptr::null(),
             ))?;
-            check(libc::mount(
-                c"devpts".as_ptr(),
-                DEVPTS.as_ptr(),
-                c"devpts".as_ptr(),
-                libc::MS_NOSUID | libc::MS_NOEXEC,
-                c"newinstance,ptmxmode=0666,mode=600".as_ptr().cast(),
-            ))
+            if let Some(source) = &self.source {
+                check(libc::mount(
+                    source.as_ptr(),
+                    c"/tmp".as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ))?;
+            }
+            if self.rights.is_some() {
+                check(libc::mount(
+                    c"devpts".as_ptr(),
+                    DEVPTS.as_ptr(),
+                    c"devpts".as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NOEXEC,
+                    c"newinstance,ptmxmode=0666,mode=600".as_ptr().cast(),
+                ))?;
+            }
+            // A user namespace starts with a full set of capabilities. Drop all
+            // three sets before Landlock, including for a daemon running as uid 0.
+            let header = [0x2008_0522_u32, 0]; // _LINUX_CAPABILITY_VERSION_3, self
+            let empty = [0_u32; 6];
+            check(libc::syscall(libc::SYS_capset, header.as_ptr(), empty.as_ptr()) as libc::c_int)
         }
     }
 
     pub(crate) fn allow(&self, ruleset: &OwnedFd) -> io::Result<()> {
+        let Some(rights) = self.rights else {
+            return Ok(());
+        };
         // SAFETY: `rule` is a packed `landlock_path_beneath_attr` naming an open descriptor.
         unsafe {
             let fd = libc::open(
@@ -64,7 +110,7 @@ impl PrivateDevpts {
             check(fd)?;
             let directory = OwnedFd::from_raw_fd(fd);
             let mut rule = [0_u8; 12];
-            rule[..8].copy_from_slice(&self.rights.to_ne_bytes());
+            rule[..8].copy_from_slice(&rights.to_ne_bytes());
             rule[8..].copy_from_slice(&directory.as_raw_fd().to_ne_bytes());
             if libc::syscall(
                 libc::SYS_landlock_add_rule,

@@ -199,3 +199,77 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn the_mount_is_fixed_and_nested_user_namespaces_still_obey_landlock() {
+    use super::grant_tests::{grant, system};
+    use super::{LandlockFence, mounts::PrivateMounts};
+    use nix::libc;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let tmp = root.path().join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    let denied = root.path().join("denied");
+    fs::write(&denied, "outside").unwrap();
+    let denied = CString::new(denied.as_os_str().as_bytes()).unwrap();
+    let dir = Arc::new(File::open(&tmp).unwrap());
+    let mut grants = system();
+    grants.push(grant(&tmp, FsAccess::Rw));
+    let policy = SessionFsPolicy {
+        grants,
+        ..Default::default()
+    };
+    if !super::available() {
+        return;
+    }
+    let mut fence = LandlockFence::from_policy(&policy).unwrap();
+    let mounted = Arc::new(PrivateMounts::new(None, Some(dir.clone())))
+        .probe()
+        .is_ok();
+    if mounted {
+        fence = fence.with_tmp(Some(dir)).unwrap();
+    }
+    let mut cmd = std::process::Command::new("/bin/true");
+    fence.confine_std_then(&mut cmd, move || {
+        // SAFETY: only raw syscalls on prebuilt C strings after fork.
+        unsafe {
+            if mounted
+                && (libc::umount2(c"/tmp".as_ptr(), libc::MNT_DETACH) == 0
+                    || libc::mount(
+                        c"/".as_ptr(),
+                        c"/tmp".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    ) == 0)
+            {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::open(denied.as_ptr(), libc::O_RDONLY) >= 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::EACCES)
+            {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+        }
+        Ok(())
+    });
+    match cmd.status() {
+        Err(error)
+            if !mounted && matches!(error.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)) =>
+        {
+            eprintln!("nested namespaces unavailable: {error}")
+        }
+        result => assert!(result.unwrap().success()),
+    }
+    if !mounted {
+        eprintln!("private mount unavailable on this host");
+        return;
+    }
+    assert!(super::grant_tests::sh(&fence, "echo own > /tmp/x", &[]).success());
+    assert_eq!(fs::read_to_string(tmp.join("x")).unwrap(), "own\n");
+}

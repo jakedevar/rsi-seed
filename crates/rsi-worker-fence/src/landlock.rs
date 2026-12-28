@@ -101,7 +101,7 @@ pub struct LandlockFence {
     #[cfg(target_os = "linux")]
     tty_rights: u64,
     #[cfg(target_os = "linux")]
-    private_devpts: Option<std::sync::Arc<devpts::PrivateDevpts>>,
+    private_mounts: Option<std::sync::Arc<mounts::PrivateMounts>>,
     #[cfg(target_os = "macos")]
     seatbelt: crate::seatbelt::SeatbeltFence,
 }
@@ -210,7 +210,10 @@ pub const HELPER_FLAG: &str = "--worker-fence-exec";
 /// The descriptor number the ruleset travels on from the daemon, through
 /// `systemd-run --scope`, to the exec helper.
 pub const HELPER_RULESET_FD: i32 = 200;
-// Usage: `<helper> --worker-fence-exec 200 --private-devpts <rights> -- <program> <args>...`
+pub const HELPER_TMP_FLAG: &str = "--private-tmp";
+#[cfg(target_os = "linux")]
+const HELPER_TMP_FD: i32 = 201;
+// Usage: `<helper> --worker-fence-exec 200 [--private-tmp] [--private-devpts <rights>] -- <program> <args>...`
 pub const HELPER_DEVPTS_FLAG: &str = "--private-devpts";
 
 /// The exec helper's body: install the ruleset on `fd`, close it, then
@@ -221,6 +224,7 @@ pub const HELPER_DEVPTS_FLAG: &str = "--private-devpts";
 pub fn exec_confined(
     fd: i32,
     private_devpts: Option<u64>,
+    private_tmp: bool,
     program: &std::ffi::OsStr,
     args: &[std::ffi::OsString],
 ) -> std::io::Error {
@@ -240,10 +244,21 @@ pub fn exec_confined(
         // daemon passed it for this helper, nothing else in the process uses it.
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd) };
         // #9025: entered here, after the launcher: from another user namespace it cannot follow the helper's `/proc` link.
-        if let Some(rights) = private_devpts {
-            let devpts = devpts::PrivateDevpts::new(rights);
-            if let Err(error) = devpts.enter().and_then(|()| devpts.allow(&ruleset)) {
-                return std::io::Error::new(error.kind(), format!("private devpts: {error}"));
+        if private_tmp || private_devpts.is_some() {
+            let tmp = if private_tmp {
+                // SAFETY: the launcher explicitly passed this dedicated descriptor.
+                if fd == HELPER_TMP_FD || unsafe { libc::fcntl(HELPER_TMP_FD, libc::F_GETFD) } < 0 {
+                    return std::io::Error::from_raw_os_error(libc::EBADF);
+                }
+                Some(std::sync::Arc::new(unsafe {
+                    std::fs::File::from_raw_fd(HELPER_TMP_FD)
+                }))
+            } else {
+                None
+            };
+            let mounts = mounts::PrivateMounts::new(private_devpts, tmp);
+            if let Err(error) = mounts.enter().and_then(|()| mounts.allow(&ruleset)) {
+                return std::io::Error::new(error.kind(), format!("private mounts: {error}"));
             }
         }
         if let Err(error) = linux::restrict(&ruleset) {
@@ -254,13 +269,13 @@ pub fn exec_confined(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (fd, private_devpts, program, args);
+        let _ = (fd, private_devpts, private_tmp, program, args);
         std::io::Error::other("the worker filesystem fence needs Linux Landlock")
     }
 }
 
 #[cfg(target_os = "linux")]
-mod devpts;
+mod mounts;
 #[cfg(target_os = "linux")]
 pub(crate) mod session_tmp;
 #[cfg(target_os = "linux")]
@@ -340,19 +355,41 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn to_helper_fd(ruleset: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+    pub(super) fn to_helper_fds(
+        ruleset: &std::os::fd::OwnedFd,
+        tmp: Option<&std::fs::File>,
+    ) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
-        let fd = ruleset.as_raw_fd();
-        // SAFETY: plain system calls on an owned, open descriptor.
-        let copied = unsafe {
-            if fd == super::HELPER_RULESET_FD {
-                libc::fcntl(fd, libc::F_SETFD, 0)
-            } else {
-                libc::dup2(fd, super::HELPER_RULESET_FD)
+        // Either source may already occupy one of the destination slots.
+        // Save tmp across the ruleset copy, and clear CLOEXEC on both destinations.
+        unsafe {
+            let mut source = tmp.map(AsRawFd::as_raw_fd);
+            if source == Some(super::HELPER_RULESET_FD) {
+                let copy = libc::fcntl(
+                    super::HELPER_RULESET_FD,
+                    libc::F_DUPFD_CLOEXEC,
+                    super::HELPER_TMP_FD + 1,
+                );
+                if copy < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                source = Some(copy);
             }
-        };
-        if copied < 0 {
-            return Err(std::io::Error::last_os_error());
+            for (fd, dest) in [
+                (Some(ruleset.as_raw_fd()), super::HELPER_RULESET_FD),
+                (source, super::HELPER_TMP_FD),
+            ] {
+                if let Some(fd) = fd {
+                    let copied = if fd == dest {
+                        libc::fcntl(fd, libc::F_SETFD, 0)
+                    } else {
+                        libc::dup2(fd, dest)
+                    };
+                    if copied < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -792,7 +829,7 @@ impl LandlockFence {
         Ok(Self {
             ruleset: std::sync::Arc::new(ruleset),
             tty_rights: 0,
-            private_devpts: None,
+            private_mounts: None,
             missing,
         })
     }
@@ -911,48 +948,58 @@ impl LandlockFence {
                 | linux::WRITE_FILE
                 | linux::TRUNCATE
                 | (handled & linux::IOCTL_DEV),
-            private_devpts: None,
+            private_mounts: None,
             missing,
         })
     }
 
-    // #9025: probed in a throwaway child, so a host that refuses user namespaces keeps the plain fence.
-    pub fn isolate_devpts(&mut self) -> Result<(), FenceError> {
-        use std::os::unix::process::CommandExt;
-        let devpts = std::sync::Arc::new(devpts::PrivateDevpts::new(self.tty_rights));
-        let entering = std::sync::Arc::clone(&devpts);
-        let mut probe = std::process::Command::new("/bin/sh");
-        probe
-            .args(["-c", ":"])
-            .env_clear()
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // SAFETY: `enter` performs raw system calls only.
-        unsafe {
-            probe.pre_exec(move || entering.enter());
+    pub(crate) fn with_tmp(
+        mut self,
+        tmp: Option<std::sync::Arc<std::fs::File>>,
+    ) -> Result<Self, FenceError> {
+        if let Some(dir) = tmp {
+            // At the bind root the sandbox is no longer an ancestor. Repeat
+            // only its existing rights on the authenticated source inode.
+            add_path_rule(
+                &self.ruleset,
+                &dir,
+                linux::READ | linux::WRITE | (self.tty_rights & linux::IOCTL_DEV),
+                std::path::Path::new(".rsi-tmp/tmp"),
+            )?;
+            self.private_mounts = Some(std::sync::Arc::new(mounts::PrivateMounts::new(
+                None,
+                Some(dir),
+            )));
         }
-        let refused = |detail: String| {
+        Ok(self)
+    }
+
+    fn tmp(&self) -> Option<std::sync::Arc<std::fs::File>> {
+        self.private_mounts.as_ref()?.tmp.clone()
+    }
+
+    pub fn isolate_devpts(&mut self) -> Result<(), FenceError> {
+        let mounts = std::sync::Arc::new(mounts::PrivateMounts::new(
+            Some(self.tty_rights),
+            self.tmp(),
+        ));
+        mounts.probe().map_err(|error| {
             FenceError::Unsupported(format!(
-                "{}: no private devpts: {detail}",
+                "{}: no private devpts: {error}",
                 rsi_common::worker_fs_isolation::REASON_UNSUPPORTED
             ))
-        };
-        let status = probe.status().map_err(|error| refused(error.to_string()))?;
-        if !status.success() {
-            return Err(refused(format!("the probe ended {status}")));
-        }
-        self.private_devpts = Some(devpts);
+        })?;
+        self.private_mounts = Some(mounts);
         Ok(())
     }
 
-    fn enter_devpts(&self) -> impl Fn() -> std::io::Result<()> + Send + Sync + 'static + use<> {
+    fn enter_mounts(&self) -> impl Fn() -> std::io::Result<()> + Send + Sync + 'static + use<> {
         let ruleset = std::sync::Arc::clone(&self.ruleset);
-        let devpts = self.private_devpts.clone();
-        move || match &devpts {
-            Some(devpts) => {
-                devpts.enter()?;
-                devpts.allow(&ruleset)
+        let mounts = self.private_mounts.clone();
+        move || match &mounts {
+            Some(mounts) => {
+                mounts.enter()?;
+                mounts.allow(&ruleset)
             }
             None => Ok(()),
         }
@@ -963,11 +1010,11 @@ impl LandlockFence {
     pub fn confine_std(&self, command: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
         let ruleset = std::sync::Arc::clone(&self.ruleset);
-        let devpts = self.enter_devpts();
+        let enter = self.enter_mounts();
         // SAFETY: the closure only performs raw system calls (see `restrict`).
         unsafe {
             command.pre_exec(move || {
-                devpts()?;
+                enter()?;
                 linux::restrict(&ruleset)
             });
         }
@@ -977,11 +1024,11 @@ impl LandlockFence {
     /// either call fails.
     pub fn confine_tokio(&self, command: &mut tokio::process::Command) {
         let ruleset = std::sync::Arc::clone(&self.ruleset);
-        let devpts = self.enter_devpts();
+        let enter = self.enter_mounts();
         // SAFETY: the closure only performs raw system calls (see `restrict`).
         unsafe {
             command.pre_exec(move || {
-                devpts()?;
+                enter()?;
                 linux::restrict(&ruleset)
             });
         }
@@ -1017,10 +1064,11 @@ impl LandlockFence {
             .arg(helper)
             .arg(HELPER_FLAG)
             .arg(HELPER_RULESET_FD.to_string());
-        if let Some(devpts) = &self.private_devpts {
-            rebuilt
-                .arg(HELPER_DEVPTS_FLAG)
-                .arg(devpts.rights().to_string());
+        if self.tmp().is_some() {
+            rebuilt.arg(HELPER_TMP_FLAG);
+        }
+        if let Some(rights) = self.private_mounts.as_ref().and_then(|m| m.rights) {
+            rebuilt.arg(HELPER_DEVPTS_FLAG).arg(rights.to_string());
         }
         rebuilt.arg("--");
         rebuilt.args(&args[dash + 1..]);
@@ -1038,12 +1086,13 @@ impl LandlockFence {
             }
         }
         let ruleset = std::sync::Arc::clone(&self.ruleset);
-        // SAFETY: the closure only calls `dup2` on an owned, open descriptor.
+        let tmp = self.tmp();
+        // SAFETY: the closure uses only descriptor syscalls on owned descriptors.
         unsafe {
             rebuilt.pre_exec(move || {
                 // `dup2` clears close-on-exec on the copy, so it survives the
                 // `exec` of `systemd-run` and its `exec` of the helper.
-                linux::to_helper_fd(&ruleset)
+                linux::to_helper_fds(&ruleset, tmp.as_deref())
             });
         }
         Ok(rebuilt)
@@ -1051,9 +1100,13 @@ impl LandlockFence {
 
     pub fn hand_to_exec_helper(&self, command: &mut tokio::process::Command) {
         let ruleset = std::sync::Arc::clone(&self.ruleset);
-        // SAFETY: the closure only calls `dup2` or `fcntl` on an owned, open descriptor.
+        let tmp = self.tmp();
+        if tmp.is_some() {
+            command.arg(HELPER_TMP_FLAG);
+        }
+        // SAFETY: the closure uses only descriptor syscalls on owned descriptors.
         unsafe {
-            command.pre_exec(move || linux::to_helper_fd(&ruleset));
+            command.pre_exec(move || linux::to_helper_fds(&ruleset, tmp.as_deref()));
         }
     }
 
@@ -1118,11 +1171,11 @@ impl LandlockFence {
     ) {
         use std::os::unix::process::CommandExt;
         let ruleset = std::sync::Arc::clone(&self.ruleset);
-        let devpts = self.enter_devpts();
+        let enter = self.enter_mounts();
         // SAFETY: `restrict` and `check` perform raw system calls only.
         unsafe {
             command.pre_exec(move || {
-                devpts()?;
+                enter()?;
                 linux::restrict(&ruleset)?;
                 check()
             });
@@ -1734,7 +1787,7 @@ mod tests {
     #[test]
     fn exec_helper_entry() {
         if rsi_common::identity::env_var_os("SEED_FENCE_TEST_OPEN_PTY").is_some() {
-            let opened = devpts::tests::open_own_pty_slave_by_path();
+            let opened = mounts::tests::open_own_pty_slave_by_path();
             std::process::exit(opened.map_or_else(
                 |error| {
                     eprintln!("opening the PTY slave by path failed: {error}");
@@ -1757,6 +1810,7 @@ mod tests {
             let error = exec_confined(
                 HELPER_RULESET_FD,
                 rights,
+                false,
                 std::ffi::OsStr::new("/bin/sh"),
                 &["-c".into(), payload.into(), "probe".into()],
             );

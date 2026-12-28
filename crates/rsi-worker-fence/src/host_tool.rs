@@ -59,6 +59,13 @@ impl HostToolFence {
         })))
     }
 
+    fn child_fence(&self) -> Result<LandlockFence, FenceError> {
+        let fence = LandlockFence::from_policy(&self.0.children)?;
+        #[cfg(target_os = "linux")]
+        let fence = fence.with_tmp(self.0.tmp.clone())?;
+        Ok(fence)
+    }
+
     #[must_use]
     pub fn children_policy(&self) -> &SessionFsPolicy {
         &self.0.children
@@ -73,7 +80,7 @@ impl HostToolFence {
     /// The ruleset cannot be built now (a grant was replaced by a symlink).
     pub fn scoped_program(&self, program: &OsStr) -> Result<ScopedProgram, FenceError> {
         Ok(ScopedProgram {
-            fence: LandlockFence::from_policy(&self.0.children)?,
+            fence: self.child_fence()?,
             program: program.to_owned(),
             helper: match &self.0.scoped {
                 ScopedChildren::ExecHelper(helper) => Some(helper.clone()),
@@ -89,7 +96,7 @@ impl HostToolFence {
         &self,
         command: &mut tokio::process::Command,
     ) -> Result<(), FenceError> {
-        LandlockFence::from_policy(&self.0.children)?.confine_tokio(command);
+        self.child_fence()?.confine_tokio(command);
         command.env_remove("SSH_AUTH_SOCK");
         Ok(())
     }
@@ -133,12 +140,9 @@ impl ScopedProgram {
     // #7697: call it right after the scope's `--` and the program, before the program's own arguments.
     pub fn finish(&self, command: &mut tokio::process::Command) {
         if self.helper.is_some() {
-            command
-                .arg(HELPER_FLAG)
-                .arg(HELPER_RULESET_FD.to_string())
-                .arg("--")
-                .arg(&self.program);
+            command.arg(HELPER_FLAG).arg(HELPER_RULESET_FD.to_string());
             self.fence.hand_to_exec_helper(command);
+            command.arg("--").arg(&self.program);
         } else {
             #[cfg(not(target_os = "macos"))]
             self.fence.confine_tokio(command);
