@@ -23,7 +23,7 @@ snapshot() {
     if [[ -e $HOME/try-seed ]]; then sha256sum "$HOME/try-seed"; fi
 }
 before=$(snapshot)
-root=$(mktemp -d /var/tmp/seed-upgrade.XXXXXXXX)
+root=$(mktemp -d "${TMPDIR:-/var/tmp}/seed-upgrade.XXXXXXXX")
 cleanup() {
     local rc=$?
     trap - EXIT
