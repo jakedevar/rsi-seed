@@ -337,11 +337,16 @@ fn terminal_event(mut fault: LoopFault) -> StreamEvent {
 fn call_usage(usage: &TokenUsage, price: (ModelPrice, PriceBasis)) -> ModelCallUsage {
     ModelCallUsage {
         harness_price: Some(price),
-        input_tokens: Some(usage.prompt_tokens),
-        output_tokens: Some(usage.completion_tokens),
-        cache_creation_tokens: Some(usage.cache_creation_tokens),
-        cache_read_tokens: Some(usage.cache_read_tokens),
-        reasoning_tokens: Some(usage.reasoning_tokens),
+        input_tokens: (usage.reported.prompt || usage.prompt_tokens > 0)
+            .then_some(usage.prompt_tokens),
+        output_tokens: (usage.reported.output || usage.completion_tokens > 0)
+            .then_some(usage.completion_tokens),
+        cache_creation_tokens: (usage.reported.cache_creation || usage.cache_creation_tokens > 0)
+            .then_some(usage.cache_creation_tokens),
+        cache_read_tokens: (usage.reported.cache_read || usage.cache_read_tokens > 0)
+            .then_some(usage.cache_read_tokens),
+        reasoning_tokens: (usage.reported.reasoning || usage.reasoning_tokens > 0)
+            .then_some(usage.reasoning_tokens),
         estimated_cost_usd: usage.cost_usd,
         ..ModelCallUsage::default()
     }

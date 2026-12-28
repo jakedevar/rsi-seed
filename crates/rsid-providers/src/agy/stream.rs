@@ -57,7 +57,7 @@ pub(crate) struct AgyStreamDecoder {
     finished: bool,
     /// This turn's usage, summed over its steps: `result.usage` and
     /// `duration_seconds` cover the whole conversation on a resumed turn.
-    usage: [u64; 4],
+    usage: [Option<u64>; 4],
     // #8844: the summed usage is billing, not occupancy; the last call's prompt is.
     context_input: u64,
     duration_seconds: f64,
@@ -124,7 +124,9 @@ impl AgyStreamDecoder {
                 "cache_read_tokens",
             ];
             for (total, key) in self.usage.iter_mut().zip(keys) {
-                *total += usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+                if let Some(value) = usage.get(key).and_then(Value::as_u64) {
+                    *total = Some(total.unwrap_or(0).saturating_add(value));
+                }
             }
             let [input, cache_read] = ["input_tokens", "cache_read_tokens"]
                 .map(|key| usage.get(key).and_then(Value::as_u64).unwrap_or(0));
@@ -244,7 +246,7 @@ impl AgyStreamDecoder {
                 "num_turns": 1,
                 "usage": {
                     "input_tokens": input,
-                    "output_tokens": output + thinking,
+                    "output_tokens": output.map(|value| value.saturating_add(thinking.unwrap_or(0))),
                     "cache_read_input_tokens": cache_read,
                 },
                 "provider_event_type": "result",

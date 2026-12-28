@@ -4234,19 +4234,18 @@ fn map_codex_json_to_stream_event_inner(
             // fields so downstream confidence is Partial rather than Full. Live
             // context fill comes from Codex `event_msg/token_count` telemetry,
             // which reports current-window usage instead of cumulative usage.
-            let reported_input = usage
-                .get("input_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let reported_input = usage.get("input_tokens").and_then(|v| v.as_u64());
             let cached = usage
                 .get("cached_input_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let context_input = if cached > 0 && cached <= reported_input {
-                reported_input - cached
-            } else {
-                reported_input
-            };
+            let context_input = reported_input.map(|input| {
+                if cached > 0 && cached <= input {
+                    input - cached
+                } else {
+                    input
+                }
+            });
             Some(StreamEvent {
                 event_type: "result".to_string(),
                 data: serde_json::json!({
@@ -4257,7 +4256,7 @@ fn map_codex_json_to_stream_event_inner(
                         // the JSONL stream. It is completion accounting, not
                         // context-window input, so context % continues to use
                         // the normalized input token estimate above.
-                        "output_tokens": usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "output_tokens": usage.get("output_tokens").and_then(|v| v.as_u64()),
                         // Metric-only: raw thread-lifetime prompt, including
                         // earlier exec resume launches. Copy it into the session
                         // total; adding it again charges old turns to this one.
@@ -6802,6 +6801,18 @@ done
             client.build_cmd(&config),
             Err(DaemonError::InvalidParam(message)) if message.contains("turbo")
         ));
+    }
+
+    #[test]
+    fn turn_completed_missing_usage_stays_unknown() {
+        let event = map_codex_json_to_stream_event(
+            &serde_json::json!({"type": "turn.completed"}),
+            &mut None,
+        )
+        .unwrap();
+        let usage = crate::monitor::extract_token_usage(&event).unwrap();
+        assert!(!usage.reported.prompt);
+        assert!(!usage.reported.output);
     }
 
     #[test]
