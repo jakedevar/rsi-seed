@@ -237,10 +237,25 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&fixture.home, scratch.join("tmp")).unwrap();
-        let result = HostToolFence::new(fixture.policy, ScopedChildren::PreExec);
+        let mut policy = fixture.policy;
+        let result = HostToolFence::new(policy.clone(), ScopedChildren::PreExec);
         assert!(
             matches!(result, Err(FenceError::Construction(ref message)) if message.contains("tmp")),
             "{result:?}"
+        );
+
+        // Even when another required grant fails closed, record the conflict
+        // before opening any of those paths to build the ruleset.
+        policy
+            .grants
+            .push(grant(&scratch.join("tmp"), FsAccess::Ro, "extra"));
+        policy
+            .grants
+            .push(grant(Path::new("/tmp/tool"), FsAccess::Ro, "tool"));
+        assert!(HostToolFence::new(policy, ScopedChildren::PreExec).is_err());
+        assert_eq!(
+            crate::landlock::skipped_tmp(&fixture.sandbox).as_deref(),
+            Some("tool needs /tmp/tool")
         );
     }
 
