@@ -276,6 +276,7 @@ pub const PERSISTED_RUNTIME_CONFIG_FIELDS: &[&str] = &[
     "cold_archive_dir",
     // Issue #5796: build-volume root for worker targets and pools (restart to apply).
     "build_volume_dir",
+    "build_min_free_gib",
     // Issue #1882: warm target pools kept after a pool build (the newest one
     // only under disk pressure).
     "target_pool_keep",
@@ -1193,6 +1194,8 @@ pub struct RuntimeConfig {
     /// Issue #5796: absolute build-volume root ("" = unset) for worker targets
     /// and pools. Pinned at boot, so a change applies after a restart.
     pub build_volume_dir: RwLock<String>,
+    /// Minimum available GiB on the build disk at admission. Zero disables this check.
+    pub build_min_free_gib: AtomicU64,
     /// Issue #1882: warm target pools to keep (1..=8, default 2).
     pub target_pool_keep: AtomicU64,
     pub archived_sandbox_purge_enabled: AtomicBool,
@@ -1686,6 +1689,7 @@ impl RuntimeConfig {
             ),
             cold_archive_dir: RwLock::new(String::new()),
             build_volume_dir: RwLock::new(String::new()),
+            build_min_free_gib: AtomicU64::new(0),
             target_pool_keep: AtomicU64::new(TARGET_POOL_KEEP_DEFAULT),
             archived_sandbox_purge_enabled: AtomicBool::new(false),
             source_worktree_auto_settlement_enabled: AtomicBool::new(true),
@@ -2146,6 +2150,10 @@ impl RuntimeConfig {
             map.insert(
                 "build_volume_dir".to_string(),
                 self.build_volume_dir.read().clone().into(),
+            );
+            map.insert(
+                "build_min_free_gib".to_string(),
+                self.build_min_free_gib.load(Ordering::Relaxed).into(),
             );
             map.insert(
                 "target_pool_keep".to_string(),
@@ -3752,14 +3760,16 @@ impl RuntimeConfig {
                     .store(value, Ordering::Relaxed);
                 Ok(true)
             }
+            "build_min_free_gib" => {
+                self.build_min_free_gib
+                    .store(bounded_u64(value, 0, u64::MAX >> 30)?, Ordering::Relaxed);
+                Ok(true)
+            }
             "build_volume_dir" => {
                 let path = value
                     .as_str()
                     .ok_or("expected absolute directory or empty")?;
                 if !path.is_empty() {
-                    if !cfg!(target_os = "linux") {
-                        return Err("build volume placement is unsupported on this platform".into());
-                    }
                     let candidate = std::path::Path::new(path);
                     if path.len() > 4096
                         || !candidate.is_absolute()
@@ -9379,6 +9389,24 @@ mod tests {
             }
             assert_eq!(runtime.target_pool_keep.load(Ordering::Relaxed), 3);
         });
+    }
+
+    #[test]
+    fn build_min_free_gib_is_opt_in_and_durable() {
+        let runtime = RuntimeConfig::from_config(&default_config());
+        let field = "build_min_free_gib";
+        assert_eq!(
+            runtime.persisted_field_value(field),
+            Some(serde_json::json!(0))
+        );
+        runtime
+            .update_field(field, &serde_json::json!(u32::MAX))
+            .unwrap();
+        assert!(runtime.update_field(field, &serde_json::json!(-1)).is_err());
+        assert_eq!(
+            runtime.persisted_field_value(field),
+            Some(serde_json::json!(u32::MAX))
+        );
     }
 
     #[test]

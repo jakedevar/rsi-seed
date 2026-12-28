@@ -1029,52 +1029,45 @@ fn remove_dir_tree_at(parent: BorrowedFd<'_>, name: &std::ffi::CStr, depth: usiz
     let _ = unlinkat(parent, name, UnlinkatFlags::RemoveDir);
 }
 
-// #9664: Prepared per-job child-writable directories strictly inside `<cwd>/.rsi-tmp/seed-jobs/`.
-#[derive(Debug, Clone)]
 struct JobScratchDirs {
     target_dir: PathBuf,
     tmp_dir: PathBuf,
     home_dir: PathBuf,
 }
 
-// #9664: Create and verify `<cwd>/.rsi-tmp/seed-jobs/{target,tmp-<job_id>,home-<job_id>}` (`0700`)
-// #9664: strictly through descriptor-relative `mkdirat`/`openat(O_NOFOLLOW)` + `fstat`.
-#[cfg(unix)]
-fn prepare_job_scratch_dirs(cwd: &Path, job_id: Uuid) -> Result<JobScratchDirs> {
+// At admission create the scratch. After queueing, reopen every directory
+// without following links. Job HOME and TMPDIR must survive a cargo clean.
+fn job_scratch_dirs(
+    cwd: &Path,
+    source: Uuid,
+    job_id: Uuid,
+    create: bool,
+) -> Result<JobScratchDirs> {
     let euid = geteuid().as_raw();
+    let child = |parent: &OwnedFd, name: &str, exclusive| {
+        if create {
+            ensure_subdir_at(parent.as_fd(), name, Mode::S_IRWXU, exclusive, euid)
+        } else {
+            open_existing_subdir_at(parent.as_fd(), name, euid)
+        }
+    };
     let cwd_fd = open_verified_dir_root(cwd)?;
-    let rsi_tmp_fd = ensure_subdir_at(cwd_fd.as_fd(), ".rsi-tmp", Mode::S_IRWXU, false, euid)?;
-    let seed_jobs_fd =
-        ensure_subdir_at(rsi_tmp_fd.as_fd(), "seed-jobs", Mode::S_IRWXU, false, euid)?;
-    let _target_fd = ensure_subdir_at(seed_jobs_fd.as_fd(), "target", Mode::S_IRWXU, false, euid)?;
+    let tmp = child(&cwd_fd, ".rsi-tmp", false)?;
+    let jobs = child(&tmp, "seed-jobs", false)?;
+    let base = cwd.join(".rsi-tmp/seed-jobs");
+    let target_dir = match crate::build_output::job_directory(source, create)? {
+        Some(target) => target,
+        None => {
+            child(&jobs, "target", false)?;
+            base.join("target")
+        }
+    };
     let tmp_name = format!("tmp-{job_id}");
     let home_name = format!("home-{job_id}");
-    let _tmp_fd = ensure_subdir_at(seed_jobs_fd.as_fd(), &tmp_name, Mode::S_IRWXU, true, euid)?;
-    let _home_fd = ensure_subdir_at(seed_jobs_fd.as_fd(), &home_name, Mode::S_IRWXU, true, euid)?;
-    let base = cwd.join(".rsi-tmp").join("seed-jobs");
+    child(&jobs, &tmp_name, true)?;
+    child(&jobs, &home_name, true)?;
     Ok(JobScratchDirs {
-        target_dir: base.join("target"),
-        tmp_dir: base.join(tmp_name),
-        home_dir: base.join(home_name),
-    })
-}
-
-// #9664: Re-verify all scratch directories right before spawn strictly via descriptor-relative
-// #9664: `openat(O_NOFOLLOW | O_DIRECTORY)` + `fstat` without following any symlink.
-#[cfg(unix)]
-fn reverify_job_scratch_dirs(cwd: &Path, job_id: Uuid) -> Result<JobScratchDirs> {
-    let euid = geteuid().as_raw();
-    let cwd_fd = open_verified_dir_root(cwd)?;
-    let rsi_tmp_fd = open_existing_subdir_at(cwd_fd.as_fd(), ".rsi-tmp", euid)?;
-    let seed_jobs_fd = open_existing_subdir_at(rsi_tmp_fd.as_fd(), "seed-jobs", euid)?;
-    let _target_fd = open_existing_subdir_at(seed_jobs_fd.as_fd(), "target", euid)?;
-    let tmp_name = format!("tmp-{job_id}");
-    let home_name = format!("home-{job_id}");
-    let _tmp_fd = open_existing_subdir_at(seed_jobs_fd.as_fd(), &tmp_name, euid)?;
-    let _home_fd = open_existing_subdir_at(seed_jobs_fd.as_fd(), &home_name, euid)?;
-    let base = cwd.join(".rsi-tmp").join("seed-jobs");
-    Ok(JobScratchDirs {
-        target_dir: base.join("target"),
+        target_dir,
         tmp_dir: base.join(tmp_name),
         home_dir: base.join(home_name),
     })
@@ -1414,7 +1407,7 @@ fn resolve_toolchain(
 
 // #9664: Build the confined (under `Enforce`) or wiped-env (under `Off`/`Probe`) Cargo command.
 // #9664: Always enforces `fence_floor`, clears `policy.unix_sockets`, wipes inherited env vars,
-// #9664: sets `process_group(0)`, and keeps all writable child scratch inside `<cwd>/.rsi-tmp/seed-jobs/`.
+// #9664: sets `process_group(0)`, and uses only the verified job scratch paths.
 fn build_confined_cargo_command(
     daemon: &Daemon,
     cwd: &Path,
@@ -1501,7 +1494,12 @@ fn build_confined_cargo_command(
     };
     let extra = daemon.runtime.worker_fs_isolation_extra_paths();
     let inputs = rsi_worker_fence::host::launch_inputs(&host, &sandbox, &|_| None, &extra);
-    let mut policy = SessionFsPolicy::for_launch(&inputs, &anchors);
+    let mut policy = SessionFsPolicy::for_session_build(
+        &inputs,
+        &anchors,
+        rsid_core::build_volume::root().as_deref(),
+        Some(&scratch.target_dir),
+    );
     // #9664: Confined Cargo jobs NEVER receive any pathname Unix socket grant (blocks `<SEED_HOME>/daemon.sock`).
     policy.unix_sockets.clear();
     if let Some(refused) = policy.required_refusal() {
@@ -2028,7 +2026,8 @@ async fn run_seed_job_task(input: JobRunnerTaskInput) {
                         "job working directory changed before spawn",
                     ))
                 } else {
-                    reverify_job_scratch_dirs(&cwd, job_id)
+                    crate::build_output::admit(&cwd, &daemon.runtime)?;
+                    job_scratch_dirs(&cwd, source_session_id, job_id, false)
                 }
             })
             .and_then(|scratch| build_confined_cargo_command(&daemon, &cwd, &scratch, &spec))
@@ -2483,7 +2482,8 @@ async fn submit_job_inner(
     fence_floor(RuntimeSandboxStatus::from_worker_status(&status))?;
 
     let job_id = Uuid::new_v4();
-    let scratch = prepare_job_scratch_dirs(&cwd, job_id)?;
+    crate::build_output::admit(&cwd, &daemon.runtime)?;
+    let scratch = job_scratch_dirs(&cwd, source_session_id, job_id, true)?;
 
     // #9664: Validate confinement ruleset construction up front so an unconfinable host or
     // #9664: symlinked scratch fails closed BEFORE creating `main.agent_jobs` or `<SEED_HOME>/jobs`.

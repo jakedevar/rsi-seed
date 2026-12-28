@@ -907,6 +907,17 @@ impl DaemonFeatureEntry {
                 },
             },
             Self {
+                field: "build_min_free_gib".to_string(),
+                label: "Minimum free build space (GiB)".to_string(),
+                value: DaemonFeatureValue::Cycle {
+                    options: ["0", "1", "2", "5", "10", "20", "30", "50", "100"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    current: 0,
+                },
+            },
+            Self {
                 field: "build_volume_dir".to_string(),
                 label: "Build-volume directory".to_string(),
                 value: DaemonFeatureValue::Display(String::new()),

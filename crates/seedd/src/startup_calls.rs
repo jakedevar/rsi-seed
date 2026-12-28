@@ -490,7 +490,8 @@ pub async fn update_config(daemon: &Arc<Daemon>, params: &Value) -> Result<Value
     // stored until it is published, so no provider that was planned under
     // the old mode starts after the new one was answered as stored.
     let _spawns = if updates.iter().any(|update| {
-        update.field == rsi_common::worker_fs_isolation::FIELD
+        update.field == "build_min_free_gib"
+            || update.field == rsi_common::worker_fs_isolation::FIELD
             || update.field == rsi_common::worker_fs_isolation::EXTRA_PATHS_FIELD
     }) {
         Some(daemon.sandboxes.hold_spawns().await)
@@ -521,6 +522,15 @@ pub async fn update_config(daemon: &Arc<Daemon>, params: &Value) -> Result<Value
             }
             Err(error) => return Err(field_error(&update.field, error)),
         }
+    }
+    if seen.contains("build_volume_dir") && !scratch.build_volume_dir.read().is_empty() {
+        let projects = daemon.read(|store| store.load_projects()).await?;
+        crate::build_output::BuildDirectory::check(
+            std::path::Path::new(&*scratch.build_volume_dir.read()),
+            daemon.sandboxes.base(),
+            &projects,
+        )
+        .map_err(|err| field_error("build_volume_dir", err))?;
     }
     if updates
         .iter()

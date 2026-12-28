@@ -912,7 +912,35 @@ impl SessionFsPolicy {
     /// Build the policy of one launch. Pure: no filesystem access.
     #[must_use]
     pub fn for_launch(inputs: &LaunchFsInputs, anchors: &HostAnchors) -> Self {
+        Self::for_session_build(inputs, anchors, None, None)
+    }
+
+    /// A configured build disk is private even if PATH, operator extras, or a
+    /// discovered shared cache would otherwise grant a peer. Compare the
+    /// resolved grant with the original daemon-selected target.
+    #[must_use]
+    pub fn for_session_build(
+        inputs: &LaunchFsInputs,
+        anchors: &HostAnchors,
+        root: Option<&Path>,
+        target: Option<&Path>,
+    ) -> Self {
         let mut rules = never_grant(anchors);
+        let mut refused = inputs.refused.clone();
+        if let Some(root) = root {
+            let own = target.filter(|path| path.parent() == Some(root));
+            if own.is_none() || own != inputs.cargo_target_dir.as_deref() {
+                refused.push(RefusedGrant {
+                    path: root.to_owned(),
+                    source: "cargo_target".into(),
+                    reason: "session build directory is missing or changed".into(),
+                });
+            }
+            rules.push(NeverGrantRule::Subtree {
+                path: root.to_owned(),
+                except: own.into_iter().map(Path::to_owned).collect(),
+            });
+        }
         let mut turns = turns_dirs(anchors);
         // #9053: split database/socket deployments keep a separate turns/ tree; protect both without overwriting daemon_state_dir.
         for dir in &inputs.daemon_rw_dirs {
@@ -946,7 +974,7 @@ impl SessionFsPolicy {
             anchors,
             own_sandbox: &inputs.working_dir,
             grants: Vec::new(),
-            refused: inputs.refused.clone(),
+            refused,
         };
         for path in SYSTEM_RO {
             builder.add(Path::new(path), FsAccess::Ro, "system");
@@ -997,8 +1025,11 @@ impl SessionFsPolicy {
         for path in &inputs.daemon_rw_dirs {
             builder.add(path, FsAccess::Rw, "daemon_owned");
         }
-        for path in &inputs.shared_cache_dirs {
-            builder.add(path, FsAccess::Rw, "guard_cache");
+        // Discovery also looks one level above a directory named build-targets.
+        if root.is_none() {
+            for path in &inputs.shared_cache_dirs {
+                builder.add(path, FsAccess::Rw, "guard_cache");
+            }
         }
         for (path, source) in [
             (&inputs.install_dir, "rsi_install"),
@@ -1515,6 +1546,43 @@ mod tests {
                 path.display()
             );
             assert!(!policy.allows(&path, FsAccess::Rw), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn external_build_output_excludes_peers_and_shared_cache() {
+        let anchors = anchors(&home());
+        let root = anchors.build_volume.as_ref().unwrap();
+        let mut inputs = launch();
+        let target = root.join("aaaa");
+        inputs.cargo_target_dir = Some(target.clone());
+        inputs.path_dirs.push(root.join("bbbb"));
+        let beside = root.parent().unwrap().join("repo-guard-cache");
+        inputs.shared_cache_dirs.push(beside.clone());
+        inputs.extra.push(ExtraPath {
+            path: root.parent().unwrap().display().to_string(),
+            access: FsAccess::Rw,
+        });
+        assert!(
+            inputs
+                .shared_cache_dirs
+                .contains(&root.join("repo-guard-cache"))
+        );
+        let policy =
+            SessionFsPolicy::for_session_build(&inputs, &anchors, Some(root), Some(&target));
+        assert!(policy.required_refusal().is_none());
+        assert!(policy.allows(&target, FsAccess::Rw));
+        inputs.cargo_target_dir = Some(root.join("bbbb"));
+        let changed =
+            SessionFsPolicy::for_session_build(&inputs, &anchors, Some(root), Some(&target));
+        assert!(changed.required_refusal().is_some());
+        for other in [
+            root.clone(),
+            root.join("bbbb"),
+            beside,
+            root.join("repo-guard-cache"),
+        ] {
+            assert!(!policy.allows(&other, FsAccess::Ro), "{}", other.display());
         }
     }
 
