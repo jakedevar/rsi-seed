@@ -307,14 +307,10 @@ impl Daemon {
         )?);
         // #9521: the sandbox base is checked and made before the socket exists.
         let sandboxes = crate::sandbox::Sandboxes::start(&bound.home, Arc::clone(&store))?;
-        if let Some(dir) = crate::build_output::BuildDirectory::check(
+        crate::build_output::BuildDirectory::install(
             &runtime.build_volume_dir.read(),
             sandboxes.base(),
-        )
-        .map_err(|err| format!("build_volume_dir: {err}"))?
-        {
-            dir.install()?;
-        }
+        )?;
         let persistence = PersistenceHandle::new(Arc::clone(&store));
         let settlements = ModelCallSettlementWorker::new(Arc::clone(&store), Arc::clone(&bus))?;
         let (config_watch, _) = tokio::sync::watch::channel(0_u64);

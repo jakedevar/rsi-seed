@@ -2872,7 +2872,7 @@ fn external_build_output_allocator_is_scoped_to_the_session() {
             .contains(base.to_str().unwrap())
     );
     fs::set_permissions(&volume, fs::Permissions::from_mode(0o2700)).unwrap();
-    check(&volume).unwrap().unwrap().install().unwrap();
+    build_output::BuildDirectory::install(volume.to_str().unwrap(), &base).unwrap();
     let error = build_output::admit(&base, &runtime)
         .unwrap_err()
         .to_string();

@@ -28,6 +28,11 @@ without symlinks or group or other write access. Leave worker isolation on
 `enforce` and restart the daemon. Set the path to empty and restart to restore
 the default sandbox locations. Changing the setting leaves existing output in place.
 
+If the directory fails its startup check, you can still open Settings. Seed
+refuses new sessions, continued turns and jobs without falling back to the
+sandbox disk. Make the directory usable again, choose another directory or
+clear the setting, then restart `seedd`.
+
 The session shell and its jobs share `<build_volume_dir>/<session UUID>` as
 their Cargo target. Once the session and its jobs finish, you can remove that
 directory. The checkout and its edits stay in the sandbox.

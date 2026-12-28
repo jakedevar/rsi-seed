@@ -15,7 +15,7 @@ use rsid_core::build_volume;
 use uuid::Uuid;
 
 // The custody allocator takes function pointers and is installed once per process.
-static DIRECTORY: OnceLock<BuildDirectory> = OnceLock::new();
+static DIRECTORY: OnceLock<Result<BuildDirectory, String>> = OnceLock::new();
 
 pub(crate) struct BuildDirectory {
     path: PathBuf,
@@ -72,13 +72,27 @@ impl BuildDirectory {
         }))
     }
 
-    pub(crate) fn install(self) -> io::Result<()> {
-        let path = self.path.clone();
+    pub(crate) fn install(value: &str, base: &Path) -> io::Result<()> {
+        let checked = match Self::check(value, base) {
+            Ok(None) => return Ok(()),
+            Ok(Some(dir)) => Ok(dir),
+            Err(err) => {
+                let message = format!(
+                    "build_volume_dir {value}: {err}. Make the directory usable again or set \
+                     build_volume_dir to another directory or to empty, then restart seedd."
+                );
+                tracing::warn!("{message}");
+                Err(message)
+            }
+        };
+        let ready = checked.is_ok();
         DIRECTORY
-            .set(self)
+            .set(checked)
             .map_err(|_| io::Error::other("build directory already installed"))?;
-        build_volume::install_worker(allocate, select);
-        build_volume::install_root(path.to_str().expect("validated UTF-8 setting"));
+        if ready {
+            build_volume::install_worker(allocate, select);
+            build_volume::install_root(value);
+        }
         Ok(())
     }
 
@@ -131,7 +145,7 @@ impl BuildDirectory {
 }
 
 fn session_for(sandbox: &Path) -> Option<(&'static BuildDirectory, Uuid)> {
-    let dir = DIRECTORY.get()?;
+    let dir = DIRECTORY.get()?.as_ref().ok()?;
     let id = Uuid::parse_str(sandbox.file_name()?.to_str()?).ok()?;
     (sandbox == dir.sandbox_base.join(id.to_string())).then_some((dir, id))
 }
@@ -150,10 +164,11 @@ fn allocate(sandbox: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn job_directory(source: Uuid, create: bool) -> io::Result<Option<PathBuf>> {
-    DIRECTORY
-        .get()
-        .map(|dir| dir.session(source, create))
-        .transpose()
+    match DIRECTORY.get() {
+        Some(Ok(dir)) => dir.session(source, create).map(Some),
+        Some(Err(message)) => Err(io::Error::other(message.as_str())),
+        None => Ok(None),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -180,7 +195,8 @@ pub(crate) fn admit(
         .build_min_free_gib
         .load(std::sync::atomic::Ordering::Relaxed);
     let path = match DIRECTORY.get() {
-        Some(dir) => {
+        Some(Err(message)) => return Err(DaemonError::InvalidParam(message.clone())),
+        Some(Ok(dir)) => {
             if runtime.worker_fs_isolation()
                 != rsi_common::worker_fs_isolation::WorkerFsIsolationMode::Enforce
             {
