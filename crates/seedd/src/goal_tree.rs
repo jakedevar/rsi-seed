@@ -1,5 +1,5 @@
 //! #9707: Operator-only project goal tree RPC handlers:
-//! `GoalTreeGet`, `GoalTreeRun`, `GoalTreeAnswer`, `GoalTreeRender`, `GoalTreeLinkIssue`.
+//! `GoalTreeGet`, `GoalTreeRun`, `GoalTreeAnswer`.
 //!
 //! Stores per-project check results, operator answers, and regression events
 //! atomically under `<SEED_HOME>/goal-trees/<project_id>.json` (mode `0600`,
@@ -14,37 +14,24 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use rsi_common::goal_tree::{
-    ERR_GOAL_TREE_INVALID, ERR_GOAL_TREE_ISSUE_NOT_FOUND, ERR_GOAL_TREE_LEAF_NOT_FOUND,
-    ERR_GOAL_TREE_QUESTION_NOT_FOUND, GoalCheck, GoalNode, GoalStatus, GoalTreeAnswerParams,
-    GoalTreeAnswerResult, GoalTreeEvent, GoalTreeLinkIssueParams, GoalTreeLinkIssueResult,
-    GoalTreeProjectParams, GoalTreeRenderResult, GoalTreeRunResult, GoalTreeSnapshot,
-    GoalTreeStoredState, HumanCheckAnswer, LinkedIssueSummary, POLICY, StoredLeafState,
-    StoredRunMeta, derive_leaf_checks, derive_snapshot, goal_leaf_label, issue_goal_leaf,
+    ERR_GOAL_TREE_INVALID, ERR_GOAL_TREE_LEAF_NOT_FOUND, ERR_GOAL_TREE_QUESTION_NOT_FOUND,
+    GoalCheck, GoalNode, GoalStatus, GoalTreeAnswerParams, GoalTreeAnswerResult, GoalTreeEvent,
+    GoalTreeProjectParams, GoalTreeRunResult, GoalTreeStoredState, HumanCheckAnswer, POLICY,
+    StoredLeafState, StoredRunMeta, derive_leaf_checks, derive_snapshot,
 };
-use rsi_common::goal_tree_html::render_goal_tree_html;
-use rsi_common::issue_workspace::{IssueContentPatchV2, NullablePatchV1, UpdateIssueRequestV1};
-use rsi_common::rpc::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, RpcRequest};
+use rsi_common::rpc::{INVALID_PARAMS, METHOD_NOT_FOUND, RpcRequest};
 use rsi_common::types::Project;
 use rsid_core::error::{DaemonError, Result};
-use rsid_store::bus::DaemonEvent;
 
-use rusqlite::params;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::authority::Access;
 use crate::daemon::Daemon;
 mod jobs;
 
 /// All operator-only goal tree RPCs routed via `server::respond`.
-pub const METHODS: &[&str] = &[
-    "GoalTreeGet",
-    "GoalTreeRun",
-    "GoalTreeAnswer",
-    "GoalTreeRender",
-    "GoalTreeLinkIssue",
-];
+pub const METHODS: &[&str] = &["GoalTreeGet", "GoalTreeRun", "GoalTreeAnswer"];
 
 fn refusal(code: &'static str, detail: impl Into<String>) -> DaemonError {
     let detail = detail.into();
@@ -166,88 +153,18 @@ async fn resolve_project(daemon: &Daemon, project_id: Uuid) -> Result<(Project, 
     Ok((project, canon))
 }
 
-async fn load_project_issues(daemon: &Daemon, project_id: Uuid) -> Result<Vec<LinkedIssueSummary>> {
-    daemon
-        .read(move |store| {
-            let mut stmt = store.conn.prepare(
-                "SELECT id, display_number, title, status, labels \
-                 FROM issues \
-                 WHERE project_id = ?1 AND archived_at IS NULL \
-                 ORDER BY display_number ASC",
-            )?;
-            let mut rows = stmt.query(params![project_id.to_string()])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                let id_raw: String = row.get(0)?;
-                let Ok(id) = Uuid::parse_str(&id_raw) else {
-                    continue;
-                };
-                let display_number_i64: i64 = row.get(1)?;
-                let Ok(display_number) = u64::try_from(display_number_i64) else {
-                    continue;
-                };
-                let title: String = row.get(2)?;
-                let status: String = row.get(3)?;
-                let labels_raw: String = row.get(4)?;
-                let labels: Vec<String> = serde_json::from_str(&labels_raw)?;
-                let goal_leaf = issue_goal_leaf(&labels).map(str::to_string);
-                out.push(LinkedIssueSummary {
-                    id,
-                    display_number,
-                    title,
-                    status,
-                    goal_leaf,
-                    labels,
-                });
-            }
-            Ok(out)
-        })
-        .await
-}
-
-fn publish_regression_events(daemon: &Daemon, events: &[GoalTreeEvent]) {
-    for ev in events {
-        daemon.bus.publish(DaemonEvent::GoalTreeLeafRegressed {
-            event_id: ev.id,
-            project_id: ev.project_id,
-            leaf_id: ev.leaf_id.clone(),
-            leaf_intent: ev.leaf_intent.clone(),
-            previous_commit: ev.previous_commit.clone(),
-            commit: ev.commit.clone(),
-            failed_checks: ev.failed_checks.clone(),
-            issue: ev.issue,
-            occurred_at: ev.occurred_at,
-        });
-    }
-}
-
-async fn build_snapshot(daemon: &Daemon, project_id: Uuid) -> Result<GoalTreeSnapshot> {
+async fn handle_get(daemon: &Daemon, params: GoalTreeProjectParams) -> Result<Value> {
+    let project_id = params.project_id;
     let (project, project_dir) = resolve_project(daemon, project_id).await?;
     let (commit, tree) = jobs::read_tree(daemon, &project_dir).await?;
     let stored = load_stored_state(daemon, project_id)?;
-    let issues = load_project_issues(daemon, project_id).await?;
-    Ok(derive_snapshot(
+    Ok(serde_json::to_value(derive_snapshot(
         project_id,
         project.name,
         tree,
         &stored,
         commit,
-        &issues,
-    ))
-}
-
-async fn handle_get(daemon: &Daemon, params: GoalTreeProjectParams) -> Result<Value> {
-    let snapshot = build_snapshot(daemon, params.project_id).await?;
-    Ok(serde_json::to_value(snapshot)?)
-}
-
-async fn handle_render(daemon: &Daemon, params: GoalTreeProjectParams) -> Result<Value> {
-    let snapshot = build_snapshot(daemon, params.project_id).await?;
-    let html = render_goal_tree_html(&snapshot);
-    Ok(serde_json::to_value(GoalTreeRenderResult {
-        html,
-        snapshot,
-    })?)
+    ))?)
 }
 
 fn regression(
@@ -338,16 +255,13 @@ async fn handle_run(daemon: &Arc<Daemon>, params: GoalTreeProjectParams) -> Resu
         finished_at,
     });
     save_stored_state(daemon, &stored)?;
-    publish_regression_events(daemon, &regressed);
 
-    let issues = load_project_issues(daemon, params.project_id).await?;
     let snapshot = derive_snapshot(
         params.project_id,
         project.name,
         tree,
         &stored,
         commit.clone(),
-        &issues,
     );
     Ok(serde_json::to_value(GoalTreeRunResult {
         run_id,
@@ -472,17 +386,8 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
     }
 
     save_stored_state(daemon, &stored)?;
-    publish_regression_events(daemon, &regressed);
 
-    let issues = load_project_issues(daemon, params.project_id).await?;
-    let snapshot = derive_snapshot(
-        params.project_id,
-        project.name,
-        tree,
-        &stored,
-        commit,
-        &issues,
-    );
+    let snapshot = derive_snapshot(params.project_id, project.name, tree, &stored, commit);
     Ok(serde_json::to_value(GoalTreeAnswerResult {
         leaf_id: params.leaf_id,
         answer: recorded,
@@ -491,92 +396,12 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
     })?)
 }
 
-async fn handle_link_issue(daemon: &Daemon, params: GoalTreeLinkIssueParams) -> Result<Value> {
-    if params.display_number == 0 {
-        return Err(DaemonError::InvalidParam(
-            "display_number must be at least 1".into(),
-        ));
-    }
-    let (_, project_dir) = resolve_project(daemon, params.project_id).await?;
-    let (_, tree) = jobs::read_tree(daemon, &project_dir).await?;
-    let Some(leaf) = tree.find_leaf(&params.leaf_id) else {
-        return Err(refusal(
-            ERR_GOAL_TREE_LEAF_NOT_FOUND,
-            format!(
-                "`{}` is not a leaf in `{}`",
-                params.leaf_id, POLICY.tree_path
-            ),
-        ));
-    };
-
-    let label = goal_leaf_label(&leaf.id);
-    let project_id = params.project_id;
-    let display_number = i64::try_from(params.display_number)
-        .map_err(|_| DaemonError::InvalidParam("display_number out of range".into()))?;
-    let label_for_write = label.clone();
-    let leaf_id = leaf.id.clone();
-    let updated = daemon
-        .write(move |store| {
-            let mut issue = store
-                .get_issue_by_display_number(project_id, display_number)?
-                .filter(|issue| issue.archived_at.is_none())
-                .ok_or_else(|| {
-                    refusal(
-                        ERR_GOAL_TREE_ISSUE_NOT_FOUND,
-                        format!("Issue #{display_number} not found in project {project_id}"),
-                    )
-                })?;
-            if !issue.labels.contains(&label_for_write) {
-                issue.labels.push(label_for_write);
-                issue = store
-                    .update_issue_workspace(&UpdateIssueRequestV1 {
-                        project_id,
-                        issue_id: issue.id,
-                        expected_row_version: issue.row_version,
-                        idempotency_key: format!("goal-leaf-link-{}", Uuid::new_v4()),
-                        patch: IssueContentPatchV2 {
-                            title: None,
-                            body: None,
-                            labels: Some(issue.labels),
-                            priority: NullablePatchV1::Unchanged,
-                            assignee: NullablePatchV1::Unchanged,
-                        },
-                    })?
-                    .issue;
-            }
-            Ok(LinkedIssueSummary {
-                id: issue.id,
-                display_number: params.display_number,
-                title: issue.title,
-                status: format!("{:?}", issue.status),
-                goal_leaf: Some(leaf_id),
-                labels: issue.labels,
-            })
-        })
-        .await?;
-
-    Ok(serde_json::to_value(GoalTreeLinkIssueResult {
-        leaf_id: params.leaf_id,
-        label,
-        issue: updated,
-    })?)
-}
-
 /// Dispatch one operator-only goal tree RPC.
-pub async fn handle(daemon: &Arc<Daemon>, request: &RpcRequest, access: Access) -> Result<Value> {
-    if access != Access::Operator {
-        return Err(DaemonError::StructuredRpc {
-            rpc_code: INVALID_REQUEST,
-            message: "operator_key_required: goal tree methods require operator authority".into(),
-            data: json!({ "code": "operator_key_required" }),
-        });
-    }
+pub async fn handle(daemon: &Arc<Daemon>, request: &RpcRequest) -> Result<Value> {
     match request.method.as_str() {
         "GoalTreeGet" => handle_get(daemon, decode_params(&request.params)?).await,
         "GoalTreeRun" => handle_run(daemon, decode_params(&request.params)?).await,
         "GoalTreeAnswer" => handle_answer(daemon, decode_params(&request.params)?).await,
-        "GoalTreeRender" => handle_render(daemon, decode_params(&request.params)?).await,
-        "GoalTreeLinkIssue" => handle_link_issue(daemon, decode_params(&request.params)?).await,
         _ => Err(DaemonError::StructuredRpc {
             rpc_code: METHOD_NOT_FOUND,
             message: format!("Method not found: {}", request.method),

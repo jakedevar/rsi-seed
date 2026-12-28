@@ -18,9 +18,7 @@ use rsi_common::issue_workspace::{
     IssueWorkspaceReadinessFilterV1, IssueWorkspaceRowV1, IssueWorkspaceSortV1,
     ListIssuesPageRequestV1, OperatorIssueMutationResultV1, PageDirectionV1,
 };
-use rsi_common::rpc::{
-    BusEvent, INVALID_PARAMS, INVALID_REQUEST, RpcError, RpcRequest, RpcResponse,
-};
+use rsi_common::rpc::{INVALID_PARAMS, INVALID_REQUEST, RpcError, RpcRequest, RpcResponse};
 use rsi_common::types::{IssueArchiveFilterV1, Project};
 use serde_json::{Value, json};
 use support::{Client, Instance, disk_scratch, git, repository};
@@ -103,18 +101,6 @@ fn lantern_tree(project_name: &str, l1_2_issue: Option<u64>) -> Value {
     json!({
         "version": 1,
         "project": project_name,
-        "stage": "active",
-        "as_of": "2026-12-27",
-        "record": "Lantern milestone 1",
-        "say": "Tap a row to see what must stay true and how it is checked.",
-        "questions": [
-            {
-                "id": "Q1",
-                "decisions": ["D2"],
-                "text": "Should the greeting include the user's name?",
-                "default": "Use a plain greeting."
-            }
-        ],
         "goal": {
             "id": "G0",
             "intent": format!("Ship {project_name}"),
@@ -195,20 +181,9 @@ fn lantern_tree(project_name: &str, l1_2_issue: Option<u64>) -> Value {
                 ],
                 "status": "guess",
                 "guess": "Keep it short and plain.",
-                "otherwise": "Rewrite in the user's preferred phrasing.",
-                "looked_up": "Drafted for first review.",
-                "sources": ["S1"],
                 "changes": ["L2.1"]
             }
         ],
-        "sources": [
-            {
-                "id": "S1",
-                "title": "Lantern notes",
-                "url": "",
-                "read": "2026-12-27"
-            }
-        ]
     })
 }
 
@@ -233,35 +208,9 @@ fn register_project(client: &mut Client, test_name: &str, name: &str, repo: &Pat
     Some(project.id)
 }
 
-fn subscribe(instance: &Instance, params: Value) -> BufReader<UnixStream> {
-    let mut stream = UnixStream::connect(&instance.socket).expect("connect subscribe socket");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .expect("set subscribe timeout");
-    let request = instance.operator_request("Subscribe", params);
-    writeln!(
-        stream,
-        "{}",
-        serde_json::to_string(&request).expect("serialize Subscribe")
-    )
-    .expect("write Subscribe");
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read Subscribe ack");
-    let ack: RpcResponse = serde_json::from_str(&line).expect("parse Subscribe ack");
-    assert_eq!(ack.id, request.id);
-    assert_eq!(ack.result, Some(json!({ "ok": true })), "{line}");
-    reader
-}
-
-fn next_event(reader: &mut BufReader<UnixStream>) -> BusEvent {
-    let mut line = String::new();
-    assert_ne!(
-        reader.read_line(&mut line).expect("read BusEvent in time"),
-        0,
-        "unexpected EOF on subscribe stream"
-    );
-    serde_json::from_str(&line).expect("parse BusEvent")
+fn render(client: &mut Client, project_id: Uuid) -> String {
+    let snapshot = client.read("GoalTreeGet", json!({"project_id":project_id}));
+    rsi_common::goal_tree_html::render_goal_tree_html(&snapshot)
 }
 
 fn extract_script_block<'a>(html: &'a str, open_tag: &str) -> &'a str {
@@ -727,17 +676,12 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
     assert_eq!(settled["snapshot"]["nodes"]["G0"]["status"], "passing");
     assert_eq!(settled["snapshot"]["nodes"]["G0"]["done"], true);
 
-    // Break L1.1 in commit C3 and watch live Subscribe for regression event.
+    // Break L1.1 in commit C3 and check the durable regression event.
     write_executable(
         &repo.join("checks/pass.sh"),
         "#!/bin/sh\necho \"regressed\" >&2\nexit 2\n",
     );
     let commit3 = commit_all(&repo, "regress core check");
-    let mut events = subscribe(
-        &instance,
-        json!({ "event_types": ["goal_tree_leaf_regressed"] }),
-    );
-
     let run3 = client
         .call("GoalTreeRun", json!({ "project_id": project_id }))
         .expect("GoalTreeRun at C3");
@@ -748,7 +692,10 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
     assert_eq!(run3["snapshot"]["nodes"]["G0"]["status"], "failing");
     assert_eq!(run3["snapshot"]["nodes"]["G0"]["done"], false);
 
-    // Regression is returned in GoalTreeRun, persisted in GoalTreeGet events, AND pushed on Subscribe.
+    // Regression is returned by the run and still visible after restart.
+    assert!(instance.stop().success());
+    instance.spawn();
+    let mut client = instance.client();
     let regressed = run3["regressed"].as_array().expect("regressed array");
     assert_eq!(regressed.len(), 1);
     assert_eq!(regressed[0]["kind"], "leaf_regressed");
@@ -757,13 +704,6 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
     assert_eq!(regressed[0]["new_status"], "failing");
     assert_eq!(regressed[0]["previous_commit"], commit2);
     assert_eq!(regressed[0]["commit"], commit3);
-
-    let bus_event = next_event(&mut events);
-    assert_eq!(bus_event.event_type, "goal_tree_leaf_regressed");
-    assert_eq!(bus_event.data["project_id"], json!(project_id));
-    assert_eq!(bus_event.data["leaf_id"], "L1.1");
-    assert_eq!(bus_event.data["previous_commit"], commit2);
-    assert_eq!(bus_event.data["commit"], commit3);
 
     let after = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
@@ -886,12 +826,7 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
     assert_eq!(err.code, INVALID_REQUEST);
     assert_eq!(refusal_code(&err), Some("operator_key_required"));
 
-    for method in [
-        "GoalTreeGet",
-        "GoalTreeRender",
-        "GoalTreeRun",
-        "GoalTreeLinkIssue",
-    ] {
+    for method in ["GoalTreeGet", "GoalTreeRun"] {
         let err = keyless
             .call(method, json!({"project_id":project_id}))
             .unwrap_err();
@@ -1110,12 +1045,9 @@ fn s5_produces_self_contained_offline_ipad_page_with_statuses_zoom_and_labels() 
     };
 
     // Before running checks: machine leaves show `not_run`, question leaf shows `waiting`.
-    let pre_render = client
-        .call("GoalTreeRender", json!({ "project_id": project_id }))
-        .expect("GoalTreeRender pre-run");
-    let pre_html = pre_render["html"].as_str().expect("pre_html");
+    let pre_html = render(&mut client, project_id);
     let pre_data: Value = serde_json::from_str(extract_script_block(
-        pre_html,
+        &pre_html,
         r#"<script type="application/json" id="tree-data">"#,
     ))
     .expect("parse pre-run tree-data JSON");
@@ -1127,11 +1059,7 @@ fn s5_produces_self_contained_offline_ipad_page_with_statuses_zoom_and_labels() 
     client
         .call("GoalTreeRun", json!({ "project_id": project_id }))
         .expect("GoalTreeRun");
-    let rendered = client
-        .call("GoalTreeRender", json!({ "project_id": project_id }))
-        .expect("GoalTreeRender post-run");
-    let html = rendered["html"].as_str().expect("html");
-
+    let html = render(&mut client, project_id);
     // Write to a standalone file and inspect all self-contained / offline / iPad / zoom invariants.
     let out_file = base.join("lantern-goal-tree.html");
     fs::write(&out_file, html).expect("write standalone HTML file");
@@ -1181,12 +1109,9 @@ fn s5_produces_self_contained_offline_ipad_page_with_statuses_zoom_and_labels() 
             }),
         )
         .expect("GoalTreeAnswer with hostile angle brackets");
-    let xss_render = client
-        .call("GoalTreeRender", json!({ "project_id": project_id }))
-        .expect("GoalTreeRender with escaped answer");
-    let xss_html = xss_render["html"].as_str().expect("xss_html");
+    let xss_html = render(&mut client, project_id);
     let xss_data: Value = serde_json::from_str(extract_script_block(
-        xss_html,
+        &xss_html,
         r#"<script type="application/json" id="tree-data">"#,
     ))
     .expect("parse escaped tree-data JSON");
@@ -1217,6 +1142,16 @@ fn s6_malformed_tree_is_refused_by_name_with_node_label() {
     ) else {
         return;
     };
+
+    let mut extra = lantern_tree("Lantern", None);
+    extra["stage"] = json!("draft");
+    write_tree(&repo, &extra);
+    commit_all(&repo, "unsupported page metadata");
+    let err = client
+        .call("GoalTreeGet", json!({"project_id":project_id}))
+        .err()
+        .expect("unknown stage must be refused");
+    assert!(err.message.contains("stage"));
 
     // Case 1: Leaf `L1.1` with no checks.
     let mut no_checks = lantern_tree("Lantern", None);
@@ -1327,38 +1262,13 @@ fn s7_leaf_carries_issue_number_and_issue_carries_leaf_label() {
             title: "Fix L1.2 edge case check".into(),
             body: "Work on failing leaf L1.2.".into(),
             priority: Some(2),
-            labels: Vec::new(),
+            labels: vec![rsi_common::goal_tree::goal_leaf_label("L1.2")],
             assignee: None,
             idempotency_key: "s7-create-l1-2".into(),
         })
         .unwrap(),
     );
     let issue_num = created.issue.display_number as u64;
-
-    // Nonexistent leaf or non-leaf goal cannot be linked.
-    let bad_leaf = client
-        .call(
-            "GoalTreeLinkIssue",
-            json!({ "project_id": project_id, "leaf_id": "G1", "display_number": issue_num }),
-        )
-        .expect_err("non-leaf goal cannot be linked as leaf");
-    assert_eq!(refusal_code(&bad_leaf), Some("goal_tree_leaf_not_found"));
-
-    // Attach the leaf label `goal-leaf:L1.2` to Issue `#issue_num`.
-    let linked = client
-        .call(
-            "GoalTreeLinkIssue",
-            json!({
-                "project_id": project_id,
-                "leaf_id": "L1.2",
-                "display_number": issue_num
-            }),
-        )
-        .expect("GoalTreeLinkIssue");
-    assert_eq!(linked["leaf_id"], "L1.2");
-    assert_eq!(linked["label"], "goal-leaf:L1.2");
-    assert_eq!(linked["issue"]["display_number"], issue_num);
-    assert_eq!(linked["issue"]["goal_leaf"], "L1.2");
 
     // Issue carries the leaf's label in the store and is queryable by it.
     let fetched: IssueWorkspaceRowV1 = client.read(
@@ -1403,24 +1313,6 @@ fn s7_leaf_carries_issue_number_and_issue_carries_leaf_label() {
         created.issue.display_number
     );
 
-    client
-        .call(
-            "GoalTreeLinkIssue",
-            json!({
-                "project_id":project_id, "leaf_id":"L1.1", "display_number":issue_num
-            }),
-        )
-        .unwrap();
-    let links = client
-        .call("GoalTreeGet", json!({"project_id":project_id}))
-        .unwrap();
-    for id in ["L1.1", "L1.2"] {
-        assert_eq!(
-            links["nodes"][id]["linked_issues"][0]["display_number"],
-            issue_num
-        );
-    }
-
     // Update `.seed/goal-tree.json` so leaf `L1.2` carries `"issue": issue_num`.
     write_tree(&repo, &lantern_tree("Lantern", Some(issue_num)));
     commit_all(&repo, "link L1.2 to issue");
@@ -1429,20 +1321,9 @@ fn s7_leaf_carries_issue_number_and_issue_carries_leaf_label() {
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect("GoalTreeGet with linked issue");
     assert_eq!(snap["nodes"]["L1.2"]["issue"], issue_num);
-    let linked_issues = snap["nodes"]["L1.2"]["linked_issues"]
-        .as_array()
-        .expect("linked_issues array");
-    assert_eq!(linked_issues.len(), 1);
-    assert_eq!(linked_issues[0]["display_number"], issue_num);
-    assert_eq!(linked_issues[0]["goal_leaf"], "L1.2");
-
-    // Rendered HTML also carries the Issue link for L1.2.
-    let rendered = client
-        .call("GoalTreeRender", json!({ "project_id": project_id }))
-        .expect("GoalTreeRender with linked issue");
-    let html = rendered["html"].as_str().expect("html");
+    let html = render(&mut client, project_id);
     let embedded: Value = serde_json::from_str(extract_script_block(
-        html,
+        &html,
         r#"<script type="application/json" id="tree-data">"#,
     ))
     .expect("parse embedded tree-data");
@@ -1484,8 +1365,6 @@ fn reads_are_side_effect_free_and_runs_use_only_the_committed_tree_and_files() {
     write_tree(&repo, &lantern_tree("Dirty", None));
     write_executable(&repo.join("checks/fail.sh"), "#!/bin/sh\nexit 0\n");
     let before = client.call("GoalTreeGet", params.clone()).unwrap();
-    let rendered = client.call("GoalTreeRender", params.clone()).unwrap();
-    assert_eq!(rendered["snapshot"], before);
     assert!(!instance.home.join("goal-trees").exists());
     assert_eq!(before["tree"]["project"], "Lantern");
     let run = client.call("GoalTreeRun", params).unwrap();

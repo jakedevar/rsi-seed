@@ -344,18 +344,6 @@ pub enum DaemonEvent {
     IssueBoardChanged {
         project_id: Uuid,
     },
-    /// #9707: A goal-tree leaf that previously passed now fails.
-    GoalTreeLeafRegressed {
-        event_id: Uuid,
-        project_id: Uuid,
-        leaf_id: String,
-        leaf_intent: String,
-        previous_commit: Option<String>,
-        commit: String,
-        failed_checks: Vec<String>,
-        issue: Option<u64>,
-        occurred_at: chrono::DateTime<chrono::Utc>,
-    },
 }
 
 impl DaemonEvent {
@@ -414,9 +402,6 @@ impl DaemonEvent {
             DaemonEvent::ModelInvocationCancelled { .. } => "model_invocation_cancelled",
             DaemonEvent::ModelInvocationCompleted { .. } => "model_invocation_completed",
             DaemonEvent::IssueBoardChanged { .. } => ISSUE_BOARD_CHANGED_EVENT,
-            DaemonEvent::GoalTreeLeafRegressed { .. } => {
-                rsi_common::goal_tree::GOAL_TREE_LEAF_REGRESSED_EVENT
-            }
         }
     }
 }

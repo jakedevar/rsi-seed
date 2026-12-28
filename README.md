@@ -135,8 +135,8 @@ to reject. If HEAD has moved, review the new commit before answering.
 Use `--question` with the exact wording if a leaf asks several questions.
 All checks, including approvals, apply to the current commit. Commit a
 repair, run the checks again and regenerate the page to see the new results.
-A leaf can name an Issue with `"issue": 42`. The command `seed goal link L1 42`
-adds the label `goal-leaf:L1` to Issue 42.
+To link leaf `L1` to Issue 42, put `"issue": 42` on the leaf and add the label
+`goal-leaf:L1` to the Issue.
 
 Machine checks run project code. Review the commit before running it.
 Seed requires enforcing worker isolation and runs each executable with

@@ -43,9 +43,7 @@ usage:
   seed goal answer [--project <name-or-id>] <leaf-id> --commit <full-id> --text <TEXT|-> [--question <TEXT>] [--reject]
       Operator-only: record your answer to a human question leaf with your words and time.
   seed goal show [--project <name-or-id>] [--out <PATH>]
-      Produce one self-contained offline HTML page for the tree and latest results.
-  seed goal link [--project <name-or-id>] <leaf-id> <issue-number>
-      Attach goal-leaf:<leaf-id> to the project Issue that works on that leaf.";
+      Produce one self-contained offline HTML page for the tree and latest results.";
 
 /// One parsed portable subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]

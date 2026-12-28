@@ -64,9 +64,7 @@ h2{font-size:20px;line-height:1.25;margin:8px 0 6px}
 h3{font-size:13px;margin:14px 0 2px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 p{margin:0 0 8px}
 button{font:inherit;color:inherit}
-.sub,.tally,.foot{color:var(--muted)}
 .tally b{color:var(--ink);font-weight:600}
-.foot{font-size:13px;margin-top:18px}
 .card{background:var(--card);border:1px solid var(--rule);border-radius:12px;padding:14px 18px}
 .ask{margin:14px 0}
 .ask p{margin:0 0 6px}
@@ -124,7 +122,6 @@ button{font:inherit;color:inherit}
 .dec .head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .dec .q{font-weight:600;flex:1 1 260px}
 .quote{font-style:italic}
-.src a{color:inherit}
 .legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:10px 0 0;padding:0;list-style:none;color:var(--muted);font-size:14px}
 .legend .dot{display:inline-block;margin-right:6px}
 </style>
@@ -138,7 +135,6 @@ button{font:inherit;color:inherit}
   <section class="card ask" id="ask" hidden></section>
   <div class="tabs" id="tabs" role="tablist"></div>
   <div id="pane"></div>
-  <p class="foot" id="foot"></p>
   <noscript>This page needs JavaScript enabled in a browser. It works offline.</noscript>
 </main>
 
@@ -209,7 +205,6 @@ const GT=(()=>{
     const subParts=[];
     if(snap.commit)subParts.push("commit "+snap.commit);
     if(snap.last_run&&snap.last_run.finished_at)subParts.push("last run "+snap.last_run.finished_at);
-    if(data.as_of)subParts.push(data.as_of);
     $("sub").textContent=subParts.join(" · ");
 
     const tl=$("tally");tl.textContent="";
@@ -242,7 +237,7 @@ const GT=(()=>{
 
     const waitingLeaves=GT.leaves(data.goal).filter(l=>ix.derived[l.id].checks.some(c=>c.status==="waiting"));
     const ask=$("ask");ask.textContent="";
-    if(waitingLeaves.length||(data.questions||[]).length||data.say){
+    if(waitingLeaves.length){
       ask.hidden=false;
       ask.append(el("h3",null,"With you"));
       waitingLeaves.forEach(l=>{
@@ -252,26 +247,15 @@ const GT=(()=>{
         p.append(document.createTextNode(" "+qs));
         ask.append(p);
       });
-      (data.questions||[]).forEach(q=>{
-        const p=el("p");
-        p.append(el("span","id",q.id+" "),document.createTextNode(q.text+" "));
-        p.append(el("span","dflt","If you say nothing: "+q.default));
-        ask.append(p);
-      });
-      if(data.say)ask.append(el("p","dflt",data.say));
     }else{
       ask.hidden=true;
     }
 
-    const footParts=["Done is derived from recorded check results at the current commit and operator answers."];
-    if(data.record)footParts.unshift("Record: "+data.record+".");
-    $("foot").textContent=footParts.join(" ");
   }
 
   function tabs(){
     const box=$("tabs");box.textContent="";
     const items=[["tree","Tree"],["decisions","Decisions ("+(data.decisions||[]).length+")"]];
-    if((data.sources||[]).length)items.push(["sources","Sources ("+data.sources.length+")"]);
     items.forEach(([key,label])=>{
       const b=el("button",null,label);b.type="button";b.setAttribute("role","tab");
       b.setAttribute("aria-selected",String(state.tab===key));
@@ -326,13 +310,6 @@ const GT=(()=>{
     if(issueNum)top.append(chip("issue","Issue #"+issueNum));
     card.append(top,el("h2",null,g.intent));
     card.append(el("h3",null,"What must stay true"),el("p",null,g.holds));
-
-    if(derived.linked_issues.length){
-      card.append(el("h3",null,"Linked Issues"));
-      derived.linked_issues.forEach(iss=>{
-        card.append(el("p",null,"#"+iss.display_number+" ["+iss.status+"] "+iss.title));
-      });
-    }
 
     const checks=derived.checks;
     if(checks.length){
@@ -440,11 +417,6 @@ const GT=(()=>{
     });
     card.append(ul);
     line(card,d.status==="confirmed"?"Decided":"My guess",d.guess);
-    line(card,"Otherwise",d.otherwise);
-    if(d.looked_up){
-      const cites=(d.sources||[]).length?" ("+d.sources.join(", ")+")":"";
-      line(card,"Looked up",d.looked_up+cites);
-    }
     card.append(el("h3",null,"Changes"));
     const box=el("div");
     (d.changes||[]).forEach(id=>{const n=ix.nodes.get(id);if(n)box.append(jump(id,GT.nodeStatus(n,ix),()=>showNode(id)));});
@@ -460,25 +432,10 @@ const GT=(()=>{
     data.decisions.forEach(d=>box.append(decisionCard(d)));
     return box;
   }
-  function sourcesPane(){
-    const card=el("section","card src");
-    (data.sources||[]).forEach(s=>{
-      const p=el("p");
-      p.append(el("span","id",s.id+" "));
-      if(s.url && /^https?:\/\//i.test(s.url)){
-        const a=el("a",null,s.title);a.href=s.url;a.rel="noopener noreferrer";p.append(a);
-      }
-      else p.append(document.createTextNode(s.title));
-      if(s.read)p.append(el("span","dflt"," · read "+s.read));
-      card.append(p);
-    });
-    return card;
-  }
-
   function render(){
     head();tabs();
     const pane=$("pane");pane.textContent="";
-    pane.append(state.tab==="tree"?treePane():state.tab==="decisions"?decisionsPane():sourcesPane());
+    pane.append(state.tab==="tree"?treePane():decisionsPane());
     if(state.moved){
       state.moved=false;
       const to=state.tab==="decisions"?$("dec-"+state.decision):state.tab==="tree"&&narrow.matches?$("node-"+state.node):null;
@@ -489,7 +446,7 @@ const GT=(()=>{
   const at=location.hash.slice(1);
   if(ix.nodes.has(at))showNode(at);
   else if(ix.decisions.has(at))showDecision(at);
-  else{if(at==="decisions"||at==="sources")state.tab=at;render();}
+  else{if(at==="decisions")state.tab=at;render();}
 })();
 </script>
 </body>
@@ -568,7 +525,7 @@ mod tests {
                 answered_at: Utc::now(),
                 commit: "abc123".into(),
             });
-        let snap = derive_snapshot(pid, "Lantern".into(), tree, &stored, "abc123".into(), &[]);
+        let snap = derive_snapshot(pid, "Lantern".into(), tree, &stored, "abc123".into());
         let html = render_goal_tree_html(&snap);
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("<title>Lantern &lt;v1&gt;: goal tree</title>"));

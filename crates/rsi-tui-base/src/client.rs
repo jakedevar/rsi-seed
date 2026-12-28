@@ -650,7 +650,6 @@ const REPLAY_SAFE_READS: &[&str] = &[
     "GetWorkflowDefinition",
     "GetWorkflowExecution",
     "GoalTreeGet",
-    "GoalTreeRender",
     "ListArchivedSessions",
     "ListCanvas",
     "ListDeletedSessions",
@@ -5537,10 +5536,8 @@ mod tests {
 
     #[test]
     fn only_goal_reads_are_replay_safe() {
-        for read in ["GoalTreeGet", "GoalTreeRender"] {
-            assert!(is_replay_safe_read(read), "{read}");
-        }
-        for write in ["GoalTreeRun", "GoalTreeAnswer", "GoalTreeLinkIssue"] {
+        assert!(is_replay_safe_read("GoalTreeGet"));
+        for write in ["GoalTreeRun", "GoalTreeAnswer"] {
             assert!(!is_replay_safe_read(write), "{write}");
         }
     }
@@ -7523,29 +7520,6 @@ impl DaemonClient {
     ) -> Result<rsi_common::goal_tree::GoalTreeAnswerResult> {
         Ok(serde_json::from_value(
             self.request("GoalTreeAnswer", serde_json::to_value(params)?)
-                .await?,
-        )?)
-    }
-
-    /// `GoalTreeRender` (#9707): produce one self-contained offline HTML page for the goal tree.
-    pub async fn goal_tree_render(
-        &mut self,
-        project_id: uuid::Uuid,
-    ) -> Result<rsi_common::goal_tree::GoalTreeRenderResult> {
-        let params = rsi_common::goal_tree::GoalTreeProjectParams { project_id };
-        Ok(serde_json::from_value(
-            self.request("GoalTreeRender", serde_json::to_value(params)?)
-                .await?,
-        )?)
-    }
-
-    /// `GoalTreeLinkIssue` (#9707): attach `goal-leaf:<leaf_id>` to a project Issue.
-    pub async fn goal_tree_link_issue(
-        &mut self,
-        params: &rsi_common::goal_tree::GoalTreeLinkIssueParams,
-    ) -> Result<rsi_common::goal_tree::GoalTreeLinkIssueResult> {
-        Ok(serde_json::from_value(
-            self.request("GoalTreeLinkIssue", serde_json::to_value(params)?)
                 .await?,
         )?)
     }

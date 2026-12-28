@@ -84,28 +84,10 @@ pub const ERR_GOAL_TREE_INVALID: &str = "goal_tree_invalid";
 pub const ERR_GOAL_TREE_NOT_FOUND: &str = "goal_tree_not_found";
 pub const ERR_GOAL_TREE_LEAF_NOT_FOUND: &str = "goal_tree_leaf_not_found";
 pub const ERR_GOAL_TREE_QUESTION_NOT_FOUND: &str = "goal_tree_question_not_found";
-pub const ERR_GOAL_TREE_ISSUE_NOT_FOUND: &str = "goal_tree_issue_not_found";
-
-/// Bus event type emitted when a passing leaf regresses to failing.
-pub const GOAL_TREE_LEAF_REGRESSED_EVENT: &str = "goal_tree_leaf_regressed";
-
 /// Format the canonical Issue label for a goal-tree leaf (`goal-leaf:<id>`).
 #[must_use]
 pub fn goal_leaf_label(leaf_id: &str) -> String {
     format!("{GOAL_LEAF_LABEL_PREFIX}{leaf_id}")
-}
-
-/// Extract a leaf id from a `goal-leaf:<id>` Issue label.
-#[must_use]
-pub fn parse_goal_leaf_label(label: &str) -> Option<&str> {
-    let rest = label.strip_prefix(GOAL_LEAF_LABEL_PREFIX)?;
-    valid_label(rest).then_some(rest)
-}
-
-/// Return the first valid goal-tree leaf label carried on an Issue.
-#[must_use]
-pub fn issue_goal_leaf(labels: &[String]) -> Option<&str> {
-    labels.iter().find_map(|l| parse_goal_leaf_label(l))
 }
 
 /// A project's typed goal tree file (`.seed/goal-tree.json`, version 1).
@@ -114,21 +96,9 @@ pub fn issue_goal_leaf(labels: &[String]) -> Option<&str> {
 pub struct GoalTree {
     pub version: u32,
     pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub as_of: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub record: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub say: Option<String>,
-    #[serde(default)]
-    pub questions: Vec<GoalQuestion>,
     pub goal: GoalNode,
     #[serde(default)]
     pub decisions: Vec<GoalDecision>,
-    #[serde(default)]
-    pub sources: Vec<GoalSource>,
 }
 
 impl GoalTree {
@@ -291,33 +261,7 @@ pub struct GoalDecision {
     pub status: DecisionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guess: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub otherwise: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub looked_up: Option<String>,
-    #[serde(default)]
-    pub sources: Vec<String>,
     pub changes: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalQuestion {
-    pub id: String,
-    pub decisions: Vec<String>,
-    pub text: String,
-    pub default: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalSource {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub read: String,
 }
 
 /// Structured validation refusal listing up to the policy limit of labelled problems.
@@ -354,7 +298,7 @@ fn is_blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 
-/// Valid node/decision/question/source label: non-empty ASCII `[A-Za-z0-9._-]`.
+/// Valid node or decision label: non-empty ASCII `[A-Za-z0-9._-]`.
 #[must_use]
 pub fn valid_label(label: &str) -> bool {
     !label.is_empty()
@@ -429,26 +373,6 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
     }
     let mut node_ids = HashSet::new();
     let mut decision_ids = HashSet::new();
-    let mut source_ids = HashSet::new();
-    let mut question_ids = HashSet::new();
-
-    for src in &tree.sources {
-        let label = problem_label(&src.id, "<source>");
-        if !valid_label(&src.id) {
-            problems.push(format!("{label}: invalid source label"));
-        } else if !source_ids.insert(src.id.as_str()) {
-            problems.push(format!("{}: label used twice", src.id));
-        }
-        if !src.url.is_empty()
-            && !url::Url::parse(&src.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
-        {
-            problems.push(format!("{label}: expected an HTTP or HTTPS source URL"));
-        }
-        if is_blank(&src.title) {
-            problems.push(format!("{label}: source title must not be blank"));
-        }
-    }
-
     for dec in &tree.decisions {
         let label = problem_label(&dec.id, "<decision>");
         if !valid_label(&dec.id) {
@@ -490,42 +414,7 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
                 ));
             }
         }
-        for src in &dec.sources {
-            if !source_ids.contains(src.as_str()) {
-                problems.push(format!(
-                    "{label}: cites a source that is not listed, {}",
-                    problem_label(src, "<reference>")
-                ));
-            }
-        }
     }
-
-    for q in &tree.questions {
-        let label = problem_label(&q.id, "<question>");
-        if !valid_label(&q.id) {
-            problems.push(format!("{label}: invalid question label"));
-        } else if !question_ids.insert(q.id.as_str()) {
-            problems.push(format!("{}: label used twice", q.id));
-        }
-        if is_blank(&q.text) {
-            problems.push(format!("{label}: question text must not be blank"));
-        }
-        if is_blank(&q.default) {
-            problems.push(format!("{label}: question default must not be blank"));
-        }
-        if q.decisions.is_empty() {
-            problems.push(format!("{label}: asks about no decision"));
-        }
-        for dep in &q.decisions {
-            if !decision_ids.contains(dep.as_str()) {
-                problems.push(format!(
-                    "{label}: asks about a decision that is not listed, {}",
-                    problem_label(dep, "<reference>")
-                ));
-            }
-        }
-    }
-
     if problems.problems.is_empty() {
         Ok(())
     } else {
@@ -749,17 +638,6 @@ pub struct GoalTreeEvent {
     pub occurred_at: DateTime<Utc>,
 }
 
-/// Summary of a project Issue linked to a goal-tree leaf.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkedIssueSummary {
-    pub id: Uuid,
-    pub display_number: u64,
-    pub title: String,
-    pub status: String,
-    pub goal_leaf: Option<String>,
-    pub labels: Vec<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DerivedCheckState {
@@ -838,7 +716,6 @@ pub struct DerivedNodeState {
     pub status: GoalStatus,
     pub done: bool,
     pub issue: Option<u64>,
-    pub linked_issues: Vec<LinkedIssueSummary>,
     pub leaf_counts: LeafCounts,
     pub checks: Vec<DerivedCheckState>,
 }
@@ -932,8 +809,7 @@ fn aggregate_check_statuses(checks: &[DerivedCheckState]) -> GoalStatus {
     }
 }
 
-/// Derive a full `GoalTreeSnapshot` from the parsed tree, stored results, current
-/// commit, and active project issues.
+/// Derive a full `GoalTreeSnapshot` from the parsed tree, stored results, current commit.
 #[must_use]
 pub fn derive_snapshot(
     project_id: Uuid,
@@ -941,16 +817,9 @@ pub fn derive_snapshot(
     tree: GoalTree,
     stored: &GoalTreeStoredState,
     current_commit: String,
-    project_issues: &[LinkedIssueSummary],
 ) -> GoalTreeSnapshot {
     let mut nodes = BTreeMap::new();
-    let root_counts = derive_node_recursive(
-        &tree.goal,
-        stored,
-        &current_commit,
-        project_issues,
-        &mut nodes,
-    );
+    let root_counts = derive_node_recursive(&tree.goal, stored, &current_commit, &mut nodes);
     GoalTreeSnapshot {
         project_id,
         project_name,
@@ -968,7 +837,6 @@ fn derive_node_recursive(
     node: &GoalNode,
     stored: &GoalTreeStoredState,
     current_commit: &str,
-    project_issues: &[LinkedIssueSummary],
     out: &mut BTreeMap<String, DerivedNodeState>,
 ) -> LeafCounts {
     if node.is_leaf() {
@@ -976,14 +844,6 @@ fn derive_node_recursive(
         let (status, checks) = derive_leaf_checks(node, stored_leaf, current_commit);
         let mut counts = LeafCounts::default();
         counts.add_status(status);
-        let label = goal_leaf_label(&node.id);
-        let linked_issues: Vec<LinkedIssueSummary> = project_issues
-            .iter()
-            .filter(|issue| {
-                node.issue == Some(issue.display_number) || issue.labels.contains(&label)
-            })
-            .cloned()
-            .collect();
         out.insert(
             node.id.clone(),
             DerivedNodeState {
@@ -992,7 +852,6 @@ fn derive_node_recursive(
                 status,
                 done: status.is_done(),
                 issue: node.issue,
-                linked_issues,
                 leaf_counts: counts,
                 checks,
             },
@@ -1002,8 +861,7 @@ fn derive_node_recursive(
 
     let mut counts = LeafCounts::default();
     for child in &node.children {
-        let child_counts =
-            derive_node_recursive(child, stored, current_commit, project_issues, out);
+        let child_counts = derive_node_recursive(child, stored, current_commit, out);
         counts.merge(child_counts);
     }
     let status = counts.derived_goal_status();
@@ -1016,7 +874,6 @@ fn derive_node_recursive(
             status,
             done: status.is_done(),
             issue: node.issue,
-            linked_issues: Vec::new(),
             leaf_counts: counts,
             checks: Vec::new(),
         },
@@ -1065,27 +922,6 @@ pub struct GoalTreeAnswerResult {
     pub answer: HumanCheckAnswer,
     pub regressed: Vec<GoalTreeEvent>,
     pub snapshot: GoalTreeSnapshot,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalTreeRenderResult {
-    pub html: String,
-    pub snapshot: GoalTreeSnapshot,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalTreeLinkIssueParams {
-    pub project_id: Uuid,
-    pub leaf_id: String,
-    pub display_number: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalTreeLinkIssueResult {
-    pub leaf_id: String,
-    pub label: String,
-    pub issue: LinkedIssueSummary,
 }
 
 #[cfg(test)]
@@ -1148,14 +984,7 @@ mod tests {
         let mut stored = GoalTreeStoredState::empty(pid);
 
         // Before any run: machine leaf is not_run, human leaf is waiting, root is not_run.
-        let s0 = derive_snapshot(
-            pid,
-            "Lantern".into(),
-            tree.clone(),
-            &stored,
-            "c1".into(),
-            &[],
-        );
+        let s0 = derive_snapshot(pid, "Lantern".into(), tree.clone(), &stored, "c1".into());
         assert_eq!(s0.nodes["L1.1"].status, GoalStatus::NotRun);
         assert_eq!(s0.nodes["L1.2"].status, GoalStatus::Waiting);
         assert_eq!(s0.nodes["G0"].status, GoalStatus::NotRun);
@@ -1180,14 +1009,7 @@ mod tests {
                     output_tail: String::new(),
                 },
             );
-        let s1 = derive_snapshot(
-            pid,
-            "Lantern".into(),
-            tree.clone(),
-            &stored,
-            "c1".into(),
-            &[],
-        );
+        let s1 = derive_snapshot(pid, "Lantern".into(), tree.clone(), &stored, "c1".into());
         assert!(s1.nodes["L1.1"].done);
         assert_eq!(s1.nodes["G0"].status, GoalStatus::Waiting);
         assert!(!s1.nodes["G0"].done);
@@ -1205,20 +1027,13 @@ mod tests {
                 answered_at: Utc::now(),
                 commit: "c1".into(),
             });
-        let s2 = derive_snapshot(
-            pid,
-            "Lantern".into(),
-            tree.clone(),
-            &stored,
-            "c1".into(),
-            &[],
-        );
+        let s2 = derive_snapshot(pid, "Lantern".into(), tree.clone(), &stored, "c1".into());
         assert!(s2.nodes["L1.2"].done);
         assert_eq!(s2.nodes["G0"].status, GoalStatus::Passing);
         assert!(s2.nodes["G0"].done);
 
         // Moving to commit c2 invalidates c1 machine pass -> L1.1 and G0 become not_run again.
-        let s3 = derive_snapshot(pid, "Lantern".into(), tree, &stored, "c2".into(), &[]);
+        let s3 = derive_snapshot(pid, "Lantern".into(), tree, &stored, "c2".into());
         assert_eq!(s3.nodes["L1.1"].status, GoalStatus::NotRun);
         assert!(!s3.nodes["L1.1"].done);
         assert_eq!(s3.nodes["G0"].status, GoalStatus::NotRun);
@@ -1274,18 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn leaf_label_helpers_round_trip() {
-        let label = goal_leaf_label("L1.2");
-        assert_eq!(label, "goal-leaf:L1.2");
-        assert_eq!(parse_goal_leaf_label(&label), Some("L1.2"));
-        assert_eq!(parse_goal_leaf_label("goal-leaf:../bad"), None);
-        assert_eq!(
-            issue_goal_leaf(&["bug".into(), "goal-leaf:L1.2".into()]),
-            Some("L1.2")
-        );
-    }
-
-    #[test]
     fn a_goal_cannot_hide_a_check_that_will_never_run() {
         let mut raw = sample_tree_json();
         raw["goal"]["checks"] = json!([{"kind":"human","question":"Ready?"}]);
@@ -1329,19 +1132,5 @@ mod tests {
         );
         let err = parse_and_validate_goal_tree(&raw.to_string()).unwrap_err();
         assert!(err.to_string().contains("checks"), "{err}");
-    }
-
-    #[test]
-    fn source_links_are_http_or_https_only() {
-        for url in [
-            "javascript:void(0)",
-            "data:text/plain,hello",
-            "file:///tmp/test",
-        ] {
-            let mut raw = sample_tree_json();
-            raw["sources"] = json!([{"id":"S1","title":"Notes","url":url}]);
-            let err = parse_and_validate_goal_tree(&raw.to_string()).unwrap_err();
-            assert!(err.to_string().contains("S1"), "{err}");
-        }
     }
 }

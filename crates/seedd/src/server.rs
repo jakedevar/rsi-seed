@@ -242,7 +242,7 @@ async fn respond(
             crate::harness_keys::handle(daemon, method, frame).await,
         )),
         method if crate::goal_tree::METHODS.contains(&method) => Ok(Some(
-            crate::goal_tree::handle(daemon, request, access).await,
+            crate::goal_tree::handle(daemon, request).await,
         )),
         "UpdateModelControlPolicy" => Ok(Some(
             crate::model_policy::update(daemon, &request.params, frame).await,

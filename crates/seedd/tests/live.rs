@@ -399,8 +399,6 @@ fn served_methods_covers_both_dispatch_matches_and_every_listing_answers() {
         "GoalTreeGet",
         "GoalTreeRun",
         "GoalTreeAnswer",
-        "GoalTreeRender",
-        "GoalTreeLinkIssue",
         "UpdateSessionTitle",
         "TogglePin",
         "ListArchivedSessions",

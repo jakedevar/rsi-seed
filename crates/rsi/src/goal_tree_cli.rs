@@ -1,11 +1,11 @@
 //! #9707: `seed goal` operator CLI subcommands:
-//! `seed goal status|run|answer|show|link`.
+//! `seed goal status|run|answer|show`.
 //! Thin operator client talking to `seedd`'s operator-only `GoalTree*` RPCs.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rsi_common::goal_tree::{GoalTreeAnswerParams, GoalTreeLinkIssueParams, GoalTreeSnapshot};
+use rsi_common::goal_tree::{GoalTreeAnswerParams, GoalTreeSnapshot};
 use rsi_common::types::Project;
 use uuid::Uuid;
 
@@ -43,11 +43,6 @@ pub enum GoalCommand {
         project: Option<String>,
         out: Option<PathBuf>,
     },
-    Link {
-        project: Option<String>,
-        leaf_id: String,
-        display_number: u64,
-    },
 }
 
 fn value_of<'a>(flag: &str, rest: &mut std::slice::Iter<'a, String>) -> Result<&'a str, String> {
@@ -69,7 +64,7 @@ pub fn parse(args: &[String]) -> Option<Result<GoalCommand, String>> {
 fn parse_goal(args: &[String]) -> Result<GoalCommand, String> {
     let (sub, rest) = args
         .split_first()
-        .ok_or("`seed goal` needs `status`, `run`, `answer`, `show`, or `link`")?;
+        .ok_or("`seed goal` needs `status`, `run`, `answer`, or `show`")?;
     match sub.as_str() {
         "status" => {
             parse_project_only(rest, "status").map(|project| GoalCommand::Status { project })
@@ -77,9 +72,8 @@ fn parse_goal(args: &[String]) -> Result<GoalCommand, String> {
         "run" => parse_project_only(rest, "run").map(|project| GoalCommand::Run { project }),
         "show" => parse_show(rest),
         "answer" => parse_answer(rest),
-        "link" => parse_link(rest),
         other => Err(format!(
-            "unknown `seed goal` subcommand `{other}` (try `status`, `run`, `answer`, `show`, or `link`)"
+            "unknown `seed goal` subcommand `{other}` (try `status`, `run`, `answer`, or `show`)"
         )),
     }
 }
@@ -157,42 +151,6 @@ fn parse_answer(args: &[String]) -> Result<GoalCommand, String> {
         text,
         approved,
         question,
-    })
-}
-
-fn parse_link(args: &[String]) -> Result<GoalCommand, String> {
-    let mut project = None;
-    let mut leaf_id = None;
-    let mut display_number = None;
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--project" if project.is_some() => return Err("`--project` is given twice".into()),
-            "--project" => project = Some(value_of("--project", &mut rest)?.to_string()),
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown flag `{flag}` to `seed goal link`"));
-            }
-            val if leaf_id.is_none() => leaf_id = Some(val.to_string()),
-            val if display_number.is_none() => {
-                let raw = val.strip_prefix('#').unwrap_or(val);
-                let num: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("expected positive Issue number, got `{val}`"))?;
-                if num == 0 {
-                    return Err("Issue number must be at least 1".into());
-                }
-                display_number = Some(num);
-            }
-            extra => return Err(format!("unexpected argument `{extra}` to `seed goal link`")),
-        }
-    }
-    let leaf_id = leaf_id.ok_or("`seed goal link` needs `<leaf-id> <issue-number>`")?;
-    let display_number =
-        display_number.ok_or("`seed goal link` needs `<leaf-id> <issue-number>`")?;
-    Ok(GoalCommand::Link {
-        project,
-        leaf_id,
-        display_number,
     })
 }
 
@@ -304,8 +262,7 @@ async fn run_in(
         GoalCommand::Status { project }
         | GoalCommand::Run { project }
         | GoalCommand::Answer { project, .. }
-        | GoalCommand::Show { project, .. }
-        | GoalCommand::Link { project, .. } => project.as_deref(),
+        | GoalCommand::Show { project, .. } => project.as_deref(),
     };
     let project_id = resolve_project_from_list(&projects, selector, cwd.as_deref())?;
 
@@ -371,37 +328,19 @@ async fn run_in(
             Ok(())
         }
         GoalCommand::Show { out, .. } => {
-            let res = client
-                .goal_tree_render(project_id)
+            let snapshot = client
+                .goal_tree_get(project_id)
                 .await
                 .map_err(|e| e.to_string())?;
+            let html = rsi_common::goal_tree_html::render_goal_tree_html(&snapshot);
             match out {
                 Some(path) => {
-                    std::fs::write(&path, &res.html)
+                    std::fs::write(&path, &html)
                         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
                     println!("{}", path.display());
                 }
-                None => print!("{}", res.html),
+                None => print!("{html}"),
             }
-            Ok(())
-        }
-        GoalCommand::Link {
-            leaf_id,
-            display_number,
-            ..
-        } => {
-            let res = client
-                .goal_tree_link_issue(&GoalTreeLinkIssueParams {
-                    project_id,
-                    leaf_id,
-                    display_number,
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            println!(
-                "Linked leaf {} to Issue #{} (label `{}`)",
-                res.leaf_id, res.issue.display_number, res.label
-            );
             Ok(())
         }
     }
@@ -461,16 +400,6 @@ mod tests {
                 question: None,
             }
         );
-        assert_eq!(
-            parse(&s(&["goal", "link", "L1.2", "#42"]))
-                .unwrap()
-                .unwrap(),
-            GoalCommand::Link {
-                project: None,
-                leaf_id: "L1.2".into(),
-                display_number: 42,
-            }
-        );
     }
 
     #[tokio::test]
@@ -491,12 +420,7 @@ mod tests {
     #[tokio::test]
     async fn all_goal_commands_refuse_agent_sessions_before_connecting() {
         let mut client = DaemonClient::new(PathBuf::from("/nonexistent/seed.sock"));
-        for args in [
-            &["goal", "run"][..],
-            &["goal", "status"],
-            &["goal", "show"],
-            &["goal", "link", "L1", "1"],
-        ] {
+        for args in [&["goal", "run"][..], &["goal", "status"], &["goal", "show"]] {
             let cmd = parse(&s(args)).unwrap().unwrap();
             let err = run_in(cmd, &mut client, true).await.unwrap_err();
             assert!(err.contains("operator-only"), "{err}");
