@@ -29,22 +29,19 @@ if [[ $mode == summary ]]; then
         ($j | map(tokens) | spread), ($j | map(.tokens_out) | spread), ($j | map(.seconds) | spread)];
       ["task", "profile", "model", "passed", "unjudged", "cost_usd median [range]", "tokens_in", "tokens_out", "seconds"], (group_by([.model, .profile])[] | row("all")), (group_by([.model, .profile, .task])[] | row(.[0].task)) | @tsv' \
         "$results" | column -t -s $'\t'
-    exit 0
-fi
+    exit; fi
 [[ $issue =~ ^[0-9]+$ ]] || usage
 task=$(jq -ec --argjson n "$issue" '.tasks[] | select(.issue == $n)' "$tasks") || die "no task #$issue in $tasks"
 jq -e '([.base, .solve] | all(test("^[0-9a-f]{40}$"))) and (.tests | length > 0) and (.judge | length > 0)' \
     <<<"$task" >/dev/null || die "a task needs full base and solve commit ids, tests and judge"
 base=$(jq -r .base <<<"$task") solve=$(jq -r .solve <<<"$task") text=$(dirname "$tasks")/$(jq -r .text <<<"$task")
 [[ -s $text ]] || die "no Issue text at $text"
-default() { jq -er ".defaults.$1" "$tasks" || die "defaults.$1 is missing in $tasks"; }
-judge_timeout=$(default judge_timeout_secs)
+default() { jq -er ".defaults.$1" "$tasks" || die "defaults.$1 is missing in $tasks"; }; judge_timeout=$(default judge_timeout_secs)
 mapfile -t judge_env < <(jq -r '.defaults.judge_env // {} | to_entries[] | "\(.key)=\(.value)"' "$tasks")
 [[ -n $provider ]] || provider=$(default provider); [[ -n $timeout_secs ]] || timeout_secs=$(default session_timeout_secs)
 [[ $mode == prove || (-n $bundle && -n $profile && -n $model) ]] || usage
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-repo=$(realpath -e "$repo") results=$(realpath -m "$results")
-out=$results.d child='' group='' started='' rc=null
+repo=$(realpath -e "$repo") results=$(realpath -m "$results") out=$results.d child='' group='' started='' rc=null
 run=$(date -u +%Y%m%dT%H%M%SZ)-$issue-${profile:-prove}-$$
 mktree() { # one commit and its history, no remote: a solution is not in the session's clone
     git init -q -b main "$1" && git -C "$1" fetch -q --no-tags "$repo" "$2" &&
@@ -66,8 +63,7 @@ judge() { # tree log: returns the status of the first command that fails
             LANG=C.UTF-8 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" TMPDIR="$work/tmp" CARGO_TARGET_DIR="$build/${1##*/}" \
             "${judge_env[@]}" timeout -k 30 "$judge_timeout" "${argv[@]}") </dev/null >>"$2" 2>&1 &
         child=$! group=yes status=0
-        wait "$child" || status=$?
-        child=
+        wait "$child" || status=$?; child=
         ((status == 0)) || return "$status"
     done < <(jq -c '.judge[]' <<<"$task")
 }
@@ -93,6 +89,12 @@ keep_diff() { # against the base, through our own Git directory; .rsi-tmp is the
     local own=(env GIT_INDEX_FILE="$work/diff.index" git --git-dir="$work/judge/.git" --work-tree="$tree")
     "${own[@]}" read-tree "$base" && "${own[@]}" add -A -- . ':(exclude).rsi-tmp' && "${own[@]}" diff --cached --binary "$base" >"$out/$run.diff"
 }
+keep_calls() { # before the home goes: each tool call's name and input (never a result), and the session's result object
+    cp "$work/session.json" "$out/$run.session.json" 2>/dev/null || :
+    sqlite3 -readonly -json "$work/state/seed.db" "SELECT session_id, tool_name, tool_input FROM conversation_events
+        WHERE event_type = 'ToolUse' ORDER BY id" | jq -c '.[] | {session: .session_id, name: .tool_name,
+        input: (.tool_input | fromjson? // .)}' >"$out/$run.calls.jsonl" || echo "replay: tool calls of $run not kept" >&2
+}
 record() { # passed why
     local s; s=$(jq -ec . "$work/session.json" 2>/dev/null) || s='{}'
     jq -cn --argjson s "$s" --arg run "$run" --argjson task "$issue" --arg profile "$profile" \
@@ -103,8 +105,7 @@ record() { # passed why
           tokens_cache_write: $s.cache_creation_tokens, tokens_cache_read: $s.cache_read_tokens,
           tokens_out: $s.output_tokens, cost_usd: $s.cost_usd,
           seconds: (if $s.wall_time_ms == null then null else $s.wall_time_ms / 1000 end),
-          why: (if $why == "" then $s.reason else $why end)}' | tee -a "$results"
-    started=
+          why: (if $why == "" then $s.reason else $why end)}' | tee -a "$results"; started=
 }
 cleanup() {
     local status=$?
@@ -113,10 +114,9 @@ cleanup() {
         if [[ -n $group ]]; then kill -TERM -- "-$child"; else kill -TERM "$child"; fi 2>/dev/null
         wait "$child" 2>/dev/null
     fi
-    [[ -z $started ]] || { keep_diff; record null interrupted; }
+    [[ -z $started ]] || { keep_calls; keep_diff; record null interrupted; }
     chmod -R u+w "$work" "$build" 2>/dev/null
-    rm -rf -- "$work" "$build" || status=1
-    exit "$status"
+    rm -rf -- "$work" "$build" || status=1; exit "$status"
 }
 mkdir -p "$out"
 work=$(mktemp -d "$(realpath -e "$work_root")/seed-replay.XXXXXXXX") build=$work/build
@@ -127,8 +127,7 @@ proof_key=$({ jq -cS . <<<"$task"; printf '%s\n' "${judge_env[@]}"; } | sha256su
 if [[ $mode == prove ]] || ! grep -qxF "$proof_key" "$results.proved" 2>/dev/null; then prove; fi
 [[ $mode == run ]] || exit 0
 
-mktree "$work/clone" "$base"; mktree "$work/judge" "$base"
-cp -- "$text" "$work/prompt.md"
+mktree "$work/clone" "$base"; mktree "$work/judge" "$base"; cp -- "$text" "$work/prompt.md"
 session=("$here/run-session.sh" --bundle "$bundle" --home "$work/state" --project-dir "$work/clone"
     --prompt-file "$work/prompt.md" --provider "$provider" --model "$model" --profile "$profile" --timeout "$timeout_secs")
 [[ -z $standin ]] || session+=(--stand-in --stand-in-provider "$standin")
@@ -136,6 +135,7 @@ session=("$here/run-session.sh" --bundle "$bundle" --home "$work/state" --projec
 child=$! group='' started=yes status=0
 wait "$child" || status=$?
 child='' rc=$status
+keep_calls
 if ! jq -e .session_id "$work/session.json" >/dev/null 2>&1 || [[ ! $rc =~ ^(0|10|11|12)$ ]]; then
     record null no_session
     exit 1

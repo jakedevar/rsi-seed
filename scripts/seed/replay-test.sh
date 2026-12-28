@@ -42,6 +42,8 @@ case "\$1" in
 esac
 id=11111111-2222-4333-8444-555555555555
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "\$id"
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"app.sh"}}]}}'
+echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"RESULT-OF-THE-READ"}]}}'
 $2
 echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.125,"usage":{"input_tokens":41,"cache_creation_input_tokens":7,"cache_read_input_tokens":100,"output_tokens":9},"result":"done","session_id":"%s"}\n' "\$id"
@@ -59,7 +61,13 @@ run=(--task 1 --bundle "$bundle" --profile lean --model stand-in --stand-in)
 replay() { "$here/replay.sh" "${common[@]}" "$@" 2>"$t/err"; }
 session() { replay "${run[@]}" "$t/$1" "${@:2}"; }
 last() { tail -n 1 "$t/results.jsonl" | jq -e "$1" >/dev/null || fail "$2: $(tail -n 1 "$t/results.jsonl")"; }
-last_diff() { cat "$t/results.jsonl.d/$(tail -n 1 "$t/results.jsonl" | jq -r .run).diff"; }
+kept() { cat "$t/results.jsonl.d/$(tail -n 1 "$t/results.jsonl" | jq -r .run).$1"; }
+last_diff() { kept diff; }
+calls() { # every run whose session started keeps its tool calls: names and inputs, no results
+    kept calls.jsonl | jq -es 'map(select(.name == "Read" and .input.file_path == "app.sh")) | length == 1' >/dev/null ||
+        fail "$1: the tool call was not kept"
+    ! grep -q RESULT-OF-THE-READ <(kept calls.jsonl) || fail "$1: a tool result was kept"
+}
 empty() { [[ -z $(find "$t/work" "$t/build" -mindepth 1 -print -quit) ]] || fail "$1: files left in the work or build root"; }
 
 status=0; replay --task 2 --prove || status=$?
@@ -75,17 +83,20 @@ last '.tokens_new == 41 and .tokens_cache_write == 7 and .tokens_cache_read == 1
 grep -q '^+echo 42' <(last_diff) || fail "the committed change is not in the kept diff"
 ! grep -q leaked <(last_diff) || fail "the solving commit was in the session's clone"
 ! grep -q rsi-tmp <(last_diff) || fail "the session's private temp directory is in the kept diff"
+calls pass
 empty pass
 echo 'ok: pass'
 
 session fail >/dev/null || fail "fail run"
 last '.passed == false and .exit_code == 0' fail
+calls fail
 empty fail
 echo 'ok: fail'
 
 session slow --timeout 8 >/dev/null || fail "time limit run"
 last '.passed == false and .exit_code == 12 and .why == "time_limit_exceeded"' 'time limit'
 grep -q '^+echo half' <(last_diff) || fail "the uncommitted change is not in the kept diff"
+calls 'time limit'
 empty 'time limit'
 echo 'ok: time limit'
 
@@ -101,6 +112,7 @@ runner=
 ((status == 143)) || fail "an interrupted run ended with status $status"
 last '.passed == null and .why == "interrupted"' interrupted
 grep -q '^+echo half' <(last_diff) || fail "the interrupted session's diff was not kept"
+calls interrupted
 empty interrupted
 ! pgrep -f "$t" >/dev/null || fail "a program of the interrupted run is still running"
 echo 'ok: interrupted'
