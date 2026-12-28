@@ -86,6 +86,7 @@ impl HostToolFence {
         command: &mut tokio::process::Command,
     ) -> Result<(), FenceError> {
         LandlockFence::from_policy(&self.0.children)?.confine_tokio(command);
+        command.env_remove("SSH_AUTH_SOCK");
         Ok(())
     }
 
@@ -144,6 +145,7 @@ impl ScopedProgram {
                 command.process_group(0);
             }
         }
+        command.env_remove("SSH_AUTH_SOCK");
     }
 }
 

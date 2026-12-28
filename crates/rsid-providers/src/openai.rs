@@ -456,6 +456,7 @@ fn bash_tool_command_with_env(
     // Only `enforce` gives a session a host tool fence.
     if host_tool_fence.is_some() {
         command_process.envs([rsid_ops::shell_env::FENCED_SHELL_LEVEL]);
+        command_process.env_remove("SSH_AUTH_SOCK");
     }
     command_process.env(
         rsi_common::identity::ENV_PROCESS_OWNERSHIP_NAMESPACE,
