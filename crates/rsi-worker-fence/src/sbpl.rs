@@ -43,6 +43,8 @@ pub const SYSTEM_RW_FILES: &[&str] = &[
 
 pub const SYSTEM_RW_TREES: &[&str] = &["/dev/fd"];
 
+const PREFERENCES_SHM_PREFIX: &str = "apple.cfprefs.";
+
 pub const EXEC_DENIED: &[&str] = &[
     "/bin/launchctl",
     "/usr/bin/launchctl",
@@ -401,6 +403,14 @@ pub fn render(
     }
     out.push_str(" (global-name-prefix \"com.apple.lsd.\"))\n");
     out.push_str("(deny appleevent-send)\n(deny ipc-posix-shm* ipc-posix-sem)\n");
+    // #9761: a provider CLI synchronizes preferences through cfprefsd's shared memory, and Codex
+    // will not load its configuration when it cannot. Read only; hardened daemon git needs none.
+    if !hardened_git {
+        let _infallible = writeln!(
+            out,
+            "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"{PREFERENCES_SHM_PREFIX}\"))"
+        );
+    }
     out.push_str("(deny job-creation)\n(deny mach-priv-task-port)\n");
     out.push_str(
         "(deny signal (require-all (require-not (target self)) (require-not (target same-sandbox))))\n",
@@ -503,6 +513,7 @@ mod tests {
 (deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd."))
 (deny appleevent-send)
 (deny ipc-posix-shm* ipc-posix-sem)
+(allow ipc-posix-shm-read-data (ipc-posix-name-prefix "apple.cfprefs."))
 (deny job-creation)
 (deny mach-priv-task-port)
 (deny signal (require-all (require-not (target self)) (require-not (target same-sandbox))))
@@ -554,7 +565,11 @@ mod tests {
             .replace("(deny network-outbound (remote ip))\n", "")
             .replace("(deny network-inbound (local ip))\n", "")
             .replace("(deny process-fork)\n", "");
-        assert_eq!(stripped, GOLDEN);
+        // #9761: daemon git keeps every POSIX shared memory operation denied.
+        let preferences =
+            "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))\n";
+        assert!(!hardened.contains(preferences), "{hardened}");
+        assert_eq!(stripped, GOLDEN.replace(preferences, ""));
     }
 
     #[test]

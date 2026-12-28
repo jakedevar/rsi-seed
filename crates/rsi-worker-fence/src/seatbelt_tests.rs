@@ -347,6 +347,55 @@ for p in /bin/launchctl /usr/bin/open /usr/bin/osascript; do "$p" >/dev/null 2>&
     );
 }
 
+// #9761: a CLI that cannot read cfprefsd's shared memory cannot synchronize preferences (Codex
+// then refuses to load its configuration). Raw shm_open (syscall 266) names the denied operation.
+#[test]
+fn preference_shared_memory_is_read_only_9761() {
+    let layout = layout();
+    let fence =
+        SeatbeltFence::from_policy(&policy(&layout, Vec::new()), &protected(&layout)).unwrap();
+    let own = format!("apple.cfprefs.{}v1", nix::unistd::getuid());
+    let created = format!("apple.cfprefs.rsi9761.{}", std::process::id());
+    let (read, write, create) = (0, libc::O_RDWR, libc::O_CREAT | libc::O_RDWR);
+    // Exit 0 when the open succeeds; a segment this run created is unlinked again (syscall 267).
+    let shm = r#"shm() { /usr/bin/perl -e '($n, $f) = @ARGV; exit 1 if syscall(266, $n, $f + 0, 0600) < 0; syscall(267, $n) if $f & 0x200' "$1" "$2"; }
+"#;
+    // Unconfined, the user owns this segment and may open it for writing, so a refusal below is
+    // the profile's and not the file mode's.
+    let control = configured(Command::new("/bin/sh"), &layout)
+        .arg("-c")
+        .arg(format!("{shm}shm {own} {write}"))
+        .status()
+        .unwrap();
+    assert!(control.success(), "unconfined write open of {own}");
+    let body = format!(
+        "{shm}pass read_daemon 'shm apple.cfprefs.daemonv1 {read}'
+pass read_own 'shm {own} {read}'
+deny write_own 'shm {own} {write}'
+deny create_prefixed 'shm {created} {create}'
+deny read_other 'shm apple.shm.notification_center {read}'
+"
+    );
+    let Some(stdout) = script(
+        "preference_shared_memory_is_read_only_9761",
+        &fence,
+        &layout,
+        &body,
+    ) else {
+        return;
+    };
+    assert_cases(
+        &stdout,
+        &[
+            "read_daemon",
+            "read_own",
+            "write_own",
+            "create_prefixed",
+            "read_other",
+        ],
+    );
+}
+
 fn git_log(dir: &Path) -> String {
     let output = Command::new("git")
         .args(["-C"])
