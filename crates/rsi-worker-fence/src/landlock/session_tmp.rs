@@ -3,11 +3,33 @@
 use super::{FenceError, FsAccess, SessionFsPolicy};
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, mkdirat};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use uuid::Uuid;
+
+// Keep the actual source open while a turn or any of its queued jobs
+// can still launch. In particular, unlink cannot recycle the pinned inode.
+#[derive(Default)]
+pub struct SessionTmpPin(OnceLock<Arc<File>>);
+
+pub fn hold_session_tmp(id: Uuid) -> Arc<SessionTmpPin> {
+    static LIVE: OnceLock<Mutex<HashMap<Uuid, Weak<SessionTmpPin>>>> = OnceLock::new();
+    let mut live = LIVE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pin) = live.get(&id).and_then(Weak::upgrade) {
+        return pin;
+    }
+    live.retain(|_, pin| pin.strong_count() > 0);
+    let pin = Arc::<SessionTmpPin>::default();
+    live.insert(id, Arc::downgrade(&pin));
+    pin
+}
 
 static BINDINGS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 
@@ -17,14 +39,14 @@ pub fn install_session_tmp(base: &Path, home: &Path) -> io::Result<()> {
         .map_err(|_| io::Error::other("session /tmp already configured"))
 }
 
-fn binding(root: &Path) -> Option<PathBuf> {
+fn binding(root: &Path) -> Option<(Uuid, PathBuf)> {
     let (base, records) = BINDINGS.get()?;
     let id = root.file_name()?.to_str()?.parse::<uuid::Uuid>().ok()?;
-    (root.parent()? == base).then(|| records.join(id.to_string()))
+    (root.parent()? == base).then(|| (id, records.join(id.to_string())))
 }
 
 pub fn skipped_tmp(root: &Path) -> Option<String> {
-    let record = fs::read_to_string(binding(root)?).ok()?;
+    let record = fs::read_to_string(binding(root)?.1).ok()?;
     record.strip_prefix("skip ").map(str::to_owned)
 }
 
@@ -48,12 +70,12 @@ fn checked_child(parent: &File, name: &str) -> io::Result<File> {
 
 fn identity(dir: &File) -> io::Result<String> {
     let meta = dir.metadata()?;
-    Ok(format!(
-        "{} {} {:?}",
-        meta.dev(),
-        meta.ino(),
-        meta.created().ok()
-    ))
+    let created = meta
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    Ok(format!("{} {} {created}", meta.dev(), meta.ino()))
 }
 
 fn conflict(policy: &SessionFsPolicy) -> Option<String> {
@@ -77,10 +99,11 @@ pub(crate) fn prepare(
     else {
         return Ok(None);
     };
-    let Some(record) = binding(&root.path) else {
+    let Some((id, record)) = binding(&root.path) else {
         return Ok(None);
     };
-    prepare_at(
+    let pin = hold_session_tmp(id);
+    let dir = prepare_at(
         &root.path,
         &record,
         policy,
@@ -92,7 +115,8 @@ pub(crate) fn prepare(
             "cannot authenticate private /tmp for {}: {error}",
             root.path.display()
         ))
-    })
+    })?;
+    Ok(dir.map(|dir| pin.0.get_or_init(|| dir).clone()))
 }
 
 fn prepare_at(
