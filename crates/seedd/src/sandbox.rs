@@ -356,6 +356,24 @@ impl Sandboxes {
             .map_err(|error| refusal("sandbox_allocation_failed", error.to_string()))?
             .ok_or_else(|| refusal("repository_store_preparing",
                 "The project's repository object store is being prepared. Retry this launch shortly."))?;
+        // Read before anything is made. An identity that cannot be read is
+        // not the same as none: the worker would commit under the user's
+        // global one.
+        let checkout = origin.clone();
+        let commit_identity = tokio::task::spawn_blocking(move || {
+            crate::daemon_git::checkout_identity::read(&checkout)
+        })
+        .await
+        .map_err(|error| DaemonError::Process(format!("sandbox identity task: {error}")))?
+        .map_err(|why| {
+            refusal(
+                "sandbox_allocation_failed",
+                format!(
+                    "the commit identity of {} cannot be read: {why}",
+                    origin.display()
+                ),
+            )
+        })?;
         let permit = self.capacity_permit(runtime).await?;
         // #9525: the daemon makes the root itself, empty, so that the domain
         // of the allocation's git can name it and nothing beside it: a rule
@@ -401,6 +419,8 @@ impl Sandboxes {
                     "HEAD",
                     None,
                 )?;
+                crate::daemon_git::checkout_identity::write(&allocation.root, &commit_identity)
+                    .map_err(DaemonError::Process)?;
                 // What the custody row records is read from the allocation
                 // the allocator returned, never from the caller's path.
                 let source_commit = git_worktree::observe_head_bounded(&allocation.root)?;

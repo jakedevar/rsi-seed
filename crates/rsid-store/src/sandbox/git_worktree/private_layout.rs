@@ -642,14 +642,13 @@ fn refresh_origin_rolling_in_scope(root: &Path, origin: Option<&Path>) -> Result
     Ok(Some(tip))
 }
 
-/// Carry the hub's hook path and remote URL into the new clone, so worker git
-/// still runs the repository hooks and names the project's remote as `origin`,
-/// as in a linked sandbox. The daemon never reads either (its git is hardened).
+/// Carry the hub's remote URL into the new clone, so worker git names the
+/// project's remote as `origin`, as in a linked sandbox. Nothing of the hub's
+/// configuration that names a program is carried, its hook path included.
 fn inherit_hub_config(hub: &Path, root: &Path) -> Result<()> {
-    for key in ["core.hooksPath", "remote.origin.url"] {
-        if let Ok(value) = run_git_text(hub, &["config", "--local", "--get", key], "hub config") {
-            git_in(root, &["config", "--local", key, &value])?;
-        }
+    let key = "remote.origin.url";
+    if let Ok(value) = run_git_text(hub, &["config", "--local", "--get", key], "hub config") {
+        git_in(root, &["config", "--local", key, &value])?;
     }
     Ok(())
 }

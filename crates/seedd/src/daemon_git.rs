@@ -71,6 +71,9 @@
 //!   before an allocation): read of the launch repository's real git
 //!   directory and common directory (and its `.git` file, for a linked
 //!   worktree or a submodule). No write but `/dev/null`.
+//! - **The checkout's commit identity** ([`checkout_identity`]): the
+//!   repository and the user's and system's git configuration files with
+//!   what they include, all read only.
 //! - **Store preparation**: separate domains for init (one new directory
 //!   and templates), packing (read donor objects and seed bare repository)
 //!   and validation (read seed bare repository, write its pack directory).
@@ -84,7 +87,8 @@
 //!   read its store, read and every write beneath the sandbox root.
 //!
 //! The repository's working tree is in no phase: the daemon's git reads the
-//! git directory, never the operator's files. The seed home is in no phase
+//! git directory, never the operator's files (but for one the user's own git
+//! configuration includes, in the identity read). The seed home is in no phase
 //! but for those store, sandbox and template rules: the database, the
 //! configuration, the socket and other sessions' sandboxes are neither
 //! readable nor writable.
@@ -123,6 +127,8 @@ use rsid_leaf::worker_fs_isolation::landlock::{
 };
 use rsid_store::sandbox::git_worktree;
 
+#[path = "daemon_git/checkout_identity.rs"]
+pub mod checkout_identity;
 #[path = "daemon_git/store.rs"]
 mod store;
 pub use store::{STORES, prepare};
@@ -831,14 +837,14 @@ impl Domain {
         // The user's configuration is half of the question. A file that is
         // absent, in the old harness (P4), or in the seed home (fail-closed)
         // is not granted; git then finds no identity in it.
-        for file in user_configuration(command, &cwd) {
-            if let Ok(real) = std::fs::canonicalize(&file)
-                && real.is_file()
-                && identity::check_not_old_harness(&real).is_ok()
-                && SEED_HOME
-                    .get()
-                    .is_some_and(|home| !real.starts_with(home) && !home.starts_with(&real))
-            {
+        let set = |name: &'static str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(std::ffi::OsStr::to_owned))
+        };
+        for file in user_configuration(set, cwd) {
+            if let Some(real) = grantable_configuration(&file) {
                 rules.add(&real, WriteRights::None)?;
             }
         }
@@ -857,17 +863,29 @@ impl Domain {
     }
 }
 
+/// A configuration file as a rule may name it: real, a regular file, and in
+/// neither the old harness (P4) nor the seed home.
+fn grantable_configuration(file: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(file).ok().filter(|real| {
+        real.is_file()
+            && identity::check_not_old_harness(real).is_ok()
+            && SEED_HOME
+                .get()
+                .is_some_and(|home| !real.starts_with(home) && !home.starts_with(real))
+    })
+}
+
 /// The user's git configuration files as git would look for them with the
-/// environment of `command` (which the caller cleared and set whole):
+/// environment that `variable` answers for:
 /// `GIT_CONFIG_GLOBAL` alone when it is set, else `$XDG_CONFIG_HOME/git/config`
 /// (or `$HOME/.config/git/config`) and `$HOME/.gitconfig`. Relative values
 /// are resolved against the command's `cwd` (not the daemon's own cwd).
-fn user_configuration(command: &Command, cwd: &Path) -> Vec<PathBuf> {
-    let set = |name: &str| {
-        command
-            .get_envs()
-            .find(|(key, _)| *key == name)
-            .and_then(|(_, value)| value)
+fn user_configuration(
+    variable: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+    cwd: &Path,
+) -> Vec<PathBuf> {
+    let set = |name: &'static str| {
+        variable(name)
             .filter(|value| !value.is_empty())
             .map(|value| {
                 let path = PathBuf::from(value);
