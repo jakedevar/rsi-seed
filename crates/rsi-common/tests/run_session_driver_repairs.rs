@@ -279,7 +279,11 @@ fn daemon_that_goes_away(socket: PathBuf, clean: bool) {
 /// Returns its exit code and JSON once it ends by itself.
 fn run_until_it_ends(clean: bool, extra: &[&str], config: &str) -> (Option<i32>, Value) {
     // A short prefix: the socket path has to fit `sun_path`.
-    let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
+    // Not TMPDIR: it can lie in the old harness's build directory, which Seed refuses.
+    let dir = tempfile::Builder::new()
+        .prefix("g")
+        .tempdir_in("/var/tmp")
+        .unwrap();
     let project_dir = dir.path().canonicalize().unwrap();
     let socket = project_dir.join("s");
     std::fs::write(project_dir.join("c"), config).unwrap();
