@@ -3225,3 +3225,86 @@ fn without_a_pin_a_job_and_a_session_keep_the_daemons_path() {
     );
     release_worker(&instance, &view, &worker);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_tmp_is_shared_by_shell_and_job_only_in_one_session() {
+    if rsi_worker_fence::landlock::kernel_abi().unwrap_or(0) < 9
+        || !Command::new("unshare")
+            .args(["-Urm", "true"])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        eprintln!("requires Landlock ABI 9 and unprivileged user and mount namespaces");
+        return;
+    }
+    let root = disk_scratch();
+    let repo = repository(&root.path().join("repo"));
+    let (mut instance, view) = with_peer_cgroup(root.path(), "daemon-tmp");
+    write_master_login(&instance);
+    let host = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    let file = format!("/tmp/seed-{}", Uuid::new_v4());
+    let checks = format!(
+        r#"
+test ! -e {} || exit 10
+test ! -e {file} || exit 11
+/bin/sh -c 'echo session > {file}' || exit 12
+"#,
+        host.path().display()
+    );
+    instance.install_provider(&S4A_FENCED_PROVIDER.replace("native=", &(checks + "native=")));
+    let cargo = instance.bin.join("cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\ntest ! -e {} && test \"$(cat {file})\" = session\n",
+            host.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(&cargo);
+    for _ in 0..2 {
+        set_peer_cgroup(&view, "0::/\n");
+        let launched = instance
+            .client()
+            .call(
+                "LaunchSession",
+                json!({"query":"tmp","working_dir":repo,"tags":["tmp"]}),
+            )
+            .unwrap();
+        let sid: Uuid = launched["session_id"].as_str().unwrap().parse().unwrap();
+        let sandbox = wait_for("sandbox", || {
+            let session: Session = instance
+                .client()
+                .read("GetSession", json!({"session_id":sid}));
+            session.sandbox_root
+        });
+        wait_for("private tmp", || {
+            sandbox.join(".s4a-ready").is_file().then_some(())
+        });
+        assert!(!Path::new(&file).try_exists().unwrap());
+        assert_eq!(
+            fs::read_to_string(sandbox.join(".rsi-tmp").join(&file[1..])).unwrap(),
+            "session\n"
+        );
+        let inv = fs::read_to_string(sandbox.join(".s4a-inv.txt"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let unit = minted_worker_unit_from_stderr(&instance, inv);
+        let worker = LiveWorker {
+            session_id: sid,
+            turn: 1,
+            token: fs::read_to_string(sandbox.join(".s4a-token.txt")).unwrap(),
+            cgroup: format!("0::/{}/{unit}\n", rsi_common::identity::SLICE_WORKERS),
+        };
+        let job = submit_check(&instance, &view, &worker).result.unwrap();
+        let settled = wait_for_job_terminal(&instance, &view, &worker, job["id"].as_str().unwrap());
+        assert_eq!(settled["state"], "succeeded", "{settled}");
+        fs::write(sandbox.join(".s4a-release"), "go").unwrap();
+        wait_for_status(&instance, &view, sid, SessionStatus::Completed);
+    }
+    assert!(host.path().exists());
+    assert!(instance.stop().success());
+}

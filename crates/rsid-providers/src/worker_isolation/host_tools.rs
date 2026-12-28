@@ -267,6 +267,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn private_tmp_refuses_a_planted_mount_source() {
+        if !landlock_ready() {
+            return;
+        }
+        let fixture = fixture_home();
+        let scratch = fixture.sandbox.join(".rsi-tmp");
+        std::os::unix::fs::symlink(&fixture.home, scratch.join("tmp")).unwrap();
+        let sandbox = host::SandboxFsFacts {
+            working_dir: fixture.sandbox.clone(),
+            tmpdir: Some(scratch),
+            ..Default::default()
+        };
+        let error = enforce_in_process(
+            InProcessRoute::Harness,
+            Some(uuid::Uuid::new_v4()),
+            None,
+            &fixture.anchors,
+            &sandbox,
+            &[],
+            ScopedChildren::PreExec,
+        )
+        .expect_err("the mount must never follow a session's link");
+        assert!(error.to_string().contains(".rsi-tmp/tmp"), "{error}");
+    }
+
+    #[test]
     fn the_in_process_policy_grants_the_sandbox_and_never_the_credential_files() {
         let fixture = fixture_home();
         let policy = in_process_policy(
