@@ -889,7 +889,7 @@ impl Interrupt {
 
     fn invocation(&self) -> Option<Uuid> {
         self.recovery
-            .unwrap_or_else(|| self.slot.as_ref()?.invocation_id.get().copied())
+            .unwrap_or_else(|| self.slot.as_ref()?.invocation().copied())
     }
 
     fn unconfirmed(&self) -> DaemonError {
@@ -1027,7 +1027,7 @@ impl Interrupt {
         drop(commit);
         drop(gate);
         self.within(settled).await?;
-        let inv = slot.invocation_id.get().copied();
+        let inv = slot.invocation().copied();
         self.confirm_clear(daemon, inv).await?;
         let is_wait = move |s: &rsid_store::store::Store| {
             Ok(s.get_session(session_id)?

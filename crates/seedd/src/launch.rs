@@ -89,6 +89,7 @@ use uuid::Uuid;
 use crate::daemon::Daemon;
 use crate::lifecycle::{check_durable_continue_key, continue_query_fingerprint};
 
+mod login_retry;
 #[path = "policy.rs"]
 mod policy; // #9603: P4/D3c constrained turn-policy subprocess integration and P6 tail composition.
 
@@ -153,12 +154,21 @@ enum TurnState {
 #[derive(Default)]
 pub(crate) struct TurnSlot {
     pub invocation_id: std::sync::OnceLock<Uuid>,
+    /// The invocation of the one retry a refused login gets, if it got one.
+    pub relaunched: std::sync::OnceLock<Uuid>,
     pub settled: CancellationToken,
     // Serialize FU5 with final commit. G (when held) always comes first.
     pub commit: tokio::sync::Mutex<()>,
     pub retry: tokio::sync::Notify,
     // #9655: Mid-turn boundary-mail claims and confirmed-delivery inbox coordinated with `run_turn`.
     pub boundary_mail: crate::agent_boundary_mail::BoundaryMailState,
+}
+
+impl TurnSlot {
+    /// The invocation the slot's turn runs under now.
+    pub(crate) fn invocation(&self) -> Option<&Uuid> {
+        self.relaunched.get().or_else(|| self.invocation_id.get())
+    }
 }
 
 struct LiveTurn {
@@ -914,9 +924,7 @@ async fn check_runnable(
     }
     if !lock(&daemon.turns.live)
         .get(&session_id)
-        .is_some_and(|turn| {
-            turn.slot.invocation_id.get() == Some(&id) && !turn.cancel.is_cancelled()
-        })
+        .is_some_and(|turn| turn.slot.invocation() == Some(&id) && !turn.cancel.is_cancelled())
     {
         return Err(refusal("model_invocation_cancelled", id.to_string()));
     }
@@ -1122,6 +1130,8 @@ async fn close_failed(daemon: &Daemon, permit: &AdmissionPermit, spawned: bool) 
 /// `WorkerStopHandle` and stops the provider cohort synchronously.
 struct Turn {
     session: Session,
+    /// What the provider was started with, for the retry of a refused login.
+    config: LaunchConfig,
     permit: AdmissionPermit,
     // #9635: RAII token guard declared before `kill_guard` so struct drop order revokes
     // #9635: the token before killing the provider; `redaction_guard` drops after `process`.
@@ -1209,13 +1219,13 @@ pub(crate) async fn remove_sandbox_login_copy(
     let base = daemon.sandboxes.base().to_owned();
     let cleanup = tokio::task::spawn_blocking(move || {
         checked_login_root(&base, session_id, &root)?;
-        rsid_providers::worker_isolation::claude_config::remove_session_login(&base, session_id)
+        rsid_providers::worker_isolation::remove_session_logins(&base, session_id)
     })
     .await
     .map_err(|error| error.to_string())
     .and_then(|result| result);
     match cleanup {
-        Ok(_) => Ok(()),
+        Ok(()) => Ok(()),
         Err(detail) => Err(preserve(daemon, session_id, inv, detail).await),
     }
 }
@@ -1579,21 +1589,22 @@ async fn run_turn(
     // #9635: Bind `redaction_guard` first so it drops last (after persistence flush),
     // #9635: and `token_guard` so it revokes on any early exit or unwind.
     let Turn {
-        redaction_guard,
+        mut redaction_guard,
         mut session,
-        permit,
+        config,
+        mut permit,
         mut process,
         mut kill_guard,
-        token_guard,
+        mut token_guard,
         events,
         mut sequence,
         prior_turn_number,
         prior_meaningful_output,
-        prior_cost_usd,
-        prior_num_turns,
-        prior_duration_ms,
+        mut prior_cost_usd,
+        mut prior_num_turns,
+        mut prior_duration_ms,
         prior_work_time_ms,
-        expected_native_session_id: exp_native,
+        expected_native_session_id: mut exp_native,
         queued_message_id: msg_id,
         is_answer_turn,
     } = turn;
@@ -1616,6 +1627,7 @@ async fn run_turn(
     let mut turn_num_turns = None;
     let mut turn_duration_ms = None;
     let mut turn_questions = crate::questions::TurnQuestions::default();
+    let mut retried = false;
 
     // #9522 outcome 6: per-turn deduplicated usage and `turn_metrics` ledger.
     let mut prompt_totals = PromptTotals::default();
@@ -1711,7 +1723,57 @@ async fn run_turn(
             }
             next = provider_session.next_event() => next,
         };
-        let Some(stream) = next else { break };
+        let Some(stream) = next else {
+            // A login refused between two sweeps does not end the turn by
+            // itself: one renewed copy and one retry.
+            if retried {
+                break;
+            }
+            let ended = login_retry::Ended {
+                session: &mut session,
+                result: current_result,
+                config: &config,
+                permit: &permit,
+                process: &mut process,
+                kill_guard: &mut kill_guard,
+                token_guard: &token_guard,
+                sequence: &mut sequence,
+                wall_ms: u64::try_from(started.elapsed().as_millis()).ok(),
+            };
+            let attempt = match login_retry::retry(daemon, cancel, slot, ended).await {
+                login_retry::Retry::Started(attempt) => *attempt,
+                login_retry::Retry::No => break,
+                login_retry::Retry::Unproven(invocation, why) => {
+                    let _ = preserve(daemon, session_id, Some(invocation), why).await;
+                    redaction_guard.untrack();
+                    return daemon.turns.release(session_id, slot);
+                }
+            };
+            retried = true;
+            permit = attempt.permit;
+            process = attempt.process;
+            kill_guard = attempt.kill_guard;
+            token_guard = attempt.token_guard;
+            let _ = daemon.persistence.barrier().await;
+            std::mem::replace(&mut redaction_guard, attempt.redaction_guard).untrack();
+            provider_session = Box::new(CliProviderSession::new(attempt.events));
+            exp_native = attempt.native;
+            // The refused run's cost counts; its outcome does not.
+            prior_cost_usd = sum(prior_cost_usd, turn_cost_usd.take());
+            prior_num_turns = sum(prior_num_turns, turn_num_turns.take());
+            prior_duration_ms = sum(prior_duration_ms, turn_duration_ms.take());
+            current_result = TerminalResult::None;
+            (received_any_event, received_meaningful_output) = (false, false);
+            (session.stop_reason, session.terminal_reason) = (None, None);
+            (observed_native, native_mismatch, stdin_failed) = (None, false, false);
+            prompt_totals = PromptTotals::default();
+            ledger = TurnMetricLedger::default();
+            turn_questions = crate::questions::TurnQuestions::default();
+            in_flight_tools.clear();
+            in_flight_unnamed_tools = 0;
+            last_activity = tokio::time::Instant::now();
+            continue;
+        };
         received_any_event = true;
         // #9522 outcome 3: every stream event from the provider counts as
         // activity (including `content_block_delta` before the continue below)
@@ -2111,6 +2173,10 @@ async fn run_turn(
     } else {
         MonitorBreakReason::StreamClosed
     };
+
+    if stop_cause.is_none() {
+        login_retry::ask_for_login(daemon, &session, current_result, &mut sequence).await;
+    }
 
     // The provider has stopped, so a tool server that refused has said why.
     if let Some(line) = session
@@ -2622,6 +2688,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                 daemon,
                 Turn {
                     session,
+                    config,
                     permit,
                     token_guard,
                     redaction_guard,
@@ -3114,6 +3181,7 @@ pub(crate) async fn launch_child_session(
                 daemon,
                 Turn {
                     session,
+                    config,
                     permit,
                     token_guard,
                     redaction_guard,
@@ -4004,6 +4072,7 @@ async fn start_continued_turn(
         daemon,
         Turn {
             session,
+            config,
             permit,
             token_guard,
             redaction_guard,

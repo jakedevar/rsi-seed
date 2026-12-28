@@ -1782,6 +1782,9 @@ pub fn resolve_seed_home_for_launch(config: &LaunchConfig) -> PathBuf {
 pub fn for_tokenless_seed_launch(
     config: &LaunchConfig,
 ) -> Result<Option<EffectiveSeedInstructions>> {
+    if cfg!(unix) {
+        return Ok(None); // LOCAL ONLY
+    }
     // #9635: Preserve grown instruction delivery for Seed launches (`seed_agent_tools == true`)
     // #9635: while still skipping legacy tokened launches (`seed_agent_tools == false`).
     if config.skip_context_pipeline

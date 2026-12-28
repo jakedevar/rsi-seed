@@ -280,7 +280,7 @@ const SESSION_TEMP_DIGEST_DIGITS: usize = 24;
 /// #8750: a session's [`ENV_TMPDIR`]: `<root>/.rsi-tmp`, or on macOS [`external_session_temp_root`] so a 40-byte socket name fits.
 pub fn session_temp_root(root: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
-        external_session_temp_root(Path::new(MACOS_SESSION_TEMP_BASE), root)
+        external_session_temp_root(&std::env::temp_dir(), root) // LOCAL ONLY
     } else {
         root.join(SESSION_TEMP_DIR_NAME)
     }

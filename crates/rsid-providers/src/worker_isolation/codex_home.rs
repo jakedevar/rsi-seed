@@ -440,6 +440,31 @@ pub(crate) fn prepare_launch_home(launch: &LaunchHome<'_>) -> Result<PathBuf, St
     Ok(path)
 }
 
+/// Remove what the launch homes of the sandbox at `root` hold as its login. It
+/// is a link into the sandbox until Codex replaces it with a file of its own.
+pub(crate) fn remove_launch_logins(turns: &[PathBuf], root: &Path) -> Result<(), String> {
+    let state_home = root.join(SCRATCH_NAME).join(DIR_NAME);
+    let mut removed = Ok(());
+    for turns in turns {
+        let (Some(state), Some(turns_name)) = (
+            turns.parent(),
+            turns.file_name().and_then(|name| name.to_str()),
+        ) else {
+            continue;
+        };
+        for open in [false, true] {
+            let path = launch_home_path(turns, &state_home, open);
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let tried = fs::open_existing(state, &[turns_name, name])
+                .and_then(|home| home.map_or(Ok(()), |home| home.remove(AUTH).map(drop)));
+            removed = removed.and(tried);
+        }
+    }
+    removed
+}
+
 fn reclaim_launch_homes(turns: &Path, state_home: &Path) {
     let keep = [true, false].map(|open| launch_home_path(turns, state_home, open));
     let Ok(entries) = std::fs::read_dir(turns) else {

@@ -6,9 +6,10 @@
 //! worker fence runtime and its new-install default, the sandbox base and the
 //! custody settlement worker (#9521, `crate::sandbox`), the persistence worker
 //! and the model-call settlement worker, start-up recovery (#9522), the
-//! socket, and the queued operator-message dispatcher (#9522). Nothing that
-//! deletes, prunes or reclaims workspaces is started here (the table in the
-//! handoff of #9520 classes what the old daemon started and why it is absent).
+//! socket, the queued operator-message dispatcher (#9522) and the loop over
+//! the sandboxes' login copies. Nothing that deletes, prunes or reclaims
+//! workspaces is started here (the table in the handoff of #9520 classes what
+//! the old daemon started and why it is absent).
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -432,6 +433,8 @@ impl Daemon {
 /// Start, run start-up recovery before binding the socket, serve until a
 /// termination signal, stop cleanly.
 pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
+    // Refused before anything is claimed or opened.
+    let login_sweep = rsid_providers::worker_isolation::sweep_interval()?;
     let daemon = Daemon::start(bound, named)?;
     // #9522 W2: run start-up recovery BEFORE binding the socket. A hard
     // recovery error refuses to start with one clear line rather than serving
@@ -461,6 +464,13 @@ pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
         Arc::clone(&daemon),
     ));
     daemon.notify_operator_messages();
+    // Login copies: renewed while their session lives, removed when it ends.
+    let stop_logins = CancellationToken::new();
+    let logins = tokio::spawn(rsid_providers::worker_isolation::run_login_copy_loop(
+        Arc::clone(&daemon.store),
+        login_sweep,
+        stop_logins.clone(),
+    ));
     let served = crate::server::serve(Arc::clone(&daemon), listener).await;
     // The stop: stop accepting new queued-message dispatches, stop every
     // provider this daemon started and settle its session, flush the last
@@ -470,6 +480,8 @@ pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
     daemon.turns.stop_all(&daemon.tokens).await;
     // #9664: Stop any running Seed job process groups cleanly before barrier/exit.
     daemon.jobs.stop_all().await;
+    stop_logins.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), logins).await;
     // #9521: every custody effect release already queued reaches the database.
     daemon.sandboxes.stop().await;
     if let Err(error) = daemon.persistence.barrier().await {

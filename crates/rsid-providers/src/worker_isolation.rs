@@ -102,8 +102,8 @@ pub fn take_tool_server_refusal(root: &Path) -> Option<std::fs::File> {
 }
 
 pub use login_copy::{
-    LoginCopySweep, SWEEP_INTERVAL, WITHDRAW_AFTER_FAILED_PASSES, run_login_copy_loop,
-    sweep_login_copies,
+    LoginCopySweep, SWEEP_INTERVAL, WITHDRAW_AFTER_FAILED_PASSES, remove_session_logins,
+    renew_claude_login_copy, run_login_copy_loop, sweep_interval, sweep_login_copies,
 };
 pub use login_refresh::{
     LoginRefreshFailure, LoginRefreshOutcome, LoginRefreshRunner, LoginRefresher, RefreshRun,
@@ -1230,14 +1230,7 @@ pub(crate) fn enforce_codex(
         &sandbox.working_dir,
         &[sandbox.tmpdir.as_deref(), session_tmpdir.as_deref()],
     )
-    .and_then(|roots| {
-        let candidates = [
-            anchors.daemon_state_dir.as_deref(),
-            Some(anchors.data_dir.as_path()),
-        ]
-        .map(|dir| dir.map(|dir| dir.join("turns")));
-        codex_home::protected_turns(&candidates, &roots)
-    })
+    .and_then(|roots| codex_home::protected_turns(&codex_turns(&anchors), &roots))
     .map_err(|detail| refuse_launch(config, provider, REASON_UNSUPPORTED, detail))?;
     let now = chrono::Utc::now();
     let seeded = codex_home::seed_for_launch(&codex_home::Seed {
@@ -1642,6 +1635,15 @@ fn launch_policy(inputs: &EnforceInputs, spool: Option<&Path>) -> SessionFsPolic
 
 fn anchors() -> Option<HostAnchors> {
     HostAnchors::for_this_host(crate::config::sandbox_base_from_env())
+}
+
+// #9505: where a Codex launch home may be, in order of preference.
+fn codex_turns(anchors: &HostAnchors) -> [Option<PathBuf>; 2] {
+    [
+        anchors.daemon_state_dir.as_deref(),
+        Some(anchors.data_dir.as_path()),
+    ]
+    .map(|dir| dir.map(|dir| dir.join("turns")))
 }
 
 fn probe_age(probe: &ProbeReport) -> Option<Duration> {

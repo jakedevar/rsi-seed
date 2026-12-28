@@ -328,7 +328,7 @@ impl ClaimReplyGuard {
         };
         if !claimed_ids.is_empty()
             && let Some(slot) = self.daemon.turns.observe(self.session_id, false)
-            && slot.invocation_id.get() == Some(&self.invocation_id)
+            && slot.invocation() == Some(&self.invocation_id)
         {
             let _ = slot.boundary_mail.promote_to_confirmable(&claimed_ids);
         }
@@ -976,7 +976,7 @@ pub(crate) async fn settle_failed_claim_write(
     let matching_slot = daemon
         .turns
         .observe(session_id, false)
-        .filter(|slot| slot.invocation_id.get() == Some(&invocation_id));
+        .filter(|slot| slot.invocation() == Some(&invocation_id));
     if let Err(error) =
         settle_ids_uncertain_for_slot(daemon, matching_slot.as_ref(), session_id, claimed_ids).await
     {
@@ -1228,7 +1228,7 @@ pub async fn claim_boundary_mail(
     let Some(slot) = daemon.turns.observe(caller_session_id, true) else {
         return Ok(json!({ "messages": [] }));
     };
-    if slot.invocation_id.get() != Some(&caller_invocation_id) || slot.boundary_mail.is_closed() {
+    if slot.invocation() != Some(&caller_invocation_id) || slot.boundary_mail.is_closed() {
         return Ok(json!({ "messages": [] }));
     }
 
@@ -1461,7 +1461,7 @@ pub async fn confirm_boundary_mail(
             "ignored_ids": unique_ids,
         }));
     };
-    if slot.invocation_id.get() != Some(&caller_invocation_id) || slot.boundary_mail.is_closed() {
+    if slot.invocation() != Some(&caller_invocation_id) || slot.boundary_mail.is_closed() {
         return Ok(json!({
             "confirmed": 0,
             "confirmed_ids": [],

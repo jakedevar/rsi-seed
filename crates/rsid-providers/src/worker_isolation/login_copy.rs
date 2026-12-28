@@ -3,10 +3,10 @@
 //!
 //! The launch seed (`claude_config::seed`) writes an access-only copy of the
 //! operator's Claude login into `<sandbox>/.rsi-tmp/claude-config`, with a
-//! seed marker beside it. This sweep runs once at daemon start and then
-//! every [`SWEEP_INTERVAL`] while the mode is not `off` (and once more on the
-//! pass that sees the mode leave `enforce`), over the sandbox roots the store
-//! still holds on disk:
+//! seed marker beside it. The daemon runs this sweep once at start and then
+//! every [`SWEEP_INTERVAL`] ([`sweep_interval`]) while the mode is not `off`
+//! (and once more on the pass that sees the mode leave `enforce`), over the
+//! sandbox roots the store still holds on disk:
 //!
 //! - mode not `enforce`: every copy and marker is removed;
 //! - `enforce`, every session of the sandbox terminal (and no seed within
@@ -43,7 +43,7 @@
 //! (`login_refresh`, hub #6928).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -53,16 +53,47 @@ use rsi_common::worker_fs_isolation::{
     LaunchRefusal, REASON_LOGIN_EXPIRING, REASON_LOGIN_REFRESH_FAILED, WorkerFsIsolationMode,
 };
 use rsid_leaf::worker_fs_isolation::state;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::agy_home::run_agy_login_refresh_loop;
-use super::claude_config::{self, Login, Master, Refreshed};
+use super::agy_home::{self, run_agy_login_refresh_loop};
+use super::claude_config::{self, Login, Master, Refreshed, SCRATCH_NAME, SEEDED_MARKER, fs};
+use super::codex_home;
 use super::codex_login_refresh::run_codex_login_refresh_loop;
 use super::login_refresh::LoginRefresher;
 use crate::store::Store;
 
 /// How often the sweep runs while the mode is not `off`.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Shortens the interval. A longer one is refused: the refresh of a due login
+/// counts on a pass at least this often.
+const SWEEP_INTERVAL_ENV: &str = "SEED_LOGIN_SWEEP_INTERVAL_SECS";
+
+/// The interval the daemon sweeps at: [`SWEEP_INTERVAL`], unless the
+/// environment names a shorter one.
+///
+/// # Errors
+/// A value that is not a whole number of seconds from 1 to the default.
+pub fn sweep_interval() -> Result<Duration, String> {
+    let value = rsi_common::identity::env_nonempty(SWEEP_INTERVAL_ENV).ok();
+    parse_sweep_interval(value.as_deref())
+}
+
+fn parse_sweep_interval(value: Option<&str>) -> Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(SWEEP_INTERVAL);
+    };
+    let longest = SWEEP_INTERVAL.as_secs();
+    value
+        .parse()
+        .ok()
+        .filter(|secs| (1..=longest).contains(secs))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!("{SWEEP_INTERVAL_ENV} must be a whole number of seconds from 1 to {longest}, not `{value}`")
+        })
+}
 
 /// Consecutive passes that must find the operator's login unusable before
 /// live copies are withdrawn (hub #6933 item 1). One failed read may be the
@@ -216,6 +247,19 @@ pub fn sweep_login_copies(
     for (_, status, root) in owners {
         *roots.entry(root).or_default() |= live(*status);
     }
+    // The launch home of a finished sandbox may hold a login of its own.
+    let turns = codex_turns();
+    for (root, any_live) in &roots {
+        let _guard = claude_config::login_copy_lock();
+        if mode == WorkerFsIsolationMode::Enforce
+            && (*any_live || claude_config::seeded_recently(root))
+        {
+            continue;
+        }
+        if let Err(detail) = codex_home::remove_launch_logins(&turns, root) {
+            tracing::warn!(root = %root.display(), %detail, "worker_fs_isolation could not reach a Codex launch home");
+        }
+    }
     let now = chrono::Utc::now();
     let codex = super::codex_home::sweep_with(
         mode,
@@ -305,13 +349,85 @@ fn operator_master() -> Option<Master> {
     })
 }
 
-/// The daemon loop: one sweep at start, then one every [`SWEEP_INTERVAL`]
+/// Where the Codex launch homes are.
+fn codex_turns() -> Vec<PathBuf> {
+    super::anchors().map_or_else(Vec::new, |anchors| {
+        super::codex_turns(&anchors).into_iter().flatten().collect()
+    })
+}
+
+/// Remove every login copy of the sandbox `base/<id>`, whichever provider it
+/// was seeded for, with the seed markers: for a session whose provider has
+/// stopped. `base` is trusted and nothing below it follows a link.
+///
+/// # Errors
+/// A symlink in place of a directory, or an I/O error. Every copy is still
+/// tried.
+pub fn remove_session_logins(base: &Path, id: Uuid) -> Result<(), String> {
+    remove_session_logins_in(&codex_turns(), base, id)
+}
+
+fn remove_session_logins_in(turns: &[PathBuf], base: &Path, id: Uuid) -> Result<(), String> {
+    let session = id.to_string();
+    let _guard = claude_config::login_copy_lock();
+    let mut removed = codex_home::remove_launch_logins(turns, &base.join(&session));
+    let agy = [agy_home::DIR_NAME, agy_home::GEMINI_DIR, agy_home::CLI_DIR];
+    for (dirs, copy) in [
+        (&[claude_config::DIR_NAME][..], claude_config::CREDENTIALS),
+        (&[codex_home::DIR_NAME][..], codex_home::AUTH),
+        (&agy[..], agy_home::TOKEN),
+    ] {
+        let names = [&[session.as_str(), SCRATCH_NAME], dirs].concat();
+        let tried = fs::open_existing(base, &names).and_then(|dir| {
+            if let Some(dir) = dir {
+                dir.remove(copy)?;
+                dir.remove(SEEDED_MARKER)?;
+            }
+            Ok(())
+        });
+        removed = removed.and(tried);
+    }
+    removed
+}
+
+/// Put the operator's current Claude login into the copy of the sandbox at
+/// `root` now, not at the next sweep. `Ok(false)` when there is nothing to
+/// give it: no copy was seeded there, or the operator holds no usable login.
+///
+/// # Errors
+/// A symlink in place of a directory, or an I/O error.
+pub fn renew_claude_login_copy(root: &Path) -> Result<bool, String> {
+    renew_copy_from(operator_master().as_ref(), root, claude_config::now_ms())
+}
+
+fn renew_copy_from(master: Option<&Master>, root: &Path, now_ms: i64) -> Result<bool, String> {
+    let Some(Ok(Login::Access {
+        bytes,
+        expires_at_ms,
+    })) = master.map(Master::login)
+    else {
+        return Ok(false);
+    };
+    if expires_at_ms <= now_ms {
+        return Ok(false);
+    }
+    let _guard = claude_config::login_copy_lock();
+    Ok(claude_config::refresh_login(root, &bytes, expires_at_ms)? != Refreshed::NotSeeded)
+}
+
+/// The daemon's loop, until `stop`: one sweep at start, then one every `every`
 /// while the mode is not `off` (plus the pass that first sees `off`). Under
 /// `enforce` each pass first lets the refresher run the operator's CLI when
-/// the login is due (hub #6928); no other mode ever starts it.
-pub async fn run_login_copy_loop(store: Arc<rsid_core::store_lock::Mutex<Store>>) {
-    tokio::spawn(run_codex_login_refresh_loop());
-    tokio::spawn(run_agy_login_refresh_loop());
+/// the login is due (hub #6928); no other mode ever starts it. The Codex and
+/// Antigravity refresh loops run with it.
+pub async fn run_login_copy_loop(
+    store: Arc<rsid_core::store_lock::Mutex<Store>>,
+    every: Duration,
+    stop: CancellationToken,
+) {
+    let mut refreshers = tokio::task::JoinSet::new();
+    refreshers.spawn(run_codex_login_refresh_loop());
+    refreshers.spawn(run_agy_login_refresh_loop());
     let refresher = LoginRefresher::for_this_host();
     let mut last: Option<WorkerFsIsolationMode> = None;
     let mut manager_cursor: Option<Uuid> = None;
@@ -320,7 +436,11 @@ pub async fn run_login_copy_loop(store: Arc<rsid_core::store_lock::Mutex<Store>>
         if mode == WorkerFsIsolationMode::Enforce
             && let Some(master) = operator_master()
         {
-            let _ = refresher.tick(&master).await;
+            // Dropping the run stops the operator's CLI: a stop does not wait for it.
+            tokio::select! {
+                () = stop.cancelled() => break,
+                _ = refresher.tick(&master) => {}
+            }
         }
         if mode != WorkerFsIsolationMode::Off || last != Some(WorkerFsIsolationMode::Off) {
             let owners = {
@@ -403,8 +523,12 @@ pub async fn run_login_copy_loop(store: Arc<rsid_core::store_lock::Mutex<Store>>
             }
         }
         last = Some(mode);
-        tokio::time::sleep(SWEEP_INTERVAL).await;
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(every) => {}
+        }
     }
+    refreshers.shutdown().await;
 }
 
 #[cfg(all(test, unix))]
@@ -746,5 +870,62 @@ mod tests {
         assert_eq!(value["claudeAiOauth"].get("refreshToken"), None);
         let mode = std::fs::metadata(&held).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn the_sweep_interval_is_whole_seconds_up_to_the_default() {
+        assert_eq!(parse_sweep_interval(None), Ok(SWEEP_INTERVAL));
+        assert_eq!(parse_sweep_interval(Some("1")), Ok(Duration::from_secs(1)));
+        assert_eq!(parse_sweep_interval(Some("60")), Ok(SWEEP_INTERVAL));
+        for refused in ["0", "61", "-1", "1.5", "soon", " 5"] {
+            let detail = parse_sweep_interval(Some(refused)).unwrap_err();
+            assert!(detail.contains(SWEEP_INTERVAL_ENV), "{refused}: {detail}");
+        }
+    }
+
+    #[test]
+    fn a_copy_is_renewed_on_demand_only_from_a_usable_login() {
+        let fx = fixture();
+        write_operator(&fx, &login("a2", NOW + 9 * 3600 * 1000));
+        let renew = |master| renew_copy_from(master, &fx.live, NOW);
+        assert_eq!(renew(Some(&fx.master)), Ok(true));
+        let held = std::fs::read_to_string(copy(&fx.live)).unwrap();
+        assert!(!held.contains("synthetic-refresh"), "{held}");
+        write_operator(&fx, &login("a3", NOW));
+        assert_eq!(renew(Some(&fx.master)), Ok(false));
+        assert_eq!(renew(None), Ok(false));
+        assert_eq!(access_token(&copy(&fx.live)), "a2");
+    }
+
+    #[test]
+    fn a_finished_session_loses_the_copy_of_every_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (base, turns, id) = (root.join("sandboxes"), root.join("turns"), Uuid::new_v4());
+        let scratch = base.join(id.to_string()).join(SCRATCH_NAME);
+        let codex = scratch.join(codex_home::DIR_NAME);
+        let copies = [
+            scratch
+                .join(claude_config::DIR_NAME)
+                .join(claude_config::CREDENTIALS),
+            codex.join(codex_home::AUTH),
+            scratch
+                .join(agy_home::DIR_NAME)
+                .join(agy_home::GEMINI_DIR)
+                .join(agy_home::CLI_DIR)
+                .join(agy_home::TOKEN),
+            // Codex may replace the link there with a file of its own.
+            codex_home::launch_home_path(&turns, &codex, false).join(codex_home::AUTH),
+            codex_home::launch_home_path(&turns, &codex, true).join(codex_home::AUTH),
+        ];
+        for copy in &copies {
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::write(copy, "synthetic").unwrap();
+        }
+        remove_session_logins_in(std::slice::from_ref(&turns), &base, id).unwrap();
+        for copy in &copies {
+            assert!(!copy.exists(), "{}", copy.display());
+        }
+        remove_session_logins_in(&[turns], &base, id).unwrap();
     }
 }

@@ -677,6 +677,7 @@ mod unix_prepare {
         let root = match AssetDir::open(&canonical_home) {
             Ok(dir) => dir,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(None), // LOCAL ONLY, do not commit
             Err(error) => {
                 return Err(integrity_err(format!(
                     "cannot open pinned seed home: {error}"

@@ -598,18 +598,6 @@ pub fn session_login_present(base: &Path, id: uuid::Uuid) -> Result<bool, String
     Ok(config.exists(CREDENTIALS)? || config.exists(SEEDED_MARKER)?)
 }
 
-/// Pin the trusted base before opening this session's UUID directory.
-///
-/// # Errors
-/// A symlink in place of a directory, or an I/O error.
-pub fn remove_session_login(base: &Path, id: uuid::Uuid) -> Result<bool, String> {
-    let _guard = login_copy_lock();
-    remove_login_from(fs::open_existing(
-        base,
-        &[&id.to_string(), SCRATCH_NAME, DIR_NAME],
-    )?)
-}
-
 /// [`remove_login`] for callers that already hold [`login_copy_lock`].
 pub(crate) fn remove_login_locked(root: &Path) -> Result<bool, String> {
     remove_login_from(fs::open_existing(root, &[SCRATCH_NAME, DIR_NAME])?)
