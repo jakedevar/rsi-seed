@@ -208,12 +208,54 @@ fn stand_in_pgid_alive(pgid: i32) -> bool {
 }
 
 #[test]
+fn unreadable_build_floor_can_be_repaired_over_the_socket() {
+    let root = support::disk_scratch();
+    let mut one = Instance::start(root.path(), "one");
+    run_unfenced(&mut one.client());
+    assert!(one.stop().success());
+    let field = "build_min_free_gib";
+    rsid_store::store::Store::open_seed(&one.home.join("seed.db"))
+        .unwrap()
+        .set_daemon_setting(field, "{bad")
+        .unwrap();
+    one.spawn();
+    let mut client = one.client();
+    let config: Value = client.read("GetDaemonConfig", json!({}));
+    assert!(config.get(field).is_some());
+    let refused = client
+        .call("LaunchSession", launch_params("blocked", &one.work))
+        .unwrap_err();
+    for detail in [field, "{bad", "JSON", "restart seedd"] {
+        assert!(refused.message.contains(detail), "{refused:?}");
+    }
+    assert_eq!(provider_calls(&one), 0);
+    client
+        .call("UpdateDaemonConfig", json!({"field":field, "value":0}))
+        .unwrap();
+    drop(client);
+    assert!(one.stop().success());
+    one.spawn();
+    let mut client = one.client();
+    let id = launch(&mut client, "recovered", &one.work);
+    wait_for_status(&mut client, id, SessionStatus::Completed);
+    assert!(one.stop().success());
+}
+
+#[test]
 fn missing_build_volume_can_be_cleared_over_the_socket() {
     let root = support::disk_scratch();
-    let volume = root.path().join("builds");
-    std::fs::create_dir(&volume).unwrap();
     let mut one = Instance::start(root.path(), "one");
     let mut client = one.client();
+    let volume = one.user_home.join(".cache/builds");
+    std::fs::create_dir_all(&volume).unwrap();
+    let protected = one.home.join("builds");
+    std::fs::create_dir(&protected).unwrap();
+    client
+        .call(
+            "UpdateDaemonConfig",
+            json!({"field":"build_volume_dir", "value":protected}),
+        )
+        .unwrap_err();
     run_unfenced(&mut client);
     let previous = launch(&mut client, "first turn", &one.work);
     wait_for_status(&mut client, previous, SessionStatus::Completed);

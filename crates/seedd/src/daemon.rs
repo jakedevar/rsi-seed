@@ -239,7 +239,7 @@ fn resolve_fence_default(
 impl Daemon {
     /// Everything before start-up recovery and binding the socket. Any error
     /// here ends the process before it listens.
-    fn start(bound: &identity::Bound, named: &std::path::Path) -> Res<Arc<Self>> {
+    async fn start(bound: &identity::Bound, named: &std::path::Path) -> Res<Arc<Self>> {
         // Review 6d777bc2: inside its own worker slice the peer screen is off.
         crate::sandbox::refuse_own_worker_placement()?;
         let home_lock = claim_home(&bound.home)?;
@@ -265,20 +265,6 @@ impl Daemon {
         let store = Store::open_seed(&identity::database_path())?;
         let applied =
             rsid_store::store::daemon_settings::apply_persisted_runtime_config(&store, &runtime)?;
-        // The general settings loader warns and skips invalid rows. Never silently
-        // fall back to the sandbox disk or drop the operator's space reservation.
-        for field in ["build_volume_dir", "build_min_free_gib"] {
-            if let Some(raw) = store.get_daemon_setting(field)? {
-                let value = if field == "build_volume_dir" {
-                    serde_json::Value::String(raw)
-                } else {
-                    serde_json::from_str(&raw)?
-                };
-                runtime
-                    .stage_field(field, &value)
-                    .map_err(|why| format!("{field}: {why}"))?;
-            }
-        }
         // Outcome 5: every provider launch reads the fence mode from the
         // installed runtime; without this call a CLI launch is silently `off`.
         rsid_providers::worker_isolation::install_runtime(Arc::clone(&runtime));
@@ -308,7 +294,8 @@ impl Daemon {
         // #9521: the sandbox base is checked and made before the socket exists.
         let sandboxes = crate::sandbox::Sandboxes::start(&bound.home, Arc::clone(&store))?;
         crate::build_output::BuildDirectory::install(
-            &runtime.build_volume_dir.read(),
+            &*store.lock().await,
+            &runtime,
             sandboxes.base(),
         )?;
         let persistence = PersistenceHandle::new(Arc::clone(&store));
@@ -450,7 +437,7 @@ impl Daemon {
 /// Start, run start-up recovery before binding the socket, serve until a
 /// termination signal, stop cleanly.
 pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
-    let daemon = Daemon::start(bound, named)?;
+    let daemon = Daemon::start(bound, named).await?;
     // #9522 W2: run start-up recovery BEFORE binding the socket. A hard
     // recovery error refuses to start with one clear line rather than serving
     // requests with wedged rows. Sessions whose scope is proven foreign or

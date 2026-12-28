@@ -523,10 +523,12 @@ pub async fn update_config(daemon: &Arc<Daemon>, params: &Value) -> Result<Value
             Err(error) => return Err(field_error(&update.field, error)),
         }
     }
-    if seen.contains("build_volume_dir") {
+    if seen.contains("build_volume_dir") && !scratch.build_volume_dir.read().is_empty() {
+        let projects = daemon.read(|store| store.load_projects()).await?;
         crate::build_output::BuildDirectory::check(
-            &scratch.build_volume_dir.read(),
+            std::path::Path::new(&*scratch.build_volume_dir.read()),
             daemon.sandboxes.base(),
+            &projects,
         )
         .map_err(|err| field_error("build_volume_dir", err))?;
     }

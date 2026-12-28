@@ -15,6 +15,9 @@
 
 #[path = "../src/build_output.rs"]
 mod build_output;
+#[path = "../src/daemon_git.rs"]
+#[allow(dead_code, unused_imports)]
+mod daemon_git;
 mod support;
 
 // #9664: Shared sibling-binary freshness probe fixing Kaizen #9645 stale target-pool binaries.
@@ -1699,7 +1702,7 @@ fn check_build_output(external: bool) {
         for err in [launch, job] {
             for needle in [
                 volume.to_str().unwrap(),
-                "bytes free",
+                "GiB free",
                 "build_min_free_gib",
                 &u64::from(u32::MAX).to_string(),
             ] {
@@ -2843,9 +2846,104 @@ fn an_unfenced_job_that_outlives_its_daemon_refuses_a_key_9680() {
 }
 
 #[test]
+fn build_settings_retain_the_reason_for_a_refused_launch() {
+    let store = rsid_store::store::Store::open_seed_in_memory().unwrap();
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (field, raw, reason) in [
+        ("build_volume_dir", "relative", "absolute"),
+        ("build_min_free_gib", "{bad", "JSON"),
+        ("build_min_free_gib", "false", "unsigned integer"),
+        (
+            "build_min_free_gib",
+            "18446744073709551615",
+            "expected integer",
+        ),
+    ] {
+        store.set_daemon_setting(field, raw).unwrap();
+        let runtime =
+            rsid_store::config::RuntimeConfig::from_config(&rsid_store::config::Config::default());
+        rsid_store::store::daemon_settings::apply_persisted_runtime_config(&store, &runtime)
+            .unwrap();
+        let message = build_output::BuildDirectory::load(&store, &runtime, base)
+            .err()
+            .unwrap();
+        for detail in [field, raw, reason, "restart seedd"] {
+            assert!(message.contains(detail), "{message}");
+        }
+        store
+            .set_daemon_setting(field, if field == "build_volume_dir" { "" } else { "0" })
+            .unwrap();
+        assert!(
+            build_output::BuildDirectory::load(&store, &runtime, base)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn build_capacity_names_the_path_and_uses_gib() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let error = build_output::check_space(path, u64::from(u32::MAX))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("build_capacity: {} has ", path.display()))
+            && error.contains(&format!(
+                "GiB free, below build_min_free_gib={} GiB",
+                u32::MAX
+            )),
+        "{error}"
+    );
+}
+
+#[test]
+fn build_volume_rejects_protected_locations() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let mut anchors =
+        rsi_common::worker_fs_isolation::HostAnchors::for_this_host(root.join("sandboxes"))
+            .unwrap();
+    anchors.data_dir = root.join("seed");
+    anchors.home = root.join("home");
+    let store = rsid_store::store::Store::open_seed_in_memory().unwrap();
+    let projects = root.join("projects");
+    // A registration still counts even when the checkout is absent.
+    let project = store
+        .ensure_home_project(&projects.join("checkout"))
+        .unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir(repo.join("builds")).unwrap();
+    let refused = |path: &Path, reason: &str| {
+        let error = build_output::check_location(path, &anchors, std::slice::from_ref(&project))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(reason),
+            "{}: {error}",
+            path.display()
+        );
+    };
+    for protected in [
+        anchors.data_dir.clone(),
+        anchors.home.join(".config"),
+        anchors.home.join(".local"),
+    ] {
+        refused(protected.parent().unwrap(), "overlaps");
+        refused(&protected, "overlaps");
+        refused(&protected.join("builds"), "overlaps");
+    }
+    refused(&repo, "Git");
+    refused(&repo.join("builds"), "Git");
+    refused(&projects, "registered project");
+    refused(Path::new("/usr/local/x"), "system");
+    refused(Path::new("/opt/x"), "system");
+}
+
+#[test]
 fn external_build_output_allocator_is_scoped_to_the_session() {
     use rsid_core::build_volume::allocate_worker;
-    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = support::disk_scratch();
     let root_path = root.path().canonicalize().unwrap();
     let base = root_path.join("sandboxes");
     let volume = root_path.join("builds");
@@ -2859,7 +2957,8 @@ fn external_build_output_allocator_is_scoped_to_the_session() {
     runtime
         .update_field("worker_fs_isolation", &json!("enforce"))
         .unwrap();
-    let check = |path: &Path| build_output::BuildDirectory::check(path.to_str().unwrap(), &base);
+    let store = rsid_store::store::Store::open_seed_in_memory().unwrap();
+    let check = |path: &Path| build_output::BuildDirectory::check(path, &base, &[]);
     assert!(check(&base).is_err());
     assert!(check(Path::new(rsi_common::identity::old_harness::BUILD_VOLUME)).is_err());
     runtime
@@ -2872,14 +2971,17 @@ fn external_build_output_allocator_is_scoped_to_the_session() {
             .contains(base.to_str().unwrap())
     );
     fs::set_permissions(&volume, fs::Permissions::from_mode(0o2700)).unwrap();
-    build_output::BuildDirectory::install(volume.to_str().unwrap(), &base).unwrap();
+    store
+        .set_daemon_setting("build_volume_dir", volume.to_str().unwrap())
+        .unwrap();
+    build_output::BuildDirectory::install(&store, &runtime, &base).unwrap();
     let error = build_output::admit(&base, &runtime)
         .unwrap_err()
         .to_string();
     assert!(
         error.contains(volume.to_str().unwrap())
             && error.contains("build_min_free_gib")
-            && error.contains("bytes free"),
+            && error.contains("GiB free"),
         "{error}"
     );
     assert!(!volume.join(&id).exists());
