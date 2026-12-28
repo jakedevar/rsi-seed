@@ -79,7 +79,7 @@ printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model"
 case "$prompt" in *HOLD_ASK_QUESTION*)
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_s6c_q_%s","name":"AskUserQuestion","input":{"questions":[{"question":"Approve S6c action?","header":"Confirm","options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}],"multiSelect":false}]}}]}}\n' "$n"
   printf 'ready\n' > "$dir/ready-$sid-$n.txt"
-  while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do sleep 0.05; done
+  while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
   printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"total_cost_usd":0.001,"result":"waiting","session_id":"%s"}\n' "$native"
   exit 0;;
 esac
@@ -88,6 +88,7 @@ printf 'ready\n' > "$dir/ready-$sid-$n.txt"
 emitted=0
 asked=0
 while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do
+  [ -d "$dir" ] || exit 1
   next=$((emitted + 1))
   if [ -e "$dir/emit-$sid-$n-$next" ]; then
     emitted=$next
@@ -2605,4 +2606,12 @@ fn queue_operator_message_exact_retry_idempotency_across_redaction_and_token_rev
     }
 
     assert!(instance.stop().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_s6c_stand_in_ends_with_its_directory_9732() {
+    let hold = support::assert_hold_ends_with_its_directory;
+    hold("claude", S6C_PROVIDER, &["hold"], &[]);
+    hold("claude", S6C_PROVIDER, &["HOLD_ASK_QUESTION"], &[]);
 }

@@ -75,7 +75,7 @@ case "$prompt" in
   *ASK_Q1_HOLD_RELEASE*)
     echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Need target decision."},{"type":"tool_use","id":"toolu_ask_1","name":"AskUserQuestion","input":{"questions":[{"question":"Which deployment target?","header":"Target","options":[{"label":"Staging","description":"Deploy to staging"},{"label":"Prod","description":"Deploy to prod"}],"multiSelect":false}]}}]}}'
     echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_ask_1","is_error":true,"content":"Answer questions?"}]}}'
-    while [ ! -e .release ]; do sleep 0.05; done
+    while [ ! -e .release ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done
     printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"waiting","session_id":"%s"}\n' "$native"
     exit 0 ;;
   *ASK_Q1_CRASH*)
@@ -94,7 +94,7 @@ case "$prompt" in
   *ASK_Q1_MIDTURN_USER*)
     echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_mid_user","name":"AskUserQuestion","input":{"questions":[{"question":"Mid-turn superseded?","header":"Mid","options":[{"label":"Yes","description":"Yes"}],"multiSelect":false}]}}]}}'
     echo '{"type":"assistant","role":"user","content":"superseding user mid-turn"}'
-    while [ ! -e .release-mid-user ]; do sleep 0.05; done
+    while [ ! -e .release-mid-user ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done
     printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done","session_id":"%s"}\n' "$native"
     exit 0 ;;
   *ASK_Q1*)
@@ -105,12 +105,12 @@ case "$prompt" in
   *CHAIN_Q2*)
     echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Got Q1, asking Q2."},{"type":"tool_use","id":"toolu_ask_2","name":"AskUserQuestion","input":{"questions":[{"question":"Run smoke tests?","header":"Verify","options":[{"label":"Yes","description":"Run"},{"label":"No","description":"Skip"}],"multiSelect":false}]}}]}}'
     echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_ask_2","is_error":true,"content":"Answer questions?"}]}}'
-    while [ ! -e .release-q2 ]; do sleep 0.05; done
+    while [ ! -e .release-q2 ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done
     printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"waiting","session_id":"%s"}\n' "$native"
     exit 0 ;;
   *HOLD_ANSWER*)
     echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"answer-running"}]}}'
-    while [ ! -e .release-answer ]; do sleep 0.05; done
+    while [ ! -e .release-answer ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done
     printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done","session_id":"%s"}\n' "$native"
     exit 0 ;;
   *ANSWER_ESCALATE_COMPLETED*)

@@ -75,7 +75,7 @@ done
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model","claude_code_version":"0.0.0-s2b"}\n' "$native"
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"s2b-turn-%s-ready"}]}}\n' "$n"
 printf 'ready\n' > "$dir/ready-$sid-$n.txt"
-while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/drop-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do sleep 0.05; done
+while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/drop-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
 if [ -e "$dir/drop-$sid-$n" ]; then
   printf 'exited\n' > "$dir/exited-$sid-$n.txt"
   exit 0

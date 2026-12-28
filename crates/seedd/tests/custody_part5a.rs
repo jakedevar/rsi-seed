@@ -28,14 +28,14 @@ echo "$$" >> .starts
 echo '{"type":"system","subtype":"init","session_id":"native-test","claude_code_version":"0.0.0-fake"}'
 case "$prompt" in
   TWO_STAGE*)
-    while [ ! -f .step2 ]; do sleep 0.05; done
+    while [ ! -f .step2 ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done
     echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"stage2"}]}}'
     exec sleep 60 ;;
 esac
 echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}'
 case "$prompt" in
   HOLD*) exec sleep 60 ;;
-  FINISH*) while [ ! -f .finish ]; do sleep 0.05; done ;;
+  FINISH*) while [ ! -f .finish ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done ;;
 esac
 echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"reply","session_id":"native-test"}'
 "#;
