@@ -48,14 +48,14 @@ impl HostToolFence {
                 .any(|withheld| grant.path == Path::new(withheld))
         });
         in_process.unix_sockets.clear();
-        LandlockFence::from_policy(&children)?;
+        let child =
+            LandlockFence::for_session(&children, crate::landlock::SessionProcess::Provider)?;
+        #[cfg(not(target_os = "linux"))]
+        drop(child);
         LandlockFence::from_policy(&in_process)?;
         Ok(Self(Arc::new(Inner {
             #[cfg(target_os = "linux")]
-            tmp: crate::landlock::session_tmp::prepare(
-                &children,
-                crate::landlock::SessionProcess::Provider,
-            )?,
+            tmp: child.tmp(),
             children,
             in_process,
             scoped,

@@ -88,7 +88,7 @@ fn conflict(policy: &SessionFsPolicy) -> Option<String> {
         .map(|(path, source)| format!("{source} needs {}", path.display()))
 }
 
-pub(crate) fn prepare(
+pub(super) fn prepare(
     policy: &SessionFsPolicy,
     process: super::SessionProcess,
 ) -> Result<Option<Arc<File>>, FenceError> {
