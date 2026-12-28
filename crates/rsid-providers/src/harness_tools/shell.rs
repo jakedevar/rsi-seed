@@ -330,6 +330,10 @@ pub fn scoped_shell_command(
         cmd.env(rsi_common::identity::ENV_CARGO_TARGET_DIR, scratch.target());
         cmd.envs(scratch.temp_env());
         scratch.stamp_build_env(&mut cmd);
+        // The session's start said why a pin cannot be met.
+        let root = scratch.root().to_path_buf();
+        let facts = crate::worker_isolation::scratch_facts(root, scratch);
+        let _ = crate::worker_isolation::pinned_toolchain::put_first(&mut cmd, &facts);
     }
     Ok(cmd)
 }

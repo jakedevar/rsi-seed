@@ -459,6 +459,23 @@ async fn harness_history(
         .await
 }
 
+/// A session whose pinned toolchain cannot be used starts all the same. Its
+/// first event says why.
+async fn say_unmet_pin(
+    daemon: &Daemon,
+    session_id: Uuid,
+    config: &LaunchConfig,
+    sequence: &mut i32,
+) {
+    let Some(line) = rsid_providers::worker_isolation::pinned_toolchain::unmet(config) else {
+        return;
+    };
+    match policy::record_system_event(daemon, session_id, &line, None).await {
+        Ok(recorded) => *sequence = recorded,
+        Err(error) => tracing::warn!(%session_id, %error, "{line}"),
+    }
+}
+
 /// Options of `LaunchSession` that belong to something this step does not
 /// have. Each is refused by name: accepting one and dropping it would start
 /// a session that is not the one that was asked for.
@@ -2503,7 +2520,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
     // #9679: the session row exists now, so a dropped policy can be named on it.
-    let policy_sequence = policy::record_policy_failure(daemon, policy_failure).await;
+    let mut first_sequence = policy::record_policy_failure(daemon, policy_failure).await;
     // #9598, #9668: record immutable launch (working_dir, project_id) and operator
     // pin provenance durably at admission before dropping REGISTRATIONS or spawning
     // the provider (including when policy is absent/disabled).
@@ -2566,6 +2583,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         Ok(workspace) => {
             config.working_dir = Some(workspace.cwd);
             config.execution_scratch = workspace.scratch;
+            say_unmet_pin(daemon, session_id, &config, &mut first_sequence).await;
             config.seed_agent_tools = true;
             // The gate refuses when the fence this daemon enforces cannot be
             // given (`sandbox::fence_floor`).
@@ -2628,7 +2646,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                     kill_guard,
                     process,
                     events,
-                    sequence: policy_sequence,
+                    sequence: first_sequence,
                     prior_turn_number: 0,
                     prior_meaningful_output: false,
                     prior_cost_usd: None,
@@ -2894,7 +2912,7 @@ pub(crate) async fn launch_child_session(
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
 
-    let policy_sequence = policy::record_policy_failure(daemon, policy_failure).await;
+    let mut first_sequence = policy::record_policy_failure(daemon, policy_failure).await;
 
     // #9646, #9668: Atomically recheck caller's current `sessions.project_id` (guarding against
     // #9646, #9668: concurrent `UpdateSessionProject` during `Sandboxes::allocate` for both bound
@@ -3022,6 +3040,7 @@ pub(crate) async fn launch_child_session(
         Ok(workspace) => {
             config.working_dir = Some(workspace.cwd);
             config.execution_scratch = workspace.scratch;
+            say_unmet_pin(daemon, child_session_id, &config, &mut first_sequence).await;
             config.seed_agent_tools = true;
             match daemon.sandboxes.spawn_gate().await {
                 Ok(g) => match daemon.tokens.mint(child_session_id, permit.invocation_id()) {
@@ -3120,7 +3139,7 @@ pub(crate) async fn launch_child_session(
                     kill_guard,
                     process,
                     events,
-                    sequence: policy_sequence,
+                    sequence: first_sequence,
                     prior_turn_number: 0,
                     prior_meaningful_output: false,
                     prior_cost_usd: None,

@@ -46,6 +46,16 @@ pub fn sandbox_base_from_env() -> PathBuf {
         .unwrap_or_else(|| rsi_common::identity::home().join("sandboxes"))
 }
 
+/// The user's rustup toolchains directory.
+#[must_use]
+pub fn default_toolchain_root() -> Option<PathBuf> {
+    rsi_common::identity::env_var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .or_else(|| Some(dirs::home_dir()?.join(".rustup")))
+        .map(|rustup| rustup.join("toolchains"))
+}
+
 /// Canonical kebab-case slugs for the four-variant `system_prompt_preset`
 /// (RSI-026). Mirrors the TUI's `SystemPromptPreset` enum.
 /// Issue #2752: default cache lifetime of the per-login Codex live model catalog.
@@ -259,6 +269,7 @@ pub const PERSISTED_RUNTIME_CONFIG_FIELDS: &[&str] = &[
     // hub #6613: worker provider filesystem isolation and its operator paths.
     rsi_common::worker_fs_isolation::FIELD,
     rsi_common::worker_fs_isolation::EXTRA_PATHS_FIELD,
+    "toolchain_root",
     "sandbox_build_cache_reclaim_enabled",
     "sandbox_build_cache_reclaim_ttl_secs",
     "sandbox_build_cache_reclaim_interval_secs",
@@ -1124,6 +1135,9 @@ pub struct RuntimeConfig {
     /// (`rsi_common::worker_fs_isolation::normalize_extra_paths`).
     pub worker_fs_isolation_extra_paths:
         RwLock<Arc<Vec<rsi_common::worker_fs_isolation::ExtraPath>>>,
+    /// Where the toolchains a checkout may pin are installed; unset means
+    /// [`default_toolchain_root`]. Read at each job and session start.
+    pub toolchain_root: RwLock<Option<PathBuf>>,
     /// Issue #1407: the operator provider profile. `all` (default) admits
     /// every provider; `aws_only` admits only Claude Code on a Bedrock Claude
     /// model. Checked in [`Self::launch_model_refusal`], so every launch path
@@ -1641,6 +1655,7 @@ impl RuntimeConfig {
                 rsi_common::worker_fs_isolation::WorkerFsIsolationMode::Enforce,
             ),
             worker_fs_isolation_extra_paths: RwLock::new(Arc::default()),
+            toolchain_root: RwLock::new(None),
             provider_profile: RwLock::new(rsi_common::provider_profile::ProviderProfile::All),
             provider_launch_off: RwLock::new(Vec::new()),
             vault_settings: Arc::new(crate::vault_settings::VaultSettings::default()),
@@ -1964,6 +1979,11 @@ impl RuntimeConfig {
                 rsi_common::worker_fs_isolation::EXTRA_PATHS_FIELD.to_string(),
                 serde_json::to_value(&**self.worker_fs_isolation_extra_paths.read())
                     .unwrap_or_else(|_| serde_json::Value::Array(Vec::new())),
+            );
+            let root = self.toolchain_root.read().clone();
+            map.insert(
+                "toolchain_root".to_string(),
+                root.map(|root| root.to_string_lossy().into_owned()).into(),
             );
             map.insert(
                 "session_retention_enabled".to_string(),
@@ -3006,6 +3026,12 @@ impl RuntimeConfig {
         &self,
     ) -> Arc<Vec<rsi_common::worker_fs_isolation::ExtraPath>> {
         Arc::clone(&self.worker_fs_isolation_extra_paths.read())
+    }
+
+    /// The directory of installed toolchains; `None` without a home directory.
+    pub fn toolchain_root(&self) -> Option<PathBuf> {
+        let configured = self.toolchain_root.read().clone();
+        configured.or_else(default_toolchain_root)
     }
 
     /// Issue #2759: whether every topology session node asks the harness to
@@ -5000,6 +5026,19 @@ impl RuntimeConfig {
                 let parsed =
                     rsi_common::worker_fs_isolation::normalize_extra_paths(value, &anchors)?;
                 *self.worker_fs_isolation_extra_paths.write() = Arc::new(parsed);
+                Ok(true)
+            }
+            "toolchain_root" => {
+                let root = optional_string(value)?.filter(|root| !root.is_empty());
+                if root.as_deref().is_some_and(|root| {
+                    // PATH cannot name a directory with a colon.
+                    root == "/"
+                        || root.contains(':')
+                        || !rsi_common::worker_fs_isolation::is_lexically_normal(root)
+                }) {
+                    return Err("expected a normalized absolute directory, or empty".into());
+                }
+                *self.toolchain_root.write() = root.map(PathBuf::from);
                 Ok(true)
             }
             rsi_common::provider_profile::PROVIDER_PROFILE_FIELD => {
@@ -7144,6 +7183,36 @@ mod tests {
             .update_field(EXTRA_PATHS_FIELD, &serde_json::json!(""))
             .unwrap();
         assert!(config.worker_fs_isolation_extra_paths().is_empty());
+    }
+
+    #[test]
+    fn toolchain_root_defaults_to_rustup_persists_and_validates() {
+        let config = RuntimeConfig::from_config(&default_config());
+        assert_eq!(config.to_json()["toolchain_root"], serde_json::Value::Null);
+        assert_eq!(config.toolchain_root(), default_toolchain_root());
+        let written = serde_json::json!("/opt/toolchains");
+        config.update_field("toolchain_root", &written).unwrap();
+        assert_eq!(
+            config.persisted_field_value("toolchain_root"),
+            Some(written)
+        );
+        for bad in [
+            serde_json::json!("toolchains"),
+            serde_json::json!("/opt/../toolchains"),
+            serde_json::json!("/opt/a:b"),
+            serde_json::json!("/"),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                config.update_field("toolchain_root", &bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(config.toolchain_root(), Some("/opt/toolchains".into()));
+        for unset in [serde_json::Value::Null, serde_json::json!("")] {
+            config.update_field("toolchain_root", &unset).unwrap();
+            assert_eq!(config.toolchain_root(), default_toolchain_root());
+        }
     }
 
     /// hub #2765: the provider launch overrides default to empty, persist in

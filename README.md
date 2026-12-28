@@ -78,6 +78,11 @@ scripts/seed/try-it.sh --preflight "$bins"
 Run both the `--real` smoke check and the bundle's own `try-it.sh --preflight`
 before pointing a launcher at a new bundle.
 
+Jobs and session shells use the channel a checkout's `rust-toolchain.toml` or
+`rust-toolchain` names only if it is already installed under `toolchain_root`
+(default: your rustup toolchains directory): rustup's channel resolution, linked
+toolchains, aliases and a configurable resolver are not supported.
+
 Own-daemon mode uses a throwaway home by default and removes it on exit, which
 takes the session's sandbox and file edits with it. To keep a session's file
 edits, either pass `--home DIR`, pass `--keep-root`, or use `--attach` against

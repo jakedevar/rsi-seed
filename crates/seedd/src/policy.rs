@@ -517,36 +517,46 @@ pub(super) async fn record_policy_failure(daemon: &Daemon, failure: Option<Polic
     };
     let session_id = failure.session_id;
     let (code, detail) = (failure.code, failure.detail.as_str());
+    let content = format!("turn policy not applied: {code}: {detail}");
+    let metadata = serde_json::json!({
+        SEED_POLICY_FAILURE_METADATA_KEY: { "code": code, "detail": detail }
+    });
+    let written = record_system_event(daemon, session_id, &content, Some(metadata)).await;
+    written.unwrap_or_else(|_| {
+        failure.event_lost = true;
+        0
+    })
+}
+
+/// Put one `System` event on a session whose turn has not started and return
+/// its sequence.
+pub(super) async fn record_system_event(
+    daemon: &Daemon,
+    session_id: Uuid,
+    content: &str,
+    metadata: Option<serde_json::Value>,
+) -> Result<i32> {
     let mut event = ConversationEvent {
         id: 0,
         session_id,
         sequence: 0,
         event_type: EventType::System,
         role: None,
-        content: format!(
-            "[{}] turn policy not applied: {code}: {detail}",
-            rsi_common::identity::DAEMON_BINARY
-        ),
+        content: format!("[{}] {content}", rsi_common::identity::DAEMON_BINARY),
         tool_name: None,
         tool_input: None,
         created_at: chrono::Utc::now(),
         offload_id: None,
         tool_use_id: None,
-        metadata: Some(Box::new(serde_json::json!({
-            SEED_POLICY_FAILURE_METADATA_KEY: { "code": code, "detail": detail }
-        }))),
+        metadata: metadata.map(Box::new),
     };
-    let written = daemon
+    daemon
         .write(move |store| {
             event.sequence = store.session_resume_summary(session_id)?.0;
             store.insert_event(&event)?;
             Ok(event.sequence)
         })
-        .await;
-    written.unwrap_or_else(|_| {
-        failure.event_lost = true;
-        0
-    })
+        .await
 }
 
 /// #9679: the model and effort a turn had before its plan changed them.
