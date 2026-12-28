@@ -457,7 +457,7 @@ mod tests {
         command
             .arg("-c")
             .arg(
-                "set -m; /bin/sh -c '/bin/sleep 600 & echo $! > \"$PID_FILE\"; while [ ! -e \"$RELEASE\" ]; do /bin/sleep 0.1; done'; exec /bin/sleep 600",
+                "set -m; /bin/sh -c '/bin/sleep 600 & echo $! > \"$PID_FILE\"; while [ ! -e \"$RELEASE\" ]; do [ -d \"${RELEASE%/*}\" ] || exit 1; /bin/sleep 0.1; done'; exec /bin/sleep 600",
             )
             .env("PID_FILE", &pid_file)
             .env("RELEASE", &release)
@@ -565,7 +565,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command
             .arg("-c")
-            .arg("set -m; /bin/sh -c '/bin/sleep 600 & echo $! > \"$PID_FILE\"; while [ ! -e \"$RELEASE\" ]; do /bin/sleep 0.1; done'")
+            .arg("set -m; /bin/sh -c '/bin/sleep 600 & echo $! > \"$PID_FILE\"; while [ ! -e \"$RELEASE\" ]; do [ -d \"${RELEASE%/*}\" ] || exit 1; /bin/sleep 0.1; done'")
             .env("PID_FILE", &pid_file)
             .env("RELEASE", &release)
             .stdin(Stdio::null())

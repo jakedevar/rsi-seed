@@ -53,7 +53,7 @@ esac
 echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}'
 case "$prompt" in
   HOLD*|MIXED_HOLD*|DESC_HOLD*|BAD_ORPHAN*|FINISH*)
-    while [ ! -f .finish ]; do sleep 0.05; done ;;
+    while [ ! -f .finish ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done ;;
 esac
 echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"reply","session_id":"native-5b"}'
 "#;

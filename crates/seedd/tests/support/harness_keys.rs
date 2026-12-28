@@ -553,13 +553,43 @@ fn a_key_of_a_removed_route_can_still_be_cleared_9680() {
 }
 
 /// `seedd` on `home`, behind `prefix` (a wrapper command), its stderr kept.
-fn run_daemon(prefix: &[&str], home: &Path, env: &[(String, String)]) -> std::process::Child {
+/// #9732: a daemon these tests started. However the test ends, dropping this
+/// ends the daemon and whatever wraps it.
+struct Daemon {
+    child: std::process::Child,
+    home: std::path::PathBuf,
+}
+
+impl std::ops::Deref for Daemon {
+    type Target = std::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Daemon {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // A wrapped daemon is not this child: it dies after its wrapper.
+        support::left_on_home(&self.home);
+    }
+}
+
+fn run_daemon(prefix: &[&str], home: &Path, env: &[(String, String)]) -> Daemon {
     let daemon = env!("CARGO_BIN_EXE_seedd");
     let mut command = std::process::Command::new(prefix.first().copied().unwrap_or(daemon));
     if !prefix.is_empty() {
         command.args(&prefix[1..]).arg(daemon);
     }
-    command
+    let child = command
         .arg("--home")
         .arg(home)
         .env_clear()
@@ -571,7 +601,38 @@ fn run_daemon(prefix: &[&str], home: &Path, env: &[(String, String)]) -> std::pr
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .unwrap()
+        .unwrap();
+    Daemon {
+        child,
+        home: home.to_owned(),
+    }
+}
+
+// Killing `bwrap` alone leaves the daemon it started running.
+const READ_ONLY_PROC: [&str; 8] = [
+    "/usr/bin/bwrap",
+    "--die-with-parent",
+    "--dev-bind",
+    "/",
+    "/",
+    "--ro-bind",
+    "/proc",
+    "/proc",
+];
+
+#[test]
+fn stopping_a_wrapped_daemon_leaves_no_process_9732() {
+    let tmp = disk_scratch();
+    let server = ModelServer::start();
+    let mut one = Instance::start_with_env(tmp.path(), "wrapped", keyed(&server));
+    assert!(one.stop().success());
+    let mut daemon = run_daemon(&READ_ONLY_PROC, &one.home, &one.env);
+    wait_for("the socket", || {
+        support::check_launcher(&mut daemon);
+        std::os::unix::net::UnixStream::connect(&one.socket).ok()
+    });
+    drop(daemon);
+    support::assert_no_process_on_home(&one.home);
 }
 
 #[test]
@@ -583,16 +644,7 @@ fn a_daemon_that_cannot_filter_core_dumps_refuses_keys_9680() {
     set_key(&mut one.client(), FAKE);
     assert!(one.stop().success());
     // The same home, with `/proc` read-only: the filter cannot be written.
-    let bwrap = [
-        "/usr/bin/bwrap",
-        "--dev-bind",
-        "/",
-        "/",
-        "--ro-bind",
-        "/proc",
-        "/proc",
-    ];
-    let mut daemon = run_daemon(&bwrap, &one.home, &one.env);
+    let mut daemon = run_daemon(&READ_ONLY_PROC, &one.home, &one.env);
     wait_for("the socket", || {
         support::check_launcher(&mut daemon);
         std::os::unix::net::UnixStream::connect(&one.socket).ok()
@@ -613,8 +665,7 @@ fn a_daemon_that_cannot_filter_core_dumps_refuses_keys_9680() {
     // Removing the key stays possible.
     clear(&mut op);
     assert_eq!(server.connections(), 0);
-    daemon.kill().unwrap();
-    daemon.wait().unwrap();
+    drop(daemon);
 }
 
 #[test]

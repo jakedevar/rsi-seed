@@ -73,7 +73,7 @@ esac
 echo '{"type":"system","subtype":"init","session_id":"native-p7","claude_code_version":"0.0.0-fake"}'
 echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}'
 case "$prompt" in
-  *HOLD*) while [ ! -e .release ]; do sleep 0.05; done ;;
+  *HOLD*) while [ ! -e .release ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done ;;
   *PRESERVE*)
     m="rsi"".db"
     : > "$m" ;;
