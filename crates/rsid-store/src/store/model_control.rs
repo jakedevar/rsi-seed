@@ -7240,9 +7240,21 @@ mod tests {
                 _ => None,
             }
         };
-        let first = |key| admits(ModelInvocationPurpose::SessionLaunchFresh, key, "test", None);
+        let first = |key| {
+            admits(
+                ModelInvocationPurpose::SessionLaunchFresh,
+                key,
+                "test",
+                None,
+            )
+        };
         let again = |key, trigger, of| {
-            admits(ModelInvocationPurpose::SessionContinueResume, key, trigger, of)
+            admits(
+                ModelInvocationPurpose::SessionContinueResume,
+                key,
+                trigger,
+                of,
+            )
         };
         let renewed = crate::model_control::LOGIN_RENEWED_TRIGGER;
 
