@@ -76,6 +76,16 @@ pub const DEFAULT_OWNER_STOP_SECS: u64 = 30;
 pub const MIN_OWNER_STOP_SECS: u64 = 5;
 pub const MAX_OWNER_STOP_SECS: u64 = 300;
 
+/// `reconnect_secs`: how long a run without `--expect-daemon-pid` keeps trying
+/// while nothing listens on the socket, as a restarting daemon needs.
+pub const DEFAULT_RECONNECT_SECS: u64 = 60;
+pub const MIN_RECONNECT_SECS: u64 = 1;
+pub const MAX_RECONNECT_SECS: u64 = 3_600;
+
+/// A pinned daemon cannot be replaced, so once nothing listens it is gone. The
+/// wait only rides out a connect refused by a full accept queue (macOS).
+const PINNED_DAEMON_GONE_AFTER: Duration = Duration::from_secs(2);
+
 pub const DEFAULT_POLL_MS: u64 = 200;
 pub const MIN_POLL_MS: u64 = 20;
 pub const MAX_POLL_MS: u64 = 5_000;
@@ -112,7 +122,8 @@ session to completion or timeout, prints one JSON object on stdout, and exits:
   10 Failed
   11 Interrupted
   12 Time limit exceeded
-  1  Invalid arguments, config, or transport error before launch
+  1  Invalid arguments, config, or transport error before launch; or the
+     daemon went away before the session settled
   2  Daemon RPC refusal before launch
   78 Refused socket or project path";
 
@@ -146,6 +157,7 @@ pub struct RunSessionConfigFile {
     pub tag: Option<String>,
     pub expect_daemon_pid: Option<u32>,
     pub owner_stop_secs: Option<u64>,
+    pub reconnect_secs: Option<u64>,
 }
 
 /// Raw parsed CLI flags prior to merging with `--config` and typed validation.
@@ -181,6 +193,7 @@ pub struct ValidatedRunSession {
     pub poll_interval: Duration,
     pub tag: String,
     pub expect_daemon_pid: Option<u32>,
+    pub reconnect: Duration,
 }
 
 /// Single JSON object printed on stdout when a session has been launched.
@@ -249,6 +262,11 @@ impl RunSessionError {
 /// Transport abstraction so unit tests exercise the entire driver offline.
 pub trait RpcTransport {
     fn call(&mut self, method: &str, params: Value, timeout: Duration) -> std::io::Result<RpcResponse>;
+
+    /// Whether anything accepts connections for the daemon.
+    fn daemon_listening(&mut self) -> bool {
+        true
+    }
 }
 
 #[cfg(unix)]
@@ -266,6 +284,16 @@ impl RpcTransport for UnixOperatorTransport {
             params,
             timeout,
             &self.key,
+        )
+    }
+
+    /// One connect, nothing sent. Only "no socket" and "refused" say that
+    /// nobody listens; any other failure is left to the calls to report.
+    fn daemon_listening(&mut self) -> bool {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        !matches!(
+            std::os::unix::net::UnixStream::connect(&self.socket),
+            Err(err) if matches!(err.kind(), NotFound | ConnectionRefused)
         )
     }
 }
@@ -464,6 +492,13 @@ fn load_config_file(path: &Path) -> Result<RunSessionConfigFile, RunSessionError
     {
         return Err(RunSessionError::Usage(format!(
             "`owner_stop_secs` must be between {MIN_OWNER_STOP_SECS} and {MAX_OWNER_STOP_SECS}"
+        )));
+    }
+    if let Some(secs) = config.reconnect_secs
+        && !(MIN_RECONNECT_SECS..=MAX_RECONNECT_SECS).contains(&secs)
+    {
+        return Err(RunSessionError::Usage(format!(
+            "`reconnect_secs` must be between {MIN_RECONNECT_SECS} and {MAX_RECONNECT_SECS}"
         )));
     }
     Ok(config)
@@ -688,6 +723,7 @@ fn validate_flags(flags: CliFlags) -> Result<ValidatedRunSession, RunSessionErro
         poll_interval: Duration::from_millis(poll_ms),
         tag,
         expect_daemon_pid,
+        reconnect: Duration::from_secs(config.reconnect_secs.unwrap_or(DEFAULT_RECONNECT_SECS)),
     })
 }
 
@@ -956,11 +992,14 @@ enum StopOutcome {
     Settled,
     TimedOut,
     SignalInterrupted,
+    DaemonGone,
 }
 
 fn classify_outcome(observed: &ObservedSession, stop: StopOutcome) -> (u8, String, bool) {
     match stop {
         StopOutcome::TimedOut => (EXIT_TIMEOUT, "time_limit_exceeded".to_string(), true),
+        // The session's state is unknown, so none of the session codes fits.
+        StopOutcome::DaemonGone => (EXIT_ERROR, "daemon_gone".to_string(), false),
         StopOutcome::SignalInterrupted => (
             EXIT_INTERRUPTED,
             observed
@@ -1132,8 +1171,9 @@ pub fn execute(
 /// Run one validated session with an optional external stop flag (e.g. `SIGTERM`
 /// / `SIGINT`) and diagnostic writer. Once `LaunchSession` succeeds, transient
 /// poll errors are retried until the time limit or signal, an interrupt is
-/// always attempted at the limit/signal, and a JSON result object is always
-/// produced.
+/// attempted at the limit/signal, and a JSON result object is always produced.
+/// The retries also end once nothing has listened on the daemon's socket for
+/// `PINNED_DAEMON_GONE_AFTER` (pinned daemon) or `reconnect` (any other).
 pub fn execute_with_stop_flag(
     req: &ValidatedRunSession,
     transport: &mut dyn RpcTransport,
@@ -1188,6 +1228,13 @@ pub fn execute_with_stop_flag(
         model: req.model.clone(),
     };
     let mut logged_poll_error = false;
+    let pinned = req.expect_daemon_pid.is_some();
+    let gone_after = if pinned {
+        PINNED_DAEMON_GONE_AFTER
+    } else {
+        req.reconnect
+    };
+    let mut gone_since = None;
 
     let stop_outcome = loop {
         if stop_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -1195,6 +1242,22 @@ pub fn execute_with_stop_flag(
             break StopOutcome::SignalInterrupted;
         }
         let now = Instant::now();
+        if transport.daemon_listening() {
+            gone_since = None;
+        } else if pinned || now < deadline {
+            // Past the limit, an unpinned run still tries to interrupt below.
+            if gone_since.get_or_insert(now).elapsed() >= gone_after {
+                let _ = writeln!(
+                    stderr,
+                    "seed-rpc run-session: nothing has listened on the daemon socket for {} s; giving up",
+                    gone_after.as_secs()
+                );
+                break StopOutcome::DaemonGone;
+            }
+            let pause = Duration::from_millis(DEFAULT_POLL_MS);
+            sleep_interruptible(req.poll_interval.min(pause), stop_flag);
+            continue;
+        }
         let remaining = deadline.saturating_duration_since(now);
         let call_budget = remaining
             .min(POLL_RPC_MAX_TIMEOUT)
@@ -1243,7 +1306,15 @@ pub fn execute_with_stop_flag(
     };
 
     let wall_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (last_reply, reply_status, reply_detail) = fetch_last_reply_outcome(transport, session_id);
+    let (last_reply, reply_status, reply_detail) = if stop_outcome == StopOutcome::DaemonGone {
+        (
+            None,
+            ReplyStatus::Unavailable,
+            Some("daemon_gone".to_string()),
+        )
+    } else {
+        fetch_last_reply_outcome(transport, session_id)
+    };
     let (exit_code, reason, timed_out) = classify_outcome(&observed, stop_outcome);
     let usage = observed.usage;
     let output = RunSessionOutput {
@@ -1612,6 +1683,7 @@ mod tests {
             poll_interval: Duration::from_millis(20),
             tag: "cli".into(),
             expect_daemon_pid: Some(4242),
+            reconnect: Duration::from_secs(DEFAULT_RECONNECT_SECS),
         };
         let mut mock = MockTransport::new(vec![
             healthy_reply("provider_antigravity_available"),
@@ -1711,6 +1783,7 @@ mod tests {
             poll_interval: Duration::from_millis(20),
             tag: "cli".into(),
             expect_daemon_pid: None,
+            reconnect: Duration::from_secs(DEFAULT_RECONNECT_SECS),
         };
         let pid = Uuid::new_v4();
 

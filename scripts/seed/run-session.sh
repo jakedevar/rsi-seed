@@ -30,7 +30,8 @@ object on stdout, stops seedd cleanly and removes its temporary root unless
 --keep-root or --home is given. If this script is killed, seedd interrupts the
 session and exits by itself (config key owner_stop_secs); the temporary root
 then stays. Attach mode leaves the running daemon alone.
-Exit codes: 0 Completed, 10 Failed, 11 Interrupted, 12 Time limit exceeded.
+Exit codes: 0 Completed, 10 Failed, 11 Interrupted, 12 Time limit exceeded,
+1 error, including a daemon that went away before the session settled.
 USAGE
 }
 

@@ -779,13 +779,20 @@ fn killed_script_and_driver_leave_no_daemon_or_provider() {
 }
 
 // Only the caller's process dies: the driver and the stand-in's inner shell go
-// on, and none of them may keep the daemon's owner alive.
+// on. None of them may keep the daemon's owner alive, and every process that
+// names the run's root is gone within `owner_stop_secs`.
 #[test]
-fn killed_script_alone_stops_the_daemon() {
-    let mut run = HeldRun::start("600", None);
+fn killed_script_alone_ends_the_whole_run() {
+    let mut run = HeldRun::start("600", Some(r#"{"owner_stop_secs": 15}"#));
+    let root = run.root().to_string_lossy().into_owned();
     run.script.kill().expect("SIGKILL run-session.sh");
     run.script.wait().expect("reap script");
-    run.assert_daemon_ends_the_run(Duration::from_secs(30), "seedd stopping: owner gone");
+    wait_until(
+        "processes of the run are left",
+        Duration::from_secs(15),
+        || pids(|args| args.contains(&root)).is_empty(),
+    );
+    run.assert_daemon_ends_the_run(Duration::from_secs(1), "seedd stopping: owner gone");
 }
 
 // The script is alive but its driver is stuck, so only the daemon can enforce
