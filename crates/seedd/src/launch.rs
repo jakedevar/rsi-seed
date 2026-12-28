@@ -162,6 +162,8 @@ pub(crate) struct TurnSlot {
 }
 
 struct LiveTurn {
+    #[cfg(target_os = "linux")]
+    _tmp: Arc<rsi_worker_fence::landlock::SessionTmpPin>,
     // Exclude competing owners immediately, but an interrupt must not
     // observe a resume that will be refused during validation.
     validating: bool,
@@ -263,6 +265,8 @@ impl Turns {
         live.insert(
             session_id,
             LiveTurn {
+                #[cfg(target_os = "linux")]
+                _tmp: rsi_worker_fence::landlock::hold_session_tmp(session_id),
                 validating,
                 slot: slot.clone(),
                 cancel,

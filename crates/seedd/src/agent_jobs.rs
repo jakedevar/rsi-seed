@@ -1881,6 +1881,8 @@ async fn settle_job_row(
 // #9664: Background runner task owning one admitted Seed job from semaphore acquisition through
 // #9664: confined spawn, log streaming, timeout/cancellation teardown, scratch cleanup, and settlement.
 struct JobRunnerTaskInput {
+    #[cfg(target_os = "linux")]
+    _tmp: Arc<rsi_worker_fence::landlock::SessionTmpPin>,
     daemon: Arc<Daemon>,
     job_id: Uuid,
     source_session_id: Uuid,
@@ -1970,6 +1972,8 @@ async fn finalize_and_settle_job_task(
 
 async fn run_seed_job_task(input: JobRunnerTaskInput) {
     let JobRunnerTaskInput {
+        #[cfg(target_os = "linux")]
+        _tmp,
         daemon,
         job_id,
         source_session_id,
@@ -2504,6 +2508,8 @@ async fn submit_job_inner(
 
     let job_id = Uuid::new_v4();
     crate::build_output::admit(&cwd, &daemon.runtime)?;
+    #[cfg(target_os = "linux")]
+    let _tmp = rsi_worker_fence::landlock::hold_session_tmp(source_session_id);
     let scratch = job_scratch_dirs(&cwd, source_session_id, job_id, true)?;
 
     // #9664: Validate confinement ruleset construction up front so an unconfinable host or
@@ -2754,6 +2760,8 @@ async fn submit_job_inner(
     drop(jobs_dir_fd);
 
     tokio::spawn(run_seed_job_task(JobRunnerTaskInput {
+        #[cfg(target_os = "linux")]
+        _tmp,
         daemon: Arc::clone(daemon),
         job_id,
         source_session_id,

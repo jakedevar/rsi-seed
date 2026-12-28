@@ -298,7 +298,7 @@ mod mounts;
 #[cfg(target_os = "linux")]
 pub(crate) mod session_tmp;
 #[cfg(target_os = "linux")]
-pub use session_tmp::{install_session_tmp, skipped_tmp};
+pub use session_tmp::{SessionTmpPin, hold_session_tmp, install_session_tmp, skipped_tmp};
 
 #[cfg(target_os = "linux")]
 mod linux {
