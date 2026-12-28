@@ -114,13 +114,18 @@ pub enum SessionProcess {
 
 impl LandlockFence {
     /// Build a provider or job fence only after its complete launch policy is known.
+    ///
+    /// # Errors
+    /// The session directory cannot be authenticated or the policy cannot be enforced.
     pub fn for_session(
         policy: &SessionFsPolicy,
         process: SessionProcess,
     ) -> Result<Self, FenceError> {
+        #[cfg(target_os = "linux")]
+        let tmp = session_tmp::prepare(policy, process)?;
         let fence = Self::from_policy(policy)?;
         #[cfg(target_os = "linux")]
-        let fence = fence.with_tmp(session_tmp::prepare(policy, process)?)?;
+        let fence = fence.with_tmp(tmp)?;
         #[cfg(not(target_os = "linux"))]
         let _ = process;
         Ok(fence)
@@ -296,7 +301,7 @@ pub fn exec_confined(
 #[cfg(target_os = "linux")]
 mod mounts;
 #[cfg(target_os = "linux")]
-pub(crate) mod session_tmp;
+mod session_tmp;
 #[cfg(target_os = "linux")]
 pub use session_tmp::{SessionTmpPin, hold_session_tmp, install_session_tmp, skipped_tmp};
 
@@ -993,7 +998,7 @@ impl LandlockFence {
         Ok(self)
     }
 
-    fn tmp(&self) -> Option<std::sync::Arc<std::fs::File>> {
+    pub(crate) fn tmp(&self) -> Option<std::sync::Arc<std::fs::File>> {
         self.private_mounts.as_ref()?.tmp.clone()
     }
 
