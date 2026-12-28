@@ -2895,9 +2895,18 @@ mod tests {
             "${HOME} literal",
         ])
         .env("A", "1")
+        .env("SSH_AUTH_SOCK", "/tmp/test-agent")
+        .env("GIT_SSH_COMMAND", "custom ssh")
         .current_dir(&sandbox);
         plan.apply(&mut cmd, None).unwrap();
         let std_cmd = cmd.as_std();
+        assert!(
+            std_cmd
+                .get_envs()
+                .any(|(key, val)| key == "SSH_AUTH_SOCK" && val.is_none())
+        );
+        assert!(std_cmd.get_envs().any(|(key, val)| key == "GIT_SSH_COMMAND"
+            && val == Some(std::ffi::OsStr::new("custom ssh"))));
         assert_eq!(std_cmd.get_program(), "/usr/bin/systemd-run");
         let args: Vec<String> = std_cmd
             .get_args()
