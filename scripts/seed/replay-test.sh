@@ -90,7 +90,7 @@ echo 'ok: time limit'
 "$here/replay.sh" "${common[@]}" "${run[@]}" "$t/slow" >/dev/null 2>"$t/err" & # the script itself, to signal it
 runner=$!
 for ((i = 0; i < 300; i++)); do
-    grep -qs 'echo half' "$t"/work/*/home/sandboxes/*/app.sh && break
+    grep -qs 'echo half' "$t"/work/*/state/sandboxes/*/app.sh && break
     sleep 0.2
 done
 kill -TERM "$runner"

@@ -87,8 +87,8 @@ prove() {
 }
 keep_diff() { # commits and uncommitted files against the base, read through our own Git directory
     local id tree; id=$(jq -r '.session_id // empty' "$work/session.json" 2>/dev/null) || id=
-    tree=$work/home/sandboxes/$id
-    [[ -n $id ]] || tree=$(find "$work/home/sandboxes" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
+    tree=$work/state/sandboxes/$id
+    [[ -n $id ]] || tree=$(find "$work/state/sandboxes" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
     [[ -d $tree ]] || return 1
     local own=(env GIT_INDEX_FILE="$work/diff.index" git --git-dir="$work/judge/.git" --work-tree="$tree")
     "${own[@]}" read-tree "$base" && "${own[@]}" add -A && "${own[@]}" diff --cached --binary "$base" >"$out/$run.diff"
@@ -129,7 +129,7 @@ if [[ $mode == prove ]] || ! grep -qxF "$proof_key" "$results.proved" 2>/dev/nul
 
 mktree "$work/clone" "$base"; mktree "$work/judge" "$base"
 cp -- "$text" "$work/prompt.md"
-session=("$here/run-session.sh" --bundle "$bundle" --home "$work/home" --project-dir "$work/clone"
+session=("$here/run-session.sh" --bundle "$bundle" --home "$work/state" --project-dir "$work/clone"
     --prompt-file "$work/prompt.md" --provider "$provider" --model "$model" --profile "$profile" --timeout "$timeout_secs")
 [[ -z $standin ]] || session+=(--stand-in --stand-in-provider "$standin")
 "${session[@]}" >"$work/session.json" &
