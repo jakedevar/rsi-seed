@@ -164,9 +164,16 @@ async fn a_key_in_a_stand_ins_error_reaches_neither_the_rows_nor_the_log() {
     assert!(!stored.contains(&key), "{stored}");
     let error = rows
         .iter()
-        .find(|row| row.content.contains("Incorrect API key provided: [REDACTED]"))
+        .find(|row| {
+            row.content
+                .contains("Incorrect API key provided: [REDACTED]")
+        })
         .unwrap_or_else(|| panic!("no error row: {rows:#?}"));
-    assert!(error.content.contains("provider error provider_auth_invalid"));
+    assert!(
+        error
+            .content
+            .contains("provider error provider_auth_invalid")
+    );
 }
 
 #[test]
@@ -235,12 +242,16 @@ fn the_row_is_a_bounded_visible_system_row_without_credentials() {
 fn a_failed_turn_takes_the_class_of_the_error_that_ended_it() {
     let mut turn = TurnDiagnostics::default();
     assert_eq!(turn.stop_reason(None), None);
-    turn.observe(&error_event(json!({"error": "a warning", "terminal": false})));
+    turn.observe(&error_event(
+        json!({"error": "a warning", "terminal": false}),
+    ));
     turn.observe(&error_event(json!({"error": REFUSED, "terminal": true})));
     turn.observe(&error_event(
         json!({"error": "unexpected status 401 Unauthorized", "terminal": false}),
     ));
-    turn.observe(&error_event(json!({"error": "exit status 1", "terminal": true})));
+    turn.observe(&error_event(
+        json!({"error": "exit status 1", "terminal": true}),
+    ));
 
     let refused = Some("provider_error:model_unavailable:gpt-6.3-astra".to_string());
     assert_eq!(turn.stop_reason(None), refused);
@@ -269,7 +280,16 @@ fn an_unknown_event_type_is_counted_and_named_once() {
     let text: Vec<&str> = rows.iter().map(|row| row.content.as_str()).collect();
     assert_eq!(rows.len(), 17, "{text:#?}");
     assert_eq!(sequence, 24);
-    assert!(text[0].ends_with("type \"brand_new_event\" (3 events)"), "{text:#?}");
-    assert!(text[1].ends_with("type \"from_an_adapter\" (1 event)"), "{text:#?}");
-    assert!(text[16].ends_with("beyond the first 16 (6 events)"), "{text:#?}");
+    assert!(
+        text[0].ends_with("type \"brand_new_event\" (3 events)"),
+        "{text:#?}"
+    );
+    assert!(
+        text[1].ends_with("type \"from_an_adapter\" (1 event)"),
+        "{text:#?}"
+    );
+    assert!(
+        text[16].ends_with("beyond the first 16 (6 events)"),
+        "{text:#?}"
+    );
 }

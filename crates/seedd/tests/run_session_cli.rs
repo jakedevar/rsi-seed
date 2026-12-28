@@ -610,16 +610,24 @@ mod process_errors_9761 {
             .arg(&bundle)
             .arg("--project-dir")
             .arg(&repo)
-            .args(["--prompt", "PONG", "--provider", provider, "--timeout", "45"])
+            .args([
+                "--prompt",
+                "PONG",
+                "--provider",
+                provider,
+                "--timeout",
+                "45",
+            ])
             .stdin(Stdio::from(
                 fs::File::open(&key_path).expect("operator key"),
             ))
             .output()
             .expect("run attach mode");
         let json = parse_single_json_object(&out);
-        let events: Vec<ConversationEvent> = inst
-            .client()
-            .read("GetConversation", json!({ "session_id": json["session_id"] }));
+        let events: Vec<ConversationEvent> = inst.client().read(
+            "GetConversation",
+            json!({ "session_id": json["session_id"] }),
+        );
         (out, json, events)
     }
 

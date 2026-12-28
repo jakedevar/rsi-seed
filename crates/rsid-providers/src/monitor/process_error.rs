@@ -124,7 +124,11 @@ fn stop_reason_of(data: &Value, text: &str) -> String {
     let typed = |class: &str| format!("{PROVIDER_ERROR_PREFIX}{class}");
     let class = name(data, "error_class");
     if let Some(class) = class.as_deref()
-        && [CODEX_USAGE_LIMIT_ERROR_CLASS, CODEX_STORAGE_FULL_ERROR_CLASS].contains(&class)
+        && [
+            CODEX_USAGE_LIMIT_ERROR_CLASS,
+            CODEX_STORAGE_FULL_ERROR_CLASS,
+        ]
+        .contains(&class)
     {
         return typed(class);
     }

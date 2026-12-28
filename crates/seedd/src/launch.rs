@@ -51,12 +51,12 @@ use rsid_core::error::{DaemonError, Result};
 use rsid_providers::claude::{LaunchConfig, StreamEvent};
 use rsid_providers::harness_loop::HarnessTurn;
 use rsid_providers::launch_admission::{LaunchAdmissionFacts, launch_admission_request};
+use rsid_providers::monitor::process_error::TurnDiagnostics;
 use rsid_providers::monitor::result_usage::{
     PromptTotals, ResultTurnMetric, add_cache_writes, amend_repeated_call, apply_result_usage,
     reconcile_claude_result, session_invocation_completion, session_prompt_baseline,
     settle_result_turn_metrics,
 };
-use rsid_providers::monitor::process_error::TurnDiagnostics;
 use rsid_providers::monitor::stream_rows::convert_recognized_stream_event;
 use rsid_providers::monitor::terminal::{
     ProcessSettlementOutcome, TerminalDecision, TerminalEvidence, TerminalResult,
