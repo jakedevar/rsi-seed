@@ -24,6 +24,8 @@ pub struct GoalPolicy {
     pub scratch_parent: PathBuf,
     pub system_dirs: Vec<PathBuf>,
     pub max_tree_bytes: usize,
+    pub max_label_bytes: usize,
+    pub max_problems: usize,
     pub max_source_bytes: usize,
     pub max_files: usize,
     pub max_checks: usize,
@@ -49,9 +51,13 @@ pub static POLICY: LazyLock<GoalPolicy> = LazyLock::new(|| {
         && !dir.starts_with(&p.scratch_parent)));
     assert!((1..=p.max_seconds).contains(&p.default_seconds) && p.git_seconds > 0);
     assert!(
-        p.max_source_bytes > p.max_tree_bytes
+        p.max_label_bytes
+            <= crate::rpc::AGENT_ISSUE_LIST_LABEL_MAX_BYTES - GOAL_LEAF_LABEL_PREFIX.len()
+            && p.max_source_bytes > p.max_tree_bytes
             && [
                 p.max_tree_bytes,
+                p.max_label_bytes,
+                p.max_problems,
                 p.max_files,
                 p.max_checks,
                 p.max_events,
@@ -314,10 +320,26 @@ pub struct GoalSource {
     pub read: String,
 }
 
-/// Structured validation refusal listing every malformed item with its label.
+/// Structured validation refusal listing up to the policy limit of labelled problems.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalTreeValidationError {
     pub problems: Vec<String>,
+}
+
+impl GoalTreeValidationError {
+    fn push(&mut self, problem: String) {
+        if self.problems.len() < POLICY.max_problems {
+            self.problems.push(problem);
+        }
+    }
+}
+
+fn problem_label<'a>(id: &'a str, fallback: &'a str) -> &'a str {
+    if is_blank(id) {
+        fallback
+    } else {
+        &id[..id.floor_char_boundary(POLICY.max_label_bytes)]
+    }
 }
 
 impl fmt::Display for GoalTreeValidationError {
@@ -336,8 +358,7 @@ fn is_blank(s: &str) -> bool {
 #[must_use]
 pub fn valid_label(label: &str) -> bool {
     !label.is_empty()
-        && label.len() + GOAL_LEAF_LABEL_PREFIX.len()
-            <= crate::rpc::AGENT_ISSUE_LIST_LABEL_MAX_BYTES
+        && label.len() <= POLICY.max_label_bytes
         && label
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -359,7 +380,7 @@ fn labelled_error(raw: &str, err: serde_path_to_error::Error<serde_json::Error>)
             _ => break,
         };
         if let Some(id) = at["id"].as_str() {
-            label = id;
+            label = problem_label(id, "root");
         }
     }
     format!("{label}: {err}")
@@ -386,7 +407,9 @@ pub fn parse_and_validate_goal_tree(raw: &str) -> Result<GoalTree, GoalTreeValid
 
 /// Validate all well-formedness rules on a parsed `GoalTree`.
 pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError> {
-    let mut problems = Vec::new();
+    let mut problems = GoalTreeValidationError {
+        problems: Vec::new(),
+    };
     if tree.version != GOAL_TREE_VERSION {
         problems.push(format!(
             "version: unsupported goal tree version {} (expected {GOAL_TREE_VERSION})",
@@ -400,7 +423,8 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
     if tree.leaves().iter().map(|l| l.checks.len()).sum::<usize>() > POLICY.max_checks {
         problems.push(format!(
             "{}: too many checks (maximum {})",
-            tree.goal.id, POLICY.max_checks
+            problem_label(&tree.goal.id, "<node>"),
+            POLICY.max_checks
         ));
     }
     let mut node_ids = HashSet::new();
@@ -409,11 +433,7 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
     let mut question_ids = HashSet::new();
 
     for src in &tree.sources {
-        let label = if is_blank(&src.id) {
-            "<source>"
-        } else {
-            &src.id
-        };
+        let label = problem_label(&src.id, "<source>");
         if !valid_label(&src.id) {
             problems.push(format!("{label}: invalid source label"));
         } else if !source_ids.insert(src.id.as_str()) {
@@ -430,11 +450,7 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
     }
 
     for dec in &tree.decisions {
-        let label = if is_blank(&dec.id) {
-            "<decision>"
-        } else {
-            &dec.id
-        };
+        let label = problem_label(&dec.id, "<decision>");
         if !valid_label(&dec.id) {
             problems.push(format!("{label}: invalid decision label"));
         } else if !decision_ids.insert(dec.id.as_str()) {
@@ -445,11 +461,7 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
     validate_node(&tree.goal, &decision_ids, &mut node_ids, &mut problems);
 
     for dec in &tree.decisions {
-        let label = if is_blank(&dec.id) {
-            "<decision>"
-        } else {
-            &dec.id
-        };
+        let label = problem_label(&dec.id, "<decision>");
         if is_blank(&dec.question) {
             problems.push(format!("{label}: decision question must not be blank"));
         }
@@ -473,19 +485,23 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
         for target in &dec.changes {
             if !node_ids.contains(target.as_str()) {
                 problems.push(format!(
-                    "{label}: changes a node that is not in the tree, {target}"
+                    "{label}: changes a node that is not in the tree, {}",
+                    problem_label(target, "<reference>")
                 ));
             }
         }
         for src in &dec.sources {
             if !source_ids.contains(src.as_str()) {
-                problems.push(format!("{label}: cites a source that is not listed, {src}"));
+                problems.push(format!(
+                    "{label}: cites a source that is not listed, {}",
+                    problem_label(src, "<reference>")
+                ));
             }
         }
     }
 
     for q in &tree.questions {
-        let label = if is_blank(&q.id) { "<question>" } else { &q.id };
+        let label = problem_label(&q.id, "<question>");
         if !valid_label(&q.id) {
             problems.push(format!("{label}: invalid question label"));
         } else if !question_ids.insert(q.id.as_str()) {
@@ -503,16 +519,17 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
         for dep in &q.decisions {
             if !decision_ids.contains(dep.as_str()) {
                 problems.push(format!(
-                    "{label}: asks about a decision that is not listed, {dep}"
+                    "{label}: asks about a decision that is not listed, {}",
+                    problem_label(dep, "<reference>")
                 ));
             }
         }
     }
 
-    if problems.is_empty() {
+    if problems.problems.is_empty() {
         Ok(())
     } else {
-        Err(GoalTreeValidationError { problems })
+        Err(problems)
     }
 }
 
@@ -520,13 +537,9 @@ fn validate_node<'a>(
     node: &'a GoalNode,
     decision_ids: &HashSet<&str>,
     seen_nodes: &mut HashSet<&'a str>,
-    problems: &mut Vec<String>,
+    problems: &mut GoalTreeValidationError,
 ) {
-    let label = if is_blank(&node.id) {
-        "<node>"
-    } else {
-        node.id.as_str()
-    };
+    let label = problem_label(&node.id, "<node>");
     if !valid_label(&node.id) {
         problems.push(format!("{label}: invalid node label"));
     } else if !seen_nodes.insert(node.id.as_str()) {
@@ -557,7 +570,8 @@ fn validate_node<'a>(
     for dep in &node.depends {
         if !decision_ids.contains(dep.as_str()) {
             problems.push(format!(
-                "{label}: rests on a decision that is not listed, {dep}"
+                "{label}: rests on a decision that is not listed, {}",
+                problem_label(dep, "<reference>")
             ));
         }
     }
@@ -574,7 +588,7 @@ fn validate_node<'a>(
                 } else if !check_names.insert(m.name.as_str()) {
                     problems.push(format!(
                         "{label}: duplicate machine check name `{}`",
-                        m.name
+                        problem_label(&m.name, "<check>")
                     ));
                 }
                 if !(1..=POLICY.max_seconds).contains(&m.effective_timeout_seconds()) {
@@ -607,7 +621,7 @@ fn validate_node<'a>(
                 } else if !human_questions.insert(h.question.as_str()) {
                     problems.push(format!(
                         "{label}: duplicate human check question `{}`",
-                        h.question
+                        problem_label(&h.question, "<question>")
                     ));
                 }
             }
@@ -1209,6 +1223,29 @@ mod tests {
         assert!(!s3.nodes["G0"].done);
         assert_eq!(s3.nodes["L1.2"].status, GoalStatus::Waiting);
         assert!(!s3.nodes["L1.2"].done);
+    }
+
+    #[test]
+    fn invalid_labels_and_many_problems_have_a_short_refusal() {
+        // Exercise the small case first so a regression fails before the large allocation.
+        for size in [4096, 256 * 1024] {
+            let id = "x".repeat(size / 2);
+            let mut raw = format!(
+                r#"{{"version":1,"project":"p","goal":{{"id":"{id}","intent":"i","holds":"h","depends":["a""#
+            );
+            raw.push_str(&r#","a""#.repeat((size - raw.len() - 3) / 4));
+            raw.push_str("]}}");
+            raw.push_str(&" ".repeat(size - raw.len()));
+            let err = parse_and_validate_goal_tree(&raw).unwrap_err();
+            assert!(err.problems[0].ends_with(": invalid node label"));
+            assert!(
+                err.problems
+                    .iter()
+                    .all(|p| valid_label(p.split_once(':').unwrap().0))
+            );
+            assert_eq!(err.problems.len(), POLICY.max_problems);
+            assert!(err.to_string().len() < 4096);
+        }
     }
 
     #[test]
