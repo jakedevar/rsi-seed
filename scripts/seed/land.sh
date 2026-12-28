@@ -227,7 +227,8 @@ select_steps() {
             docs=true
             continue
         fi
-        others=true names='' own=0
+        # A rule names whose tests check the path; nobody's behaviour changed with it.
+        others=true names='' own=1
         while IFS= read -r pattern <&5 && IFS= read -r names <&5; do
             # shellcheck disable=SC2254
             case $path in $pattern) break ;; esac
@@ -241,7 +242,7 @@ select_steps() {
                     names=${names%%/*}
                     grep -qxF -- "$names" "$tmp/packages" || names='*'
                     # A package's own tests change nobody else's behaviour.
-                    case $path in crates/*/tests/* | crates/*/benches/*) own=1 ;; esac
+                    case $path in crates/*/tests/* | crates/*/benches/*) ;; *) own=0 ;; esac
                     ;;
             esac
         fi

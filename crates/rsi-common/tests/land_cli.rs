@@ -158,7 +158,7 @@ fn plan(reviews: &Path) -> Value {
             "timeout_seconds": 60,
             "git_timeout_seconds": 30,
             "documentation": {"paths": ["README.md", "docs/*"], "steps": ["docs"]},
-            "paths": [["shared/*", ["beta"]]],
+            "paths": [["shared/*", ["beta"]], ["tools/*", ["alpha"]]],
             "dependents": {"alpha": ["beta"]},
             "review": {
                 "directory": reviews,
@@ -738,6 +738,19 @@ fn main_is_never_the_branch_it_lands_on() {
     assert_eq!(refused.code, Some(2), "{:#}", refused.report);
     assert_eq!(fixture.origin_tip("main"), main);
     assert!(fixture.runs().is_empty());
+}
+
+#[test]
+fn a_rule_for_a_path_outside_the_crates_runs_only_the_tests_it_names() {
+    let fixture = Fixture::new();
+    let change = fixture.commit("change a tool", &[("tools/build.sh", "true\n")]);
+    let landing = fixture.land(&["--check-only", &change]);
+    assert_eq!(
+        names(&landing.report, "/checks", "step"),
+        ["workspace", "quick", "alpha-lib"],
+        "{}",
+        landing.stderr
+    );
 }
 
 #[test]
