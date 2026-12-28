@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::bundle::stage_bundle;
-use support::{Instance, disk_scratch, repository};
+use support::{Instance, disk_scratch, repository, runs_scratch};
 use uuid::Uuid;
 
 const EXIT_COMPLETED: i32 = 0;
@@ -170,7 +170,8 @@ fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
-    let runs_dir = make_runs_dir(scratch.path(), "runs-ok");
+    let runs = runs_scratch();
+    let runs_dir = runs.path().to_path_buf();
 
     let out = base_command(Some(&runs_dir))
         .args([
@@ -220,7 +221,8 @@ fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
     assert_no_process_matching(&bundle);
 
     // Asking to keep the root retains the directory while still stopping seedd and removing the socket.
-    let kept_runs = make_runs_dir(scratch.path(), "runs-kept");
+    let kept = runs_scratch();
+    let kept_runs = kept.path().to_path_buf();
     let kept_out = base_command(Some(&kept_runs))
         .args([
             "--stand-in",
@@ -307,7 +309,8 @@ fn standin_run_session_failed_exits_with_failed_code_and_named_reason() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
-    let runs_dir = make_runs_dir(scratch.path(), "runs-fail");
+    let runs = runs_scratch();
+    let runs_dir = runs.path().to_path_buf();
     let fail_provider = make_provider_script(
         scratch.path(),
         "fail-claude",
@@ -373,7 +376,8 @@ fn standin_run_session_timeout_exits_with_timeout_code_and_named_reason() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
-    let runs_dir = make_runs_dir(scratch.path(), "runs-timeout");
+    let runs = runs_scratch();
+    let runs_dir = runs.path().to_path_buf();
     let slow_provider = make_provider_script(
         scratch.path(),
         "slow-claude",

@@ -5,13 +5,12 @@
 mod support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
 use support::bundle::stage_bundle;
-use support::disk_scratch;
+use support::{disk_scratch, runs_scratch};
 use uuid::Uuid;
 
 fn workspace_root() -> PathBuf {
@@ -26,9 +25,8 @@ fn workspace_root() -> PathBuf {
 fn smoke_session_passes_in_standin_mode_and_cleans_up() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
-    let runs_dir = scratch.path().join("smoke-runs");
-    fs::create_dir_all(&runs_dir).expect("create runs_dir");
-    fs::set_permissions(&runs_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let runs = runs_scratch();
+    let runs_dir = runs.path().to_path_buf();
 
     let script = workspace_root().join("scripts/seed/smoke-session.sh");
     let out = Command::new(&script)

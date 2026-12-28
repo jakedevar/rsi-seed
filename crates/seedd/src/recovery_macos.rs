@@ -180,7 +180,9 @@ fn capture_record(
     if pid <= 1 {
         return None;
     }
-    let before = libproc_macos::process_snapshot(pid).ok()?;
+    // #9737: a provider that ended at once is still this daemon's unreaped
+    // child, and must be recorded like a live one.
+    let before = libproc_macos::process_snapshot_including_zombie(pid).ok()?;
     if before.pgid <= 1 || before.started_micros == 0 {
         return None;
     }
@@ -192,7 +194,7 @@ fn capture_record(
             Err(_) => (None, Vec::new()),
         }
     };
-    let after = libproc_macos::process_snapshot(pid).ok()?;
+    let after = libproc_macos::process_snapshot_including_zombie(pid).ok()?;
     if after.pgid <= 1 || after.started_micros != before.started_micros {
         return None;
     }
@@ -1930,6 +1932,64 @@ mod tests {
             "direct child should be alive before record_spawned"
         );
         (spawned, rx, child_pid, grandchild_pid)
+    }
+
+    // #9737: a provider that ends at once is an unreaped zombie when it is
+    // recorded. Its identity is still its own, so the launch must succeed and
+    // keep what the provider said.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn record_spawned_keeps_a_provider_that_already_exited() {
+        let base = tempfile::Builder::new()
+            .prefix("seedd-t-exited-")
+            .tempdir_in("/private/tmp")
+            .expect("tempdir");
+        let home = base.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        rsid_core::process_control::configure_tokio_process_group(
+            &mut cmd,
+            rsid_core::process_control::ProcessContainment::Group,
+        )
+        .expect("configure process group");
+        let child = cmd.spawn().expect("spawn provider");
+        let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
+        // Wait for the exit without reaping it, as the launch path does.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while libproc_macos::process_snapshot(pid).is_ok() {
+            assert!(Instant::now() < deadline, "provider did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stop = rsid_core::process_control::WorkerStopHandle::new(Some(pid as u32), None);
+        let spawned = SpawnedProcess::Claude(ClaudeProcess::direct(child, stop));
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(StreamEvent {
+            event_type: "result".to_string(),
+            data: serde_json::json!({}),
+        })
+        .expect("queue the provider's output");
+        let invocation = Uuid::new_v4();
+
+        let (_process, mut events) = record_spawned_at(
+            &home,
+            &home.join("seed.sock"),
+            Uuid::new_v4(),
+            invocation,
+            Ok((spawned, rx)),
+            || (),
+        )
+        .await
+        .expect("a provider that already exited is still recorded");
+
+        assert_eq!(events.try_recv().expect("output kept").event_type, "result");
+        let raw = std::fs::read(home.join(TURNS_DIR_NAME).join(record_filename(invocation)))
+            .expect("provider record");
+        let record: MacosProviderRecord = serde_json::from_slice(&raw).expect("record");
+        assert_eq!((record.pid, record.pgid), (pid, pid));
+        assert!(record.started_micros > 0);
     }
 
     // #1633: Item 1 regression proving forced record_spawned failures terminate and reap both the direct child and its process group without quarantining when ESRCH is confirmed.

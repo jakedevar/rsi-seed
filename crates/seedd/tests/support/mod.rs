@@ -551,6 +551,9 @@ say "FACT claude_config_dir=${CLAUDE_CONFIG_DIR:-}"
 say "FACT cargo_target_dir=${CARGO_TARGET_DIR:-}"
 say "FACT seed_home=${SEED_HOME:-}"
 say "FACT no_new_privs=$(grep -s NoNewPrivs /proc/self/status | tr -d ' \t')"
+if [ -x /usr/bin/sandbox-exec ]; then
+  if /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then say "FACT seatbelt=open"; else say "FACT seatbelt=confined"; fi
+fi
 say "FACT cgroup=$(cat /proc/self/cgroup 2>&1)"
 say "FACT git_branch=$(git rev-parse --abbrev-ref HEAD 2>&1)"
 say "FACT git_head=$(git log -1 --format=%s 2>&1)"
@@ -659,6 +662,27 @@ pub fn disk_scratch() -> tempfile::TempDir {
     scratch
 }
 
+/// A private directory on a disk for a run-session test's `SEED_RUN_TMPDIR`,
+/// short on purpose. The launcher adds `seed-run.XXXXXXXX/home` below it, the
+/// fence canary adds `worker-isolation-canary/<12 hex>/o/s.sock` below that,
+/// and macOS refuses a socket path of SUN_LEN (104) bytes or more. A user
+/// whose home is long meets the same limit (hub #9741); this only keeps the
+/// tests' own paths under it.
+pub fn runs_scratch() -> tempfile::TempDir {
+    let base = if cfg!(target_os = "macos") {
+        "/private/var/tmp"
+    } else {
+        "/var/tmp"
+    };
+    let runs = tempfile::Builder::new()
+        .prefix("sr-")
+        .tempdir_in(base)
+        .expect("a scratch directory under /var/tmp");
+    std::fs::set_permissions(runs.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700");
+    runs
+}
+
 #[cfg(target_os = "linux")]
 pub fn on_memory_filesystem(path: &Path) -> bool {
     let filesystem = nix::sys::statfs::statfs(path).expect("statfs of the path");
@@ -714,6 +738,21 @@ pub fn skip_if_already_seatbelt_confined(test_name: &str) -> bool {
 pub fn skip_if_already_seatbelt_confined(_test_name: &str) -> bool {
     false
 }
+
+/// The fact a fenced stand-in states about itself, and its value: Landlock
+/// sets `no_new_privs`; under Seatbelt a second profile cannot be applied.
+pub const CONFINED_FACT: (&str, &str) = if cfg!(target_os = "macos") {
+    ("seatbelt", "confined")
+} else {
+    ("no_new_privs", "NoNewPrivs:1")
+};
+
+/// What a file the fence denies reads as: Landlock gives EACCES, Seatbelt EPERM.
+pub const FENCE_DENIAL: &str = if cfg!(target_os = "macos") {
+    "Operation not permitted"
+} else {
+    "Permission denied"
+};
 
 // #1635: macOS forbids nested Seatbelt profiles inside already-confined test runners, so enforce sandboxes are available only when unconfined.
 pub fn enforce_sandbox_available() -> bool {
