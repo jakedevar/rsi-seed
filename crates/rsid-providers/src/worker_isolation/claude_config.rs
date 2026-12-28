@@ -58,6 +58,14 @@ pub(crate) const DIR_NAME: &str = "claude-config";
 /// The sandbox scratch dir name below the sandbox root
 /// (`SandboxExecutionScratch::temp`).
 pub(crate) const SCRATCH_NAME: &str = ".rsi-tmp";
+/// The CLI's own temp root. It ignores `TMPDIR` for its per-user files and
+/// keeps them under `/tmp/claude-<uid>`, shared with the operator's sessions
+/// and outside the fence, unless this names another directory (#9736).
+pub(crate) const CLI_TMPDIR_ENV: &str = "CLAUDE_CODE_TMPDIR";
+/// The directory [`CLI_TMPDIR_ENV`] names inside the session's `TMPDIR`,
+/// short because the CLI puts Unix sockets below it, and a name no build or
+/// model makes by accident: a file there refuses the launch.
+pub(crate) const CLI_TMPDIR_NAME: &str = ".rsi-cc";
 
 pub(crate) const CREDENTIALS: &str = ".credentials.json";
 /// Written by the seed next to an access-only login copy (hub #6933): this

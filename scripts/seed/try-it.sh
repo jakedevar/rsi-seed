@@ -469,6 +469,8 @@ if [[ $os == Darwin ]]; then
         SEED_SANDBOX_BASE="$home/sandboxes"
         TERM="${TERM:-xterm-256color}" COLORTERM="${COLORTERM:-}" LANG="${LANG:-C.UTF-8}"
         PATH="$child_path" TMPDIR="$demo/tmp")
+    # #1678: the macOS CLI finds its login under USER. Pass on the caller's, if any.
+    if [[ $mode == real && -n ${USER+x} ]]; then clean+=(USER="$USER"); fi
 else
     clean=(/usr/bin/env -i HOME="$HOME" SEED_HOME="$home" SEED_DAEMON_SOCKET_PATH="$sock"
         TERM="${TERM:-xterm-256color}" COLORTERM="${COLORTERM:-}" LANG="${LANG:-C.UTF-8}"
