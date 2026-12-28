@@ -1558,6 +1558,134 @@ fn external_build_output_is_private_and_disposable() {
 }
 
 #[cfg(target_os = "linux")]
+fn fenced_worker(instance: &Instance, view: &Path, repo: &Path) -> (LiveWorker, PathBuf) {
+    set_peer_cgroup(view, "0::/\n");
+    let launched = instance
+        .client()
+        .call(
+            "LaunchSession",
+            json!({
+                "query": "s4a fenced root",
+                "working_dir": repo.to_string_lossy(),
+                "tags": ["s4a-fence"],
+            }),
+        )
+        .expect("fenced LaunchSession");
+    let sid: Uuid = launched["session_id"]
+        .as_str()
+        .expect("session_id")
+        .parse()
+        .expect("uuid");
+    let sandbox_root: PathBuf = wait_for("allocated sandbox_root", || {
+        set_peer_cgroup(view, "0::/\n");
+        let s: Session = instance
+            .client()
+            .read("GetSession", json!({ "session_id": sid }));
+        s.sandbox_root
+    });
+    wait_for("fenced provider ready", || {
+        sandbox_root.join(".s4a-ready").is_file().then_some(())
+    });
+    let token = fs::read_to_string(sandbox_root.join(".s4a-token.txt")).expect("read token");
+    let inv: Uuid = fs::read_to_string(sandbox_root.join(".s4a-inv.txt"))
+        .expect("read inv")
+        .trim()
+        .parse()
+        .expect("parse inv");
+    let unit = minted_worker_unit_from_stderr(instance, inv);
+    let worker = LiveWorker {
+        session_id: sid,
+        turn: 1,
+        token,
+        cgroup: format!("0::/{}/{}\n", rsi_common::identity::SLICE_WORKERS, unit),
+    };
+
+    (worker, sandbox_root)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn enforced_tmp_is_shared_with_jobs_and_hidden_from_peers_and_the_host() {
+    if rsi_worker_fence::landlock::kernel_abi().unwrap_or(0) < 9 {
+        return;
+    }
+    let root = disk_scratch();
+    let repo = repository(&root.path().join("repo"));
+    let (mut instance, view) = with_peer_cgroup(root.path(), "tmp");
+    write_master_login(&instance);
+    let planted = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    let name = format!("seed-{}", Uuid::new_v4());
+    let host = Path::new("/tmp").join(&name);
+    let script = format!(
+        r#"#!/bin/sh
+if [ ! -e '{}' ] && [ ! -e '{1}' ]; then
+  (set -C; printf '%s' "$SEED_SESSION_ID" > '{1}') && touch .tmp-ok
+fi
+{2}"#,
+        planted.path().display(),
+        host.display(),
+        S4A_FENCED_PROVIDER
+    );
+    instance.install_provider(&script);
+    let cargo = instance.bin.join("cargo");
+    fs::write(
+        &cargo,
+        format!("#!/bin/sh\ncat '{}' > .job-read\n", host.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(&cargo);
+    let (worker, sandbox) = fenced_worker(&instance, &view, &repo);
+    set_peer_cgroup(&view, "0::/\n");
+    let events: Vec<ConversationEvent> = instance
+        .client()
+        .read("GetConversation", json!({"session_id":worker.session_id}));
+    if !Command::new("unshare")
+        .args(["--user", "--map-current-user", "--mount", "true"])
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.content.contains("private /tmp") && e.content.contains("namespace"))
+        );
+        assert!(!sandbox.join(".tmp-ok").exists());
+    } else {
+        assert!(sandbox.join(".tmp-ok").exists(), "{events:?}");
+        let id = worker.session_id.to_string();
+        assert_eq!(
+            fs::read_to_string(sandbox.join(".rsi-tmp/tmp").join(&name)).unwrap(),
+            id
+        );
+        assert!(!host.exists());
+        let submitted = submit_check(&instance, &view, &worker).result.unwrap();
+        let job =
+            wait_for_job_terminal(&instance, &view, &worker, submitted["id"].as_str().unwrap());
+        assert_eq!(job["state"], "succeeded", "{job}");
+        assert_eq!(fs::read_to_string(sandbox.join(".job-read")).unwrap(), id);
+        let (peer, other) = fenced_worker(&instance, &view, &repo);
+        assert!(other.join(".tmp-ok").exists());
+        assert_eq!(
+            fs::read_to_string(other.join(".rsi-tmp/tmp").join(name)).unwrap(),
+            peer.session_id.to_string()
+        );
+        assert!(!host.exists());
+        fs::write(other.join(".s4a-release"), "go").unwrap();
+        wait_for_status(&instance, &view, peer.session_id, SessionStatus::Completed);
+    }
+    fs::write(sandbox.join(".s4a-release"), "go").unwrap();
+    wait_for_status(
+        &instance,
+        &view,
+        worker.session_id,
+        SessionStatus::Completed,
+    );
+    assert!(instance.stop().success());
+}
+
+#[cfg(target_os = "linux")]
 fn check_build_output(external: bool) {
     // #9664: Advisory 2 — Gate Landlock `enforce` proof on ABI >= 9 (matching `fence_floor`).
     if rsi_worker_fence::landlock::kernel_abi().unwrap_or(0) < 9 {
@@ -1626,46 +1754,8 @@ fn check_build_output(external: bool) {
     let health: Value = instance.client().read("GetHealthStatus", Value::Null);
     assert_eq!(health["worker_fs_isolation"]["mode"], "enforce");
 
-    let launched = instance
-        .client()
-        .call(
-            "LaunchSession",
-            json!({
-                "query": "s4a fenced root",
-                "working_dir": repo.to_string_lossy(),
-                "tags": ["s4a-fence"],
-            }),
-        )
-        .expect("fenced LaunchSession");
-    let sid: Uuid = launched["session_id"]
-        .as_str()
-        .expect("session_id")
-        .parse()
-        .expect("uuid");
-    let sandbox_root: PathBuf = wait_for("allocated sandbox_root", || {
-        set_peer_cgroup(&view, "0::/\n");
-        let s: Session = instance
-            .client()
-            .read("GetSession", json!({ "session_id": sid }));
-        s.sandbox_root
-    });
-    wait_for("fenced provider ready", || {
-        sandbox_root.join(".s4a-ready").is_file().then_some(())
-    });
-    let token = fs::read_to_string(sandbox_root.join(".s4a-token.txt")).expect("read token");
-    let inv: Uuid = fs::read_to_string(sandbox_root.join(".s4a-inv.txt"))
-        .expect("read inv")
-        .trim()
-        .parse()
-        .expect("parse inv");
-    let unit = minted_worker_unit_from_stderr(&instance, inv);
-    let worker = LiveWorker {
-        session_id: sid,
-        turn: 1,
-        token,
-        cgroup: format!("0::/{}/{}\n", rsi_common::identity::SLICE_WORKERS, unit),
-    };
-
+    let (worker, sandbox_root) = fenced_worker(&instance, &view, &repo);
+    let sid = worker.session_id;
     let shell_target = if external {
         volume.join(sid.to_string())
     } else {
