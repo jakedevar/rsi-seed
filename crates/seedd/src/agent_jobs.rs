@@ -1510,10 +1510,16 @@ fn build_confined_cargo_command(
         )
     })?;
 
+    // What the job runs under cargo (build scripts, tests) inherits this.
+    let shell_level = rsid_ops::shell_env::fenced_shell_level(
+        rsi_common::identity::env_var_os("SHELL").as_deref(),
+    );
+
     #[cfg(not(target_os = "macos"))]
     {
         let mut cmd = tokio::process::Command::new(&toolchain.cargo_bin);
         configure_common(&mut cmd);
+        cmd.envs(shell_level);
         fence.confine_tokio(&mut cmd);
         Ok(cmd)
     }
@@ -1522,6 +1528,7 @@ fn build_confined_cargo_command(
     {
         let mut cmd = fence.tokio_command(&toolchain.cargo_bin);
         configure_common(&mut cmd);
+        cmd.envs(shell_level);
         Ok(cmd)
     }
 }

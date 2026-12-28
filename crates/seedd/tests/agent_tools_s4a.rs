@@ -112,6 +112,10 @@ sid="${SEED_SESSION_ID:-unknown}"
 inv="${SEED_MODEL_INVOCATION_ID:-unknown}"
 printf '%s' "${SEED_SESSION_TOKEN:-}" > "$PWD/.s4a-token.txt"
 printf '%s' "$inv" > "$PWD/.s4a-inv.txt"
+probe="$(dirname "$0")/s4a-bashrc-probe"
+if [ -x "$probe" ]; then
+  S4A_BASHRC_ENVIRON="/proc/$$/environ" "$probe" --exact --nocapture an_enforced_session_shell_and_job_say_nothing_about_the_unreadable_bashrc > "$PWD/.s4a-shell-bash" 2>&1
+fi
 native="seed-s4a-fenced-$sid"
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model","claude_code_version":"0.0.0-s4a"}\n' "$native"
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"s4a-fenced-ready"}]}}\n'
@@ -213,6 +217,10 @@ case "$pkg" in
   crash_short)
     printf '%s\n' "$$" > "$PWD/.job-started-crash"
     sleep 2
+    exit 0
+    ;;
+  bashrc_probe)
+    S4A_BASHRC_ENVIRON="/proc/$$/environ" "$dir/s4a-bashrc-probe" --exact --nocapture an_enforced_session_shell_and_job_say_nothing_about_the_unreadable_bashrc > "$PWD/.s4a-job-bash" 2>&1
     exit 0
     ;;
   fence_probe)
@@ -1677,6 +1685,145 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
     // #9664: Verify per-job `tmp-<job_id>` and `home-<job_id>` scratch dirs were removed on settle.
     assert!(!expected_prefix.join(format!("tmp-{job_id}")).exists());
     assert!(!expected_prefix.join(format!("home-{job_id}")).exists());
+
+    fs::write(sandbox_root.join(".s4a-release"), "go\n").expect("release fenced worker");
+    wait_for_status(&instance, &view, sid, SessionStatus::Completed);
+    assert!(instance.stop().success());
+}
+
+/// Start `bash -c` with a socket as standard input and the environment in
+/// `environ`, the one the daemon gave a stand-in (its own shell changes
+/// `SHLVL` for its children), in the daemon's `HOME`, and print what bash
+/// wrote to standard error.
+#[cfg(target_os = "linux")]
+fn bash_on_a_socket(environ: &Path) {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let vars = fs::read(environ).expect("the stand-in's environment");
+    let home = std::env::current_exe().expect("current_exe");
+    let home = fs::read_to_string(home.with_file_name("bashrc-home.txt")).expect("home");
+    assert_eq!(
+        fs::read(Path::new(&home).join(".bashrc"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    let (stdin, _peer) = UnixStream::pair().expect("socket pair");
+    let output = Command::new("bash")
+        .args(["-c", ":"])
+        .env_clear()
+        .envs(vars.split(|byte| *byte == 0).filter_map(|var| {
+            let split = var.iter().position(|byte| *byte == b'=')?;
+            Some((
+                OsStr::from_bytes(&var[..split]),
+                OsStr::from_bytes(&var[split + 1..]),
+            ))
+        }))
+        .env("HOME", home)
+        .stdin(std::os::fd::OwnedFd::from(stdin))
+        .output()
+        .expect("run bash");
+    println!(
+        "BASH_OK={} STDERR=[{}]",
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Under `enforce`, neither a session's shell nor its job says anything about
+/// the user's `.bashrc`, which the fence keeps unreadable.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_enforced_session_shell_and_job_say_nothing_about_the_unreadable_bashrc() {
+    // Re-entry: the stand-ins run this test binary inside the fence.
+    if let Some(environ) = std::env::var_os("S4A_BASHRC_ENVIRON") {
+        bash_on_a_socket(Path::new(&environ));
+        return;
+    }
+    if rsi_worker_fence::landlock::kernel_abi().unwrap_or(0) < 9 {
+        return;
+    }
+
+    let root = disk_scratch();
+    let repo = repository(&root.path().join("repo-s4a-bashrc"));
+    let (mut instance, view) = with_peer_cgroup(root.path(), "daemon-s4a-bashrc");
+    write_master_login(&instance);
+    fs::write(instance.user_home.join(".bashrc"), "# the user's profile\n").expect("bashrc");
+    instance.install_provider(S4A_FENCED_PROVIDER);
+    install_fake_cargo(&instance);
+    let probe = instance.bin.join("s4a-bashrc-probe");
+    fs::copy(std::env::current_exe().expect("current_exe"), &probe).expect("copy probe");
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+    support::staged::ready(&probe);
+    fs::write(
+        instance.bin.join("bashrc-home.txt"),
+        instance.user_home.to_string_lossy().as_bytes(),
+    )
+    .expect("write probe home");
+
+    let launched = instance
+        .client()
+        .call(
+            "LaunchSession",
+            json!({
+                "query": "s4a bashrc",
+                "working_dir": repo.to_string_lossy(),
+                "tags": ["s4a-bashrc"],
+            }),
+        )
+        .expect("fenced LaunchSession");
+    let sid: Uuid = launched["session_id"]
+        .as_str()
+        .expect("session_id")
+        .parse()
+        .expect("uuid");
+    let sandbox_root: PathBuf = wait_for("allocated sandbox_root", || {
+        set_peer_cgroup(&view, "0::/\n");
+        let session: Session = instance
+            .client()
+            .read("GetSession", json!({ "session_id": sid }));
+        session.sandbox_root
+    });
+    wait_for("fenced provider ready", || {
+        sandbox_root.join(".s4a-ready").is_file().then_some(())
+    });
+    let quiet = "BASH_OK=true STDERR=[]";
+    let shell = fs::read_to_string(sandbox_root.join(".s4a-shell-bash")).expect("shell receipt");
+    assert!(shell.contains(quiet), "the session's shell: {shell}");
+
+    let token = fs::read_to_string(sandbox_root.join(".s4a-token.txt")).expect("read token");
+    let inv: Uuid = fs::read_to_string(sandbox_root.join(".s4a-inv.txt"))
+        .expect("read inv")
+        .trim()
+        .parse()
+        .expect("parse inv");
+    let unit = minted_worker_unit_from_stderr(&instance, inv);
+    let worker = LiveWorker {
+        session_id: sid,
+        turn: 1,
+        token,
+        cgroup: format!("0::/{}/{}\n", rsi_common::identity::SLICE_WORKERS, unit),
+    };
+    let submitted = call_as_worker(
+        &instance,
+        &view,
+        &worker,
+        "AgentSubmitJob",
+        json!({
+            "kind": "build",
+            "idempotency_key": "bashrc-probe-1",
+            "wake": "none",
+            "params": { "command": "check", "package": "bashrc_probe" },
+        }),
+    )
+    .result
+    .expect("fenced AgentSubmitJob");
+    let job_id = submitted["id"].as_str().expect("job id").to_string();
+    let settled = wait_for_job_terminal(&instance, &view, &worker, &job_id);
+    assert_eq!(settled["state"], json!("succeeded"), "{settled}");
+    let job = fs::read_to_string(sandbox_root.join(".s4a-job-bash")).expect("job receipt");
+    assert!(job.contains(quiet), "the job: {job}");
 
     fs::write(sandbox_root.join(".s4a-release"), "go\n").expect("release fenced worker");
     wait_for_status(&instance, &view, sid, SessionStatus::Completed);

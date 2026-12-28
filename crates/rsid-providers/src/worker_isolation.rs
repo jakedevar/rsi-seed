@@ -628,6 +628,11 @@ fn enforce_command(
         let base = lookup(&env_snapshot(cmd), "PATH");
         cmd.env("PATH", prepend_path_dir(base.as_deref(), &dev_bin));
     }
+    // The provider's own shell calls inherit this.
+    let user_shell = lookup(&env_snapshot(cmd), "SHELL");
+    cmd.envs(rsid_ops::shell_env::fenced_shell_level(
+        user_shell.as_deref(),
+    ));
     match provider {
         FenceProvider::ClaudeCli => {
             enforce_claude(provider, config, binary, cmd, anchors, sandbox, extra)
@@ -2156,6 +2161,47 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&seeded).unwrap(), "pool library");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fenced_provider_shell_on_a_socket_says_nothing_about_the_unreadable_bashrc() {
+        use crate::worker_isolation::host_tools::tests::{
+            fixture_home, stderr_of_bash_on_a_socket,
+        };
+        if landlock::kernel_abi().unwrap_or(0) < 3 {
+            return;
+        }
+        let fixture = fixture_home();
+        let mut config = crate::launch_config_fixture::launch_config_for_provider_test("q");
+        config.working_dir = Some(fixture.sandbox.clone());
+        let mut cmd = Command::new("/bin/bash");
+        // A daemon started by systemd has no SHLVL.
+        cmd.args(["-c", ":"])
+            .env("HOME", &fixture.home)
+            .env("SHELL", "/bin/bash")
+            .env_remove("SHLVL")
+            .env_remove("SSH_CLIENT")
+            .env_remove("CLAUDE_CONFIG_DIR");
+        for name in claude_config::NON_ACCOUNT_ROUTE_ENV {
+            cmd.env_remove(name);
+        }
+        let plan = enforce_command(
+            FenceProvider::ClaudeCli,
+            &config,
+            Path::new("/bin/bash"),
+            &mut cmd,
+            fixture.anchors.clone(),
+            host::SandboxFsFacts {
+                working_dir: fixture.sandbox.clone(),
+                tmpdir: Some(fixture.sandbox.join(".rsi-tmp")),
+                ..host::SandboxFsFacts::default()
+            },
+            Arc::default(),
+        )
+        .unwrap();
+        plan.apply(&mut cmd, None).unwrap();
+        assert_eq!(stderr_of_bash_on_a_socket(&mut cmd, &fixture).await, "");
     }
 
     /// `off` and `probe` plans leave program, argv, env and cwd untouched;
