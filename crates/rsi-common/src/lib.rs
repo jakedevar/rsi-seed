@@ -269,6 +269,8 @@ pub use verification_manifest::{
 };
 
 pub mod bounded_command;
+pub mod goal_tree;
+pub mod goal_tree_html;
 pub mod host_tuning;
 pub mod host_tuning_plan;
 pub mod manager_reseat;

@@ -81,6 +81,9 @@ pub struct Daemon {
     pub turns: Turns,
     // #9664: S4a confined bounded jobs runner (`<= 2` concurrent processes, process-group kill).
     pub jobs: crate::agent_jobs::SeedJobs,
+    // #9707: Per-project async locks serializing goal-tree runs and operator answers.
+    pub goal_tree_locks:
+        std::sync::Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// #9522 W4: monotonic generation bumped after every `UpdateDaemonConfig`
     /// so live turns recalculate bounds immediately without a restart and the
     /// operator-message dispatcher clears transient refusal backoffs.
@@ -313,6 +316,7 @@ impl Daemon {
             sandboxes,
             turns: Turns::default(),
             jobs: crate::agent_jobs::SeedJobs::new(),
+            goal_tree_locks: std::sync::Mutex::new(HashMap::new()),
             config_watch,
             startup_preserved: std::sync::Mutex::new(HashMap::new()),
             deferred_uncertain_mail: std::sync::Mutex::new(HashSet::new()),
