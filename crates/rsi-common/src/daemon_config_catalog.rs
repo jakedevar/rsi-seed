@@ -237,6 +237,12 @@ pub static DAEMON_CONFIG_FIELDS: &[DaemonFieldSpec] = &[
     // hub #6613: read at each provider launch (rsid-providers worker_isolation seam).
     page("worker_fs_isolation", NextSpawn),
     page("worker_fs_isolation_extra_paths", NextSpawn),
+    no_tui_editor(
+        "toolchain_root",
+        NextSpawn,
+        "`UpdateDaemonConfig`; unset is the user's rustup toolchains directory",
+        "#675",
+    ),
     // #2762 (rsid claude.rs, read per Claude CLI spawn).
     page("claude_fallback_models", NextSpawn),
     // #3176: the operator allowlist of docker hosts for Harness container exec

@@ -3066,3 +3066,162 @@ fn the_s4a_stand_ins_end_with_their_directory_9732() {
     hold("cargo", S4A_CARGO, &["test", "-p", "hold_x"], &[]);
     hold("cargo", S4A_CARGO, &["test", "-p", "grandchild_x"], &[]);
 }
+
+#[cfg(target_os = "linux")]
+fn pinned_repository(dir: &Path, pin: impl FnOnce(&Path)) -> PathBuf {
+    let repo = repository(dir);
+    pin(&repo);
+    support::git(&repo, &["add", "-A"]);
+    support::git(&repo, &["commit", "-q", "--allow-empty", "-m", "pin"]);
+    repo
+}
+
+/// A daemon whose stand-in provider keeps the PATH each session started with.
+#[cfg(target_os = "linux")]
+fn pin_daemon(root: &Path, name: &str) -> (Instance, PathBuf) {
+    let (instance, view) = with_peer_cgroup(root, name);
+    instance.install_provider(&format!(
+        "#!/bin/sh\nprintf '%s' \"$PATH\" > \"$(dirname \"$0\")/path-$SEED_SESSION_ID\"\n{}",
+        S4A_PROVIDER.strip_prefix("#!/bin/sh\n").expect("a script"),
+    ));
+    install_fake_cargo(&instance);
+    run_unfenced(&instance, &view);
+    (instance, view)
+}
+
+#[cfg(target_os = "linux")]
+fn submit_check(instance: &Instance, view: &Path, worker: &LiveWorker) -> RpcResponse {
+    call_as_worker(
+        instance,
+        view,
+        worker,
+        "AgentSubmitJob",
+        json!({
+            "kind": "build",
+            "idempotency_key": "pinned-check",
+            "wake": "none",
+            "params": { "command": "check", "package": "ok_fast" },
+        }),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn session_path(instance: &Instance, worker: &LiveWorker) -> String {
+    fs::read_to_string(instance.bin.join(format!("path-{}", worker.session_id))).expect("PATH")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_and_a_session_use_the_installed_toolchain_the_checkout_pins() {
+    let root = disk_scratch();
+    let (instance, view) = pin_daemon(root.path(), "daemon-pin-met");
+    let bin = instance.user_home.join(format!(
+        ".rustup/toolchains/made-up-2026-01-02-{}-unknown-linux-gnu/bin",
+        std::env::consts::ARCH
+    ));
+    fs::create_dir_all(&bin).unwrap();
+    for program in ["cargo", "rustc"] {
+        let path = bin.join(program);
+        let script =
+            format!("#!/bin/sh\nprintf 'made-up-{program} %s PATH=%s\\n' \"$0\" \"$PATH\"\n");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        support::staged::ready(&path);
+    }
+    let repo = pinned_repository(&root.path().join("repo-pin-met"), |repo| {
+        let pin = "[toolchain]\nchannel = \"made-up-2026-01-02\"\n";
+        fs::write(repo.join("rust-toolchain.toml"), pin).unwrap();
+    });
+    let worker = launch_root_worker(&instance, &view, &repo, "pinned");
+    let first = format!("{}:", bin.display());
+    assert!(session_path(&instance, &worker).starts_with(&first));
+    let submitted = submit_check(&instance, &view, &worker)
+        .result
+        .expect("submit");
+    let job = submitted["id"].as_str().expect("job id");
+    let settled = wait_for_job_terminal(&instance, &view, &worker, job);
+    assert_eq!(settled["state"], json!("succeeded"), "{settled}");
+    let started = format!("made-up-cargo {} PATH={first}", bin.join("cargo").display());
+    assert!(settled.to_string().contains(&started), "{settled}");
+    release_worker(&instance, &view, &worker);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pin_that_cannot_be_met_ends_the_job_and_is_only_said_at_a_session_start() {
+    let root = disk_scratch();
+    let (instance, view) = pin_daemon(root.path(), "daemon-pin-unmet");
+    let plain = format!("{}:/usr/bin:/bin", instance.bin.display());
+    type Plant = fn(&Path);
+    let cases: [(&str, Plant, &str, &str); 3] = [
+        (
+            "absent",
+            |repo| fs::write(repo.join("rust-toolchain"), "made-up-2026-01-02\n").unwrap(),
+            "`made-up-2026-01-02`",
+            "not installed",
+        ),
+        (
+            "path",
+            |repo| {
+                let pin = "[toolchain]\npath = \"/opt/made\\nup\"\n";
+                fs::write(repo.join("rust-toolchain.toml"), pin).unwrap();
+            },
+            "`/opt/made\\nup`",
+            "path",
+        ),
+        (
+            "link",
+            |repo| std::os::unix::fs::symlink("README.md", repo.join("rust-toolchain")).unwrap(),
+            "`rust-toolchain`",
+            "symlink",
+        ),
+    ];
+    for (name, plant, pin, reason) in cases {
+        let repo = pinned_repository(&root.path().join(format!("repo-pin-{name}")), plant);
+        let worker = launch_root_worker(&instance, &view, &repo, name);
+        assert_eq!(session_path(&instance, &worker), plain, "{name}");
+        let refused = submit_check(&instance, &view, &worker).error.expect(name);
+        assert_eq!(refusal_code(&refused), Some("toolchain_mismatch"), "{name}");
+        for part in [pin, reason] {
+            assert!(
+                refused.message.contains(part),
+                "{name}: {}",
+                refused.message
+            );
+        }
+        assert_eq!(refused.message.lines().count(), 1, "{name}");
+        set_peer_cgroup(&view, "0::/\n");
+        let said: Vec<ConversationEvent> = instance.client().read(
+            "GetConversation",
+            json!({ "session_id": worker.session_id }),
+        );
+        assert!(
+            said.iter().any(|event| event.content.contains(pin)),
+            "{name}"
+        );
+        release_worker(&instance, &view, &worker);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_pin_a_job_and_a_session_keep_the_daemons_path() {
+    let root = disk_scratch();
+    let (instance, view) = pin_daemon(root.path(), "daemon-no-pin");
+    let repo = repository(&root.path().join("repo-no-pin"));
+    let worker = launch_root_worker(&instance, &view, &repo, "no pin");
+    let plain = format!("{}:/usr/bin:/bin", instance.bin.display());
+    assert_eq!(session_path(&instance, &worker), plain);
+    let submitted = submit_check(&instance, &view, &worker)
+        .result
+        .expect("submit");
+    let job = submitted["id"].as_str().expect("job id");
+    let settled = wait_for_job_terminal(&instance, &view, &worker, job);
+    assert!(
+        settled
+            .to_string()
+            .contains("cargo-ok-fast args=check -p ok_fast"),
+        "{settled}"
+    );
+    release_worker(&instance, &view, &worker);
+}
