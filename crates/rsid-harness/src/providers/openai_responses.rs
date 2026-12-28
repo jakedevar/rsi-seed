@@ -398,6 +398,19 @@ pub fn usage(value: &Value) -> TokenUsage {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     TokenUsage {
+        reported: crate::types::ReportedUsage {
+            prompt: value.get("input_tokens").and_then(Value::as_u64).is_some(),
+            output: value.get("output_tokens").and_then(Value::as_u64).is_some(),
+            cache_creation: crate::sse::cache_write_tokens(value, "input_tokens_details").is_some(),
+            cache_read: value
+                .pointer("/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .is_some(),
+            reasoning: value
+                .pointer("/output_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .is_some(),
+        },
         prompt_tokens: input,
         completion_tokens: output,
         total_tokens: value

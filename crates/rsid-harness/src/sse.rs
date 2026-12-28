@@ -61,6 +61,16 @@ pub fn cache_write_tokens(usage: &serde_json::Value, details: &str) -> Option<u6
 /// `completion_tokens_details.reasoning_tokens`). `completion_tokens` already
 /// counts reasoning tokens, and `prompt_tokens` already counts cached ones.
 pub fn apply_chat_usage(usage: &mut TokenUsage, u: &serde_json::Value) {
+    usage.reported.prompt |= u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_u64())
+        .is_some();
+    usage.reported.output |= u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .is_some();
     usage.prompt_tokens = u
         .get("prompt_tokens")
         .or_else(|| u.get("input_tokens"))
@@ -79,9 +89,11 @@ pub fn apply_chat_usage(usage: &mut TokenUsage, u: &serde_json::Value) {
         .and_then(|d| d.get("cached_tokens"))
         .and_then(serde_json::Value::as_u64)
     {
+        usage.reported.cache_read = true;
         usage.cache_read_tokens = cached;
     }
     if let Some(written) = cache_write_tokens(u, "prompt_tokens_details") {
+        usage.reported.cache_creation = true;
         usage.cache_creation_tokens = written;
     }
     if let Some(reasoning) = u
@@ -89,6 +101,7 @@ pub fn apply_chat_usage(usage: &mut TokenUsage, u: &serde_json::Value) {
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(serde_json::Value::as_u64)
     {
+        usage.reported.reasoning = true;
         usage.reasoning_tokens = reasoning;
     }
 }
@@ -542,6 +555,16 @@ impl AnthropicStreamState {
             "message_start" => {
                 // Extract input token usage
                 if let Some(u) = json.get("message").and_then(|m| m.get("usage")) {
+                    self.usage.reported.prompt |=
+                        u.get("input_tokens").and_then(|v| v.as_u64()).is_some();
+                    self.usage.reported.cache_creation |= u
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .is_some();
+                    self.usage.reported.cache_read |= u
+                        .get("cache_read_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .is_some();
                     self.usage.prompt_tokens =
                         u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                     self.usage.cache_creation_tokens = u
@@ -689,6 +712,8 @@ impl AnthropicStreamState {
                     self.finish_reason = Some(sr.to_string());
                 }
                 if let Some(u) = json.get("usage") {
+                    self.usage.reported.output |=
+                        u.get("output_tokens").and_then(|v| v.as_u64()).is_some();
                     self.usage.completion_tokens =
                         u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 }

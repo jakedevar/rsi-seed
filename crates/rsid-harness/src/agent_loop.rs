@@ -827,12 +827,12 @@ async fn send_final_reply(
                     // text so a resumed session can rebuild them.
                     "reasoning_details": response.reasoning_details,
                     "usage": {
-                        "prompt_tokens_total": cumulative_prompt_tokens,
-                        "input_tokens": total_usage.prompt_tokens,
-                        "cache_creation_input_tokens": total_usage.cache_creation_tokens,
-                        "cache_read_input_tokens": total_usage.cache_read_tokens,
-                        "output_tokens": total_usage.completion_tokens,
-                        "reasoning_output_tokens": total_usage.reasoning_tokens,
+                        "prompt_tokens_total": total_usage.reported.prompt.then_some(cumulative_prompt_tokens),
+                        "input_tokens": total_usage.reported.prompt.then_some(total_usage.prompt_tokens),
+                        "cache_creation_input_tokens": total_usage.reported.cache_creation.then_some(total_usage.cache_creation_tokens),
+                        "cache_read_input_tokens": total_usage.reported.cache_read.then_some(total_usage.cache_read_tokens),
+                        "output_tokens": total_usage.reported.output.then_some(total_usage.completion_tokens),
+                        "reasoning_output_tokens": total_usage.reported.reasoning.then_some(total_usage.reasoning_tokens),
                     },
                 },
             }),
@@ -2116,7 +2116,17 @@ pub async fn run_loop(
         }
         admitted.complete(&response.usage).await?;
 
-        // Track tokens
+        // Track tokens and retain whether the provider supplied each counter.
+        total_usage.reported.prompt |=
+            response.usage.reported.prompt || response.usage.prompt_tokens > 0;
+        total_usage.reported.output |=
+            response.usage.reported.output || response.usage.completion_tokens > 0;
+        total_usage.reported.cache_creation |=
+            response.usage.reported.cache_creation || response.usage.cache_creation_tokens > 0;
+        total_usage.reported.cache_read |=
+            response.usage.reported.cache_read || response.usage.cache_read_tokens > 0;
+        total_usage.reported.reasoning |=
+            response.usage.reported.reasoning || response.usage.reasoning_tokens > 0;
         total_usage.prompt_tokens = response.usage.prompt_tokens;
         total_usage.completion_tokens += response.usage.completion_tokens;
         total_usage.cache_creation_tokens = response.usage.cache_creation_tokens;
@@ -3070,12 +3080,12 @@ pub async fn run_loop(
                         "role": "assistant",
                         "content": [{"type": "text", "text": stop.message()}],
                         "usage": {
-                            "prompt_tokens_total": cumulative_prompt_tokens,
-                            "input_tokens": total_usage.prompt_tokens,
-                            "cache_creation_input_tokens": total_usage.cache_creation_tokens,
-                            "cache_read_input_tokens": total_usage.cache_read_tokens,
-                            "output_tokens": total_usage.completion_tokens,
-                            "reasoning_output_tokens": total_usage.reasoning_tokens,
+                            "prompt_tokens_total": total_usage.reported.prompt.then_some(cumulative_prompt_tokens),
+                            "input_tokens": total_usage.reported.prompt.then_some(total_usage.prompt_tokens),
+                            "cache_creation_input_tokens": total_usage.reported.cache_creation.then_some(total_usage.cache_creation_tokens),
+                            "cache_read_input_tokens": total_usage.reported.cache_read.then_some(total_usage.cache_read_tokens),
+                            "output_tokens": total_usage.reported.output.then_some(total_usage.completion_tokens),
+                            "reasoning_output_tokens": total_usage.reported.reasoning.then_some(total_usage.reasoning_tokens),
                         },
                     },
                 }),
@@ -3093,12 +3103,12 @@ pub async fn run_loop(
                 "stop_reason": limit_stop.as_ref().map_or("end_turn", HarnessLimitStop::code),
                 "session_id": session_tag,
                 "usage": {
-                    "prompt_tokens_total": cumulative_prompt_tokens,
-                    "input_tokens": total_usage.prompt_tokens,
-                    "cache_creation_input_tokens": total_usage.cache_creation_tokens,
-                    "cache_read_input_tokens": total_usage.cache_read_tokens,
-                    "output_tokens": total_usage.completion_tokens,
-                    "reasoning_output_tokens": total_usage.reasoning_tokens,
+                    "prompt_tokens_total": total_usage.reported.prompt.then_some(cumulative_prompt_tokens),
+                    "input_tokens": total_usage.reported.prompt.then_some(total_usage.prompt_tokens),
+                    "cache_creation_input_tokens": total_usage.reported.cache_creation.then_some(total_usage.cache_creation_tokens),
+                    "cache_read_input_tokens": total_usage.reported.cache_read.then_some(total_usage.cache_read_tokens),
+                    "output_tokens": total_usage.reported.output.then_some(total_usage.completion_tokens),
+                    "reasoning_output_tokens": total_usage.reported.reasoning.then_some(total_usage.reasoning_tokens),
                 },
             }),
         })
@@ -3419,6 +3429,7 @@ mod recovery_tests {
             cache_read_tokens: 700,
             reasoning_tokens: 0,
             cost_usd: None,
+            ..TokenUsage::default()
         };
         assert_eq!(full_prompt_tokens("anthropic", &usage), 1_900);
         assert_eq!(full_prompt_tokens("openai_responses", &usage), 1_000);
@@ -3908,6 +3919,29 @@ pub(crate) mod port_tests {
         Vec<ChatRequest>,
         Vec<String>,
     );
+
+    #[tokio::test]
+    async fn harness_result_distinguishes_missing_usage_from_reported_zero() {
+        for reported in [false, true] {
+            let mut answer = response("done", Vec::new());
+            answer.usage.reported.prompt = reported;
+            answer.usage.reported.output = reported;
+            let (outcome, events, _, _) = run(vec![Ok(answer)]).await;
+            outcome.unwrap();
+            let result = events
+                .iter()
+                .find(|event| event.event_type == "result")
+                .unwrap();
+            assert_eq!(
+                result.data["usage"]["input_tokens"].as_u64(),
+                reported.then_some(0)
+            );
+            assert_eq!(
+                result.data["usage"]["output_tokens"].as_u64(),
+                reported.then_some(0)
+            );
+        }
+    }
 
     async fn run(results: Vec<Result<ChatResponse, LoopFault>>) -> RunOutput {
         run_script(results, None).await
