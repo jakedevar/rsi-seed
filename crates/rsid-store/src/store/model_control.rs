@@ -1375,6 +1375,8 @@ impl Store {
             embedding_inputs: reservation.embedding_input_count,
             wall_time_ms: reservation.wall_time_ms,
         };
+        let default_retries =
+            i64::from(request.trigger == crate::model_control::LOGIN_RENEWED_TRIGGER);
         for scope in &scopes {
             if let Err(error) = enforce_counter_policies_for_delta(
                 &tx,
@@ -1384,6 +1386,7 @@ impl Store {
                 to_model_tier(model_tier),
                 request.effort.as_deref(),
                 delta,
+                default_retries,
             ) {
                 rollback_refused_attempt(&tx, facts, channel)?;
                 insert_model_invocation_denied_tx(
@@ -4237,6 +4240,7 @@ fn enforce_counter_policies_for_delta(
     model_tier: &str,
     effort: Option<&str>,
     delta: CounterDelta,
+    default_retries: i64,
 ) -> Result<()> {
     let mut stmt = tx.prepare(
         "SELECT max_calls, max_concurrency, max_total_tokens, max_input_tokens, max_output_tokens,
@@ -4293,9 +4297,9 @@ fn enforce_counter_policies_for_delta(
     // max_retries keeps the default retry cap, so A9's no-implicit-retry
     // guarantee survives operators who only tune retry token budgets.
     let mut policies = if matched_policies.is_empty() {
-        default_counter_policies(scope_kind, effort)
+        default_counter_policies(scope_kind, effort, default_retries)
     } else if scope_kind == "retry" && !has_explicit_retry_budget {
-        let mut defaults = default_counter_policies(scope_kind, effort);
+        let mut defaults = default_counter_policies(scope_kind, effort, default_retries);
         defaults.retain(|policy| policy.max_retries.is_some());
         defaults
     } else {
@@ -4677,7 +4681,11 @@ fn dedup_row_matches_request(existing: &ExistingDedupRow, request: &ModelAdmissi
         && existing.operator == request.owner.operator
 }
 
-fn default_counter_policies(scope_kind: &str, effort: Option<&str>) -> Vec<CounterPolicy> {
+fn default_counter_policies(
+    scope_kind: &str,
+    effort: Option<&str>,
+    default_retries: i64,
+) -> Vec<CounterPolicy> {
     let mut policies = Vec::new();
     // Budgets are unbounded by default. "global", "provider", "tree", and
     // background "subsystem" scopes used to carry hardcoded ceilings here
@@ -4708,7 +4716,7 @@ fn default_counter_policies(scope_kind: &str, effort: Option<&str>) -> Vec<Count
             max_reasoning_tokens: None,
             max_embedding_inputs: None,
             max_wall_time_ms: None,
-            max_retries: Some(0),
+            max_retries: Some(default_retries),
             max_calls_per_window: Some(1),
             rate_window_seconds: Some(300),
             ceiling_model_tier: None,
@@ -7213,6 +7221,48 @@ mod tests {
             )
             .expect("settled invocation");
         assert_eq!(status, "completed");
+    }
+
+    #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]
+    #[test]
+    fn a_renewed_login_gets_one_retry_unless_the_operator_allows_none() {
+        let store = Store::open_in_memory().expect("store");
+        let admits = |purpose: ModelInvocationPurpose, key: &str, trigger: &str, of| {
+            let registry = registry::lookup(purpose).copied().expect("registry");
+            let mut ask = request(purpose, key, Uuid::new_v4());
+            ask.trigger = trigger.to_string();
+            ask.retry_of_invocation_id = of;
+            match store
+                .admit_model_invocation(Uuid::new_v4(), registry, ModelTier::Premium, &ask)
+                .expect("admission")
+            {
+                StoreAdmissionOutcome::Admitted(id) => Some(id),
+                _ => None,
+            }
+        };
+        let first = |key| admits(ModelInvocationPurpose::SessionLaunchFresh, key, "test", None);
+        let again = |key, trigger, of| {
+            admits(ModelInvocationPurpose::SessionContinueResume, key, trigger, of)
+        };
+        let renewed = crate::model_control::LOGIN_RENEWED_TRIGGER;
+
+        let refused = first("first");
+        assert!(refused.is_some());
+        assert_eq!(again("implicit", "test", refused), None);
+        assert!(again("renewed", renewed, refused).is_some());
+        assert_eq!(again("renewed-twice", renewed, refused), None);
+
+        let held = first("held").expect("admitted");
+        store
+            .conn
+            .execute(
+                "INSERT INTO model_budget_policies (
+                    policy_key, scope_kind, scope_id, max_retries, updated_at
+                 ) VALUES (?1, 'retry', ?2, 0, datetime('now'))",
+                params![format!("retry-budget:{held}"), held.to_string()],
+            )
+            .expect("retry policy");
+        assert_eq!(again("forbidden", renewed, Some(held)), None);
     }
 
     #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-store-04"))]

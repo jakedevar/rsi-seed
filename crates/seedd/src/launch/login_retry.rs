@@ -5,6 +5,7 @@
 //! The try is a second admitted invocation (one admits one CLI run) in the
 //! same turn: the session stays `Running`, and Claude resumes its conversation.
 
+use rsid_store::model_control::LOGIN_RENEWED_TRIGGER;
 use rsid_store::store_support::provider_defaults::{
     PROVIDER_AUTH_INVALID_STOP_REASON, PROVIDER_LOGIN_REQUIRED_STOP_REASON,
 };
@@ -196,7 +197,7 @@ async fn start(
         session_id,
         provider,
         resolved_project_id: session.project_id,
-        trigger: "login_renewed",
+        trigger: LOGIN_RENEWED_TRIGGER,
         parent_invocation_id: None,
         retry_of_invocation_id: Some(old),
     };

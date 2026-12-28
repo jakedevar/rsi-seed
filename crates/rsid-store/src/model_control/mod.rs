@@ -293,6 +293,11 @@ pub(crate) fn provider_labels_match(record: &Option<String>, request: &Option<St
     canonical(record.as_ref()) == canonical(request.as_ref())
 }
 
+/// The trigger of the daemon's one retry of a turn whose login was refused and
+/// has been renewed since. The default "no implicit retry" budget allows that
+/// one; an operator's own retry budget still displaces it.
+pub const LOGIN_RENEWED_TRIGGER: &str = "login_renewed";
+
 #[derive(Debug, Clone)]
 pub struct ModelAdmissionRequest {
     pub purpose: ModelInvocationPurpose,
