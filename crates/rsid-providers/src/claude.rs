@@ -1658,16 +1658,11 @@ impl ClaudeClient {
                         continue;
                     }
                     if !line.trim().is_empty() {
-                        // #9635: Redact any live session bearer before emitting stderr diagnostics or synthetic events.
-                        let safe_line =
-                            rsi_common::session_token_redaction::redact_session_tokens(&line);
-                        // #9761: the log takes the full redaction; the error
-                        // event is redacted whole when it becomes a row.
                         tracing::warn!(line = %rsi_common::process_error::redact(&line), "Claude CLI stderr");
                         let separator = usize::from(!stderr_lines.is_empty());
                         let next_bytes = stderr_bytes
                             .saturating_add(separator)
-                            .saturating_add(safe_line.len());
+                            .saturating_add(line.len());
                         if next_bytes > PROVIDER_MAX_STDERR_BYTES {
                             let _ = reader_stop.terminate("provider pipe read failed");
                             let _ = stderr_tx.try_send(StreamEvent {
@@ -1685,13 +1680,14 @@ impl ClaudeClient {
                             return;
                         }
                         stderr_bytes = next_bytes;
-                        stderr_lines.push(safe_line.into_owned());
+                        stderr_lines.push(line);
                     }
                 }
 
                 // Send accumulated stderr as a single synthetic error event
                 if !stderr_lines.is_empty() {
-                    let combined = stderr_lines.join("\n");
+                    // #9635/#9761: redacted as one text, so a secret that spans lines goes.
+                    let combined = rsi_common::process_error::redact(&stderr_lines.join("\n"));
                     let error_event = StreamEvent {
                         event_type: "process_error".to_string(),
                         data: serde_json::json!({

@@ -1052,7 +1052,7 @@ impl DetachedTurn {
                             tx,
                             StreamEvent {
                                 event_type: "process_error".into(),
-                                data: serde_json::json!({"error": text, "source": "stderr"}),
+                                data: serde_json::json!({"error": rsi_common::process_error::redact(&text), "source": "stderr"}),
                             },
                             None,
                         )

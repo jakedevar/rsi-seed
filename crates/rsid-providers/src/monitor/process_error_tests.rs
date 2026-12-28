@@ -293,3 +293,16 @@ fn an_unknown_event_type_is_counted_and_named_once() {
         "{text:#?}"
     );
 }
+
+#[tokio::test]
+async fn a_token_cut_at_8192_bytes_by_the_adapter_leaves_no_part() {
+    // Made up, and assembled so no line here has the shape of a credential.
+    let token = ["a0AfH6SMB7x9k2", "LmN3pQrStUvWx"].concat();
+    let line = format!("{}{token} end of line", "no ".repeat(2726));
+    let script = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{line}'\nexit 1\n");
+    let seen = codex_stream(&script).await;
+
+    let all: String = seen.iter().map(|event| event.data.to_string()).collect();
+    assert!(all.contains("Failed to parse"), "{all}");
+    assert!(!all.contains(&token[..14]), "{all}");
+}

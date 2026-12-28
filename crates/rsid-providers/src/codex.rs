@@ -1169,9 +1169,11 @@ impl CodexClient {
                         }
                     }
                     Err(e) => {
-                        let raw_line = bounded_codex_transcript_field(&line, 8 * 1024);
-                        // #9635/#9761: Redact credentials before logging or surfacing unparsed Codex stdout.
-                        let safe_line = rsi_common::process_error::redact(&raw_line);
+                        // #9635/#9761: Redact the whole line, then cut it.
+                        let safe_line = bounded_codex_transcript_field(
+                            &rsi_common::process_error::redact(&line),
+                            8 * 1024,
+                        );
                         tracing::warn!(line = %safe_line, error = %e, "Failed to parse Codex JSONL event");
                         let error_event = StreamEvent {
                             event_type: "process_error".to_string(),
@@ -1328,15 +1330,13 @@ impl CodexClient {
                 }
 
                 if !diagnostic.records.is_empty() {
-                    // #9635: Redact any live session bearer from rendered Codex stderr diagnostics.
-                    let safe_rendered = rsi_common::session_token_redaction::redact_session_tokens(
-                        &diagnostic.rendered,
-                    );
+                    // #9635/#9761: Redact credentials from rendered Codex stderr diagnostics.
+                    let safe_rendered = rsi_common::process_error::redact(&diagnostic.rendered);
                     let _ = stderr_tx
                         .send(StreamEvent {
                             event_type: "process_error".to_string(),
                             data: serde_json::json!({
-                                "error": safe_rendered.as_ref(),
+                                "error": safe_rendered,
                                 "source": "stderr",
                                 "stderr_record_count": diagnostic.record_count,
                             }),
@@ -1433,7 +1433,7 @@ impl DetachedCodexDecoder {
                 event_type: "process_error".into(),
                 data: serde_json::json!({
                     "error": format!("Failed to parse Codex JSONL line: {}\nRaw line: {}",
-                        raw.data["error"], bounded_codex_transcript_field(line, 8 * 1024)), "source": "codex_parse"
+                        raw.data["error"], bounded_codex_transcript_field(&rsi_common::process_error::redact(line), 8 * 1024)), "source": "codex_parse"
                 }),
             }
         } else {
@@ -1511,7 +1511,7 @@ impl DetachedCodexDecoder {
         let diagnostic = summarize_codex_stderr_records(&records);
         if !diagnostic.records.is_empty() {
             events.push(StreamEvent { event_type: "process_error".into(), data: serde_json::json!({
-                "error": diagnostic.rendered, "source": "stderr", "stderr_record_count": diagnostic.record_count,
+                "error": rsi_common::process_error::redact(&diagnostic.rendered), "source": "stderr", "stderr_record_count": diagnostic.record_count,
             }) });
         }
         events
@@ -1519,6 +1519,7 @@ impl DetachedCodexDecoder {
 }
 
 pub(crate) fn detached_stderr_error(error: String, class: &str) -> StreamEvent {
+    let error = rsi_common::process_error::redact(&error);
     StreamEvent {
         event_type: "process_error".into(),
         data: serde_json::json!({"error": error, "source": "stderr", "terminal": true, "error_class": class}),
