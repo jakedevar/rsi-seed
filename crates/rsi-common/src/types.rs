@@ -1219,14 +1219,15 @@ impl ConversationEvent {
 
     /// True for a `System` row that reports provider-session health (#2756).
     /// The TUI shows it even when ordinary system rows are hidden: it is the
-    /// operator's evidence that a worker looks healthy but has no tools.
+    /// operator's evidence that a worker looks healthy but has no tools, or
+    /// why its provider failed (#9761, a provider diagnostic).
     #[must_use]
     pub fn is_provider_health_notice(&self) -> bool {
         self.event_type == EventType::System
-            && self
-                .metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata.get(PROVIDER_HEALTH_METADATA_KEY).is_some())
+            && self.metadata.as_deref().is_some_and(|metadata| {
+                metadata.get(PROVIDER_HEALTH_METADATA_KEY).is_some()
+                    || crate::agent_session_events::is_provider_diagnostic_metadata(Some(metadata))
+            })
     }
 
     /// True for a user-role event that carries an operator message delivered

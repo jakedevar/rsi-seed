@@ -56,6 +56,7 @@ use rsid_providers::monitor::result_usage::{
     reconcile_claude_result, session_invocation_completion, session_prompt_baseline,
     settle_result_turn_metrics,
 };
+use rsid_providers::monitor::process_error::TurnDiagnostics;
 use rsid_providers::monitor::stream_rows::convert_recognized_stream_event;
 use rsid_providers::monitor::terminal::{
     ProcessSettlementOutcome, TerminalDecision, TerminalEvidence, TerminalResult,
@@ -1616,6 +1617,7 @@ async fn run_turn(
     let mut turn_num_turns = None;
     let mut turn_duration_ms = None;
     let mut turn_questions = crate::questions::TurnQuestions::default();
+    let mut diagnostics = TurnDiagnostics::default();
 
     // #9522 outcome 6: per-turn deduplicated usage and `turn_metrics` ledger.
     let mut prompt_totals = PromptTotals::default();
@@ -1867,6 +1869,7 @@ async fn run_turn(
                 persist_turn_metric_update(daemon, session_id, update).await;
             }
         }
+        diagnostics.observe(&stream);
         if stream.event_type == "process_error" && stream.data["terminal"] == true {
             current_result = TerminalResult::ProviderError;
             stdin_failed |= stream.data["source"] == "stdin";
@@ -1927,34 +1930,7 @@ async fn run_turn(
                     break;
                 }
             }
-            None => {
-                sequence += 1;
-                if let Err(error) = daemon
-                    .persistence
-                    .insert_event(ConversationEvent {
-                        id: 0,
-                        session_id,
-                        sequence,
-                        event_type: EventType::System,
-                        role: None,
-                        content: format!(
-                            "[{}] unrecognized stream event type {:?}",
-                            rsi_common::identity::DAEMON_BINARY,
-                            stream.event_type
-                        ),
-                        tool_name: None,
-                        tool_input: None,
-                        created_at: chrono::Utc::now(),
-                        offload_id: None,
-                        tool_use_id: None,
-                        metadata: None,
-                    })
-                    .await
-                {
-                    store_error = Some(error);
-                    break;
-                }
-            }
+            None => diagnostics.unrecognized(&stream),
         }
     }
 
@@ -2015,6 +1991,11 @@ async fn run_turn(
         let _ = daemon.persistence.barrier().await;
         redaction_guard.untrack();
         return;
+    }
+
+    // #9761: one counted row per unknown event type (best-effort).
+    for row in diagnostics.unrecognized_rows(session_id, &mut sequence) {
+        let _ = daemon.persistence.insert_event(row).await;
     }
 
     // Record a visible system notice when a turn bound fired (best-effort).
@@ -2213,6 +2194,12 @@ async fn run_turn(
     session.status = status;
     if status != SessionStatus::WaitingApproval {
         session.pending_question = None;
+    }
+    // #9761: a failed turn is named after its provider's own error.
+    if status == SessionStatus::Failed
+        && let Some(reason) = diagnostics.stop_reason(session.stop_reason.as_deref())
+    {
+        session.stop_reason = Some(reason);
     }
     match stop_cause {
         Some(StopCause::DaemonStopping) => {

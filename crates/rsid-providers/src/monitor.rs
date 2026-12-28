@@ -1091,6 +1091,10 @@ pub fn extract_result_metadata(
 #[cfg(test)]
 mod provider_usage_tests;
 
+#[cfg(all(test, unix))]
+mod process_error_tests;
+
+pub mod process_error; // #9761: a turn's process errors and unknown event types.
 pub mod result_usage; // #9522: per-turn stream usage and result shortfall settlement, moved from `rsid`.
 pub mod stream_rows; // #9512: stream events as stored rows, moved from `rsid`.
 pub mod terminal; // #9512: the terminal decision, moved from `rsid`.

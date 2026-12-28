@@ -93,7 +93,8 @@ impl AgyStreamDecoder {
                 vec![self.result(&result)]
             }
             "parse_error" | "process_error" | "turn_spool_checkpoint" => vec![event],
-            _ => Vec::new(),
+            // #9761: forward the name, so the turn counts it.
+            unknown => vec![crate::provider::unrecognized_event(unknown)],
         }
     }
 

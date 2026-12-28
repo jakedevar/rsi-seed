@@ -575,6 +575,209 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
     inst.stop();
 }
 
+// #9761: a provider's `process_error` is a named class and a kept, redacted
+// text, and an event type the daemon does not know leaves a counted trace.
+mod process_errors_9761 {
+    use super::*;
+    use rsi_common::types::ConversationEvent;
+
+    const THREAD: &str = "c637e97a-e1da-4004-8e2a-ff4b63abfa40";
+
+    /// Install `script` as the daemon's `provider` CLI and run one attached
+    /// session on it.
+    fn run_stand_in(
+        inst: &Instance,
+        scratch: &Path,
+        provider: &str,
+        script: &str,
+    ) -> (Output, Value, Vec<ConversationEvent>) {
+        let cli = inst.bin.join(provider.to_ascii_lowercase());
+        fs::write(&cli, script).expect("stand-in provider");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+        support::staged::ready(&cli);
+        // A synthetic login for the Codex adapter; nothing reads a real one.
+        let codex = inst.user_home.join(".codex");
+        fs::create_dir_all(&codex).expect("codex home");
+        fs::write(codex.join("auth.json"), "{}").expect("synthetic auth");
+
+        let bundle = stage_bundle(scratch);
+        let repo = repository(&scratch.join("repo"));
+        let key_path = inst.home.join(rsi_common::identity::OPERATOR_KEY_FILENAME);
+        let out = base_command(None)
+            .args(["--attach", "--socket"])
+            .arg(&inst.socket)
+            .arg("--bundle")
+            .arg(&bundle)
+            .arg("--project-dir")
+            .arg(&repo)
+            .args(["--prompt", "PONG", "--provider", provider, "--timeout", "45"])
+            .stdin(Stdio::from(
+                fs::File::open(&key_path).expect("operator key"),
+            ))
+            .output()
+            .expect("run attach mode");
+        let json = parse_single_json_object(&out);
+        let events: Vec<ConversationEvent> = inst
+            .client()
+            .read("GetConversation", json!({ "session_id": json["session_id"] }));
+        (out, json, events)
+    }
+
+    #[test]
+    fn a_codex_process_error_names_its_class_and_keeps_its_text() {
+        const REASON: &str =
+            "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.";
+        let scratch = disk_scratch();
+        let mut inst = Instance::start(scratch.path(), "codex-refused");
+        let script = format!(
+            r#"#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{{"type":"thread.started","thread_id":"{THREAD}"}}
+{{"type":"turn.started"}}
+{{"type":"turn.failed","error":{{"message":"{REASON}"}}}}
+EOF
+exit 1
+"#
+        );
+        let (out, json, events) = run_stand_in(&inst, scratch.path(), "Codex", &script);
+
+        assert_eq!(out.status.code(), Some(EXIT_FAILED), "json: {json}");
+        assert_eq!(
+            json["reason"], "provider_error:model_unavailable:gpt-6.3-astra",
+            "json: {json}\nevents: {events:#?}"
+        );
+        assert_eq!(json["stop_reason"], json["reason"], "json: {json}");
+        assert!(
+            json["provider_error"]
+                .as_str()
+                .is_some_and(|text| text.contains(REASON)),
+            "json: {json}"
+        );
+        assert_eq!(json.get("last_reply"), Some(&Value::Null), "json: {json}");
+        let kept: Vec<_> = events
+            .iter()
+            .filter(|event| event.content.contains(REASON))
+            .collect();
+        assert_eq!(kept.len(), 1, "events: {events:#?}");
+        // Shown in the terminal even with ordinary system rows hidden.
+        assert!(kept[0].is_provider_health_notice(), "{:#?}", kept[0]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.content.contains("unrecognized stream event")),
+            "events: {events:#?}"
+        );
+        inst.stop();
+    }
+
+    #[test]
+    fn a_process_error_carries_no_credential_into_the_record_or_the_log() {
+        // Built here so no file in the tree holds a key-shaped literal.
+        let api_key = format!("sk-proj-{}", "FaKe0".repeat(8));
+        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let scratch = disk_scratch();
+        let mut inst = Instance::start(scratch.path(), "fake-key");
+        let script = format!(
+            r#"#!/bin/sh
+echo "unexpected status 401 Unauthorized: Incorrect API key provided: {api_key} ({aws_key})" >&2
+exit 1
+"#
+        );
+        let (out, json, events) = run_stand_in(&inst, scratch.path(), "Claude", &script);
+
+        assert_eq!(out.status.code(), Some(EXIT_FAILED), "json: {json}");
+        let session: Value = inst
+            .client()
+            .read("GetSession", json!({ "session_id": json["session_id"] }));
+        let daemon_log = inst.stderr();
+        inst.stop();
+        let mut seen = vec![
+            ("result", String::from_utf8_lossy(&out.stdout).into_owned()),
+            (
+                "caller stderr",
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ),
+            (
+                "events",
+                serde_json::to_string(&events).expect("events json"),
+            ),
+            ("session row", session.to_string()),
+            ("daemon log", daemon_log),
+        ];
+        for name in ["seed.db", "seed.db-wal"] {
+            if let Ok(bytes) = fs::read(inst.home.join(name)) {
+                seen.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+        for (place, text) in seen {
+            for key in [&api_key, &aws_key] {
+                assert!(!text.contains(key.as_str()), "a fake key is in the {place}");
+            }
+        }
+        assert_eq!(
+            json["reason"], "provider_error:provider_auth_invalid",
+            "json: {json}\nevents: {events:#?}"
+        );
+        assert!(
+            json["provider_error"]
+                .as_str()
+                .is_some_and(|text| text.contains("Incorrect API key provided: [REDACTED]")),
+            "json: {json}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_event_type_is_counted_and_named_once() {
+        let scratch = disk_scratch();
+        for provider in ["Claude", "Codex"] {
+            let dir = make_runs_dir(scratch.path(), provider);
+            let mut inst = Instance::start(&dir, "unknown-event");
+            let (start, end) = if provider == "Claude" {
+                (
+                    r#"{"type":"system","subtype":"init","session_id":"native-9761","model":"stand-in"}"#
+                        .to_string(),
+                    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"reply","session_id":"native-9761"}"#,
+                )
+            } else {
+                (
+                    format!(r#"{{"type":"thread.started","thread_id":"{THREAD}"}}"#),
+                    r#"{"type":"item.completed","item":{"type":"agent_message","text":"reply"}}
+{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}"#,
+                )
+            };
+            let script = format!(
+                r#"#!/bin/sh
+[ "$1" = exec ] && cat >/dev/null
+cat <<'EOF'
+{start}
+{{"type":"brand_new_event","note":"one"}}
+{{"type":"brand_new_event","note":"two"}}
+{{"type":"brand_new_event","note":"three"}}
+{end}
+EOF
+"#
+            );
+            let (_, json, events) = run_stand_in(&inst, &dir, provider, &script);
+
+            assert_eq!(json["last_reply"], "reply", "json: {json}\n{events:#?}");
+            assert_eq!(json.get("provider_error"), Some(&Value::Null), "{json}");
+            let named: Vec<_> = events
+                .iter()
+                .filter(|event| event.content.contains("unrecognized stream event"))
+                .collect();
+            assert_eq!(named.len(), 1, "{provider}: {events:#?}");
+            assert!(
+                named[0].content.contains("\"brand_new_event\" (3 events)"),
+                "{provider}: {:?}",
+                named[0].content
+            );
+            inst.stop();
+        }
+    }
+}
+
 // #1678: the macOS CLI finds its login only when USER is set, so the scrubbed
 // real-mode environment has to keep the caller's value. Both checks stop before
 // a provider launch, which would copy the operator's login into a sandbox.

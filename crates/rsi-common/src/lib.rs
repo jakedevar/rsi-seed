@@ -144,6 +144,7 @@ pub mod outbound_guard; // #6864: fail-closed check on every RSI-to-GitHub write
 pub mod plan_targets;
 pub mod portfolio_delegation;
 pub mod portfolio_nodes;
+pub mod process_error;
 pub mod project_files;
 pub mod prompt_compile;
 pub mod prompt_files;

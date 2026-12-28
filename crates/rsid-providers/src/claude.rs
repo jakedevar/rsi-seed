@@ -1597,19 +1597,16 @@ impl ClaudeClient {
                         }
                     }
                     Err(e) => {
-                        // #9635: Redact any live session bearer before logging or surfacing unparsed stdout.
-                        let safe_line =
-                            rsi_common::session_token_redaction::redact_session_tokens(&line);
-                        let raw_error = e.to_string();
-                        let safe_error =
-                            rsi_common::session_token_redaction::redact_session_tokens(&raw_error);
+                        // #9635/#9761: Redact credentials before logging or surfacing unparsed stdout.
+                        let safe_line = rsi_common::process_error::redact(&line);
+                        let safe_error = rsi_common::process_error::redact(&e.to_string());
                         tracing::warn!(line = %safe_line, error = %safe_error, "Failed to parse stream event");
                         // Send a synthetic error event so TUI can display it
                         let error_event = StreamEvent {
                             event_type: "parse_error".to_string(),
                             data: serde_json::json!({
-                                "error": safe_error.as_ref(),
-                                "raw_line": safe_line.as_ref(),
+                                "error": safe_error,
+                                "raw_line": safe_line,
                             }),
                         };
                         if event_tx.send(error_event).await.is_err() {
@@ -1655,9 +1652,8 @@ impl ClaudeClient {
                     };
                     if stderr_notice::is_untrusted_workspace_allow_notice(&line) {
                         // #7558: the outcome every launch intends; not a diagnostic.
-                        // #9635: Redact any live session bearer before emitting stderr diagnostics.
-                        let safe_line =
-                            rsi_common::session_token_redaction::redact_session_tokens(&line);
+                        // #9635/#9761: Redact credentials before logging stderr.
+                        let safe_line = rsi_common::process_error::redact(&line);
                         tracing::debug!(line = %safe_line, "Claude CLI stderr: project allow rules ignored in an untrusted sandbox");
                         continue;
                     }
@@ -1665,7 +1661,9 @@ impl ClaudeClient {
                         // #9635: Redact any live session bearer before emitting stderr diagnostics or synthetic events.
                         let safe_line =
                             rsi_common::session_token_redaction::redact_session_tokens(&line);
-                        tracing::warn!(line = %safe_line, "Claude CLI stderr");
+                        // #9761: the log takes the full redaction; the error
+                        // event is redacted whole when it becomes a row.
+                        tracing::warn!(line = %rsi_common::process_error::redact(&line), "Claude CLI stderr");
                         let separator = usize::from(!stderr_lines.is_empty());
                         let next_bytes = stderr_bytes
                             .saturating_add(separator)

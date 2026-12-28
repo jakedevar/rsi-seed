@@ -1170,9 +1170,8 @@ impl CodexClient {
                     }
                     Err(e) => {
                         let raw_line = bounded_codex_transcript_field(&line, 8 * 1024);
-                        // #9635: Redact any live session bearer before logging or surfacing unparsed Codex stdout.
-                        let safe_line =
-                            rsi_common::session_token_redaction::redact_session_tokens(&raw_line);
+                        // #9635/#9761: Redact credentials before logging or surfacing unparsed Codex stdout.
+                        let safe_line = rsi_common::process_error::redact(&raw_line);
                         tracing::warn!(line = %safe_line, error = %e, "Failed to parse Codex JSONL event");
                         let error_event = StreamEvent {
                             event_type: "process_error".to_string(),
@@ -1229,9 +1228,8 @@ impl CodexClient {
                         continue;
                     }
                     if let Some(reason) = codex_stderr_suppression_reason(trimmed) {
-                        // #9635: Redact any live session bearer before logging suppressed Codex stderr.
-                        let safe_trimmed =
-                            rsi_common::session_token_redaction::redact_session_tokens(trimmed);
+                        // #9635/#9761: Redact credentials before logging suppressed Codex stderr.
+                        let safe_trimmed = rsi_common::process_error::redact(trimmed);
                         tracing::debug!(
                             line = %safe_trimmed,
                             reason,
@@ -1272,10 +1270,8 @@ impl CodexClient {
                             .enumerate()
                             .map(|(index, line)| line.len() + usize::from(index > 0))
                             .sum();
-                        // #9635: Redact any live session bearer before logging or emitting fatal Codex stderr.
-                        let safe_error =
-                            rsi_common::session_token_redaction::redact_session_tokens(&error)
-                                .into_owned();
+                        // #9635/#9761: Redact credentials before logging or emitting fatal Codex stderr.
+                        let safe_error = rsi_common::process_error::redact(&error);
                         tracing::error!(
                             line = %safe_error,
                             "Codex CLI rollout recorder exhausted storage"
@@ -1326,9 +1322,8 @@ impl CodexClient {
 
                 let diagnostic = summarize_codex_stderr_records(&remaining);
                 for record in &remaining {
-                    // #9635: Redact any live session bearer before logging Codex stderr.
-                    let safe_record =
-                        rsi_common::session_token_redaction::redact_session_tokens(record);
+                    // #9635/#9761: Redact credentials before logging Codex stderr.
+                    let safe_record = rsi_common::process_error::redact(record);
                     tracing::warn!(line = %safe_record, "Codex CLI stderr");
                 }
 
@@ -4273,10 +4268,8 @@ fn map_codex_json_to_stream_event_inner(
             let message = match value.get("message").and_then(|v| v.as_str()) {
                 Some(msg) => msg.to_string(),
                 None => {
-                    // #9635: Redact any live session bearer before logging raw Codex error payloads.
-                    let raw_value = value.to_string();
-                    let safe_value =
-                        rsi_common::session_token_redaction::redact_session_tokens(&raw_value);
+                    // #9635/#9761: Redact credentials before logging raw Codex error payloads.
+                    let safe_value = rsi_common::process_error::redact(&value.to_string());
                     tracing::warn!(value = %safe_value, "Codex 'error' event missing 'message' field");
                     "Codex emitted error event with no message field".to_string()
                 }
@@ -4360,17 +4353,16 @@ fn map_codex_json_to_stream_event_inner(
             None
         }
         _ => {
-            // #9635: Redact any live session bearer before logging unrecognized Codex events.
-            let safe_event_type =
-                rsi_common::session_token_redaction::redact_session_tokens(event_type);
-            let raw_value = value.to_string();
-            let safe_value = rsi_common::session_token_redaction::redact_session_tokens(&raw_value);
+            // #9635/#9761: Redact credentials before logging unrecognized Codex events.
+            let safe_event_type = rsi_common::process_error::redact(event_type);
+            let safe_value = rsi_common::process_error::redact(&value.to_string());
             tracing::warn!(
                 event_type = %safe_event_type,
                 value = %safe_value,
                 "Codex CLI: unrecognized event type — please update map_codex_json_to_stream_event"
             );
-            None
+            // #9761: the CLI path forwards the name, so the turn counts it.
+            classify_cli_usage_limit.then(|| crate::provider::unrecognized_event(event_type))
         }
     }
 }
@@ -7121,13 +7113,22 @@ done
     }
 
     #[test]
-    fn test_unknown_event_type_returns_none() {
+    fn test_unknown_event_type_is_forwarded_by_name() {
         let value = serde_json::json!({
             "type": "some_future_event",
             "foo": "bar",
         });
         let mut thread_id = Some("thread-unk".to_string());
-        assert!(map_codex_json_to_stream_event(&value, &mut thread_id).is_none());
+        let event = map_codex_json_to_stream_event(&value, &mut thread_id).unwrap();
+        assert_eq!(
+            event.event_type,
+            crate::provider::UNRECOGNIZED_PROVIDER_EVENT
+        );
+        assert_eq!(
+            event.data,
+            serde_json::json!({ "type": "some_future_event" })
+        );
+        assert!(map_app_server_compatible_event(&value, &mut thread_id).is_none());
     }
 
     #[test]

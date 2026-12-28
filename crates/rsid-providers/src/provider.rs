@@ -10,6 +10,18 @@ use rsid_store::model_control::ModelExecutionCapability;
 use rsid_store::model_control::call_control::ModelCallSettlement;
 pub(crate) use rsid_store::store_support::provider_settings::ApprovalDecision;
 
+/// Marks a provider event whose type its adapter does not know (#9761).
+pub const UNRECOGNIZED_PROVIDER_EVENT: &str = "unrecognized_provider_event";
+
+/// An adapter forwards only the name of a type it does not know, so the turn
+/// can count it.
+pub fn unrecognized_event(event_type: &str) -> StreamEvent {
+    StreamEvent {
+        event_type: UNRECOGNIZED_PROVIDER_EVENT.to_string(),
+        data: serde_json::json!({ "type": event_type }),
+    }
+}
+
 /// A recoverable diagnostic for an oversized CLI stdout frame. The bounded
 /// reader has drained that frame and can continue with the next event.
 pub fn stdout_line_truncated_event(limit: usize) -> StreamEvent {

@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::agent_session_events::is_provider_diagnostic_metadata;
 use crate::identity;
+use crate::process_error::STOP_REASON_METADATA_KEY;
 use crate::rpc::RpcResponse;
 use crate::seed_policy::SEED_POLICY_MODEL_MAX_BYTES;
 use crate::types::{ConversationEvent, SessionProvider, SessionStatus};
@@ -187,6 +189,9 @@ pub struct RunSessionOutput {
     pub provider: SessionProvider,
     pub model: Option<String>,
     pub stop_reason: Option<String>,
+    /// #9761: the provider's own error for a run that did not complete.
+    #[serde(default)]
+    pub provider_error: Option<String>,
     pub num_turns: Option<u32>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -865,38 +870,52 @@ fn event_marked_truncated(ev: &ConversationEvent) -> Option<String> {
     None
 }
 
-fn fetch_last_reply_outcome(
+/// The session's stored events, or why they could not be read.
+fn fetch_events(
     transport: &mut dyn RpcTransport,
     session_id: Uuid,
-) -> (Option<String>, ReplyStatus, Option<String>) {
-    let value = match rpc_call(
+) -> Result<Vec<ConversationEvent>, String> {
+    let value = rpc_call(
         transport,
         "GetConversation",
         json!({ "session_id": session_id }),
         CONVERSATION_RPC_TIMEOUT,
-    ) {
-        Ok(value) => value,
-        Err(err) => {
-            let detail = match err {
-                RunSessionError::Usage(m)
-                | RunSessionError::PathRefused(m)
-                | RunSessionError::Rpc(m)
-                | RunSessionError::Transport(m) => m,
-                RunSessionError::Help => "unavailable".to_string(),
-            };
-            return (None, ReplyStatus::Unavailable, Some(detail));
-        }
-    };
-    let events: Vec<ConversationEvent> = match serde_json::from_value(value) {
-        Ok(events) => events,
-        Err(err) => {
-            return (
-                None,
-                ReplyStatus::Unavailable,
-                Some(format!("GetConversation returned invalid events: {err}")),
-            );
-        }
-    };
+    )
+    .map_err(|err| match err {
+        RunSessionError::Usage(m)
+        | RunSessionError::PathRefused(m)
+        | RunSessionError::Rpc(m)
+        | RunSessionError::Transport(m) => m,
+        RunSessionError::Help => "unavailable".to_string(),
+    })?;
+    serde_json::from_value(value)
+        .map_err(|err| format!("GetConversation returned invalid events: {err}"))
+}
+
+/// #9761: the text of the `process_error` row that names `stop_reason`, else of
+/// the last one that ended the turn, else of the last one.
+fn provider_error_text(events: &[ConversationEvent], stop_reason: Option<&str>) -> Option<String> {
+    events
+        .iter()
+        .filter_map(|ev| {
+            let metadata = ev.metadata.as_deref()?;
+            if !is_provider_diagnostic_metadata(Some(metadata)) {
+                return None;
+            }
+            let named = metadata.get(STOP_REASON_METADATA_KEY)?.as_str();
+            let terminal = metadata.get("terminal").and_then(Value::as_bool);
+            Some((
+                (named == stop_reason, terminal == Some(true), ev.sequence),
+                ev,
+            ))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, ev)| ev.content.clone())
+}
+
+fn last_reply_outcome(
+    events: &[ConversationEvent],
+) -> (Option<String>, ReplyStatus, Option<String>) {
     let Some(ev) = events.iter().rev().find(|ev| ev.is_agent_reply()) else {
         return (
             None,
@@ -1213,7 +1232,15 @@ pub fn execute_with_stop_flag(
     };
 
     let wall_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (last_reply, reply_status, reply_detail) = fetch_last_reply_outcome(transport, session_id);
+    let events = fetch_events(transport, session_id);
+    let (last_reply, reply_status, reply_detail) = match &events {
+        Ok(events) => last_reply_outcome(events),
+        Err(detail) => (None, ReplyStatus::Unavailable, Some(detail.clone())),
+    };
+    let provider_error = events
+        .ok()
+        .filter(|_| observed.status != SessionStatus::Completed)
+        .and_then(|events| provider_error_text(&events, observed.stop_reason.as_deref()));
     let (exit_code, reason, timed_out) = classify_outcome(&observed, stop_outcome);
     let usage = observed.usage;
     let output = RunSessionOutput {
@@ -1227,6 +1254,7 @@ pub fn execute_with_stop_flag(
         provider: observed.provider,
         model: observed.model.or_else(|| req.model.clone()),
         stop_reason: observed.stop_reason,
+        provider_error,
         num_turns: usage.num_turns,
         // Stream totals can survive interruption even without a final provider result.
         input_tokens: usage.total_prompt_tokens.or(usage.input_tokens).or(usage.total_input_tokens),
@@ -1625,6 +1653,35 @@ mod tests {
         assert_eq!(launch_call.1["provider"], "Antigravity");
         assert_eq!(launch_call.1["model"], "gemini-4-neon-high");
         assert_eq!(launch_call.1["effort"], "high");
+    }
+
+    #[test]
+    fn the_provider_error_is_the_row_that_names_the_stop_reason() {
+        let row = |sequence: i32, content: &str, terminal: bool, stop_reason: &str| {
+            let mut event: ConversationEvent = serde_json::from_value(json!({
+                "id": 0, "session_id": Uuid::nil(), "sequence": sequence,
+                "event_type": "System", "role": null, "content": content,
+                "tool_name": null, "created_at": "2026-12-27T00:00:00Z"
+            }))
+            .unwrap();
+            event.metadata = Some(Box::new(crate::process_error::metadata(
+                "codex_event",
+                terminal,
+                stop_reason,
+            )));
+            event
+        };
+        let events = [
+            row(1, "named", true, "provider_error:a"),
+            row(2, "later warning", false, "provider_error:b"),
+        ];
+        for stop_reason in ["provider_error:a", "turn_wall_timeout"] {
+            let found = provider_error_text(&events, Some(stop_reason));
+            assert_eq!(found.as_deref(), Some("named"), "{stop_reason}");
+        }
+        let found = provider_error_text(&events, Some("provider_error:b"));
+        assert_eq!(found.as_deref(), Some("later warning"));
+        assert_eq!(provider_error_text(&[], None), None);
     }
 
     #[test]
