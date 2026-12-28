@@ -134,8 +134,6 @@ fn daemon(base: &Path, name: &str, interval: Option<&str>) -> Instance {
     let env = interval
         .map(|secs| vec![(INTERVAL_ENV.to_string(), secs.to_string())])
         .unwrap_or_default();
-    let mut env: Vec<(String, String)> = env;
-    env.push(("TMPDIR".into(), base.display().to_string())); // LOCAL ONLY
     let one = Instance::start_with_env(base, name, env);
     one.install_provider(STAND_IN);
     for bin in ["codex", "agy"] {
