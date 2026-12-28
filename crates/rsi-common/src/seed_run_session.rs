@@ -67,6 +67,15 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 
+/// `owner_stop_secs`, a bound of an own-daemon run.
+///
+/// It is how long `seedd` may take to exit once it has to stop, and how long past
+/// the run's time limit it leaves this driver to interrupt and report before it
+/// ends the run itself.
+pub const DEFAULT_OWNER_STOP_SECS: u64 = 30;
+pub const MIN_OWNER_STOP_SECS: u64 = 5;
+pub const MAX_OWNER_STOP_SECS: u64 = 300;
+
 pub const DEFAULT_POLL_MS: u64 = 200;
 pub const MIN_POLL_MS: u64 = 20;
 pub const MAX_POLL_MS: u64 = 5_000;
@@ -136,6 +145,7 @@ pub struct RunSessionConfigFile {
     pub poll_ms: Option<u64>,
     pub tag: Option<String>,
     pub expect_daemon_pid: Option<u32>,
+    pub owner_stop_secs: Option<u64>,
 }
 
 /// Raw parsed CLI flags prior to merging with `--config` and typed validation.
@@ -194,6 +204,16 @@ pub struct RunSessionOutput {
     pub cache_read_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub wall_time_ms: u64,
+}
+
+/// What `--describe-provider` prints: everything an own-daemon run needs to know
+/// before it starts its daemon.
+#[derive(Debug, Serialize)]
+struct OwnRunDescription {
+    #[serde(flatten)]
+    provider: ProviderDescription,
+    daemon_run_limit_secs: u64,
+    daemon_stop_within_secs: u64,
 }
 
 /// Offline provider metadata emitted by `--describe-provider`.
@@ -436,9 +456,27 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
 
 fn load_config_file(path: &Path) -> Result<RunSessionConfigFile, RunSessionError> {
     let text = read_bounded_utf8(path, MAX_CONFIG_BYTES, "config file")?;
-    serde_json::from_str::<RunSessionConfigFile>(&text).map_err(|err| {
+    let config = serde_json::from_str::<RunSessionConfigFile>(&text).map_err(|err| {
         RunSessionError::Usage(format!("invalid config file `{}`: {err}", path.display()))
-    })
+    })?;
+    if let Some(secs) = config.owner_stop_secs
+        && !(MIN_OWNER_STOP_SECS..=MAX_OWNER_STOP_SECS).contains(&secs)
+    {
+        return Err(RunSessionError::Usage(format!(
+            "`owner_stop_secs` must be between {MIN_OWNER_STOP_SECS} and {MAX_OWNER_STOP_SECS}"
+        )));
+    }
+    Ok(config)
+}
+
+fn resolve_timeout_secs(raw: Option<u64>) -> Result<u64, RunSessionError> {
+    let secs = raw.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs) {
+        return Err(RunSessionError::Usage(format!(
+            "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds"
+        )));
+    }
+    Ok(secs)
 }
 
 fn resolve_provider(raw: Option<String>) -> Result<SessionProvider, RunSessionError> {
@@ -618,15 +656,7 @@ fn validate_flags(flags: CliFlags) -> Result<ValidatedRunSession, RunSessionErro
         None => None,
     };
 
-    let timeout_secs = flags
-        .timeout_secs
-        .or(config.timeout_secs)
-        .unwrap_or(DEFAULT_TIMEOUT_SECS);
-    if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
-        return Err(RunSessionError::Usage(format!(
-            "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds"
-        )));
-    }
+    let timeout_secs = resolve_timeout_secs(flags.timeout_secs.or(config.timeout_secs))?;
 
     let poll_ms = flags.poll_ms.or(config.poll_ms).unwrap_or(DEFAULT_POLL_MS);
     if !(MIN_POLL_MS..=MAX_POLL_MS).contains(&poll_ms) {
@@ -1318,7 +1348,16 @@ fn run_describe_provider(
         Ok(provider) => provider,
         Err(error) => return report_error(error, stderr),
     };
-    let desc = describe_provider(provider);
+    let timeout_secs = match resolve_timeout_secs(flags.timeout_secs.or(config.timeout_secs)) {
+        Ok(secs) => secs,
+        Err(error) => return report_error(error, stderr),
+    };
+    let stop_secs = config.owner_stop_secs.unwrap_or(DEFAULT_OWNER_STOP_SECS);
+    let desc = OwnRunDescription {
+        provider: describe_provider(provider),
+        daemon_run_limit_secs: timeout_secs + stop_secs,
+        daemon_stop_within_secs: stop_secs,
+    };
     match serde_json::to_string(&desc) {
         Ok(line) => {
             if let Err(err) = writeln!(stdout, "{line}") {
@@ -1524,6 +1563,37 @@ mod tests {
             bad_cfg.to_str().unwrap()
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn describe_gives_an_own_daemon_its_bounds() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let path = config.path().to_str().unwrap();
+        let describe = |json: &str, extra: &[&str]| {
+            std::fs::write(path, json).unwrap();
+            let mut args = words(&["--describe-provider", "--config", path]);
+            args.extend(words(extra));
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let code = cli_main(&args, std::io::empty(), &mut stdout, &mut stderr);
+            let out: Value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
+            let bounds = (
+                out["daemon_run_limit_secs"].as_u64(),
+                out["daemon_stop_within_secs"].as_u64(),
+            );
+            (code, bounds)
+        };
+
+        assert_eq!(describe("{}", &[]), (EXIT_COMPLETED, (Some(150), Some(30))));
+        let set = r#"{"timeout_secs": 100, "owner_stop_secs": 7}"#;
+        assert_eq!(describe(set, &[]), (EXIT_COMPLETED, (Some(107), Some(7))));
+        assert_eq!(
+            describe(set, &["--timeout", "3"]),
+            (EXIT_COMPLETED, (Some(10), Some(7)))
+        );
+        for refused in [r#"{"owner_stop_secs": 4}"#, r#"{"owner_stop_secs": 301}"#] {
+            assert_eq!(describe(refused, &[]).0, EXIT_ERROR, "{refused}");
+        }
+        assert_eq!(describe("{}", &["--timeout", "0"]).0, EXIT_ERROR);
     }
 
     #[test]
