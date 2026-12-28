@@ -33,7 +33,10 @@ allocate a pseudo-terminal or create the nested sandbox needed by some tests.
 Its fence also denies writes to `/tmp` and `/var/tmp`; some scripts and tests
 still use those paths directly. Socket tests that use a short `/tmp` path may
 also fail if moved to a long session `TMPDIR`, because Unix socket paths have
-a small length limit.
+a small length limit. The export rehearsals also refuse to run Cargo when a
+parent of their scratch directory contains a Cargo configuration; the session
+`TMPDIR` inside this checkout has the repository's `.cargo/config.toml` as a
+parent.
 
 ## Try it offline
 
