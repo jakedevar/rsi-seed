@@ -73,6 +73,7 @@ case "$0" in
     printf 'ready\n' > "$dir/ready-$sid-$n.txt"
     emitted=0
     while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do
+      [ -d "$dir" ] || exit 1
       next=$((emitted + 1))
       if [ -e "$dir/emit-$sid-$n-$next" ]; then
         emitted=$next
@@ -96,6 +97,7 @@ case "$0" in
     printf 'ready\n' > "$dir/ready-$sid-$n.txt"
     emitted=0
     while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do
+      [ -d "$dir" ] || exit 1
       next=$((emitted + 1))
       if [ -e "$dir/emit-$sid-$n-$next" ]; then
         emitted=$next
@@ -158,6 +160,7 @@ case "$0" in
       printf 'ready\n' > "$PWD/.s6d-ready"
       ran_post=0
       while [ ! -e "$PWD/.s6d-release" ]; do
+        [ -d "$PWD" ] || exit 1
         if [ -e "$PWD/.s6d-run-post" ] && [ "$ran_post" -eq 0 ]; then
           ran_post=1
           post_cmd="$(cat "$PWD/.s6d-post-cmd.txt")"
@@ -1968,4 +1971,14 @@ fn fenced_landlock_trusted_0700_installs_and_runs_hook_while_0777_skips_and_deni
         "expected graceful skip warning in untrusted stderr:\n{untrusted_stderr}"
     );
     assert!(untrusted.stop().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_s6d_stand_ins_end_with_their_directory_9732() {
+    let hold = support::assert_hold_ends_with_its_directory;
+    for name in ["claude", "codex"] {
+        hold(name, S6D_PROVIDER, &["hold"], &[]);
+    }
+    hold("claude", S6D_FENCED_PROVIDER, &["FENCED_HOLD"], &[]);
 }

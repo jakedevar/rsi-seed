@@ -96,7 +96,7 @@ printf 'ready\n' > "$dir/ready-$sid-$n.txt"
 case "$prompt" in *AUTO_FINISH*)
   ;;
 *)
-  while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/drop-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do sleep 0.03; done
+  while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/drop-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do [ -d "$dir" ] || exit 1; sleep 0.03; done
   if [ -e "$dir/drop-$sid-$n" ]; then
     printf 'exited\n' > "$dir/exited-$sid-$n.txt"
     exit 0

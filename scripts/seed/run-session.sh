@@ -449,10 +449,16 @@ if [[ $mode == stand-in && ${SEED_RUN_INNER:-0} == 1 ]]; then
     home=${SEED_RUN_HOME:?missing SEED_RUN_HOME}
     if [[ $os == Darwin ]]; then
         [[ $HOME == "$root/user" ]] || die "Missing stand-in isolation"
+        # macOS cannot unshare the network, so a provider with no CLI to stand
+        # in for (Local, Harness) could reach a real endpoint.
+        [[ -n $primary_cli ]] || die "No offline stand-in on macOS for provider $effective_provider"
         for prov in "${mask_clis[@]}"; do
-            if [[ $prov != "$primary_cli" ]] && PATH="$tools:/usr/bin:/bin" type -P "$prov" >/dev/null 2>&1; then
+            [[ $prov != "$primary_cli" ]] || continue
+            found=$(PATH="$tools:/usr/bin:/bin" type -P "$prov") || continue
+            # #9737: this script writes its own stand-in claude for every
+            # provider; any other provider CLI is a real one.
+            [[ $found == "$tools/claude" ]] ||
                 die "Refusing real provider CLI on stand-in PATH: $prov"
-            fi
         done
     else
         [[ $HOME == "$root/user" && ! -e $runtime/bus ]] || die "Missing stand-in mask"

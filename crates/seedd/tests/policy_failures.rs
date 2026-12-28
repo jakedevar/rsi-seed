@@ -64,7 +64,7 @@ case "$prompt" in
   *HOLD_TURN*)
     printf '%s' "${SEED_SESSION_TOKEN:-}" > "$dir/token"
     printf '%s' "${SEED_MODEL_INVOCATION_ID:-}" > "$dir/inv"
-    while [ ! -e "$dir/release" ]; do sleep 0.05; done
+    while [ ! -e "$dir/release" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
     ;;
 esac
 printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"total_cost_usd":0.01,"result":"done","session_id":"%s"}\n' "$native"

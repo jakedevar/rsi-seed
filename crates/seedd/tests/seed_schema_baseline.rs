@@ -71,7 +71,7 @@ case "$prompt" in
     exit 0 ;;
   *BASELINE_HOLD*)
     echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"holding-for-interrupt"}]}}'
-    while [ ! -e .release-hold ]; do sleep 0.05; done
+    while [ ! -e .release-hold ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done
     printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"total_cost_usd":0.01,"result":"done","session_id":"%s"}\n' "$native"
     exit 0 ;;
 esac

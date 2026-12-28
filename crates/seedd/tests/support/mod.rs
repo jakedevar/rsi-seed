@@ -120,7 +120,7 @@ printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model"
 case "$prompt" in *FAKE_CLAUDE_TOOL_UNTRACKED_RESULT*)
   printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"running unnamed tool"},{"type":"tool_use","name":"Bash","input":{"command":"unnamed-build"}}]}}'
   printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_untracked","content":"unrelated result"}]}}'
-  while [ ! -e "$dir/release_tool" ]; do sleep 0.05; done
+  while [ ! -e "$dir/release_tool" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
   printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"unnamed build ok"}]}}'
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"unnamed tool done (call %s)"}]}}\n' "$n"
   printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":2,"total_cost_usd":0.0125,"result":"done","session_id":"%s"}\n' "$native"
@@ -128,7 +128,7 @@ case "$prompt" in *FAKE_CLAUDE_TOOL_UNTRACKED_RESULT*)
 esac
 case "$prompt" in *FAKE_CLAUDE_TOOL_HOLD*)
   printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"running long tool"},{"type":"tool_use","id":"toolu_long","name":"Bash","input":{"command":"long-build"}}]}}'
-  while [ ! -e "$dir/release_tool" ]; do sleep 0.05; done
+  while [ ! -e "$dir/release_tool" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
   printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_long","content":"build ok"}]}}'
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"tool done (call %s)"}]}}\n' "$n"
   printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":2,"total_cost_usd":0.0125,"result":"done","session_id":"%s"}\n' "$native"
@@ -137,18 +137,19 @@ esac
 printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"considering"},{"type":"text","text":"PONG from the stand-in provider"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"true"}}]}}'
 printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}'
 case "$prompt" in *FAKE_CLAUDE_TWO_STAGE*)
-  while [ ! -e "$dir/release1" ]; do sleep 0.05; done
+  while [ ! -e "$dir/release1" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"second stage (call %s)"}]}}\n' "$n"
-  while [ ! -e "$dir/release2" ]; do sleep 0.05; done;;
+  while [ ! -e "$dir/release2" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done;;
 esac
 case "$prompt" in *FAKE_CLAUDE_CHATTER*)
   while [ ! -e "$dir/release" ]; do
+    [ -d "$dir" ] || exit 1
     printf '%s\n' '{"type":"content_block_delta","delta":{"type":"text_delta","text":"."}}'
     sleep 0.35
   done;;
 esac
 case "$prompt" in *FAKE_CLAUDE_HOLD*)
-  while [ ! -e "$dir/release" ]; do sleep 0.1; done;;
+  while [ ! -e "$dir/release" ]; do [ -d "$dir" ] || exit 1; sleep 0.1; done;;
 esac
 safe_prompt=$(printf '%s' "$prompt" | tr '\r\n' '  ' | sed 's/\\/\\\\/g; s/"/\\"/g')
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done (call %s): %s"}]}}\n' "$n" "$safe_prompt"
@@ -551,6 +552,9 @@ say "FACT claude_config_dir=${CLAUDE_CONFIG_DIR:-}"
 say "FACT cargo_target_dir=${CARGO_TARGET_DIR:-}"
 say "FACT seed_home=${SEED_HOME:-}"
 say "FACT no_new_privs=$(grep -s NoNewPrivs /proc/self/status | tr -d ' \t')"
+if [ -x /usr/bin/sandbox-exec ]; then
+  if /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then say "FACT seatbelt=open"; else say "FACT seatbelt=confined"; fi
+fi
 say "FACT cgroup=$(cat /proc/self/cgroup 2>&1)"
 say "FACT git_branch=$(git rev-parse --abbrev-ref HEAD 2>&1)"
 say "FACT git_head=$(git log -1 --format=%s 2>&1)"
@@ -565,7 +569,7 @@ if [ -r "$dir/probes" ]; then
   done < "$dir/probes"
 fi
 case "$prompt" in *FAKE_CLAUDE_HOLD*)
-  while [ ! -e "$dir/release" ]; do sleep 0.1; done;;
+  while [ ! -e "$dir/release" ]; do [ -d "$dir" ] || exit 1; sleep 0.1; done;;
 esac
 say "done: $prompt"
 printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":1,"total_cost_usd":0.01,"result":"done","session_id":"%s"}\n' "$native"
@@ -659,6 +663,27 @@ pub fn disk_scratch() -> tempfile::TempDir {
     scratch
 }
 
+/// A private directory on a disk for a run-session test's `SEED_RUN_TMPDIR`,
+/// short on purpose. The launcher adds `seed-run.XXXXXXXX/home` below it, the
+/// fence canary adds `worker-isolation-canary/<12 hex>/o/s.sock` below that,
+/// and macOS refuses a socket path of SUN_LEN (104) bytes or more. A user
+/// whose home is long meets the same limit (hub #9741); this only keeps the
+/// tests' own paths under it.
+pub fn runs_scratch() -> tempfile::TempDir {
+    let base = if cfg!(target_os = "macos") {
+        "/private/var/tmp"
+    } else {
+        "/var/tmp"
+    };
+    let runs = tempfile::Builder::new()
+        .prefix("sr-")
+        .tempdir_in(base)
+        .expect("a scratch directory under /var/tmp");
+    std::fs::set_permissions(runs.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700");
+    runs
+}
+
 #[cfg(target_os = "linux")]
 pub fn on_memory_filesystem(path: &Path) -> bool {
     let filesystem = nix::sys::statfs::statfs(path).expect("statfs of the path");
@@ -714,6 +739,21 @@ pub fn skip_if_already_seatbelt_confined(test_name: &str) -> bool {
 pub fn skip_if_already_seatbelt_confined(_test_name: &str) -> bool {
     false
 }
+
+/// The fact a fenced stand-in states about itself, and its value: Landlock
+/// sets `no_new_privs`; under Seatbelt a second profile cannot be applied.
+pub const CONFINED_FACT: (&str, &str) = if cfg!(target_os = "macos") {
+    ("seatbelt", "confined")
+} else {
+    ("no_new_privs", "NoNewPrivs:1")
+};
+
+/// What a file the fence denies reads as: Landlock gives EACCES, Seatbelt EPERM.
+pub const FENCE_DENIAL: &str = if cfg!(target_os = "macos") {
+    "Operation not permitted"
+} else {
+    "Permission denied"
+};
 
 // #1635: macOS forbids nested Seatbelt profiles inside already-confined test runners, so enforce sandboxes are available only when unconfined.
 pub fn enforce_sandbox_available() -> bool {
@@ -1583,4 +1623,129 @@ fn stand_in_reap_state(recorded: RecordedStandIn) -> StandInState {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn stand_in_reap_state(_recorded: RecordedStandIn) -> StandInState {
     StandInState::Recycled
+}
+
+/// #9732: every process whose command line carries exactly `--home <home>`.
+#[cfg(target_os = "linux")]
+fn processes_on_home(home: &Path) -> Vec<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    let home = home.as_os_str().as_bytes();
+    all_pids()
+        .filter(|pid| {
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let args: Vec<&[u8]> = line.split(|byte| *byte == 0).collect();
+            args.windows(2)
+                .any(|pair| pair[0] == b"--home" && pair[1] == home)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> impl Iterator<Item = i32> {
+    std::fs::read_dir("/proc")
+        .expect("/proc")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+}
+
+/// #9732: wait, within a bound, until no process serves `home`, and return
+/// the ones that stayed.
+#[cfg(target_os = "linux")]
+pub fn left_on_home(home: &Path) -> Vec<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = processes_on_home(home);
+        if left.is_empty() || Instant::now() >= deadline {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// #9732: nothing serves `home` any more. `home` must be a directory this
+/// test made: what stayed is its own daemon and is killed before the failure.
+#[cfg(target_os = "linux")]
+pub fn assert_no_process_on_home(home: &Path) {
+    let left = left_on_home(home);
+    for pid in &left {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(*pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    assert!(left.is_empty(), "still on {}: {left:?}", home.display());
+}
+
+/// The state and parent of a process, from `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn stat_of(pid: i32) -> Option<(String, String, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (head, tail) = stat.rsplit_once(") ")?;
+    let comm = head.split_once(" (")?.1.to_owned();
+    let mut fields = tail.split_ascii_whitespace();
+    Some((
+        comm,
+        fields.next()?.to_owned(),
+        fields.next()?.parse().ok()?,
+    ))
+}
+
+/// #9732: run a stand-in provider from a directory of its own until it waits
+/// in a loop (it has a `sleep` child), delete that directory, and require it
+/// to exit within a bounded wait. `name` is the file the script reads from
+/// `$0`; `args` and the files in `present` choose the loop that holds it.
+#[cfg(target_os = "linux")]
+pub fn assert_hold_ends_with_its_directory(
+    name: &str,
+    script: &str,
+    args: &[&str],
+    present: &[&str],
+) {
+    use std::os::unix::process::CommandExt;
+    let scratch = disk_scratch();
+    let dir = scratch.path().join("stand-in");
+    std::fs::create_dir(&dir).expect("stand-in directory");
+    std::fs::write(dir.join(name), script).expect("stand-in script");
+    for file in present {
+        std::fs::write(dir.join(file), "").expect("file the script expects");
+    }
+    let mut child = Command::new("/bin/sh")
+        .arg(dir.join(name))
+        .args(args)
+        .current_dir(&dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("run the stand-in");
+    let pid = i32::try_from(child.id()).expect("pid");
+    // An unreaped leader keeps its group number, so the group signalled below
+    // is still the one this check started.
+    let within = |limit: Duration, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + limit;
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    };
+    let exited = || stat_of(pid).is_none_or(|(_, state, _)| state == "Z");
+    let waiting = || {
+        all_pids().any(|other| {
+            stat_of(other).is_some_and(|(comm, _, parent)| parent == pid && comm == "sleep")
+        })
+    };
+    let held = within(DAEMON_WAIT, &mut || waiting() || exited()) && !exited();
+    std::fs::remove_dir_all(&dir).expect("delete the stand-in directory");
+    let ended = within(Duration::from_secs(10), &mut || exited());
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    child.wait().expect("reap the stand-in");
+    assert!(held, "{name} {args:?} never waited in a loop");
+    assert!(ended, "{name} {args:?} still waits with its directory gone");
 }
