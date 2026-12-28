@@ -1622,6 +1622,29 @@ async fn run_turn(
     let mut in_flight_tools: HashSet<String> = HashSet::new();
     let mut in_flight_unnamed_tools: usize = 0;
     let session_id = session.id;
+    if prior_turn_number == 0
+        && daemon.runtime.worker_fs_isolation() == WorkerFsIsolationMode::Enforce
+        && let Some(root) = session.sandbox_root.as_deref()
+    {
+        #[cfg(target_os = "linux")]
+        let reason = rsi_worker_fence::landlock::skipped_tmp(root);
+        #[cfg(not(target_os = "linux"))]
+        let reason = {
+            let _ = root;
+            Some(format!(
+                "user and mount namespaces are unavailable on {}",
+                std::env::consts::OS
+            ))
+        };
+        if let Some(reason) = reason {
+            let line =
+                format!("No private /tmp because {reason}. Use $TMPDIR for temporary files.");
+            match policy::record_system_event(daemon, session_id, &line, None).await {
+                Ok(recorded) => sequence = recorded,
+                Err(error) => tracing::warn!(%session_id, %error, "{line}"),
+            }
+        }
+    }
     let mut provider_session: Box<dyn ProviderSession> = Box::new(CliProviderSession::new(events));
     let mut stop_cause: Option<StopCause> = None;
     let mut store_error: Option<DaemonError> = None;
