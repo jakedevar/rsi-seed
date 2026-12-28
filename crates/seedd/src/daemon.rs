@@ -81,7 +81,7 @@ pub struct Daemon {
     pub turns: Turns,
     // #9664: S4a confined bounded jobs runner (`<= 2` concurrent processes, process-group kill).
     pub jobs: crate::agent_jobs::SeedJobs,
-    // #9693: Per-project async locks serializing goal-tree runs and operator answers.
+    // #9707: Per-project async locks serializing goal-tree runs and operator answers.
     pub goal_tree_locks:
         std::sync::Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// #9522 W4: monotonic generation bumped after every `UpdateDaemonConfig`

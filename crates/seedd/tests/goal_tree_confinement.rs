@@ -1,5 +1,4 @@
-//! #9693: Confinement and `cargo_test` / `cargo_build` runner verification for
-//! Seed's goal tree bounded check execution.
+//! #9707: Confinement of bounded goal checks.
 
 mod support;
 
@@ -35,7 +34,6 @@ fn commit_all(repo: &Path, msg: &str) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn goal_check_under_enforce_cannot_read_seed_home_or_operator_key() {
     let tmp = disk_scratch();
@@ -112,111 +110,5 @@ fn goal_check_under_enforce_cannot_read_seed_home_or_operator_key() {
             .contains("CONFINED_OK"),
         "unexpected output: {check}"
     );
-    assert!(instance.stop().success());
-}
-
-#[test]
-fn goal_check_runs_cargo_test_and_cargo_build_specs() {
-    let tmp = disk_scratch();
-    let base = tmp.path().canonicalize().expect("canonical scratch");
-    let mut instance = Instance::start(&base, "gt-cargo");
-
-    // Stand-in cargo verifies exact argv and exits 0/1 deterministically.
-    write_executable(
-        &instance.bin.join("cargo"),
-        "#!/bin/sh\necho \"ARGV:$*\"\ncase \"$*\" in\n  *\"check\"*\"--all-targets\"*) exit 0 ;;\n  *\"test\"*\"-p mypkg\"*\"--test smoke\"*\"-- ok_case --exact\"*) exit 0 ;;\n  *\"test\"*\"-- fail_case\"*) exit 101 ;;\n  *) echo \"UNEXPECTED:$*\" >&2; exit 2 ;;\nesac\n",
-    );
-
-    let mut client = instance.client();
-    let repo = repository(&instance.work.join("rustproj"));
-    write_tree(
-        &repo,
-        &json!({
-            "version": 1,
-            "project": "RustProj",
-            "goal": {
-                "id": "G0",
-                "intent": "Build and test RustProj",
-                "holds": "Build and tests pass.",
-                "children": [
-                    {
-                        "id": "L1",
-                        "intent": "Build checks cleanly",
-                        "holds": "cargo check --all-targets exits 0.",
-                        "checks": [
-                            {
-                                "kind": "machine",
-                                "name": "workspace_check",
-                                "asserts": "Build succeeds.",
-                                "run": {
-                                    "kind": "cargo_build",
-                                    "command": "check",
-                                    "all_targets": true
-                                }
-                            }
-                        ]
-                    },
-                    {
-                        "id": "L2",
-                        "intent": "Smoke test passes",
-                        "holds": "Exact cargo test passes.",
-                        "checks": [
-                            {
-                                "kind": "machine",
-                                "name": "smoke_ok",
-                                "asserts": "ok_case passes.",
-                                "run": {
-                                    "kind": "cargo_test",
-                                    "package": "mypkg",
-                                    "test": "smoke",
-                                    "filter": "ok_case",
-                                    "exact": true
-                                }
-                            }
-                        ]
-                    },
-                    {
-                        "id": "L3",
-                        "intent": "Regression test fails",
-                        "holds": "fail_case fails cleanly.",
-                        "checks": [
-                            {
-                                "kind": "machine",
-                                "name": "smoke_fail",
-                                "asserts": "fail_case exits non-zero.",
-                                "run": {
-                                    "kind": "cargo_test",
-                                    "filter": "fail_case"
-                                }
-                            }
-                        ]
-                    }
-                ]
-            },
-            "decisions": []
-        }),
-    );
-    let commit = commit_all(&repo, "add cargo goal tree");
-
-    let Some(project): Option<Project> = client.create_project_or_skip(
-        "goal_check_runs_cargo_test_and_cargo_build_specs",
-        json!({ "name": "RustProj", "path": repo }),
-    ) else {
-        return;
-    };
-
-    let run = client
-        .call("GoalTreeRun", json!({ "project_id": project.id }))
-        .expect("GoalTreeRun cargo");
-    assert_eq!(run["commit"], commit);
-    assert_eq!(run["snapshot"]["nodes"]["L1"]["status"], "passing");
-    assert_eq!(run["snapshot"]["nodes"]["L2"]["status"], "passing");
-    assert_eq!(run["snapshot"]["nodes"]["L3"]["status"], "failing");
-    assert_eq!(
-        run["snapshot"]["nodes"]["L3"]["checks"][0]["result"]["exit_code"],
-        101
-    );
-    assert_eq!(run["snapshot"]["nodes"]["G0"]["status"], "failing");
-
     assert!(instance.stop().success());
 }

@@ -1,4 +1,4 @@
-//! #9693: Operator-only project goal tree RPC handlers:
+//! #9707: Operator-only project goal tree RPC handlers:
 //! `GoalTreeGet`, `GoalTreeRun`, `GoalTreeAnswer`, `GoalTreeRender`, `GoalTreeLinkIssue`.
 //!
 //! Stores per-project check results, operator answers, and regression events
@@ -9,19 +9,17 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
 use rsi_common::goal_tree::{
     ERR_GOAL_TREE_INVALID, ERR_GOAL_TREE_ISSUE_NOT_FOUND, ERR_GOAL_TREE_LEAF_NOT_FOUND,
-    ERR_GOAL_TREE_NOT_FOUND, ERR_GOAL_TREE_QUESTION_NOT_FOUND, GOAL_ANSWER_MAX_BYTES,
-    GOAL_TREE_MAX_BYTES, GOAL_TREE_REL_PATH, GoalCheck, GoalStatus, GoalTree, GoalTreeAnswerParams,
+    ERR_GOAL_TREE_QUESTION_NOT_FOUND, GoalCheck, GoalNode, GoalStatus, GoalTreeAnswerParams,
     GoalTreeAnswerResult, GoalTreeEvent, GoalTreeLinkIssueParams, GoalTreeLinkIssueResult,
     GoalTreeProjectParams, GoalTreeRenderResult, GoalTreeRunResult, GoalTreeSnapshot,
-    GoalTreeStoredState, HumanCheckAnswer, LinkedIssueSummary, MachineCheckResult, StoredRunMeta,
-    derive_leaf_checks, derive_snapshot, goal_leaf_label, issue_goal_leaf,
-    parse_and_validate_goal_tree,
+    GoalTreeStoredState, HumanCheckAnswer, LinkedIssueSummary, POLICY, StoredLeafState,
+    StoredRunMeta, derive_leaf_checks, derive_snapshot, goal_leaf_label, issue_goal_leaf,
 };
 use rsi_common::goal_tree_html::render_goal_tree_html;
 use rsi_common::issue_workspace::{IssueContentPatchV2, NullablePatchV1, UpdateIssueRequestV1};
@@ -29,15 +27,15 @@ use rsi_common::rpc::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, RpcRequ
 use rsi_common::types::Project;
 use rsid_core::error::{DaemonError, Result};
 use rsid_store::bus::DaemonEvent;
-use rsid_store::sandbox::git_worktree;
-use rusqlite::{OptionalExtension, params};
+
+use rusqlite::params;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::authority::Access;
 use crate::daemon::Daemon;
-use crate::daemon_git::Domain;
+mod jobs;
 
 /// All operator-only goal tree RPCs routed via `server::respond`.
 pub const METHODS: &[&str] = &[
@@ -47,8 +45,6 @@ pub const METHODS: &[&str] = &[
     "GoalTreeRender",
     "GoalTreeLinkIssue",
 ];
-
-const STATE_DIR_NAME: &str = "goal-trees";
 
 fn refusal(code: &'static str, detail: impl Into<String>) -> DaemonError {
     let detail = detail.into();
@@ -97,7 +93,7 @@ fn project_lock(daemon: &Daemon, project_id: Uuid) -> Arc<tokio::sync::Mutex<()>
 }
 
 fn state_dir(daemon: &Daemon) -> PathBuf {
-    daemon.home.join(STATE_DIR_NAME)
+    daemon.home.join(&POLICY.state_dir)
 }
 
 fn state_path(daemon: &Daemon, project_id: Uuid) -> PathBuf {
@@ -107,12 +103,22 @@ fn state_path(daemon: &Daemon, project_id: Uuid) -> PathBuf {
 fn load_stored_state(daemon: &Daemon, project_id: Uuid) -> Result<GoalTreeStoredState> {
     let path = state_path(daemon, project_id);
     match fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
-            DaemonError::Store(format!(
-                "corrupt goal tree state at {}: {err}",
-                path.display()
-            ))
-        }),
+        Ok(raw) => {
+            let state: GoalTreeStoredState = serde_json::from_str(&raw).map_err(|err| {
+                DaemonError::Store(format!(
+                    "corrupt goal tree state at {}: {err}",
+                    path.display()
+                ))
+            })?;
+            if state.project_id != project_id
+                || state.version != rsi_common::goal_tree::GOAL_TREE_VERSION
+            {
+                return Err(DaemonError::Store(
+                    "wrong goal state project or version".into(),
+                ));
+            }
+            Ok(state)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Ok(GoalTreeStoredState::empty(project_id))
         }
@@ -160,107 +166,6 @@ async fn resolve_project(daemon: &Daemon, project_id: Uuid) -> Result<(Project, 
     Ok((project, canon))
 }
 
-async fn observe_project_head(project_dir: &Path) -> Result<String> {
-    let domain = match crate::daemon_git::require() {
-        Ok(()) => Some(Domain::for_repository(project_dir).map_err(|err| {
-            DaemonError::Process(format!("cannot confine git read for goal tree: {err}"))
-        })?),
-        Err(err) if crate::daemon_git::has_repository(project_dir) => {
-            return Err(DaemonError::Process(format!(
-                "daemon git confinement unavailable for {}: {err}",
-                project_dir.display()
-            )));
-        }
-        Err(_) => None,
-    };
-    let dir = project_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let read_head = || git_worktree::observe_head_bounded(&dir);
-        match domain {
-            Some(domain) => crate::daemon_git::sync_scope(domain, read_head),
-            None => read_head(),
-        }
-    })
-    .await
-    .map_err(|err| DaemonError::Process(format!("observe project HEAD task: {err}")))?
-}
-
-fn read_project_goal_tree(project_dir: &Path) -> Result<GoalTree> {
-    let seed_dir = project_dir.join(".seed");
-    match fs::symlink_metadata(&seed_dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(invalid_tree_refusal(vec![
-                ".seed directory must not be a symbolic link".into(),
-            ]));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(refusal(
-                ERR_GOAL_TREE_NOT_FOUND,
-                format!(
-                    "{GOAL_TREE_REL_PATH} not found in {}",
-                    project_dir.display()
-                ),
-            ));
-        }
-        Err(err) => {
-            return Err(refusal(
-                ERR_GOAL_TREE_INVALID,
-                format!("cannot inspect .seed directory: {err}"),
-            ));
-        }
-    }
-
-    let file_path = project_dir.join(GOAL_TREE_REL_PATH);
-    let meta = match fs::symlink_metadata(&file_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(refusal(
-                ERR_GOAL_TREE_NOT_FOUND,
-                format!(
-                    "{GOAL_TREE_REL_PATH} not found in {}",
-                    project_dir.display()
-                ),
-            ));
-        }
-        Err(err) => {
-            return Err(refusal(
-                ERR_GOAL_TREE_INVALID,
-                format!("cannot inspect {GOAL_TREE_REL_PATH}: {err}"),
-            ));
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(invalid_tree_refusal(vec![format!(
-            "{GOAL_TREE_REL_PATH} must be a regular file inside the project repository"
-        )]));
-    }
-    if meta.len() > GOAL_TREE_MAX_BYTES as u64 {
-        return Err(invalid_tree_refusal(vec![format!(
-            "{GOAL_TREE_REL_PATH} exceeds maximum size of {GOAL_TREE_MAX_BYTES} bytes"
-        )]));
-    }
-    let canon_proj = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
-    let canon_file = fs::canonicalize(&file_path).map_err(|err| {
-        refusal(
-            ERR_GOAL_TREE_INVALID,
-            format!("cannot resolve {GOAL_TREE_REL_PATH}: {err}"),
-        )
-    })?;
-    if !canon_file.starts_with(&canon_proj) {
-        return Err(invalid_tree_refusal(vec![format!(
-            "{GOAL_TREE_REL_PATH} escapes the project repository"
-        )]));
-    }
-    let raw = fs::read_to_string(&canon_file).map_err(|err| {
-        refusal(
-            ERR_GOAL_TREE_INVALID,
-            format!("cannot read {GOAL_TREE_REL_PATH}: {err}"),
-        )
-    })?;
-    parse_and_validate_goal_tree(&raw).map_err(|err| invalid_tree_refusal(err.problems))
-}
-
 async fn load_project_issues(daemon: &Daemon, project_id: Uuid) -> Result<Vec<LinkedIssueSummary>> {
     daemon
         .read(move |store| {
@@ -284,7 +189,7 @@ async fn load_project_issues(daemon: &Daemon, project_id: Uuid) -> Result<Vec<Li
                 let title: String = row.get(2)?;
                 let status: String = row.get(3)?;
                 let labels_raw: String = row.get(4)?;
-                let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
+                let labels: Vec<String> = serde_json::from_str(&labels_raw)?;
                 let goal_leaf = issue_goal_leaf(&labels).map(str::to_string);
                 out.push(LinkedIssueSummary {
                     id,
@@ -316,35 +221,57 @@ fn publish_regression_events(daemon: &Daemon, events: &[GoalTreeEvent]) {
     }
 }
 
-async fn build_snapshot(
-    daemon: &Daemon,
-    project_id: Uuid,
-) -> Result<(Project, PathBuf, String, GoalTree, GoalTreeStoredState, GoalTreeSnapshot)> {
+async fn build_snapshot(daemon: &Daemon, project_id: Uuid) -> Result<GoalTreeSnapshot> {
     let (project, project_dir) = resolve_project(daemon, project_id).await?;
-    let tree = read_project_goal_tree(&project_dir)?;
-    let commit = observe_project_head(&project_dir).await?;
+    let (commit, tree) = jobs::read_tree(daemon, &project_dir).await?;
     let stored = load_stored_state(daemon, project_id)?;
     let issues = load_project_issues(daemon, project_id).await?;
-    let snapshot = derive_snapshot(
+    Ok(derive_snapshot(
         project_id,
-        project.name.clone(),
-        tree.clone(),
+        project.name,
+        tree,
         &stored,
-        commit.clone(),
+        commit,
         &issues,
-    );
-    Ok((project, project_dir, commit, tree, stored, snapshot))
+    ))
 }
 
 async fn handle_get(daemon: &Daemon, params: GoalTreeProjectParams) -> Result<Value> {
-    let (_, _, _, _, _, snapshot) = build_snapshot(daemon, params.project_id).await?;
+    let snapshot = build_snapshot(daemon, params.project_id).await?;
     Ok(serde_json::to_value(snapshot)?)
 }
 
 async fn handle_render(daemon: &Daemon, params: GoalTreeProjectParams) -> Result<Value> {
-    let (_, _, _, _, _, snapshot) = build_snapshot(daemon, params.project_id).await?;
+    let snapshot = build_snapshot(daemon, params.project_id).await?;
     let html = render_goal_tree_html(&snapshot);
-    Ok(serde_json::to_value(GoalTreeRenderResult { html, snapshot })?)
+    Ok(serde_json::to_value(GoalTreeRenderResult {
+        html,
+        snapshot,
+    })?)
+}
+
+fn regression(
+    project_id: Uuid,
+    leaf: &GoalNode,
+    entry: &StoredLeafState,
+    old: String,
+    commit: &str,
+    failed_checks: Vec<String>,
+) -> GoalTreeEvent {
+    GoalTreeEvent {
+        id: Uuid::new_v4(),
+        kind: "leaf_regressed".into(),
+        project_id,
+        leaf_id: leaf.id.clone(),
+        leaf_intent: leaf.intent.clone(),
+        previous_status: derive_leaf_checks(leaf, Some(entry), &old).0,
+        new_status: GoalStatus::Failing,
+        previous_commit: Some(old),
+        commit: commit.into(),
+        failed_checks,
+        issue: leaf.issue,
+        occurred_at: Utc::now(),
+    }
 }
 
 async fn handle_run(daemon: &Arc<Daemon>, params: GoalTreeProjectParams) -> Result<Value> {
@@ -352,83 +279,54 @@ async fn handle_run(daemon: &Arc<Daemon>, params: GoalTreeProjectParams) -> Resu
     let _guard = lock.lock().await;
 
     let (project, project_dir) = resolve_project(daemon, params.project_id).await?;
-    let tree = read_project_goal_tree(&project_dir)?;
-    let commit = observe_project_head(&project_dir).await?;
+    let (commit, tree) = jobs::read_tree(daemon, &project_dir).await?;
     let mut stored = load_stored_state(daemon, params.project_id)?;
 
     let run_id = Uuid::new_v4();
     let started_at = Utc::now();
     let mut regressed = Vec::new();
 
+    let _permit = daemon.jobs.goal_permit(&daemon.shutdown).await?;
+    let mut source = None;
     for leaf in tree.leaves() {
-        let (prev_status, prev_commit) = stored
-            .leaves
-            .get(&leaf.id)
-            .map(|l| (l.last_derived_status, l.last_derived_commit.clone()))
-            .unwrap_or((None, None));
-
-        let mut leaf_results = Vec::new();
+        let entry = stored.leaves.entry(leaf.id.clone()).or_default();
+        let mut results = Vec::new();
+        let mut failed = Vec::new();
+        let mut previous = None;
         for check in &leaf.checks {
             if let GoalCheck::Machine(machine) = check {
-                let outcome = crate::agent_jobs::run_bounded_goal_check(
-                    daemon,
-                    &project_dir,
-                    &machine.run,
-                    machine.effective_timeout_seconds(),
-                )
-                .await?;
-                leaf_results.push(MachineCheckResult {
-                    name: machine.name.clone(),
-                    passed: outcome.passed,
-                    timed_out: outcome.timed_out,
-                    exit_code: outcome.exit_code,
-                    ran_at: Utc::now(),
-                    commit: commit.clone(),
-                    duration_ms: outcome.duration_ms,
-                    output_tail: outcome.output_tail,
-                });
+                if source.is_none() {
+                    source = Some(jobs::snapshot(daemon, &project_dir, &commit, &tree).await?);
+                }
+                let root = source.as_ref().expect("snapshot prepared");
+                let result = jobs::run(daemon, root.path(), &commit, machine).await?;
+                if !result.passed
+                    && let Some(old) = entry.machine_checks.get(&machine.name)
+                    && old.passed
+                {
+                    previous = Some(old.commit.clone());
+                    failed.push(machine.name.clone());
+                }
+                results.push(result);
             }
         }
-
-        let entry = stored.leaves.entry(leaf.id.clone()).or_default();
-        for res in leaf_results {
-            entry.machine_checks.insert(res.name.clone(), res);
+        if let Some(old) = previous {
+            regressed.push(regression(
+                params.project_id,
+                leaf,
+                entry,
+                old,
+                &commit,
+                failed,
+            ));
         }
-
-        let (new_status, derived_checks) = derive_leaf_checks(leaf, Some(entry), &commit);
-        if prev_status == Some(GoalStatus::Passing) && new_status == GoalStatus::Failing {
-            let failed_checks: Vec<String> = derived_checks
-                .iter()
-                .filter_map(|c| match c {
-                    rsi_common::goal_tree::DerivedCheckState::Machine {
-                        name, status, ..
-                    } if *status == GoalStatus::Failing => Some(name.clone()),
-                    rsi_common::goal_tree::DerivedCheckState::Human {
-                        question, status, ..
-                    } if *status == GoalStatus::Failing => Some(question.clone()),
-                    _ => None,
-                })
-                .collect();
-            let event = GoalTreeEvent {
-                id: Uuid::new_v4(),
-                kind: "leaf_regressed".into(),
-                project_id: params.project_id,
-                leaf_id: leaf.id.clone(),
-                leaf_intent: leaf.intent.clone(),
-                previous_status: GoalStatus::Passing,
-                new_status: GoalStatus::Failing,
-                previous_commit: prev_commit,
-                commit: commit.clone(),
-                failed_checks,
-                issue: leaf.issue,
-                occurred_at: Utc::now(),
-            };
-            regressed.push(event);
-        }
-        entry.last_derived_status = Some(new_status);
-        entry.last_derived_commit = Some(commit.clone());
+        entry.machine_checks = results.into_iter().map(|r| (r.name.clone(), r)).collect();
     }
-
+    if jobs::head(daemon, &project_dir).await? != commit {
+        return Err(DaemonError::InvalidParam(
+            "project HEAD changed during goal run, run again".into(),
+        ));
+    }
     for ev in &regressed {
         stored.push_event(ev.clone());
     }
@@ -467,9 +365,10 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
             "operator answer must not be blank".into(),
         ));
     }
-    if params.answer.len() > GOAL_ANSWER_MAX_BYTES {
+    if params.answer.len() > POLICY.answer_bytes {
         return Err(DaemonError::InvalidParam(format!(
-            "operator answer exceeds maximum length of {GOAL_ANSWER_MAX_BYTES} bytes"
+            "operator answer exceeds maximum length of {} bytes",
+            POLICY.answer_bytes
         )));
     }
 
@@ -477,13 +376,13 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
     let _guard = lock.lock().await;
 
     let (project, project_dir) = resolve_project(daemon, params.project_id).await?;
-    let tree = read_project_goal_tree(&project_dir)?;
+    let (commit, tree) = jobs::read_tree(daemon, &project_dir).await?;
     let Some(leaf) = tree.find_leaf(&params.leaf_id) else {
         return Err(refusal(
             ERR_GOAL_TREE_LEAF_NOT_FOUND,
             format!(
-                "`{}` is not a leaf in `{GOAL_TREE_REL_PATH}`",
-                params.leaf_id
+                "`{}` is not a leaf in `{}`",
+                params.leaf_id, POLICY.tree_path
             ),
         ));
     };
@@ -526,49 +425,34 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
         }
     };
 
-    let commit = observe_project_head(&project_dir).await?;
     let mut stored = load_stored_state(daemon, params.project_id)?;
-
-    let (prev_status, prev_commit) = stored
-        .leaves
-        .get(&leaf.id)
-        .map(|l| (l.last_derived_status, l.last_derived_commit.clone()))
-        .unwrap_or((None, None));
 
     let recorded = HumanCheckAnswer {
         question: matched_question.to_string(),
         approved: params.approved,
         answer: params.answer,
         answered_at: Utc::now(),
-        commit: Some(commit.clone()),
+        commit: commit.clone(),
     };
 
     let entry = stored.leaves.entry(leaf.id.clone()).or_default();
+    let mut regressed = Vec::new();
+    if !recorded.approved
+        && let Some(old) = entry.human_answers.get(matched_question)
+        && old.approved
+    {
+        regressed.push(regression(
+            params.project_id,
+            leaf,
+            entry,
+            old.commit.clone(),
+            &commit,
+            vec![matched_question.to_string()],
+        ));
+    }
     entry
         .human_answers
         .insert(matched_question.to_string(), recorded.clone());
-
-    let (new_status, _) = derive_leaf_checks(leaf, Some(entry), &commit);
-    let mut regressed = Vec::new();
-    if prev_status == Some(GoalStatus::Passing) && new_status == GoalStatus::Failing {
-        let ev = GoalTreeEvent {
-            id: Uuid::new_v4(),
-            kind: "leaf_regressed".into(),
-            project_id: params.project_id,
-            leaf_id: leaf.id.clone(),
-            leaf_intent: leaf.intent.clone(),
-            previous_status: GoalStatus::Passing,
-            new_status: GoalStatus::Failing,
-            previous_commit: prev_commit,
-            commit: commit.clone(),
-            failed_checks: vec![matched_question.to_string()],
-            issue: leaf.issue,
-            occurred_at: Utc::now(),
-        };
-        regressed.push(ev);
-    }
-    entry.last_derived_status = Some(new_status);
-    entry.last_derived_commit = Some(commit.clone());
     for ev in &regressed {
         stored.push_event(ev.clone());
     }
@@ -600,13 +484,13 @@ async fn handle_link_issue(daemon: &Daemon, params: GoalTreeLinkIssueParams) -> 
         ));
     }
     let (_, project_dir) = resolve_project(daemon, params.project_id).await?;
-    let tree = read_project_goal_tree(&project_dir)?;
+    let (_, tree) = jobs::read_tree(daemon, &project_dir).await?;
     let Some(leaf) = tree.find_leaf(&params.leaf_id) else {
         return Err(refusal(
             ERR_GOAL_TREE_LEAF_NOT_FOUND,
             format!(
-                "`{}` is not a leaf in `{GOAL_TREE_REL_PATH}`",
-                params.leaf_id
+                "`{}` is not a leaf in `{}`",
+                params.leaf_id, POLICY.tree_path
             ),
         ));
     };
@@ -616,71 +500,46 @@ async fn handle_link_issue(daemon: &Daemon, params: GoalTreeLinkIssueParams) -> 
     let display_number = i64::try_from(params.display_number)
         .map_err(|_| DaemonError::InvalidParam("display_number out of range".into()))?;
     let label_for_write = label.clone();
-
-    let updated = {
-        let store = daemon.store.lock().await;
-        tokio::task::block_in_place(move || -> Result<LinkedIssueSummary> {
-            let result = (|| -> Result<LinkedIssueSummary> {
-                let row: Option<(String, String, String, String, i64)> = store
-                    .conn
-                    .query_row(
-                        "SELECT id, title, status, labels, row_version \
-                         FROM issues \
-                         WHERE project_id = ?1 AND display_number = ?2 AND archived_at IS NULL",
-                        params![project_id.to_string(), display_number],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                    )
-                    .optional()?;
-                let Some((id_raw, title, status, labels_raw, row_version)) = row else {
-                    return Err(refusal(
+    let leaf_id = leaf.id.clone();
+    let updated = daemon
+        .write(move |store| {
+            let mut issue = store
+                .get_issue_by_display_number(project_id, display_number)?
+                .filter(|issue| issue.archived_at.is_none())
+                .ok_or_else(|| {
+                    refusal(
                         ERR_GOAL_TREE_ISSUE_NOT_FOUND,
                         format!("Issue #{display_number} not found in project {project_id}"),
-                    ));
-                };
-                let issue_id = Uuid::parse_str(&id_raw)
-                    .map_err(|err| DaemonError::Store(format!("corrupt issue id: {err}")))?;
-                let mut labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
-                let already_linked = labels.iter().any(|existing| existing == &label_for_write);
-                if !already_linked {
-                    labels.push(label_for_write.clone());
-                    let req = UpdateIssueRequestV1 {
+                    )
+                })?;
+            if !issue.labels.contains(&label_for_write) {
+                issue.labels.push(label_for_write);
+                issue = store
+                    .update_issue_workspace(&UpdateIssueRequestV1 {
                         project_id,
-                        issue_id,
-                        expected_row_version: row_version,
-                        idempotency_key: format!("goal-leaf-link-{issue_id}-{}", Uuid::new_v4()),
+                        issue_id: issue.id,
+                        expected_row_version: issue.row_version,
+                        idempotency_key: format!("goal-leaf-link-{}", Uuid::new_v4()),
                         patch: IssueContentPatchV2 {
                             title: None,
                             body: None,
-                            labels: Some(labels.clone()),
+                            labels: Some(issue.labels),
                             priority: NullablePatchV1::Unchanged,
                             assignee: NullablePatchV1::Unchanged,
                         },
-                    };
-                    let outcome = store.update_issue_workspace(&req)?;
-                    let goal_leaf = issue_goal_leaf(&outcome.issue.labels).map(str::to_string);
-                    return Ok(LinkedIssueSummary {
-                        id: outcome.issue.id,
-                        display_number: params.display_number,
-                        title: outcome.issue.title,
-                        status: format!("{:?}", outcome.issue.status),
-                        goal_leaf,
-                        labels: outcome.issue.labels,
-                    });
-                }
-                let goal_leaf = issue_goal_leaf(&labels).map(str::to_string);
-                Ok(LinkedIssueSummary {
-                    id: issue_id,
-                    display_number: params.display_number,
-                    title,
-                    status,
-                    goal_leaf,
-                    labels,
-                })
-            })();
-            drop(store);
-            result
-        })?
-    };
+                    })?
+                    .issue;
+            }
+            Ok(LinkedIssueSummary {
+                id: issue.id,
+                display_number: params.display_number,
+                title: issue.title,
+                status: format!("{:?}", issue.status),
+                goal_leaf: Some(leaf_id),
+                labels: issue.labels,
+            })
+        })
+        .await?;
 
     Ok(serde_json::to_value(GoalTreeLinkIssueResult {
         leaf_id: params.leaf_id,

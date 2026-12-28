@@ -1,4 +1,4 @@
-//! #9693: End-to-end `seedd` integration checks for the Seed goal tree,
+//! #9707: End-to-end `seedd` integration checks for the Seed goal tree,
 //! one per numbered acceptance statement (1..=7), using a small made-up
 //! project ("Lantern") with three leaves: one passing (`L1.1`), one failing
 //! (`L1.2`), and one a question to the user (`L2.1`).
@@ -484,7 +484,7 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
     let mut instance = Instance::start(&base, "s3");
     let mut client = instance.client();
 
-    let (repo, commit1) = make_lantern_repo(&instance.work.join("lantern"), "Lantern", None);
+    let (repo, _) = make_lantern_repo(&instance.work.join("lantern"), "Lantern", None);
     let Some(project_id) = register_project(
         &mut client,
         "s3_done_is_derived_never_typed_in_and_regression_emits_event",
@@ -498,6 +498,7 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
     let mut typed_done = lantern_tree("Lantern", None);
     typed_done["goal"]["children"][0]["children"][0]["done"] = json!(true);
     write_tree(&repo, &typed_done);
+    commit_all(&repo, "invalid typed_done");
     let err = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect_err("typed-in done must be refused");
@@ -511,6 +512,7 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
 
     // Restore valid tree and verify derived states before running.
     write_tree(&repo, &lantern_tree("Lantern", None));
+    let commit1 = commit_all(&repo, "restore valid tree");
     let before = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect("GoalTreeGet before run");
@@ -621,9 +623,9 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
         .expect("GoalTreeGet durable events");
     let stored_events = after["events"].as_array().expect("events array");
     assert!(
-        stored_events
-            .iter()
-            .any(|e| e["kind"] == "leaf_regressed" && e["leaf_id"] == "L1.1" && e["commit"] == commit3),
+        stored_events.iter().any(|e| e["kind"] == "leaf_regressed"
+            && e["leaf_id"] == "L1.1"
+            && e["commit"] == commit3),
         "expected durable regression event in GoalTreeGet: {stored_events:?}"
     );
 
@@ -674,6 +676,22 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
     assert_eq!(err.code, INVALID_REQUEST);
     assert_eq!(refusal_code(&err), Some("operator_key_required"));
 
+    for method in [
+        "GoalTreeGet",
+        "GoalTreeRender",
+        "GoalTreeRun",
+        "GoalTreeLinkIssue",
+    ] {
+        let err = keyless
+            .call(method, json!({"project_id":project_id}))
+            .unwrap_err();
+        assert_eq!(
+            refusal_code(&err),
+            Some("operator_key_required"),
+            "{method}"
+        );
+    }
+
     // 2. Invalid operator key refused.
     let mut bad_key = RpcRequest::new("GoalTreeAnswer", answer_params.clone());
     bad_key.operator_key = Some("00".repeat(32).into());
@@ -699,10 +717,8 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
         fs::write(&view, "0::/seed-workers.slice/worker.scope\n").expect("worker cgroup");
         // Open a fresh connection so `accept()` observes the worker peer cgroup.
         let mut worker_conn = Client::keyless(&instance.socket);
-        let op_from_worker = worker_conn.exchange(&instance.operator_request(
-            "GoalTreeAnswer",
-            answer_params.clone(),
-        ));
+        let op_from_worker = worker_conn
+            .exchange(&instance.operator_request("GoalTreeAnswer", answer_params.clone()));
         let w_err = op_from_worker
             .error
             .expect("operator key from worker cgroup must fail");
@@ -807,7 +823,10 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
             json!({ "project_id": project_id, "leaf_id": "L1.1", "answer": "Looks good" }),
         )
         .expect_err("machine-only leaf cannot be answered as human question");
-    assert_eq!(refusal_code(&wrong_leaf_err), Some("goal_tree_question_not_found"));
+    assert_eq!(
+        refusal_code(&wrong_leaf_err),
+        Some("goal_tree_question_not_found")
+    );
 
     // Operator call settles L2.1 and records his exact words and timestamp.
     let before_ts = Utc::now();
@@ -909,7 +928,9 @@ fn s5_produces_self_contained_offline_ipad_page_with_statuses_zoom_and_labels() 
     let saved = fs::read_to_string(&out_file).expect("read standalone HTML file");
 
     assert!(saved.starts_with("<!doctype html>"));
-    assert!(saved.contains(r#"<meta name="viewport" content="width=device-width,initial-scale=1">"#));
+    assert!(
+        saved.contains(r#"<meta name="viewport" content="width=device-width,initial-scale=1">"#)
+    );
     assert!(saved.contains("min-height:44px"));
     assert!(saved.contains(r#"<script id="tree-lib">"#));
     assert!(saved.contains("Zoom in on "));
@@ -991,6 +1012,7 @@ fn s6_malformed_tree_is_refused_by_name_with_node_label() {
     let mut no_checks = lantern_tree("Lantern", None);
     no_checks["goal"]["children"][0]["children"][0]["checks"] = json!([]);
     write_tree(&repo, &no_checks);
+    commit_all(&repo, "invalid no_checks");
     let err = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect_err("leaf with no check must be refused");
@@ -1006,6 +1028,7 @@ fn s6_malformed_tree_is_refused_by_name_with_node_label() {
     let mut no_needs = lantern_tree("Lantern", None);
     no_needs["decisions"][1]["needs"] = json!([]);
     write_tree(&repo, &no_needs);
+    commit_all(&repo, "invalid no_needs");
     let err = client
         .call("GoalTreeRun", json!({ "project_id": project_id }))
         .expect_err("decision with no data needs must be refused");
@@ -1021,6 +1044,7 @@ fn s6_malformed_tree_is_refused_by_name_with_node_label() {
     let mut dup_label = lantern_tree("Lantern", None);
     dup_label["goal"]["children"][0]["children"][1]["id"] = json!("L1.1");
     write_tree(&repo, &dup_label);
+    commit_all(&repo, "invalid dup_label");
     let err = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect_err("duplicate node label must be refused");
@@ -1036,6 +1060,7 @@ fn s6_malformed_tree_is_refused_by_name_with_node_label() {
     bad_prog["goal"]["children"][0]["children"][1]["checks"][0]["run"]["program"] =
         json!("../escape.sh");
     write_tree(&repo, &bad_prog);
+    commit_all(&repo, "invalid bad_prog");
     let err = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect_err("path-traversing check program must be refused");
@@ -1050,6 +1075,7 @@ fn s6_malformed_tree_is_refused_by_name_with_node_label() {
     let mut bad_dep = lantern_tree("Lantern", None);
     bad_dep["goal"]["children"][1]["children"][0]["depends"] = json!(["D99"]);
     write_tree(&repo, &bad_dep);
+    commit_all(&repo, "invalid bad_dep");
     let err = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect_err("unknown decision dependency must be refused");
@@ -1162,7 +1188,28 @@ fn s7_leaf_carries_issue_number_and_issue_carries_leaf_label() {
         .unwrap(),
     );
     assert_eq!(page.rows.len(), 1);
-    assert_eq!(page.rows[0].issue.display_number, created.issue.display_number);
+    assert_eq!(
+        page.rows[0].issue.display_number,
+        created.issue.display_number
+    );
+
+    client
+        .call(
+            "GoalTreeLinkIssue",
+            json!({
+                "project_id":project_id, "leaf_id":"L1.1", "display_number":issue_num
+            }),
+        )
+        .unwrap();
+    let links = client
+        .call("GoalTreeGet", json!({"project_id":project_id}))
+        .unwrap();
+    for id in ["L1.1", "L1.2"] {
+        assert_eq!(
+            links["nodes"][id]["linked_issues"][0]["display_number"],
+            issue_num
+        );
+    }
 
     // Update `.seed/goal-tree.json` so leaf `L1.2` carries `"issue": issue_num`.
     write_tree(&repo, &lantern_tree("Lantern", Some(issue_num)));
@@ -1194,6 +1241,7 @@ fn s7_leaf_carries_issue_number_and_issue_carries_leaf_label() {
     // Invalid issue number (0) or issue on a non-leaf goal is refused with the node's label.
     let mut zero_issue = lantern_tree("Lantern", Some(0));
     write_tree(&repo, &zero_issue);
+    commit_all(&repo, "invalid zero_issue");
     let err = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect_err("issue: 0 must be refused");
@@ -1203,11 +1251,140 @@ fn s7_leaf_carries_issue_number_and_issue_carries_leaf_label() {
     zero_issue = lantern_tree("Lantern", Some(issue_num));
     zero_issue["goal"]["children"][0]["issue"] = json!(issue_num);
     write_tree(&repo, &zero_issue);
+    commit_all(&repo, "invalid zero_issue");
     let err = client
         .call("GoalTreeGet", json!({ "project_id": project_id }))
         .expect_err("issue on non-leaf goal G1 must be refused");
     assert_eq!(refusal_code(&err), Some("goal_tree_invalid"));
     assert!(err.message.contains("G1"), "{}", err.message);
 
+    assert!(instance.stop().success());
+}
+
+#[test]
+fn reads_are_side_effect_free_and_runs_use_only_the_committed_tree_and_files() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "source");
+    let mut client = instance.client();
+    let (repo, head) = make_lantern_repo(&instance.work, "Lantern", None);
+    let Some(id) = register_project(&mut client, "committed_source", "Lantern", &repo) else {
+        return;
+    };
+    let params = json!({"project_id":id});
+    write_tree(&repo, &lantern_tree("Dirty", None));
+    write_executable(&repo.join("checks/fail.sh"), "#!/bin/sh\nexit 0\n");
+    let before = client.call("GoalTreeGet", params.clone()).unwrap();
+    let rendered = client.call("GoalTreeRender", params.clone()).unwrap();
+    assert_eq!(rendered["snapshot"], before);
+    assert!(!instance.home.join("goal-trees").exists());
+    assert_eq!(before["tree"]["project"], "Lantern");
+    let run = client.call("GoalTreeRun", params).unwrap();
+    assert_eq!(run["commit"], head);
+    assert_eq!(run["snapshot"]["nodes"]["L1.2"]["status"], "failing");
+    assert!(instance.stop().success());
+}
+
+#[test]
+fn goal_jobs_are_refused_when_worker_isolation_is_off() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "off");
+    let mut client = instance.client();
+    let (repo, _) = make_lantern_repo(&instance.work, "Lantern", None);
+    let Some(id) = register_project(&mut client, "off", "Lantern", &repo) else {
+        return;
+    };
+    client
+        .call(
+            "UpdateDaemonConfig",
+            json!({"field":"worker_fs_isolation","value":"off"}),
+        )
+        .unwrap();
+    let err = client
+        .call("GoalTreeRun", json!({"project_id":id}))
+        .err()
+        .expect("a project check must never launch without enforcement");
+    assert!(err.message.contains("enforce"), "{err:?}");
+    assert!(!instance.home.join("goal-trees").exists());
+    assert!(instance.stop().success());
+}
+
+#[test]
+fn goal_jobs_cannot_modify_the_checkout_or_each_others_inputs() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "readonly");
+    let mut client = instance.client();
+    let (repo, _) = make_lantern_repo(&instance.work, "Lantern", None);
+    write_executable(
+        &repo.join("checks/pass.sh"),
+        "#!/bin/sh\nif echo changed >checks/fail.sh; then exit 1; fi\necho scratch >\"$TMPDIR/output\"\n",
+    );
+    commit_all(&repo, "check read-only input");
+    let Some(id) = register_project(&mut client, "readonly", "Lantern", &repo) else {
+        return;
+    };
+    let run = client
+        .call("GoalTreeRun", json!({"project_id":id}))
+        .unwrap();
+    let check = &run["snapshot"]["nodes"]["L1.1"]["checks"][0]["result"];
+    assert_eq!(check["passed"], true, "{check}");
+    assert_eq!(
+        run["snapshot"]["nodes"]["L1.2"]["checks"][0]["result"]["exit_code"],
+        1
+    );
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+    assert!(instance.stop().success());
+}
+
+#[test]
+fn a_check_regression_is_visible_even_while_another_check_waits() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "mixed");
+    let mut client = instance.client();
+    let (repo, _) = make_lantern_repo(&instance.work, "Lantern", None);
+    let mut tree = lantern_tree("Lantern", None);
+    tree["goal"]["children"][0]["children"][0]["checks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"human","question":"Ready?"}));
+    write_tree(&repo, &tree);
+    commit_all(&repo, "require sign-off too");
+    let Some(id) = register_project(&mut client, "mixed", "Lantern", &repo) else {
+        return;
+    };
+    let params = json!({"project_id":id});
+    let first = client.call("GoalTreeRun", params.clone()).unwrap();
+    assert_eq!(first["snapshot"]["nodes"]["L1.1"]["status"], "waiting");
+    write_executable(&repo.join("checks/pass.sh"), "#!/bin/sh\nexit 1\n");
+    commit_all(&repo, "break the previously passing machine check");
+    let next = client.call("GoalTreeRun", params.clone()).unwrap();
+    assert_eq!(
+        next["regressed"][0]["failed_checks"],
+        json!(["core_logic_passes"])
+    );
+    assert_eq!(next["regressed"][0]["previous_status"], "waiting");
+    assert_eq!(
+        client.call("GoalTreeRun", params).unwrap()["regressed"],
+        json!([])
+    );
+    assert!(instance.stop().success());
+}
+
+#[test]
+fn a_symlink_is_not_a_committed_check_executable() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "symlink");
+    let mut client = instance.client();
+    let (repo, _) = make_lantern_repo(&instance.work, "Lantern", None);
+    fs::remove_file(repo.join("checks/fail.sh")).unwrap();
+    std::os::unix::fs::symlink("pass.sh", repo.join("checks/fail.sh")).unwrap();
+    commit_all(&repo, "link instead of executable");
+    let Some(id) = register_project(&mut client, "symlink", "Lantern", &repo) else {
+        return;
+    };
+    let err = client
+        .call("GoalTreeRun", json!({"project_id":id}))
+        .err()
+        .expect("a symlink must not be launched");
+    assert!(err.message.contains("L1.2"), "{err:?}");
     assert!(instance.stop().success());
 }

@@ -1,4 +1,4 @@
-//! #9693: Typed project goal tree (`.seed/goal-tree.json`), well-formedness
+//! #9707: Typed project goal tree (`.seed/goal-tree.json`), well-formedness
 //! validation, result storage types, derived `done` evaluation, leaf/Issue
 //! label helpers, and operator RPC wire contracts.
 
@@ -10,34 +10,68 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-/// Default relative path of a project's goal tree inside its repository.
-pub const GOAL_TREE_REL_PATH: &str = ".seed/goal-tree.json";
-/// Supported version of the goal tree file format.
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
 pub const GOAL_TREE_VERSION: u32 = 1;
-/// Hard size limit for `.seed/goal-tree.json` (1 MiB).
-pub const GOAL_TREE_MAX_BYTES: usize = 1024 * 1024;
-/// Issue label prefix that links an Issue to a goal tree leaf (`goal-leaf:<id>`).
 pub const GOAL_LEAF_LABEL_PREFIX: &str = "goal-leaf:";
-/// Default wall-clock timeout for one machine check job.
-pub const GOAL_CHECK_DEFAULT_TIMEOUT_SECONDS: u64 = 120;
-/// Minimum allowed wall-clock timeout for one machine check job.
-pub const GOAL_CHECK_MIN_TIMEOUT_SECONDS: u64 = 1;
-/// Maximum allowed wall-clock timeout for one machine check job.
-pub const GOAL_CHECK_MAX_TIMEOUT_SECONDS: u64 = 600;
-/// Maximum number of durable regression events retained per project.
-pub const GOAL_TREE_MAX_EVENTS: usize = 256;
-/// Maximum bytes of bounded output tail retained per machine check result.
-pub const GOAL_CHECK_OUTPUT_TAIL_MAX_BYTES: usize = 4096;
-/// Maximum bytes accepted for an operator's human-check answer.
-pub const GOAL_ANSWER_MAX_BYTES: usize = 16 * 1024;
-/// Maximum length of a node, decision, question, or source label.
-pub const GOAL_LABEL_MAX_BYTES: usize = 64;
-/// Maximum length of a Cargo package/bin/test/filter identifier.
-pub const GOAL_IDENT_MAX_BYTES: usize = 128;
-/// Maximum number of arguments on a `command` check.
-pub const GOAL_COMMAND_MAX_ARGS: usize = 64;
-/// Maximum length of one command program or argument string.
-pub const GOAL_COMMAND_ARG_MAX_BYTES: usize = 512;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalPolicy {
+    pub tree_path: String,
+    pub state_dir: String,
+    pub scratch_parent: PathBuf,
+    pub system_dirs: Vec<PathBuf>,
+    pub max_tree_bytes: usize,
+    pub max_source_bytes: usize,
+    pub max_files: usize,
+    pub max_checks: usize,
+    pub default_seconds: u64,
+    pub max_seconds: u64,
+    pub git_seconds: u64,
+    pub max_events: usize,
+    pub tail_bytes: usize,
+    pub answer_bytes: usize,
+    pub max_args: usize,
+    pub arg_bytes: usize,
+}
+
+pub static POLICY: LazyLock<GoalPolicy> = LazyLock::new(|| {
+    let p: GoalPolicy = serde_json::from_str(include_str!("../data/goal_tree.json"))
+        .expect("embedded goal tree policy");
+    assert!(
+        relative_path(&p.tree_path) && relative_path(&p.state_dir) && !p.state_dir.contains('/')
+    );
+    assert!(p.scratch_parent.is_absolute() && !p.system_dirs.is_empty());
+    assert!(p.system_dirs.iter().all(|dir| dir.is_absolute()
+        && dir.parent().is_some()
+        && !dir.starts_with(&p.scratch_parent)));
+    assert!((1..=p.max_seconds).contains(&p.default_seconds) && p.git_seconds > 0);
+    assert!(
+        p.max_source_bytes > p.max_tree_bytes
+            && [
+                p.max_tree_bytes,
+                p.max_files,
+                p.max_checks,
+                p.max_events,
+                p.tail_bytes,
+                p.answer_bytes,
+                p.max_args,
+                p.arg_bytes
+            ]
+            .into_iter()
+            .all(|n| n > 0)
+    );
+    p
+});
+
+fn relative_path(path: &str) -> bool {
+    path.split('/')
+        .all(|part| !matches!(part, "" | "." | ".." | ".git"))
+        && !path.contains(['\\', '\0'])
+        && !Path::new(path).is_absolute()
+}
 
 /// Stable structured RPC refusal codes.
 pub const ERR_GOAL_TREE_INVALID: &str = "goal_tree_invalid";
@@ -160,7 +194,7 @@ impl GoalNode {
     }
 }
 
-/// One check attached to a leaf (or advisory check on a goal).
+/// One check attached to a leaf.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GoalCheck {
@@ -182,138 +216,30 @@ pub struct MachineCheck {
 impl MachineCheck {
     #[must_use]
     pub fn effective_timeout_seconds(&self) -> u64 {
-        self.timeout_seconds
-            .unwrap_or(GOAL_CHECK_DEFAULT_TIMEOUT_SECONDS)
+        self.timeout_seconds.unwrap_or(POLICY.default_seconds)
     }
 }
 
 /// Typed command specification for a machine check (zero shell interpolation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MachineCheckRun {
-    CargoTest(CargoTestCheck),
-    CargoBuild(CargoBuildCheck),
-    Command(CommandCheck),
+    Command {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 impl MachineCheckRun {
-    /// Short human-readable summary for display on the goal tree page and CLI.
     #[must_use]
     pub fn summary(&self) -> String {
-        match self {
-            Self::CargoTest(t) => {
-                let mut parts = vec!["cargo test".to_string()];
-                if let Some(pkg) = &t.package {
-                    parts.push(format!("-p {pkg}"));
-                }
-                if t.lib {
-                    parts.push("--lib".into());
-                }
-                if let Some(bin) = &t.bin {
-                    parts.push(format!("--bin {bin}"));
-                }
-                if let Some(test) = &t.test {
-                    parts.push(format!("--test {test}"));
-                }
-                if let Some(filter) = &t.filter {
-                    parts.push("--".into());
-                    parts.push(filter.clone());
-                    if t.exact {
-                        parts.push("--exact".into());
-                    }
-                }
-                parts.join(" ")
-            }
-            Self::CargoBuild(b) => {
-                let mut parts = vec![format!("cargo {}", b.command.as_str())];
-                if let Some(pkg) = &b.package {
-                    parts.push(format!("-p {pkg}"));
-                }
-                if b.all_targets {
-                    parts.push("--all-targets".into());
-                }
-                if b.lib {
-                    parts.push("--lib".into());
-                }
-                if let Some(bin) = &b.bin {
-                    parts.push(format!("--bin {bin}"));
-                }
-                if let Some(test) = &b.test {
-                    parts.push(format!("--test {test}"));
-                }
-                parts.join(" ")
-            }
-            Self::Command(c) => {
-                if c.args.is_empty() {
-                    c.program.clone()
-                } else {
-                    format!("{} {}", c.program, c.args.join(" "))
-                }
-            }
-        }
+        let Self::Command { program, args } = self;
+        std::iter::once(program.as_str())
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalCargoBuildCommand {
-    #[default]
-    Check,
-    Build,
-    Clippy,
-}
-
-impl GoalCargoBuildCommand {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Check => "check",
-            Self::Build => "build",
-            Self::Clippy => "clippy",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CargoTestCheck {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package: Option<String>,
-    #[serde(default)]
-    pub lib: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter: Option<String>,
-    #[serde(default)]
-    pub exact: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CargoBuildCheck {
-    #[serde(default)]
-    pub command: GoalCargoBuildCommand,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package: Option<String>,
-    #[serde(default)]
-    pub all_targets: bool,
-    #[serde(default)]
-    pub lib: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandCheck {
-    pub program: String,
-    #[serde(default)]
-    pub args: Vec<String>,
 }
 
 /// A check that only the operator can settle by answering the question.
@@ -410,214 +336,50 @@ fn is_blank(s: &str) -> bool {
 #[must_use]
 pub fn valid_label(label: &str) -> bool {
     !label.is_empty()
-        && label.len() <= GOAL_LABEL_MAX_BYTES
+        && label.len() + GOAL_LEAF_LABEL_PREFIX.len()
+            <= crate::rpc::AGENT_ISSUE_LIST_LABEL_MAX_BYTES
         && label
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && !label.starts_with('.')
+        && !label.starts_with(['.', '-'])
         && !label.contains("..")
 }
 
-fn valid_cargo_ident(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= GOAL_IDENT_MAX_BYTES
-        && !value.starts_with('-')
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
-}
-
-fn valid_command_program(program: &str) -> Result<(), &'static str> {
-    if program.trim().is_empty() {
-        return Err("command program must not be empty");
-    }
-    if program.len() > GOAL_COMMAND_ARG_MAX_BYTES {
-        return Err("command program exceeds length limit");
-    }
-    if program
-        .bytes()
-        .any(|b| b == 0 || b.is_ascii_control() || b == b'\\')
-    {
-        return Err("command program contains forbidden control or backslash character");
-    }
-    if program.starts_with('/') {
-        return Err("command program must be repo-relative or a bare name, not an absolute path");
-    }
-    for segment in program.split('/') {
-        if segment == ".." {
-            return Err("command program must not traverse parent directories (`..`)");
+// Resolve the nearest labelled object only on a decoding error. Keep serde as
+// the single definition of the schema, including duplicate-field rejection.
+fn labelled_error(raw: &str, err: serde_path_to_error::Error<serde_json::Error>) -> String {
+    use serde_path_to_error::Segment;
+    let value = serde_json::from_str::<Value>(raw).unwrap_or_default();
+    let mut at = &value;
+    let mut label = "root";
+    for segment in err.path() {
+        at = match segment {
+            Segment::Map { key } => &at[key],
+            Segment::Seq { index } => &at[*index],
+            _ => break,
+        };
+        if let Some(id) = at["id"].as_str() {
+            label = id;
         }
     }
-    Ok(())
-}
-
-fn valid_command_arg(arg: &str) -> bool {
-    arg.len() <= GOAL_COMMAND_ARG_MAX_BYTES && !arg.bytes().any(|b| b == 0)
-}
-
-/// Pre-inspect raw JSON so unknown or forbidden fields (such as typed-in `done`)
-/// report the offending node's label before serde's generic error obscures it.
-fn precheck_raw_value(raw: &Value, problems: &mut Vec<String>) {
-    const TOP_KEYS: &[&str] = &[
-        "version",
-        "project",
-        "stage",
-        "as_of",
-        "record",
-        "say",
-        "questions",
-        "goal",
-        "decisions",
-        "sources",
-    ];
-    let Some(obj) = raw.as_object() else {
-        problems.push("goal tree root must be a JSON object".into());
-        return;
-    };
-    for key in obj.keys() {
-        if !TOP_KEYS.contains(&key.as_str()) {
-            problems.push(format!("root: unknown field `{key}`"));
-        }
-    }
-    if let Some(goal) = obj.get("goal") {
-        precheck_node(goal, "goal", problems);
-    }
-    if let Some(decisions) = obj.get("decisions").and_then(Value::as_array) {
-        for (idx, dec) in decisions.iter().enumerate() {
-            precheck_decision(dec, idx, problems);
-        }
-    }
-}
-
-fn precheck_node(val: &Value, fallback: &str, problems: &mut Vec<String>) {
-    const NODE_KEYS: &[&str] = &[
-        "id", "intent", "holds", "depends", "issue", "checks", "children",
-    ];
-    let Some(obj) = val.as_object() else {
-        problems.push(format!("{fallback}: node must be a JSON object"));
-        return;
-    };
-    let label = obj
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(fallback);
-    for key in obj.keys() {
-        if key == "done" {
-            problems.push(format!(
-                "{label}: `done` is derived from check results and may not be written in the tree"
-            ));
-        } else if key == "status" {
-            problems.push(format!(
-                "{label}: node `status` is derived from check results and may not be written in the tree"
-            ));
-        } else if !NODE_KEYS.contains(&key.as_str()) {
-            problems.push(format!("{label}: unknown field `{key}`"));
-        }
-    }
-    if let Some(checks) = obj.get("checks").and_then(Value::as_array) {
-        for (i, check) in checks.iter().enumerate() {
-            let Some(cobj) = check.as_object() else {
-                problems.push(format!("{label}: check #{i} must be an object"));
-                continue;
-            };
-            match cobj.get("kind").and_then(Value::as_str) {
-                Some("machine") => {
-                    for key in cobj.keys() {
-                        if !matches!(
-                            key.as_str(),
-                            "kind" | "name" | "asserts" | "run" | "timeout_seconds"
-                        ) {
-                            problems.push(format!(
-                                "{label}: unknown field `{key}` on machine check"
-                            ));
-                        }
-                    }
-                    if cobj.get("run").is_none() {
-                        problems.push(format!(
-                            "{label}: machine check must specify `run` (what Seed runs)"
-                        ));
-                    }
-                }
-                Some("human") => {
-                    for key in cobj.keys() {
-                        if !matches!(key.as_str(), "kind" | "question") {
-                            problems.push(format!(
-                                "{label}: unknown field `{key}` on human check"
-                            ));
-                        }
-                    }
-                }
-                Some(other) => {
-                    problems.push(format!("{label}: unknown kind of check `{other}`"));
-                }
-                None => {
-                    problems.push(format!("{label}: check is missing `kind`"));
-                }
-            }
-        }
-    }
-    if let Some(children) = obj.get("children").and_then(Value::as_array) {
-        for (i, child) in children.iter().enumerate() {
-            let child_fallback = format!("{label}.children[{i}]");
-            precheck_node(child, &child_fallback, problems);
-        }
-    }
-}
-
-fn precheck_decision(val: &Value, idx: usize, problems: &mut Vec<String>) {
-    const DEC_KEYS: &[&str] = &[
-        "id",
-        "question",
-        "implied_by",
-        "needs",
-        "status",
-        "guess",
-        "otherwise",
-        "looked_up",
-        "sources",
-        "changes",
-    ];
-    let fallback = format!("decisions[{idx}]");
-    let Some(obj) = val.as_object() else {
-        problems.push(format!("{fallback}: decision must be a JSON object"));
-        return;
-    };
-    let label = obj
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&fallback);
-    for key in obj.keys() {
-        if !DEC_KEYS.contains(&key.as_str()) {
-            problems.push(format!("{label}: unknown field `{key}`"));
-        }
-    }
+    format!("{label}: {err}")
 }
 
 /// Parse and strictly validate a `.seed/goal-tree.json` document.
 pub fn parse_and_validate_goal_tree(raw: &str) -> Result<GoalTree, GoalTreeValidationError> {
-    if raw.len() > GOAL_TREE_MAX_BYTES {
-        return Err(GoalTreeValidationError {
-            problems: vec![format!(
-                "goal tree exceeds maximum size of {GOAL_TREE_MAX_BYTES} bytes"
-            )],
-        });
+    let invalid = |reason| GoalTreeValidationError {
+        problems: vec![reason],
+    };
+    if raw.len() > POLICY.max_tree_bytes {
+        return Err(invalid(format!(
+            "goal tree exceeds {} bytes",
+            POLICY.max_tree_bytes
+        )));
     }
-    let json_val: Value = serde_json::from_str(raw).map_err(|err| GoalTreeValidationError {
-        problems: vec![format!("invalid JSON: {err}")],
-    })?;
-    let mut pre_problems = Vec::new();
-    precheck_raw_value(&json_val, &mut pre_problems);
-    if !pre_problems.is_empty() {
-        return Err(GoalTreeValidationError {
-            problems: pre_problems,
-        });
-    }
-
-    let tree: GoalTree = serde_json::from_str(raw).map_err(|err| GoalTreeValidationError {
-        problems: vec![format!("invalid goal tree structure: {err}")],
-    })?;
+    let mut decoder = serde_json::Deserializer::from_str(raw);
+    let tree: GoalTree = serde_path_to_error::deserialize(&mut decoder)
+        .map_err(|err| invalid(labelled_error(raw, err)))?;
+    decoder.end().map_err(|err| invalid(err.to_string()))?;
     validate_goal_tree(&tree)?;
     Ok(tree)
 }
@@ -635,17 +397,32 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
         problems.push("project: project name must not be blank".into());
     }
 
+    if tree.leaves().iter().map(|l| l.checks.len()).sum::<usize>() > POLICY.max_checks {
+        problems.push(format!(
+            "{}: too many checks (maximum {})",
+            tree.goal.id, POLICY.max_checks
+        ));
+    }
     let mut node_ids = HashSet::new();
     let mut decision_ids = HashSet::new();
     let mut source_ids = HashSet::new();
     let mut question_ids = HashSet::new();
 
     for src in &tree.sources {
-        let label = if is_blank(&src.id) { "<source>" } else { &src.id };
+        let label = if is_blank(&src.id) {
+            "<source>"
+        } else {
+            &src.id
+        };
         if !valid_label(&src.id) {
             problems.push(format!("{label}: invalid source label"));
         } else if !source_ids.insert(src.id.as_str()) {
             problems.push(format!("{}: label used twice", src.id));
+        }
+        if !src.url.is_empty()
+            && !url::Url::parse(&src.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        {
+            problems.push(format!("{label}: expected an HTTP or HTTPS source URL"));
         }
         if is_blank(&src.title) {
             problems.push(format!("{label}: source title must not be blank"));
@@ -687,9 +464,7 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
                 problems.push(format!("{label}: a data need has what, source and access"));
             }
         }
-        if dec.status != DecisionStatus::Confirmed
-            && dec.guess.as_deref().is_none_or(is_blank)
-        {
+        if dec.status != DecisionStatus::Confirmed && dec.guess.as_deref().is_none_or(is_blank) {
             problems.push(format!("{label}: a guess must say what is guessed"));
         }
         if dec.changes.is_empty() {
@@ -704,9 +479,7 @@ pub fn validate_goal_tree(tree: &GoalTree) -> Result<(), GoalTreeValidationError
         }
         for src in &dec.sources {
             if !source_ids.contains(src.as_str()) {
-                problems.push(format!(
-                    "{label}: cites a source that is not listed, {src}"
-                ));
+                problems.push(format!("{label}: cites a source that is not listed, {src}"));
             }
         }
     }
@@ -766,12 +539,17 @@ fn validate_node<'a>(
         problems.push(format!("{label}: does not say what must stay true"));
     }
     if let Some(issue) = node.issue {
-        if issue == 0 {
-            problems.push(format!("{label}: issue number must be at least 1"));
+        if issue == 0 || i64::try_from(issue).is_err() {
+            problems.push(format!(
+                "{label}: issue number must be a positive signed integer"
+            ));
         }
         if !node.is_leaf() {
             problems.push(format!("{label}: only a leaf may carry an issue number"));
         }
+    }
+    if !node.is_leaf() && !node.checks.is_empty() {
+        problems.push(format!("{label}: only leaves may have checks"));
     }
     if node.is_leaf() && node.checks.is_empty() {
         problems.push(format!("{label}: a leaf needs at least one check"));
@@ -799,15 +577,29 @@ fn validate_node<'a>(
                         m.name
                     ));
                 }
-                if let Some(secs) = m.timeout_seconds
-                    && !(GOAL_CHECK_MIN_TIMEOUT_SECONDS..=GOAL_CHECK_MAX_TIMEOUT_SECONDS)
-                        .contains(&secs)
-                {
+                if !(1..=POLICY.max_seconds).contains(&m.effective_timeout_seconds()) {
                     problems.push(format!(
-                        "{label}: timeout_seconds must be in {GOAL_CHECK_MIN_TIMEOUT_SECONDS}..={GOAL_CHECK_MAX_TIMEOUT_SECONDS}"
+                        "{label}: timeout_seconds must be in 1..={}",
+                        POLICY.max_seconds
                     ));
                 }
-                validate_machine_run(label, &m.run, problems);
+                let MachineCheckRun::Command { program, args } = &m.run;
+                if !relative_path(program)
+                    || !program.contains('/')
+                    || program.len() > POLICY.arg_bytes
+                    || program.chars().any(char::is_control)
+                {
+                    problems.push(format!(
+                        "{label}: expected a repository-relative executable in a directory"
+                    ));
+                }
+                if args.len() > POLICY.max_args
+                    || args
+                        .iter()
+                        .any(|arg| arg.len() > POLICY.arg_bytes || arg.contains('\0'))
+                {
+                    problems.push(format!("{label}: invalid command arguments"));
+                }
             }
             GoalCheck::Human(h) => {
                 if is_blank(&h.question) {
@@ -824,68 +616,6 @@ fn validate_node<'a>(
 
     for child in &node.children {
         validate_node(child, decision_ids, seen_nodes, problems);
-    }
-}
-
-fn validate_machine_run(label: &str, run: &MachineCheckRun, problems: &mut Vec<String>) {
-    match run {
-        MachineCheckRun::CargoTest(t) => {
-            if let Some(pkg) = &t.package
-                && !valid_cargo_ident(pkg)
-            {
-                problems.push(format!("{label}: invalid cargo_test package `{pkg}`"));
-            }
-            if let Some(test) = &t.test
-                && !valid_cargo_ident(test)
-            {
-                problems.push(format!("{label}: invalid cargo_test test target `{test}`"));
-            }
-            if let Some(bin) = &t.bin
-                && !valid_cargo_ident(bin)
-            {
-                problems.push(format!("{label}: invalid cargo_test bin target `{bin}`"));
-            }
-            if let Some(filter) = &t.filter
-                && !valid_cargo_ident(filter)
-            {
-                problems.push(format!("{label}: invalid cargo_test filter `{filter}`"));
-            }
-            if t.exact && t.filter.is_none() {
-                problems.push(format!("{label}: cargo_test exact=true requires a filter"));
-            }
-        }
-        MachineCheckRun::CargoBuild(b) => {
-            if let Some(pkg) = &b.package
-                && !valid_cargo_ident(pkg)
-            {
-                problems.push(format!("{label}: invalid cargo_build package `{pkg}`"));
-            }
-            if let Some(bin) = &b.bin
-                && !valid_cargo_ident(bin)
-            {
-                problems.push(format!("{label}: invalid cargo_build bin target `{bin}`"));
-            }
-            if let Some(test) = &b.test
-                && !valid_cargo_ident(test)
-            {
-                problems.push(format!("{label}: invalid cargo_build test target `{test}`"));
-            }
-        }
-        MachineCheckRun::Command(c) => {
-            if let Err(reason) = valid_command_program(&c.program) {
-                problems.push(format!("{label}: {reason}"));
-            }
-            if c.args.len() > GOAL_COMMAND_MAX_ARGS {
-                problems.push(format!(
-                    "{label}: command args exceed maximum of {GOAL_COMMAND_MAX_ARGS}"
-                ));
-            }
-            for arg in &c.args {
-                if !valid_command_arg(arg) {
-                    problems.push(format!("{label}: invalid command argument"));
-                }
-            }
-        }
     }
 }
 
@@ -943,8 +673,8 @@ impl GoalTreeStoredState {
 
     pub fn push_event(&mut self, event: GoalTreeEvent) {
         self.events.push(event);
-        if self.events.len() > GOAL_TREE_MAX_EVENTS {
-            let drop_count = self.events.len() - GOAL_TREE_MAX_EVENTS;
+        if self.events.len() > POLICY.max_events {
+            let drop_count = self.events.len() - POLICY.max_events;
             self.events.drain(0..drop_count);
         }
     }
@@ -964,10 +694,6 @@ pub struct StoredLeafState {
     pub machine_checks: BTreeMap<String, MachineCheckResult>,
     #[serde(default)]
     pub human_answers: BTreeMap<String, HumanCheckAnswer>,
-    #[serde(default)]
-    pub last_derived_status: Option<GoalStatus>,
-    #[serde(default)]
-    pub last_derived_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -989,8 +715,7 @@ pub struct HumanCheckAnswer {
     pub approved: bool,
     pub answer: String,
     pub answered_at: DateTime<Utc>,
-    #[serde(default)]
-    pub commit: Option<String>,
+    pub commit: String,
 }
 
 /// Durable goal-tree state change event (e.g., passing -> failing regression).
@@ -1157,6 +882,7 @@ pub fn derive_leaf_checks(
             GoalCheck::Human(h) => {
                 let answer = stored_leaf
                     .and_then(|s| s.human_answers.get(&h.question))
+                    .filter(|a| a.commit == current_commit)
                     .cloned();
                 let status = match &answer {
                     Some(ans) if ans.approved => GoalStatus::Passing,
@@ -1210,7 +936,7 @@ pub fn derive_snapshot(
     GoalTreeSnapshot {
         project_id,
         project_name,
-        tree_path: GOAL_TREE_REL_PATH.to_string(),
+        tree_path: POLICY.tree_path.clone(),
         commit: current_commit,
         last_run: stored.last_run.clone(),
         tree,
@@ -1232,11 +958,11 @@ fn derive_node_recursive(
         let (status, checks) = derive_leaf_checks(node, stored_leaf, current_commit);
         let mut counts = LeafCounts::default();
         counts.add_status(status);
+        let label = goal_leaf_label(&node.id);
         let linked_issues: Vec<LinkedIssueSummary> = project_issues
             .iter()
             .filter(|issue| {
-                node.issue == Some(issue.display_number)
-                    || issue.goal_leaf.as_deref() == Some(node.id.as_str())
+                node.issue == Some(issue.display_number) || issue.labels.contains(&label)
             })
             .cloned()
             .collect();
@@ -1263,7 +989,7 @@ fn derive_node_recursive(
         counts.merge(child_counts);
     }
     let status = counts.derived_goal_status();
-    let (_, checks) = derive_leaf_checks(node, stored.leaves.get(&node.id), current_commit);
+
     out.insert(
         node.id.clone(),
         DerivedNodeState {
@@ -1274,7 +1000,7 @@ fn derive_node_recursive(
             issue: node.issue,
             linked_issues: Vec::new(),
             leaf_counts: counts,
-            checks,
+            checks: Vec::new(),
         },
     );
     counts
@@ -1403,43 +1129,74 @@ mod tests {
         let mut stored = GoalTreeStoredState::empty(pid);
 
         // Before any run: machine leaf is not_run, human leaf is waiting, root is not_run.
-        let s0 = derive_snapshot(pid, "Lantern".into(), tree.clone(), &stored, "c1".into(), &[]);
+        let s0 = derive_snapshot(
+            pid,
+            "Lantern".into(),
+            tree.clone(),
+            &stored,
+            "c1".into(),
+            &[],
+        );
         assert_eq!(s0.nodes["L1.1"].status, GoalStatus::NotRun);
         assert_eq!(s0.nodes["L1.2"].status, GoalStatus::Waiting);
         assert_eq!(s0.nodes["G0"].status, GoalStatus::NotRun);
         assert!(!s0.nodes["G0"].done);
 
         // Machine leaf passes at c1, human leaf still waiting -> root is waiting.
-        stored.leaves.entry("L1.1".into()).or_default().machine_checks.insert(
-            "core_passes".into(),
-            MachineCheckResult {
-                name: "core_passes".into(),
-                passed: true,
-                timed_out: false,
-                exit_code: Some(0),
-                ran_at: Utc::now(),
-                commit: "c1".into(),
-                duration_ms: 5,
-                output_tail: String::new(),
-            },
+        stored
+            .leaves
+            .entry("L1.1".into())
+            .or_default()
+            .machine_checks
+            .insert(
+                "core_passes".into(),
+                MachineCheckResult {
+                    name: "core_passes".into(),
+                    passed: true,
+                    timed_out: false,
+                    exit_code: Some(0),
+                    ran_at: Utc::now(),
+                    commit: "c1".into(),
+                    duration_ms: 5,
+                    output_tail: String::new(),
+                },
+            );
+        let s1 = derive_snapshot(
+            pid,
+            "Lantern".into(),
+            tree.clone(),
+            &stored,
+            "c1".into(),
+            &[],
         );
-        let s1 = derive_snapshot(pid, "Lantern".into(), tree.clone(), &stored, "c1".into(), &[]);
         assert!(s1.nodes["L1.1"].done);
         assert_eq!(s1.nodes["G0"].status, GoalStatus::Waiting);
         assert!(!s1.nodes["G0"].done);
 
         // Operator settles human leaf -> root becomes passing (done).
-        stored.leaves.entry("L1.2".into()).or_default().human_answers.insert(
-            "Does the greeting read well?".into(),
-            HumanCheckAnswer {
-                question: "Does the greeting read well?".into(),
-                approved: true,
-                answer: "Yes".into(),
-                answered_at: Utc::now(),
-                commit: Some("c1".into()),
-            },
+        stored
+            .leaves
+            .entry("L1.2".into())
+            .or_default()
+            .human_answers
+            .insert(
+                "Does the greeting read well?".into(),
+                HumanCheckAnswer {
+                    question: "Does the greeting read well?".into(),
+                    approved: true,
+                    answer: "Yes".into(),
+                    answered_at: Utc::now(),
+                    commit: "c1".into(),
+                },
+            );
+        let s2 = derive_snapshot(
+            pid,
+            "Lantern".into(),
+            tree.clone(),
+            &stored,
+            "c1".into(),
+            &[],
         );
-        let s2 = derive_snapshot(pid, "Lantern".into(), tree.clone(), &stored, "c1".into(), &[]);
         assert!(s2.nodes["L1.2"].done);
         assert_eq!(s2.nodes["G0"].status, GoalStatus::Passing);
         assert!(s2.nodes["G0"].done);
@@ -1450,6 +1207,8 @@ mod tests {
         assert!(!s3.nodes["L1.1"].done);
         assert_eq!(s3.nodes["G0"].status, GoalStatus::NotRun);
         assert!(!s3.nodes["G0"].done);
+        assert_eq!(s3.nodes["L1.2"].status, GoalStatus::Waiting);
+        assert!(!s3.nodes["L1.2"].done);
     }
 
     #[test]
@@ -1485,5 +1244,65 @@ mod tests {
             issue_goal_leaf(&["bug".into(), "goal-leaf:L1.2".into()]),
             Some("L1.2")
         );
+    }
+
+    #[test]
+    fn a_goal_cannot_hide_a_check_that_will_never_run() {
+        let mut raw = sample_tree_json();
+        raw["goal"]["checks"] = json!([{"kind":"human","question":"Ready?"}]);
+        let err = parse_and_validate_goal_tree(&raw.to_string()).unwrap_err();
+        assert!(err.to_string().contains("G0"));
+    }
+
+    #[test]
+    fn missing_decision_data_is_refused_with_its_label() {
+        let mut raw = sample_tree_json();
+        raw["decisions"][0].as_object_mut().unwrap().remove("needs");
+        let err = parse_and_validate_goal_tree(&raw.to_string()).unwrap_err();
+        assert!(err.to_string().contains("D1"), "{err}");
+    }
+
+    #[test]
+    fn only_repository_executables_can_be_named_by_checks() {
+        for run in [
+            json!({"kind":"command","program":"sh"}),
+            json!({"kind":"command","program":"checks//run"}),
+            json!({"kind":"cargo_test"}),
+            json!({"kind":"cargo_build"}),
+        ] {
+            let mut raw = sample_tree_json();
+            raw["goal"]["children"][0]["checks"][0]["run"] = run;
+            let err = parse_and_validate_goal_tree(&raw.to_string()).unwrap_err();
+            assert!(err.to_string().contains("L1.1"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_checks_per_run_is_bounded() {
+        let mut raw = sample_tree_json();
+        raw["goal"]["children"][0]["checks"] = Value::Array(
+            (0..1024)
+                .map(|n| {
+                    json!({"kind":"machine","name":n.to_string(),"asserts":"passes",
+                   "run":{"kind":"command","program":"checks/pass.sh"}})
+                })
+                .collect(),
+        );
+        let err = parse_and_validate_goal_tree(&raw.to_string()).unwrap_err();
+        assert!(err.to_string().contains("checks"), "{err}");
+    }
+
+    #[test]
+    fn source_links_are_http_or_https_only() {
+        for url in [
+            "javascript:void(0)",
+            "data:text/plain,hello",
+            "file:///tmp/test",
+        ] {
+            let mut raw = sample_tree_json();
+            raw["sources"] = json!([{"id":"S1","title":"Notes","url":url}]);
+            let err = parse_and_validate_goal_tree(&raw.to_string()).unwrap_err();
+            assert!(err.to_string().contains("S1"), "{err}");
+        }
     }
 }

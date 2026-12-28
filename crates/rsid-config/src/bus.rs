@@ -344,7 +344,7 @@ pub enum DaemonEvent {
     IssueBoardChanged {
         project_id: Uuid,
     },
-    /// #9693: A goal-tree leaf that previously passed now fails.
+    /// #9707: A goal-tree leaf that previously passed now fails.
     GoalTreeLeafRegressed {
         event_id: Uuid,
         project_id: Uuid,
