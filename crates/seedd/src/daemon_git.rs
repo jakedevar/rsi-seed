@@ -252,51 +252,6 @@ fn check_system_program_path(what: &str, path: &Path, trees: &[PathBuf]) -> Resu
     Ok(())
 }
 
-/// Run `command` with a bounded wall-clock timeout and collect its output.
-fn output_within(
-    command: &mut Command,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output, String> {
-    use std::io::Read;
-    let deadline = std::time::Instant::now() + timeout;
-    let mut child = command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("`git --exec-path` could not start: {error}"))?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("`git --exec-path` timed out".into());
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("waiting for `git --exec-path`: {error}"));
-            }
-        }
-    };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        let _ = out.take(64 * 1024).read_to_end(&mut stdout);
-    }
-    if let Some(err) = child.stderr.take() {
-        let _ = err.take(64 * 1024).read_to_end(&mut stderr);
-    }
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
 /// What a domain may execute on this host: the first `git` on the daemon's
 /// `PATH` and its loader. These and the reported installation directory must
 /// resolve beneath [`SYSTEM_TREES`] and stay disjoint from `SEED_HOME` and
@@ -355,17 +310,14 @@ fn git_programs() -> Result<Vec<PathBuf>, String> {
     let domain = rules
         .build("asking git for its exec path".into())
         .map_err(|error| error.to_string())?;
-    #[cfg(target_os = "macos")]
-    let mut ask = domain.fence.command_then(&git, denied_in_child());
-    #[cfg(not(target_os = "macos"))]
-    let mut ask = Command::new(&git);
-    ask.arg("--exec-path")
-        .current_dir("/")
-        .env_clear()
-        .stdin(std::process::Stdio::null());
-    #[cfg(not(target_os = "macos"))]
-    domain.fence.confine_std_then(&mut ask, denied_in_child());
-    let answer = output_within(&mut ask, std::time::Duration::from_secs(5))?;
+    let mut ask = domain.isolated_git(&git);
+    ask.arg("--exec-path");
+    let answer = git_worktree::capture_command_bounded_for(
+        ask,
+        "git --exec-path",
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|error| error.to_string())?;
     let exec_path = PathBuf::from(String::from_utf8_lossy(&answer.stdout).trim());
     if !answer.status.success() || !exec_path.is_absolute() {
         return Err(format!(
@@ -409,6 +361,8 @@ impl Unconfinable {
     }
 }
 
+impl std::error::Error for Unconfinable {}
+
 impl std::fmt::Display for Unconfinable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -419,6 +373,7 @@ impl std::fmt::Display for Unconfinable {
 /// touch.
 pub struct Domain {
     fence: LandlockFence,
+    repository: Option<Repository>,
     store: Option<store::Binding>,
     // Set only by store preparation, never by a borrower.
     bare_cwd: Option<PathBuf>,
@@ -597,6 +552,7 @@ impl Rules {
         Ok(Arc::new(Domain {
             fence,
             what,
+            repository: None,
             store: None,
             bare_cwd: None,
         }))
@@ -640,7 +596,6 @@ struct Repository {
     git_dir: PathBuf,
     common: PathBuf,
     // #1625: canonical working-tree root and starting directory for macOS getcwd(3) literal rules.
-    #[cfg(target_os = "macos")]
     holder: PathBuf,
     #[cfg(target_os = "macos")]
     start: PathBuf,
@@ -678,7 +633,7 @@ impl Repository {
             (None, real)
         } else {
             let text = small_file(&real).map_err(|error| unreadable(&real, error))?;
-            let Some(pointer) = text.strip_prefix("gitdir:").map(str::trim) else {
+            let Some(pointer) = text.trim_end_matches(['\r', '\n']).strip_prefix("gitdir: ") else {
                 return Err(Unconfinable(format!(
                     "{} is neither a git directory nor a `gitdir:` file",
                     entry.display()
@@ -692,7 +647,7 @@ impl Repository {
         };
         let common = match small_file(&git_dir.join("commondir")) {
             Ok(text) => {
-                let named = git_dir.join(text.trim());
+                let named = git_dir.join(text.trim_end_matches(['\r', '\n']));
                 std::fs::canonicalize(&named).map_err(|error| unreadable(&named, error))?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
@@ -702,7 +657,6 @@ impl Repository {
             gitfile,
             git_dir,
             common,
-            #[cfg(target_os = "macos")]
             holder: holder.to_path_buf(),
             #[cfg(target_os = "macos")]
             start,
@@ -728,16 +682,79 @@ fn real_sandbox(root: &Path) -> Result<PathBuf, Unconfinable> {
     Ok(real)
 }
 
+/// Inspect the file as data. In particular a later turn's writable domain
+/// and the checkout's own configuration must never apply to this command.
+pub(super) fn list_config(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    require()?;
+    let git = GIT_PROGRAMS
+        .get()
+        .and_then(|p| p.first())
+        .ok_or("no confined git")?;
+    let mut rules = Rules::system()?;
+    rules.add(path, WriteRights::None)?;
+    let domain = rules.build(format!("reading {}", path.display()))?;
+    let mut command = domain.isolated_git(git);
+    command
+        .env("GIT_DIR", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["config", "--file"])
+        .arg(path)
+        .args(["--no-includes", "--null", "--list"]);
+    let output = sync_scope(domain, || {
+        git_worktree::capture_config_listing(command, "list repository config")
+    })?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_string()
+            .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
 impl Domain {
+    /// A fixed builtin that needs neither a checkout nor the daemon environment.
+    fn isolated_git(&self, git: &Path) -> Command {
+        #[cfg(target_os = "macos")]
+        let mut command = self.fence.command_then(git, denied_in_child());
+        #[cfg(not(target_os = "macos"))]
+        let mut command = {
+            let mut command = Command::new(git);
+            self.fence.confine_std_then(&mut command, denied_in_child());
+            command
+        };
+        command
+            .current_dir("/")
+            .env_clear()
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
     /// The walk's own git, before anything is made: the repository `dir`
     /// lies in is readable, nothing is writable. With no repository above
     /// `dir`, the system directories alone.
     pub fn for_repository(dir: &Path) -> Result<Arc<Self>, Unconfinable> {
         let mut rules = Rules::system()?;
-        if let Some(repository) = Repository::of(dir)? {
-            rules.repository(&repository, WriteRights::None)?;
+        let repository = Repository::of(dir)?;
+        if let Some(repository) = &repository {
+            rules.repository(repository, WriteRights::None)?;
         }
-        rules.build(format!("reading the repository of {}", dir.display()))
+        let mut domain = rules.build(format!("reading the repository of {}", dir.display()))?;
+        Arc::get_mut(&mut domain).expect("new domain").repository = repository;
+        Ok(domain)
+    }
+
+    /// The canonical paths already approved for this read domain. Reuse them
+    /// to locate the config before Git can load it through repository setup.
+    pub(super) fn repository_dirs(holder: &Path) -> Option<(PathBuf, PathBuf)> {
+        DOMAIN
+            .try_with(|domain| {
+                let repo = domain.repository.as_ref()?;
+                (repo.holder == holder).then(|| (repo.git_dir.clone(), repo.common.clone()))
+            })
+            .ok()
+            .flatten()
     }
 
     /// The allocation of the sandbox `root` (made by the caller, empty) from
