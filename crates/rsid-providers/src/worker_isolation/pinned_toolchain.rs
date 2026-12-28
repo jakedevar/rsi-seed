@@ -148,7 +148,7 @@ fn channel(file: &str, text: &str) -> Result<Option<String>, String> {
         && channel.len() <= PIN_MAX_CHARS
         && channel
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
     if plain {
         Ok(Some(channel))
     } else if channel.contains('/') {
@@ -275,6 +275,16 @@ mod tests {
             ..Default::default()
         };
         SessionFsPolicy::for_launch(&inputs, &anchors)
+    }
+
+    /// A host triple has an underscore: `nightly-x86_64-unknown-linux-gnu`.
+    #[test]
+    fn a_pin_may_name_the_host_itself() {
+        let name = format!("made-up-{}", host_triple());
+        let fixture = fixture(Some(&format!("[toolchain]\nchannel = \"{name}\"\n")));
+        let bin = install(&fixture.home, &name);
+        assert_eq!(found(&fixture), Ok(Some(bin.join("cargo"))));
+        assert!(channel(PIN_FILES[0], "x86_64").is_ok());
     }
 
     #[test]
