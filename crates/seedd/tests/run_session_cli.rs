@@ -799,6 +799,24 @@ fn killed_script_alone_ends_the_whole_run() {
     run.assert_daemon_ends_the_run(Duration::from_secs(1), "seedd stopping: owner gone");
 }
 
+// The daemon dies and cannot end its provider. The script notices, and takes
+// the whole sandbox with it when it ends.
+#[test]
+#[cfg(target_os = "linux")]
+fn killed_daemon_leaves_no_provider_behind() {
+    let mut run = HeldRun::start("600", None);
+    let root = run.root().to_string_lossy().into_owned();
+    signal(&run.daemon(), Signal::SIGKILL);
+    wait_until(
+        "run-session.sh did not end",
+        Duration::from_secs(60),
+        || run.script.try_wait().expect("poll script").is_some(),
+    );
+    let left = pids(|args| args.contains(&root) || args == run.sleep);
+    assert!(left.is_empty(), "still running after the script: {left:?}");
+    assert_dir_empty(&run.runs_dir);
+}
+
 // The script is alive but its driver is stuck, so only the daemon can enforce
 // the time limit: the run's 8 s plus the configured 5 s, then at most 5 s to exit.
 #[test]

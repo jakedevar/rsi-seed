@@ -513,6 +513,22 @@ child_is_sandbox=no
 # so a slow daemon stop in real mode is never orphaned by an early outer SIGKILL.
 outer_stop_timeout=55
 
+# The stand-in sandbox lives as long as any process in it, also after its bwrap
+# and the inner script ended: a daemon that was killed left its provider behind.
+# So end its pid 1. The namespace proves that the pid is still this sandbox.
+end_sandbox() {
+    local pid ns i
+    read -r pid ns < <(jq -r '"\(."child-pid") \(."pid-namespace")"' "$root/sandbox.json") || return 1
+    [[ $pid =~ ^[0-9]+$ && $ns =~ ^[0-9]+$ ]] || { echo "run-session: bwrap did not name its sandbox" >&2; return 1; }
+    for ((i = 0; i < 50; i++)); do
+        [[ $(readlink "/proc/$pid/ns/pid") == "pid:[$ns]" ]] || return 0
+        kill -KILL "$pid" 2>/dev/null || :
+        sleep 0.1
+    done
+    echo "run-session: the stand-in sandbox (pid $pid) did not end" >&2
+    return 1
+}
+
 stop_run_child() {
     [[ -n ${child_pid:-} ]] && kill -0 "$child_pid" 2>/dev/null || return 0
     # The stand-in sandbox outlives its bwrap, so end its pid 1 first.
@@ -631,7 +647,7 @@ if [[ $mode == stand-in ]]; then
     seed_optional_mask_args /srv/rsi-build
     rc=0
     child_is_sandbox=yes
-    setsid bwrap --dev-bind / / --unshare-net --unshare-pid --proc /proc \
+    setsid bwrap --info-fd 7 --dev-bind / / --unshare-net --unshare-pid --proc /proc \
         --tmpfs "$account" --tmpfs "$account/.rsi" --tmpfs "$account/rsi" \
         --tmpfs "$account/.cargo" ${seed_optional_mask[@]+"${seed_optional_mask[@]}"} --tmpfs "$runtime" --tmpfs /tmp \
         --ro-bind "$tools/systemctl" /usr/bin/systemctl \
@@ -643,10 +659,11 @@ if [[ $mode == stand-in ]]; then
         --chdir "$root" /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/user" \
         LANG=C.UTF-8 SEED_RUN_INNER=1 SEED_RUN_ROOT="$root" \
         SEED_RUN_TOOLS="$tools" SEED_RUN_HOME="$home" \
-        /bin/bash -p "$runtime/run-session.sh" "${inner_args[@]}" 9>&- &
+        /bin/bash -p "$runtime/run-session.sh" "${inner_args[@]}" 7>"$root/sandbox.json" 9>&- &
     child_pid=$!
     wait "$child_pid" || rc=$?
     child_pid=
+    end_sandbox || (( rc != 0 )) || rc=1
     exit "$rc"
 fi
 
