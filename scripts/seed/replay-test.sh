@@ -49,6 +49,7 @@ SCRIPT
     chmod 700 "$t/$1"
 }
 stand_in pass "git cat-file -e $solve 2>/dev/null && touch leaked
+mkdir -p .rsi-tmp/claude-config && echo login >.rsi-tmp/claude-config/.claude.json
 echo 'echo 42' >app.sh; git -c user.name=s -c user.email=s@example.invalid commit -qam fix"
 stand_in fail ":"
 stand_in slow "echo 'echo half' >app.sh; sleep 300"
@@ -73,6 +74,7 @@ last '.passed and .exit_code == 0 and .turns == 3 and .cost_usd == 0.125' pass
 last '.tokens_new == 41 and .tokens_cache_write == 7 and .tokens_cache_read == 100 and .tokens_out == 9' tokens
 grep -q '^+echo 42' <(last_diff) || fail "the committed change is not in the kept diff"
 ! grep -q leaked <(last_diff) || fail "the solving commit was in the session's clone"
+! grep -q rsi-tmp <(last_diff) || fail "the session's private temp directory is in the kept diff"
 empty pass
 echo 'ok: pass'
 

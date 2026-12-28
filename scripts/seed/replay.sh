@@ -85,13 +85,13 @@ prove() {
     echo "$proof_key" >>"$results.proved"
     echo "replay: #$issue proved: red at $base (status $status), green at $solve" >&2
 }
-keep_diff() { # commits and uncommitted files against the base, read through our own Git directory
+keep_diff() { # against the base, through our own Git directory; .rsi-tmp is the session's temp and holds its login state
     local id tree; id=$(jq -r '.session_id // empty' "$work/session.json" 2>/dev/null) || id=
     tree=$work/state/sandboxes/$id
     [[ -n $id ]] || tree=$(find "$work/state/sandboxes" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
     [[ -d $tree ]] || return 1
     local own=(env GIT_INDEX_FILE="$work/diff.index" git --git-dir="$work/judge/.git" --work-tree="$tree")
-    "${own[@]}" read-tree "$base" && "${own[@]}" add -A && "${own[@]}" diff --cached --binary "$base" >"$out/$run.diff"
+    "${own[@]}" read-tree "$base" && "${own[@]}" add -A -- . ':(exclude).rsi-tmp' && "${own[@]}" diff --cached --binary "$base" >"$out/$run.diff"
 }
 record() { # passed why
     local s; s=$(jq -ec . "$work/session.json" 2>/dev/null) || s='{}'
