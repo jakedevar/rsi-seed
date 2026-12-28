@@ -66,11 +66,6 @@ pub(crate) const CLI_TMPDIR_ENV: &str = "CLAUDE_CODE_TMPDIR";
 pub(crate) const CLI_TMPDIR_NAME: &str = ".rsi-cc";
 
 pub(crate) const CREDENTIALS: &str = ".credentials.json";
-/// Written by the seed next to an access-only login copy (hub #6933): this
-/// sandbox was seeded under `enforce`, so the login-copy sweep may recreate a
-/// copy it withdrew while the operator's login was unusable. Removed with the
-/// copy when the sandbox's sessions end or the mode leaves `enforce`.
-pub(crate) const SEEDED_MARKER: &str = ".rsi-login-seeded";
 const SETTINGS: &str = "settings.json";
 const STATE: &str = ".claude.json";
 const PROJECTS: &str = "projects";
@@ -337,7 +332,7 @@ pub(crate) fn seed_for_launch(
     resume: Option<&str>,
     now_ms: i64,
     account_route: bool,
-) -> Result<(), SeedError> {
+) -> Result<Option<i64>, SeedError> {
     if master.dir == dir {
         return Err(SeedError::Prepare(
             "the daemon's CLAUDE_CONFIG_DIR is this sandbox's own config dir".into(),
@@ -365,73 +360,45 @@ pub(crate) fn seed_for_launch(
         Login::Access { expires_at_ms, .. } => {
             require_remaining(*expires_at_ms, now_ms, LOGIN_MIN_REMAINING).map_err(refused)?;
         }
-        // Still missing: only a login copy this sandbox already holds, with
-        // the launch floor left, can carry the turn (hub #6933 keeps it).
         Login::Missing if needs_missing_account => {
-            let (root, scratch, name) = split_config_dir(dir).map_err(SeedError::Prepare)?;
-            let held = fs::open_existing(root, &[scratch, name])
-                .map_err(SeedError::Prepare)?
-                .map(|config| config.read(CREDENTIALS, MAX_CONFIG_BYTES))
-                .transpose()
-                .map_err(SeedError::Prepare)?
-                .flatten();
-            // #7714: the held copy is placed again in its access-only form.
-            match held.as_deref().map(|held| access_only(Some(held))) {
-                Some(Ok(
-                    held @ Login::Access {
-                        expires_at_ms: held_expiry,
-                        ..
-                    },
-                )) if require_remaining(held_expiry, now_ms, LOGIN_MIN_REMAINING).is_ok() => {
-                    login = held;
-                }
-                _ => {
-                    return Err(refused(format!(
-                        "the operator's Claude credentials file is missing while its .claude.json names a Claude account login, and this sandbox holds no login copy with the {}s a fenced launch needs; a fenced sandbox holds no refresh token, so restore the operator's login on the host (run claude there) and relaunch",
-                        LOGIN_MIN_REMAINING.as_secs()
-                    )));
-                }
-            }
+            return Err(refused(format!(
+                "the operator's Claude credentials file is missing while its .claude.json names a Claude account login; a fenced sandbox holds no refresh token, so restore the operator's login on the host (run claude there) and relaunch"
+            )));
         }
         Login::Missing | Login::Absent => {}
     }
     let (root, scratch, name) = split_config_dir(dir).map_err(SeedError::Prepare)?;
     let config = fs::open_config_dir(root, scratch, name).map_err(SeedError::Prepare)?;
-    seed_into(master, &config, &login, working_dir, resume, root).map_err(SeedError::Prepare)
+    let placed = match login {
+        Login::Access {
+            bytes,
+            expires_at_ms,
+        } => {
+            config
+                .write(CREDENTIALS, &bytes)
+                .map_err(SeedError::Prepare)?;
+            Some(expires_at_ms)
+        }
+        Login::Missing | Login::Absent => {
+            config.remove(CREDENTIALS).map_err(SeedError::Prepare)?;
+            None
+        }
+    };
+    if let Err(detail) = seed_into(master, &config, working_dir, resume, root) {
+        // A failed seed leaves no copy behind.
+        let _ = config.remove(CREDENTIALS);
+        return Err(SeedError::Prepare(detail));
+    }
+    Ok(placed)
 }
 
 fn seed_into(
     master: &Master,
     config: &fs::Dir,
-    login: &Login,
     working_dir: Option<&Path>,
     resume: Option<&str>,
     root: &Path,
 ) -> Result<(), String> {
-    {
-        let _guard = login_copy_lock();
-        match login {
-            Login::Access {
-                bytes,
-                expires_at_ms,
-            } => {
-                // hub #6933: never replaces a copy holding a later token.
-                place_login(config, bytes, *expires_at_ms)?;
-                if !config.exists(SEEDED_MARKER)? {
-                    config.write(SEEDED_MARKER, b"")?;
-                }
-            }
-            Login::Absent => {
-                config.remove(CREDENTIALS)?;
-                config.remove(SEEDED_MARKER)?;
-            }
-            // hub #6933: a missing file may be the operator's CLI replacing
-            // it; the copy stays and the sweep judges consecutive passes.
-            Login::Missing => {}
-        }
-        note_seeded(root);
-    }
-
     if let Some(bytes) = read_capped(&master.dir.join(SETTINGS), MAX_CONFIG_BYTES)? {
         if let Ok(serde_json::Value::Object(mut settings)) =
             serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -502,112 +469,15 @@ fn copy_transcript(
     target.write(&name, &bytes)
 }
 
-/// Serializes every write or removal of a login copy (the seed and the
-/// sweep), so a sweep never removes a copy a launch is writing.
-static LOGIN_COPY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Sandbox roots seeded recently: the sweep leaves their copy alone for
-/// [`SEED_GRACE`] while the launch's session row catches up.
-static SEEDED: std::sync::Mutex<Vec<(PathBuf, std::time::Instant)>> =
-    std::sync::Mutex::new(Vec::new());
-/// How long a fresh seed is kept from the terminal-session removal.
-pub(crate) const SEED_GRACE: Duration = Duration::from_secs(300);
-
-pub(crate) fn login_copy_lock() -> std::sync::MutexGuard<'static, ()> {
-    LOGIN_COPY_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(crate) fn note_seeded(root: &Path) {
-    let mut seeded = SEEDED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    seeded.retain(|(path, at)| path != root && at.elapsed() < SEED_GRACE);
-    seeded.push((root.to_path_buf(), std::time::Instant::now()));
-}
-
-/// True when `root` was seeded within [`SEED_GRACE`].
-pub(crate) fn seeded_recently(root: &Path) -> bool {
-    SEEDED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|(path, at)| path == root && at.elapsed() < SEED_GRACE)
-}
-
-/// The `claudeAiOauth.expiresAt` (Unix ms) of a login copy's bytes, `None`
-/// when they hold none. Reads no other field.
-pub(crate) fn copy_expires_at(bytes: &[u8]) -> Option<i64> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()?
-        .get("claudeAiOauth")?
-        .get("expiresAt")?
-        .as_i64()
-}
-
-/// What [`place_login`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Placed {
-    /// The copy already held these bytes.
-    Unchanged,
-    /// The copy holds a token with a later `expiresAt`; kept (hub #6933).
-    KeptNewer,
-    /// The copy was written.
-    Written,
-}
-
-/// Write the access-only login `bytes` (token expiring at `expires_at_ms`)
-/// into `config` unless the copy there already holds them or holds a token
-/// with a later `expiresAt` (hub #6933: a sweep or seed that read the
-/// operator's login before a refresh never writes it over the refreshed
-/// copy another writer placed first). Called under [`login_copy_lock`].
-fn place_login(config: &fs::Dir, bytes: &[u8], expires_at_ms: i64) -> Result<Placed, String> {
-    let placed = match config.read(CREDENTIALS, MAX_CONFIG_BYTES)? {
-        Some(current) if current == bytes => Placed::Unchanged,
-        Some(current)
-            if copy_expires_at(&current).is_some_and(|held| held > expires_at_ms)
-                && is_access_only(&current) =>
-        {
-            Placed::KeptNewer
-        }
-        _ => Placed::Written,
-    };
-    // Written anew even when unchanged, which also makes the copy private
-    // without opening a name already there.
-    if placed != Placed::KeptNewer {
-        config.write(CREDENTIALS, bytes)?;
-    }
-    Ok(placed)
-}
-
-fn is_access_only(held: &[u8]) -> bool {
-    matches!(access_only(Some(held)), Ok(Login::Access { bytes, .. }) if bytes == held)
-}
-
-/// Remove the login copy of the sandbox at `root` and its seed marker,
-/// through descriptors (its sessions are terminal or the mode left
-/// `enforce`). `Ok(false)` when there is no copy (no scratch, no config dir,
-/// no file). Serialized with [`seed_for_launch`] and the login-copy sweep via
-/// [`login_copy_lock`].
-///
-/// # Errors
-/// A planted symlink where a directory belongs, or an I/O error.
-pub fn remove_login(root: &Path) -> Result<bool, String> {
-    let _guard = login_copy_lock();
-    remove_login_locked(root)
-}
-
-/// Check both names independently. A daemon can die between their writes.
 /// This probe never creates a directory or reads the login.
 ///
 /// # Errors
 /// A symlink in place of a directory, or an I/O error.
 pub fn session_login_present(base: &Path, id: uuid::Uuid) -> Result<bool, String> {
-    let _guard = login_copy_lock();
     let Some(config) = fs::open_existing(base, &[&id.to_string(), SCRATCH_NAME, DIR_NAME])? else {
         return Ok(false);
     };
-    Ok(config.exists(CREDENTIALS)? || config.exists(SEEDED_MARKER)?)
+    config.exists(CREDENTIALS)
 }
 
 /// Pin the trusted base before opening this session's UUID directory.
@@ -615,115 +485,10 @@ pub fn session_login_present(base: &Path, id: uuid::Uuid) -> Result<bool, String
 /// # Errors
 /// A symlink in place of a directory, or an I/O error.
 pub fn remove_session_login(base: &Path, id: uuid::Uuid) -> Result<bool, String> {
-    let _guard = login_copy_lock();
-    remove_login_from(fs::open_existing(
-        base,
-        &[&id.to_string(), SCRATCH_NAME, DIR_NAME],
-    )?)
-}
-
-/// [`remove_login`] for callers that already hold [`login_copy_lock`].
-pub(crate) fn remove_login_locked(root: &Path) -> Result<bool, String> {
-    remove_login_from(fs::open_existing(root, &[SCRATCH_NAME, DIR_NAME])?)
-}
-
-fn remove_login_from(config: Option<fs::Dir>) -> Result<bool, String> {
-    let Some(config) = config else {
-        return Ok(false);
-    };
-    let removed = config.remove(CREDENTIALS)?;
-    config.remove(SEEDED_MARKER)?;
-    Ok(removed)
-}
-
-/// Withdraw the login copy of the live sandbox at `root` while the
-/// operator's login is unusable (hub #6933): the copy goes, the seed marker
-/// stays, so [`refresh_login`] recreates it once the operator's login is
-/// usable again. `Ok(false)` when there is no copy.
-///
-/// # Errors
-/// A planted symlink where a directory belongs, or an I/O error.
-pub(crate) fn withdraw_login(root: &Path) -> Result<bool, String> {
-    let Some(config) = fs::open_existing(root, &[SCRATCH_NAME, DIR_NAME])? else {
+    let Some(config) = fs::open_existing(base, &[&id.to_string(), SCRATCH_NAME, DIR_NAME])? else {
         return Ok(false);
     };
     config.remove(CREDENTIALS)
-}
-
-/// #7714: `Ok(false)` when the copy must be withdrawn; a held copy is re-stripped and made private.
-///
-/// # Errors
-/// A planted symlink where a directory belongs, or an I/O error.
-pub(crate) fn hold_copy(root: &Path, now_ms: i64) -> Result<bool, String> {
-    let Some(config) = fs::open_existing(root, &[SCRATCH_NAME, DIR_NAME])? else {
-        return Ok(true);
-    };
-    let Some(held) = config.read(CREDENTIALS, MAX_CONFIG_BYTES)? else {
-        return Ok(!config.exists(CREDENTIALS)?);
-    };
-    let Ok(Login::Access {
-        bytes,
-        expires_at_ms,
-    }) = access_only(Some(&held))
-    else {
-        return Ok(false);
-    };
-    if expires_at_ms <= now_ms {
-        return Ok(false);
-    }
-    config.restrict_dir()?;
-    if bytes != held {
-        config.write(CREDENTIALS, &bytes)?;
-    }
-    config.restrict_file(CREDENTIALS)?;
-    Ok(true)
-}
-
-/// What [`refresh_login`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refreshed {
-    /// No copy and no seed marker (or no config dir): nothing to keep current.
-    NotSeeded,
-    /// The copy already held these bytes.
-    Unchanged,
-    /// The copy holds a token with a later `expiresAt`; kept (hub #6933).
-    KeptNewer,
-    /// The copy was replaced.
-    Replaced,
-    /// The copy was missing in a dir the seed marked, and was written again
-    /// (hub #6933: a withdrawn copy heals without a relaunch).
-    Recreated,
-}
-
-/// Keep the login copy of the sandbox at `root` current with `bytes` (the
-/// operator's access-only login, expiring at `expires_at_ms`): replace a
-/// copy holding an older token, and recreate a missing copy where the seed
-/// left its marker (the sandbox was seeded under `enforce`). Never creates a
-/// copy in a dir the seed did not mark. Called under [`login_copy_lock`].
-///
-/// # Errors
-/// A planted symlink where a directory belongs, or an I/O error.
-pub(crate) fn refresh_login(
-    root: &Path,
-    bytes: &[u8],
-    expires_at_ms: i64,
-) -> Result<Refreshed, String> {
-    let Some(config) = fs::open_existing(root, &[SCRATCH_NAME, DIR_NAME])? else {
-        return Ok(Refreshed::NotSeeded);
-    };
-    config.restrict_dir()?;
-    if !config.exists(CREDENTIALS)? {
-        if !config.exists(SEEDED_MARKER)? {
-            return Ok(Refreshed::NotSeeded);
-        }
-        config.write(CREDENTIALS, bytes)?;
-        return Ok(Refreshed::Recreated);
-    }
-    Ok(match place_login(&config, bytes, expires_at_ms)? {
-        Placed::Unchanged => Refreshed::Unchanged,
-        Placed::KeptNewer => Refreshed::KeptNewer,
-        Placed::Written => Refreshed::Replaced,
-    })
 }
 
 /// The file's bytes, `None` when it does not exist or is larger than `cap`.
@@ -919,22 +684,6 @@ pub(crate) mod fs {
             Ok(())
         }
 
-        pub(crate) fn restrict_file(&self, name: &str) -> Result<(), String> {
-            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-            let fd = match openat(&self.fd, name, flags, Mode::empty()) {
-                Ok(fd) => fd,
-                Err(Errno::ENOENT) => return Ok(()),
-                Err(error) => return Err(describe(&self.child_label(name), error)),
-            };
-            fchmod(fd.as_fd(), Mode::S_IRUSR | Mode::S_IWUSR)
-                .map_err(|error| format!("chmod {}: {}", self.child_label(name), error.desc()))
-        }
-
-        pub(crate) fn restrict_dir(&self) -> Result<(), String> {
-            fchmod(self.fd.as_fd(), Mode::S_IRWXU)
-                .map_err(|error| format!("chmod {}: {}", self.label, error.desc()))
-        }
-
         pub(crate) fn rename(&self, from: &str, to: &str) -> Result<(), String> {
             renameat(&self.fd, from, &self.fd, to)
                 .map_err(|error| format!("rename {}: {}", self.child_label(from), error.desc()))
@@ -1054,12 +803,6 @@ pub(crate) mod fs {
         pub(crate) fn remove(&self, _: &str) -> Result<bool, String> {
             Err(UNSUPPORTED.into())
         }
-        pub(crate) fn restrict_file(&self, _: &str) -> Result<(), String> {
-            Err(UNSUPPORTED.into())
-        }
-        pub(crate) fn restrict_dir(&self) -> Result<(), String> {
-            Err(UNSUPPORTED.into())
-        }
     }
 
     pub(crate) fn open_chain(_: &Path, _: &[&str], _: Option<&str>) -> Result<Dir, String> {
@@ -1087,7 +830,7 @@ mod tests {
         resume: Option<&str>,
         now_ms: i64,
     ) -> Result<(), SeedError> {
-        seed_for_launch(master, dir, working_dir, resume, now_ms, true)
+        seed_for_launch(master, dir, working_dir, resume, now_ms, true).map(drop)
     }
 
     /// A synthetic token lifetime far beyond [`LOGIN_MIN_REMAINING`] at
@@ -1443,120 +1186,6 @@ mod tests {
         );
     }
 
-    /// Removal and refresh go through the same descriptors: they act on the
-    /// sandbox's own copy and never reach through a planted symlink.
-    #[test]
-    fn remove_and_refresh_never_follow_a_symlink() {
-        let fx = fixture();
-        let master = Master::resolve(&fx.home, None);
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        let Login::Access { bytes, .. } = access_only(Some(login("a2", LATER).as_bytes())).unwrap()
-        else {
-            panic!("access login expected");
-        };
-        assert_eq!(
-            refresh_login(&fx.sandbox, &bytes, LATER).unwrap(),
-            Refreshed::Replaced
-        );
-        assert_eq!(
-            refresh_login(&fx.sandbox, &bytes, LATER).unwrap(),
-            Refreshed::Unchanged
-        );
-        assert_eq!(
-            json(&fx.config.join(CREDENTIALS))["claudeAiOauth"]["accessToken"],
-            "a2"
-        );
-        assert!(remove_login(&fx.sandbox).unwrap());
-        assert!(!remove_login(&fx.sandbox).unwrap());
-        // Removal takes the seed marker too: refresh never creates a copy
-        // in a dir that is no longer marked as seeded under enforce.
-        assert_eq!(
-            refresh_login(&fx.sandbox, &bytes, LATER).unwrap(),
-            Refreshed::NotSeeded
-        );
-        assert!(!fx.config.join(CREDENTIALS).exists());
-        assert!(fx.config.join(SETTINGS).is_file());
-
-        let operator_login = fx.home.join(".claude").join(CREDENTIALS);
-        let operator_bytes = std::fs::read(&operator_login).unwrap();
-        std::fs::remove_dir_all(&fx.config).unwrap();
-        std::os::unix::fs::symlink(fx.home.join(".claude"), &fx.config).unwrap();
-        let error = remove_login(&fx.sandbox).unwrap_err();
-        assert!(error.contains("not a directory"), "{error}");
-        assert!(refresh_login(&fx.sandbox, &bytes, LATER).is_err());
-        assert!(withdraw_login(&fx.sandbox).is_err());
-        assert!(hold_copy(&fx.sandbox, NOW).is_err());
-        assert_eq!(std::fs::read(&operator_login).unwrap(), operator_bytes);
-        // No scratch at all: nothing to remove.
-        let bare = fx.sandbox.parent().unwrap().join("bbbb");
-        std::fs::create_dir_all(&bare).unwrap();
-        assert!(!remove_login(&bare).unwrap());
-        assert!(!remove_login(&fx.sandbox.join("missing")).unwrap());
-    }
-
-    fn access(access: &str, expires: i64) -> Vec<u8> {
-        match access_only(Some(login(access, expires).as_bytes())).unwrap() {
-            Login::Access { bytes, .. } => bytes,
-            other => panic!("access login expected, got {other:?}"),
-        }
-    }
-
-    /// Hub #6933 item 2 (invariant 5): a seed or sweep holding an older
-    /// operator login never writes it over a copy holding a later token;
-    /// an equal or later one replaces it.
-    #[test]
-    fn an_older_token_never_replaces_a_newer_copy() {
-        let fx = fixture();
-        let master = Master::resolve(&fx.home, None);
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        // A writer that read the refreshed login placed it first.
-        assert_eq!(
-            refresh_login(&fx.sandbox, &access("refreshed", LATER + 3_600_000), LATER).unwrap(),
-            Refreshed::Replaced
-        );
-        // The pass that read before the refresh comes second: kept.
-        assert_eq!(
-            refresh_login(&fx.sandbox, &access("stale", LATER), LATER).unwrap(),
-            Refreshed::KeptNewer
-        );
-        // So does a seed whose snapshot of the operator's file is older.
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        let copy = json(&fx.config.join(CREDENTIALS));
-        assert_eq!(copy["claudeAiOauth"]["accessToken"], "refreshed");
-        assert_eq!(copy["claudeAiOauth"]["expiresAt"], LATER + 3_600_000);
-        // A later token still replaces it.
-        assert_eq!(
-            refresh_login(
-                &fx.sandbox,
-                &access("next", LATER + 7_200_000),
-                LATER + 7_200_000
-            )
-            .unwrap(),
-            Refreshed::Replaced
-        );
-        assert_eq!(
-            json(&fx.config.join(CREDENTIALS))["claudeAiOauth"]["accessToken"],
-            "next"
-        );
-    }
-
-    /// Hub #6933 item 1: a missing operator file (the CLI replacing it) is
-    /// not a logout: the seed leaves the sandbox's copy and its marker.
-    #[test]
-    fn a_missing_operator_file_leaves_the_copy() {
-        let fx = fixture();
-        let master = Master::resolve(&fx.home, None);
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        std::fs::remove_file(fx.home.join(".claude/.credentials.json")).unwrap();
-        assert_eq!(master.login().unwrap(), Login::Missing);
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        assert_eq!(
-            json(&fx.config.join(CREDENTIALS))["claudeAiOauth"]["accessToken"],
-            "a1"
-        );
-        assert!(fx.config.join(SEEDED_MARKER).is_file());
-    }
-
     /// Hub #7017 item 2: an account-login launch while the operator's
     /// credentials file is missing and the sandbox holds no usable copy is
     /// refused by name (after one re-read), and the sandbox is untouched; a
@@ -1578,7 +1207,6 @@ mod tests {
             detail.starts_with("the operator's Claude credentials file is missing"),
             "{detail}"
         );
-        assert!(detail.contains("360s"), "{detail}");
         assert_eq!(
             std::fs::read_dir(fx.sandbox.join(SCRATCH_NAME))
                 .unwrap()
@@ -1589,24 +1217,12 @@ mod tests {
         // Another route (Bedrock, an API key) does not need the account.
         seed_for_launch(&master, &fx.config, None, None, NOW, false).unwrap();
         assert!(fx.config.join(STATE).is_file());
-        // A held copy with less than the floor left does not carry it...
-        std::fs::write(fx.config.join(CREDENTIALS), login("old", NOW + 60_000)).unwrap();
-        let min_ms = i64::try_from(LOGIN_MIN_REMAINING.as_millis()).unwrap();
+        // hub #9750: nothing held in the sandbox carries it, however late it expires.
+        std::fs::write(fx.config.join(CREDENTIALS), login("held", LATER)).unwrap();
         assert!(matches!(
             seed_for_launch(&master, &fx.config, None, None, NOW, true),
             Err(SeedError::Login(_))
         ));
-        // #7714: one with the floor left carries it, placed again access-only.
-        std::fs::write(fx.config.join(CREDENTIALS), login("held", NOW + min_ms)).unwrap();
-        seed_for_launch(&master, &fx.config, None, None, NOW, true).unwrap();
-        assert_eq!(
-            json(&fx.config.join(CREDENTIALS))["claudeAiOauth"]["accessToken"],
-            "held"
-        );
-        assert_eq!(
-            std::fs::read(fx.config.join(CREDENTIALS)).unwrap(),
-            access("held", NOW + min_ms)
-        );
         // An operator whose state names no account login (an API-key
         // operator): admitted, nothing to copy.
         std::fs::remove_file(fx.config.join(CREDENTIALS)).unwrap();
@@ -1618,36 +1234,6 @@ mod tests {
             vec!["hasCompletedOnboarding", "oauthAccount", "userID"],
             "the state seeded earlier is kept"
         );
-    }
-
-    /// Hub #6933 item 1 (invariant 6): a withdrawn copy keeps the seed
-    /// marker, so the refresh recreates it, access-only; a copy is judged
-    /// expired by its own `expiresAt`.
-    #[test]
-    fn a_withdrawn_copy_is_recreated_where_the_seed_marked_the_dir() {
-        let fx = fixture();
-        let master = Master::resolve(&fx.home, None);
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        assert!(fx.config.join(SEEDED_MARKER).is_file());
-        assert!(hold_copy(&fx.sandbox, NOW).unwrap());
-        assert!(!hold_copy(&fx.sandbox, LATER).unwrap());
-        assert!(withdraw_login(&fx.sandbox).unwrap());
-        assert!(!fx.config.join(CREDENTIALS).exists());
-        assert!(hold_copy(&fx.sandbox, LATER).unwrap());
-        assert_eq!(
-            refresh_login(&fx.sandbox, &access("healed", LATER), LATER).unwrap(),
-            Refreshed::Recreated
-        );
-        let copy = json(&fx.config.join(CREDENTIALS));
-        assert_eq!(copy["claudeAiOauth"]["accessToken"], "healed");
-        assert!(copy["claudeAiOauth"].get("refreshToken").is_none());
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(fx.config.join(CREDENTIALS))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
     }
 
     #[test]
@@ -1686,57 +1272,5 @@ mod tests {
         seed(&master, &fx.config, Some(&fx.sandbox), None, NOW).unwrap();
         assert_eq!(mode(&copy), 0o600);
         assert_eq!(mode(&fx.config), 0o700);
-
-        std::fs::write(&copy, login("planted", LATER + 1)).unwrap();
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&fx.config, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _guard = login_copy_lock();
-        refresh_login(&fx.sandbox, &access("a1", LATER), LATER).unwrap();
-        assert_eq!(std::fs::read(&copy).unwrap(), access("a1", LATER));
-        assert_eq!(mode(&copy), 0o600);
-        assert_eq!(mode(&fx.config), 0o700);
-    }
-
-    #[test]
-    fn a_held_copy_carrying_a_launch_without_the_operator_login_is_restripped() {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let fx = fixture();
-        let master = Master::resolve(&fx.home, None);
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        std::fs::remove_file(fx.home.join(".claude/.credentials.json")).unwrap();
-        assert!(master.names_account_login());
-        let copy = fx.config.join(CREDENTIALS);
-        std::fs::write(&copy, login("retained", LATER)).unwrap();
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&fx.config, std::fs::Permissions::from_mode(0o755)).unwrap();
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        assert_eq!(std::fs::read(&copy).unwrap(), access("retained", LATER));
-        assert_eq!(mode(&copy), 0o600);
-        assert_eq!(mode(&fx.config), 0o700);
-    }
-
-    #[test]
-    fn a_held_copy_the_sweep_keeps_is_restripped_and_made_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let fx = fixture();
-        let master = Master::resolve(&fx.home, None);
-        seed(&master, &fx.config, None, None, NOW).unwrap();
-        let copy = fx.config.join(CREDENTIALS);
-        std::fs::write(&copy, login("retained", LATER)).unwrap();
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&fx.config, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(hold_copy(&fx.sandbox, NOW).unwrap());
-        assert_eq!(std::fs::read(&copy).unwrap(), access("retained", LATER));
-        assert_eq!(mode(&copy), 0o600);
-        assert_eq!(mode(&fx.config), 0o700);
-
-        std::fs::write(
-            &copy,
-            r#"{"claudeAiOauth":{"refreshToken":"synthetic-refresh"}}"#,
-        )
-        .unwrap();
-        assert!(!hold_copy(&fx.sandbox, NOW).unwrap());
     }
 }

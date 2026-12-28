@@ -3,18 +3,15 @@
 //! #7714: only the ChatGPT access token is copied; an API key or a secret-bearing config key never is.
 //! #9505: Codex runs on a separate launch home under the daemon's `turns/`, outside every root its shell sandbox may write.
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
-use rsi_common::worker_fs_isolation::{WorkerFsIsolationMode, canonical_prefix};
+use rsi_common::worker_fs_isolation::canonical_prefix;
 use serde_json::{Map, Value};
 
-use super::claude_config::{
-    self, LOGIN_MIN_REMAINING, SCRATCH_NAME, SEEDED_MARKER, SeedError, fs, read_capped,
-};
+use super::claude_config::{self, LOGIN_MIN_REMAINING, SeedError, fs, read_capped};
 
 pub(crate) const DIR_NAME: &str = "codex-home";
 pub(crate) const AUTH: &str = "auth.json";
@@ -125,35 +122,6 @@ pub(crate) fn access_only(master: Option<&[u8]>, now_rfc3339: &str) -> Result<Lo
     })
 }
 
-fn held_token(bytes: &[u8]) -> Option<(String, Option<i64>)> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let token = value
-        .get("tokens")?
-        .get("access_token")?
-        .as_str()?
-        .to_string();
-    let expires = jwt_expiry_ms(&token);
-    Some((token, expires))
-}
-
-fn is_access_only(held: &[u8]) -> bool {
-    let Some(last_refresh) = serde_json::from_slice::<Value>(held)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("last_refresh")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-    else {
-        return false;
-    };
-    matches!(
-        access_only(Some(held), &last_refresh),
-        Ok(Login::Access { bytes, .. }) if bytes == held
-    )
-}
-
 pub(crate) fn safe_config(master: &[u8]) -> Vec<u8> {
     let mut copy = toml::Table::new();
     if let Ok(table) = std::str::from_utf8(master)
@@ -219,7 +187,7 @@ pub(crate) struct Seed<'a> {
 
 /// # Errors
 /// [`SeedError::Login`] or [`SeedError::Refused`] for an unusable operator login, [`SeedError::Prepare`] for a sandbox step.
-pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<(), SeedError> {
+pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<Option<i64>, SeedError> {
     if seed.master_home == seed.dir {
         return Err(SeedError::Prepare(
             "the daemon's CODEX_HOME is this sandbox's own Codex home".into(),
@@ -259,30 +227,26 @@ pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<(), SeedError> {
     let (root, scratch, name) =
         claude_config::split_config_dir(seed.dir).map_err(SeedError::Prepare)?;
     let home = fs::open_config_dir(root, scratch, name).map_err(SeedError::Prepare)?;
-    {
-        let _guard = claude_config::login_copy_lock();
-        let marked = home.exists(SEEDED_MARKER).map_err(SeedError::Prepare)?;
-        match &login {
-            Login::Access { .. } => {
-                place(&home, &login).map_err(SeedError::Prepare)?;
-                if !marked {
-                    home.write(SEEDED_MARKER, b"").map_err(SeedError::Prepare)?;
-                }
-            }
-            _ if marked => {
-                home.remove(AUTH).map_err(SeedError::Prepare)?;
-                home.remove(SEEDED_MARKER).map_err(SeedError::Prepare)?;
-            }
-            _ => {}
-        }
-        claude_config::note_seeded(root);
-    }
     // #9505: Codex reads its configuration from the launch home, so no copy stays where the session can write.
     home.remove(CONFIG).map_err(SeedError::Prepare)?;
     if !home.exists(SESSIONS).map_err(SeedError::Prepare)? {
         home.ensure_dir(SESSIONS).map_err(SeedError::Prepare)?;
     }
-    Ok(())
+    // Last, so that a failed seed leaves no copy behind.
+    match login {
+        Login::Access {
+            bytes,
+            expires_at_ms,
+            ..
+        } => {
+            home.write(AUTH, &bytes).map_err(SeedError::Prepare)?;
+            Ok(Some(expires_at_ms.unwrap_or(i64::MAX)))
+        }
+        _ => {
+            home.remove(AUTH).map_err(SeedError::Prepare)?;
+            Ok(None)
+        }
+    }
 }
 
 pub(crate) struct LaunchHome<'a> {
@@ -477,149 +441,9 @@ fn reclaim_launch_homes(turns: &Path, state_home: &Path) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Placed {
-    Unchanged,
-    KeptNewer,
-    Written,
-    Removed,
-    Nothing,
-}
-
-fn place(home: &fs::Dir, login: &Login) -> Result<Placed, String> {
-    let placed = match login {
-        Login::Missing | Login::ApiKeyOnly => return Ok(Placed::Nothing),
-        Login::Absent => {
-            return Ok(if home.remove(AUTH)? {
-                Placed::Removed
-            } else {
-                Placed::Nothing
-            });
-        }
-        Login::Access {
-            bytes,
-            access_token,
-            expires_at_ms,
-        } => {
-            let held = home.read(AUTH, MAX_AUTH_BYTES)?;
-            let kept = held
-                .as_deref()
-                .filter(|held| is_access_only(held))
-                .and_then(|held| {
-                    let (token, held_expiry) = held_token(held)?;
-                    if &token == access_token {
-                        return Some(Placed::Unchanged);
-                    }
-                    let (Some(held_expiry), Some(expires)) = (held_expiry, expires_at_ms) else {
-                        return None;
-                    };
-                    (held_expiry > *expires).then_some(Placed::KeptNewer)
-                });
-            match kept {
-                Some(Placed::KeptNewer) => Placed::KeptNewer,
-                kept => {
-                    // Written anew even when unchanged, which also makes it
-                    // private without opening a name already there.
-                    home.write(AUTH, bytes)?;
-                    kept.unwrap_or(Placed::Written)
-                }
-            }
-        }
-    };
-    Ok(placed)
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CodexLoginSweep {
-    pub removed: u64,
-    pub refreshed: u64,
-    pub expired: u64,
-    pub held: u64,
-    pub errors: u64,
-}
-
-pub(crate) fn sweep_with(
-    mode: WorkerFsIsolationMode,
-    roots: &BTreeMap<&PathBuf, bool>,
-    master_home: Option<&Path>,
-    now_ms: i64,
-    now_rfc3339: &str,
-) -> CodexLoginSweep {
-    let enforce = mode == WorkerFsIsolationMode::Enforce;
-    let master = master_home
-        .filter(|_| enforce)
-        .map(|home| read_login(home, now_rfc3339));
-    let usable = match &master {
-        Some(Ok(login @ Login::Absent)) => Some(login),
-        Some(Ok(
-            login @ Login::Access {
-                expires_at_ms: None,
-                ..
-            },
-        )) => Some(login),
-        Some(Ok(
-            login @ Login::Access {
-                expires_at_ms: Some(expires),
-                ..
-            },
-        )) if *expires > now_ms => Some(login),
-        _ => None,
-    };
-    let withdraw = matches!(&master, Some(Ok(Login::ApiKeyOnly)));
-    let mut report = CodexLoginSweep::default();
-    for (root, any_live) in roots {
-        let outcome = fs::open_existing(root, &[SCRATCH_NAME, DIR_NAME]).and_then(|home| {
-            let Some(home) = home else {
-                return Ok(());
-            };
-            let _guard = claude_config::login_copy_lock();
-            if !home.exists(SEEDED_MARKER)? {
-                return Ok(());
-            }
-            home.restrict_dir()?;
-            let keep = enforce && (*any_live || claude_config::seeded_recently(root));
-            if !keep {
-                report.removed += u64::from(home.remove(AUTH)?);
-                home.remove(SEEDED_MARKER)?;
-                return Ok(());
-            }
-            if withdraw {
-                report.removed += u64::from(home.remove(AUTH)?);
-                return Ok(());
-            }
-            if let Some(login) = usable {
-                match place(&home, login)? {
-                    Placed::Written => report.refreshed += 1,
-                    Placed::Removed => report.removed += 1,
-                    Placed::Unchanged | Placed::KeptNewer | Placed::Nothing => {}
-                }
-                return Ok(());
-            }
-            let held = home.read(AUTH, MAX_AUTH_BYTES)?;
-            let expired = held
-                .as_deref()
-                .and_then(held_token)
-                .and_then(|(_, expires)| expires)
-                .is_some_and(|expires| expires <= now_ms);
-            let unreadable = held.is_none() && home.exists(AUTH)?;
-            if expired || unreadable || held.as_deref().is_some_and(|held| !is_access_only(held)) {
-                report.expired += u64::from(home.remove(AUTH)?);
-            } else {
-                home.restrict_file(AUTH)?;
-                report.held += 1;
-            }
-            Ok(())
-        });
-        if let Err(detail) = outcome {
-            report.errors += 1;
-            tracing::warn!(root = %root.display(), %detail, "worker_fs_isolation could not reach a sandbox Codex login copy");
-        }
-    }
-    report
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::super::claude_config::SCRATCH_NAME;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -683,6 +507,7 @@ mod tests {
             now_rfc3339: NOW,
             account_route,
         })
+        .map(drop)
     }
 
     fn turns(fixture: &Fixture) -> PathBuf {
@@ -712,10 +537,6 @@ mod tests {
             & 0o777
     }
 
-    fn live(fixture: &Fixture) -> BTreeMap<&PathBuf, bool> {
-        [(&fixture.sandbox, true)].into_iter().collect()
-    }
-
     #[test]
     fn the_copy_holds_the_access_token_only() {
         let fixture = fixture(Some(&chatgpt_login(NOW_MS + 3_600_000)));
@@ -736,7 +557,6 @@ mod tests {
         );
         assert_eq!(mode(&fixture.home.join(AUTH)), 0o600);
         assert_eq!(mode(&fixture.home), 0o700);
-        assert!(fixture.home.join(SEEDED_MARKER).exists());
     }
 
     #[test]
@@ -1030,37 +850,6 @@ cli_auth_credentials_store = "file"
     }
 
     #[test]
-    fn a_reused_copy_is_restripped_and_made_private_again() {
-        let fixture = fixture(Some(&chatgpt_login(NOW_MS + 3_600_000)));
-        seed(&fixture, true).unwrap();
-        let auth = fixture.home.join(AUTH);
-        let mut widened = json(&auth);
-        widened["tokens"]["refresh_token"] = Value::String("planted-refresh".into());
-        std::fs::write(&auth, serde_json::to_vec(&widened).unwrap()).unwrap();
-        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&fixture.home, std::fs::Permissions::from_mode(0o755)).unwrap();
-        seed(&fixture, true).unwrap();
-        assert_eq!(json(&auth)["tokens"]["refresh_token"], "");
-        assert_eq!(mode(&auth), 0o600);
-        assert_eq!(mode(&fixture.home), 0o700);
-
-        std::fs::write(&auth, serde_json::to_vec(&widened).unwrap()).unwrap();
-        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&fixture.home, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let report = sweep_with(
-            WorkerFsIsolationMode::Enforce,
-            &live(&fixture),
-            Some(&fixture.master),
-            NOW_MS,
-            NOW,
-        );
-        assert_eq!(report.refreshed, 1, "{report:?}");
-        assert_eq!(json(&auth)["tokens"]["refresh_token"], "");
-        assert_eq!(mode(&auth), 0o600);
-        assert_eq!(mode(&fixture.home), 0o700);
-    }
-
-    #[test]
     fn an_expiring_or_missing_login_refuses_the_seed() {
         let expiring = fixture(Some(&chatgpt_login(NOW_MS + 60_000)));
         match seed(&expiring, true) {
@@ -1091,78 +880,8 @@ cli_auth_credentials_store = "file"
     }
 
     #[test]
-    fn the_sweep_follows_the_operator_token_and_removes_ended_copies() {
-        let fixture = fixture(Some(&chatgpt_login(NOW_MS + 3_600_000)));
-        seed(&fixture, true).unwrap();
-        std::fs::write(fixture.master.join(AUTH), chatgpt_login(NOW_MS + 7_200_000)).unwrap();
-        let report = sweep_with(
-            WorkerFsIsolationMode::Enforce,
-            &live(&fixture),
-            Some(&fixture.master),
-            NOW_MS,
-            NOW,
-        );
-        assert_eq!(report.refreshed, 1, "{report:?}");
-        assert_eq!(
-            json(&fixture.home.join(AUTH))["tokens"]["access_token"],
-            jwt(NOW_MS + 7_200_000)
-        );
-        let report = sweep_with(
-            WorkerFsIsolationMode::Off,
-            &live(&fixture),
-            None,
-            NOW_MS,
-            NOW,
-        );
-        assert_eq!(report.removed, 1, "{report:?}");
-        assert!(!fixture.home.join(AUTH).exists());
-        assert!(!fixture.home.join(SEEDED_MARKER).exists());
-    }
-
-    #[test]
-    fn a_home_rsi_never_seeded_is_left_untouched() {
-        let fixture = fixture(Some(&chatgpt_login(NOW_MS + 7_200_000)));
-        std::fs::create_dir_all(&fixture.home).unwrap();
-        let auth = fixture.home.join(AUTH);
-        std::fs::write(&auth, "worker-owned\n").unwrap();
-        for mode in [
-            WorkerFsIsolationMode::Off,
-            WorkerFsIsolationMode::Probe,
-            WorkerFsIsolationMode::Enforce,
-        ] {
-            let report = sweep_with(mode, &live(&fixture), Some(&fixture.master), NOW_MS, NOW);
-            assert_eq!(report, CodexLoginSweep::default(), "{mode:?}");
-            assert_eq!(std::fs::read_to_string(&auth).unwrap(), "worker-owned\n");
-        }
-        seed(&fixture, false).unwrap();
-        assert_eq!(std::fs::read_to_string(&auth).unwrap(), "worker-owned\n");
-    }
-
-    #[test]
     fn jwt_expiry_reads_the_exp_claim_only() {
         assert_eq!(jwt_expiry_ms(&jwt(NOW_MS)), Some(NOW_MS));
         assert_eq!(jwt_expiry_ms("not-a-jwt"), None);
-    }
-
-    #[test]
-    fn a_held_copy_without_the_operator_login_is_made_private_again() {
-        let fixture = fixture(Some(&chatgpt_login(NOW_MS + 3_600_000)));
-        seed(&fixture, true).unwrap();
-        std::fs::remove_file(fixture.master.join(AUTH)).unwrap();
-        let auth = fixture.home.join(AUTH);
-        let before = std::fs::read(&auth).unwrap();
-        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&fixture.home, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let report = sweep_with(
-            WorkerFsIsolationMode::Enforce,
-            &live(&fixture),
-            Some(&fixture.master),
-            NOW_MS,
-            NOW,
-        );
-        assert_eq!(report.held, 1, "{report:?}");
-        assert_eq!(std::fs::read(&auth).unwrap(), before);
-        assert_eq!(mode(&auth), 0o600);
-        assert_eq!(mode(&fixture.home), 0o700);
     }
 }

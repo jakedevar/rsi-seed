@@ -9,9 +9,13 @@ use std::time::Duration;
 use rsi_common::worker_fs_isolation::WorkerFsIsolationMode;
 use uuid::Uuid;
 
-use super::claude_config::{self, Master, SCRATCH_NAME, SEEDED_MARKER, fs, split_config_dir};
+use super::claude_config::{self, Master, SCRATCH_NAME, fs, split_config_dir};
 use super::login_refresh::LoginRefresher;
 use super::{agy_home, codex_home};
+
+/// How often the live copies are renewed, and the most the daemon's
+/// environment can ask for.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The operator's login a run's copy came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,32 +87,21 @@ fn live() -> MutexGuard<'static, Vec<Live>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Record the run whose seed just ran for the config dir `dir`, when the seed
-/// left a login copy there.
-pub(crate) fn begin(session: Option<Uuid>, source: Source, dir: &Path) {
-    let Some(session) = session else {
+/// Record the run whose seed just placed a copy, expiring at `expires_at_ms`,
+/// in the config dir `dir`.
+pub(crate) fn begin(session: Option<Uuid>, source: Source, dir: &Path, expires_at_ms: i64) {
+    let (Some(session), Ok((sandbox, ..))) = (session, split_config_dir(dir)) else {
         return;
     };
-    let expires_at_ms = source.read().map_or(0, |(_, expires)| expires);
     let mut live = live();
     live.retain(|run| run.session != session);
-    let Ok((sandbox, ..)) = split_config_dir(dir) else {
-        return;
-    };
-    let (names, copy) = source.copy();
-    let copied = fs::open_existing(sandbox, names)
-        .and_then(|dir| dir.map_or(Ok(false), |dir| dir.exists(copy)));
-    // A dir that cannot be inspected is recorded, so the end of the run
-    // tries its removal again and reports why it could not.
-    if copied.unwrap_or(true) {
-        live.push(Live {
-            session,
-            sandbox: sandbox.to_path_buf(),
-            source,
-            launch_home: None,
-            expires_at_ms,
-        });
-    }
+    live.push(Live {
+        session,
+        sandbox: sandbox.to_path_buf(),
+        source,
+        launch_home: None,
+        expires_at_ms,
+    });
 }
 
 /// The launch home the run of `session` reads its Codex login through.
@@ -118,46 +111,62 @@ pub(crate) fn add_launch_home(session: Option<Uuid>, home: &Path) {
     }
 }
 
-/// Remove the copy, half-written ones and the seed marker from the directory
-/// `names` below `root`, never through a symlink.
+/// Remove the copy and half-written ones from the directory `names` below
+/// `root`, never through a symlink. Each name is tried on its own.
 fn remove_in(root: &Path, names: &[&str], copy: &str) -> Result<(), String> {
     let Some(dir) = fs::open_existing(root, names)? else {
         return Ok(());
     };
+    let mut errors = Vec::new();
+    errors.extend(dir.remove(copy).err());
     // Listed by path; each removal goes through the descriptor above.
     let path = names
         .iter()
         .fold(root.to_path_buf(), |path, name| path.join(name));
     let staged = format!(".{copy}.rsi-seed-");
-    for entry in std::fs::read_dir(&path).map_err(|error| format!("{}: {error}", path.display()))? {
-        let entry = entry.map_err(|error| format!("{}: {error}", path.display()))?;
-        if let Some(name) = entry.file_name().to_str()
-            && (name == copy || name == SEEDED_MARKER || name.starts_with(&staged))
-        {
-            dir.remove(name)?;
+    match std::fs::read_dir(&path) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with(&staged)
+                {
+                    errors.extend(dir.remove(name).err());
+                }
+            }
         }
+        Err(error) => errors.push(format!("{}: {error}", path.display())),
     }
-    Ok(())
+    joined(errors)
 }
 
-/// The run of `session` ended or never started: its copies and its record go.
+fn joined(errors: Vec<String>) -> Result<(), String> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// The run of `session` ended or never started: its record goes, then each of
+/// its copies.
 ///
 /// # Errors
-/// A planted symlink where a directory belongs, or an I/O error; the run
-/// stays recorded.
+/// The copies that could not be removed, after every one was tried.
 pub fn end_run(session: Uuid) -> Result<(), String> {
-    let mut live = live();
-    let Some(index) = live.iter().position(|run| run.session == session) else {
-        return Ok(());
+    let run = {
+        let mut live = live();
+        let Some(index) = live.iter().position(|run| run.session == session) else {
+            return Ok(());
+        };
+        live.remove(index)
     };
-    let run = &live[index];
     let (names, copy) = run.source.copy();
-    remove_in(&run.sandbox, names, copy)?;
+    let mut errors = Vec::new();
+    errors.extend(remove_in(&run.sandbox, names, copy).err());
     if let Some(home) = &run.launch_home {
-        remove_in(home, &[], codex_home::AUTH)?;
+        errors.extend(remove_in(home, &[], codex_home::AUTH).err());
     }
-    live.remove(index);
-    Ok(())
+    joined(errors)
 }
 
 /// Give every live run the operator's current login. A login that cannot be

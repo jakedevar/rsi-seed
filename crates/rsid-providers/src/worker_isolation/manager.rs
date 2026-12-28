@@ -188,37 +188,6 @@ fn checked_manager_root(base: &Path, id: Uuid, home: &Path) -> Option<PathBuf> {
         .then_some(root)
 }
 
-pub(super) fn append_owners(
-    base: &Path,
-    active: Vec<Uuid>,
-    owners: &mut Vec<(Uuid, SessionStatus, PathBuf)>,
-) -> Result<()> {
-    let dir = base.join(SandboxExecutionScratch::MANAGER_DIR);
-    match dir.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(std::io::Error::other("invalid manager scratch directory").into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    }
-    let active: std::collections::HashSet<_> = active.into_iter().collect();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str()
-            && let Ok(id) = Uuid::parse_str(name)
-            && id.to_string() == name
-            && entry.file_type()?.is_dir()
-        {
-            let status = if active.contains(&id) {
-                SessionStatus::Running
-            } else {
-                SessionStatus::Completed
-            };
-            owners.push((id, status, entry.path()));
-        }
-    }
-    Ok(())
-}
-
 /// #9035: the most manager roots one reclaim pass examines, so a full scratch base never stalls the daemon's loop.
 pub const MANAGER_SCRATCH_SCAN_PER_PASS: usize = 256;
 
@@ -441,9 +410,6 @@ mod tests {
             .join(SandboxExecutionScratch::MANAGER_DIR)
             .join(id.to_string());
         assert_eq!(config.working_dir.as_ref(), Some(&root));
-        let mut owners = Vec::new();
-        append_owners(&base, vec![id], &mut owners).unwrap();
-        assert_eq!(owners, vec![(id, SessionStatus::Running, root.clone())]);
         let codex = super::super::fenced_codex_home(&root);
         fs::create_dir(&codex).unwrap();
         assert_eq!(checked_manager_root(&base, id, &codex), Some(root.clone()));
@@ -515,11 +481,6 @@ done
             assert!(output.status.success(), "{output:?}");
             assert_eq!(output.stdout, b"earlier turn");
         }
-        owners.clear();
-        append_owners(&base, vec![], &mut owners).unwrap();
-        let sweep =
-            super::super::login_copy::sweep_with(WorkerFsIsolationMode::Off, &owners, None, 0, 0);
-        assert_eq!(sweep.removed, 1);
     }
 
     #[tokio::test]

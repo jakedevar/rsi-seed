@@ -1203,23 +1203,21 @@ pub(crate) async fn remove_sandbox_login_copy(
     inv: Inv,
     sandbox_root: Option<&Path>,
 ) -> Result<()> {
-    let ended = rsid_providers::worker_isolation::end_run(session_id);
-    if let Err(detail) = ended {
-        return Err(preserve(daemon, session_id, inv, detail).await);
-    }
     let Some(root) = sandbox_root.map(Path::to_path_buf) else {
         return Ok(());
     };
     let base = daemon.sandboxes.base().to_owned();
     let cleanup = tokio::task::spawn_blocking(move || {
         checked_login_root(&base, session_id, &root)?;
+        let ended = rsid_providers::worker_isolation::end_run(session_id);
         rsid_providers::worker_isolation::claude_config::remove_session_login(&base, session_id)
+            .and(ended)
     })
     .await
     .map_err(|error| error.to_string())
     .and_then(|result| result);
     match cleanup {
-        Ok(_) => Ok(()),
+        Ok(()) => Ok(()),
         Err(detail) => Err(preserve(daemon, session_id, inv, detail).await),
     }
 }

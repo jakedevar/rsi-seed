@@ -411,10 +411,6 @@ fn under_enforce_a_launch_in_a_repository_runs_fenced_in_its_own_sandbox_and_set
         "the access-token copy must be removed when the turn settles"
     );
     assert!(
-        std::fs::symlink_metadata(scratch_dir.join("claude-config/.rsi-login-seeded")).is_err(),
-        "the login-seeded marker must be removed when the turn settles"
-    );
-    assert!(
         scratch_dir
             .join("claude-config/stand-in-config.txt")
             .is_file(),
@@ -663,12 +659,11 @@ fn access_token_copy_is_removed_at_settlement_and_reseeded_on_continue() {
         std::fs::read(&decoys.claude_login).expect("operator decoy login before");
     let mut client = one.client();
 
-    // 1. Launch fenced turn 1 (holding): credentials copy + marker exist while running.
+    // 1. Launch fenced turn 1 (holding): the credentials copy exists while running.
     let sid = launch(&mut client, "turn 1 FAKE_CLAUDE_HOLD login test", &checkout);
     let root = one.home.join("sandboxes").join(sid.to_string());
     let config_dir = root.join(".rsi-tmp/claude-config");
     let creds = config_dir.join(".credentials.json");
-    let marker = config_dir.join(".rsi-login-seeded");
     let stand_in_config = config_dir.join("stand-in-config.txt");
 
     wait_for("turn 1 reached stand-in probes", || {
@@ -681,18 +676,13 @@ fn access_token_copy_is_removed_at_settlement_and_reseeded_on_continue() {
     let live_copy = std::fs::read_to_string(&creds).expect("credentials copy present mid-turn");
     assert!(live_copy.contains("decoy-access-token"), "{live_copy}");
     assert!(!live_copy.contains(REFRESH_SECRET), "{live_copy}");
-    assert!(marker.is_file(), "seeded marker present mid-turn");
 
-    // Release turn 1 -> settles Completed -> copy and marker are gone; nothing else touched.
+    // Release turn 1 -> settles Completed -> the copy is gone; nothing else touched.
     std::fs::write(one.bin.join("release"), b"").expect("release turn 1");
     wait_for_status(&mut client, sid, SessionStatus::Completed);
     assert!(
         std::fs::symlink_metadata(&creds).is_err(),
         "credentials copy must be gone after turn 1 settles"
-    );
-    assert!(
-        std::fs::symlink_metadata(&marker).is_err(),
-        "seeded marker must be gone after turn 1 settles"
     );
     assert!(
         stand_in_config.is_file(),
@@ -713,7 +703,7 @@ fn access_token_copy_is_removed_at_settlement_and_reseeded_on_continue() {
     );
 
     // 2. ContinueSession (holding): re-seeds credentials copy, then InterruptSession
-    //    settles Interrupted -> copy and marker are gone again.
+    //    settles Interrupted -> the copy is gone again.
     std::fs::remove_file(one.bin.join("release")).expect("re-arm hold");
     client
         .call(
@@ -732,7 +722,6 @@ fn access_token_copy_is_removed_at_settlement_and_reseeded_on_continue() {
     let turn2_copy = std::fs::read_to_string(&creds).expect("re-seeded credentials copy");
     assert!(turn2_copy.contains("decoy-access-token"), "{turn2_copy}");
     assert!(!turn2_copy.contains(REFRESH_SECRET), "{turn2_copy}");
-    assert!(marker.is_file(), "seeded marker present during turn 2");
 
     client
         .call(
@@ -744,10 +733,6 @@ fn access_token_copy_is_removed_at_settlement_and_reseeded_on_continue() {
     assert!(
         std::fs::symlink_metadata(&creds).is_err(),
         "credentials copy must be gone after interrupted turn settles"
-    );
-    assert!(
-        std::fs::symlink_metadata(&marker).is_err(),
-        "seeded marker must be gone after interrupted turn settles"
     );
 
     // 3. Turn 3 completes cleanly after interrupt and leaves no credentials copy.
@@ -771,10 +756,6 @@ fn access_token_copy_is_removed_at_settlement_and_reseeded_on_continue() {
     assert!(
         std::fs::symlink_metadata(&creds).is_err(),
         "credentials copy must be gone after turn 3 settles"
-    );
-    assert!(
-        std::fs::symlink_metadata(&marker).is_err(),
-        "seeded marker must be gone after turn 3 settles"
     );
     assert!(one.stop().success());
 }
@@ -903,10 +884,9 @@ fn project_borrower_cleans_login_and_retains_the_key_after_post_spawn_failure() 
     assert_eq!(fence_sessions(&mut client), (1, 0, 0));
     let config = root.join(".rsi-tmp/claude-config");
     let creds = config.join(".credentials.json");
-    let marker = config.join(".rsi-login-seeded");
-    assert!(creds.is_file() && marker.is_file());
+    assert!(creds.is_file());
     let clean = || {
-        assert!(!creds.try_exists().unwrap() && !marker.try_exists().unwrap());
+        assert!(!creds.try_exists().unwrap());
         assert_eq!(std::fs::read(&decoys.claude_login).unwrap(), login);
     };
     std::fs::write(one.bin.join("release"), b"").unwrap();
@@ -1005,7 +985,6 @@ fn blocked_login_cleanup_is_visible_and_retried_before_settlement() {
         let root = borrower(&one, sid, &checkout);
         let config = root.join(".rsi-tmp/claude-config");
         let creds = config.join(".credentials.json");
-        let marker = config.join(".rsi-login-seeded");
         let pending = |client: &mut Client| {
             let health = client.call("GetHealthStatus", Value::Null).unwrap();
             health["startup_recovery_preserved_sessions"]
@@ -1024,7 +1003,7 @@ fn blocked_login_cleanup_is_visible_and_retried_before_settlement() {
             assert_ne!(session(&mut client, sid).status, SessionStatus::Completed);
             pending(&mut client).then_some(())
         });
-        assert!(creds.is_file() && marker.is_file());
+        assert!(creds.is_file());
         drop(client);
         assert!(one.stop().success());
         one.spawn();
@@ -1033,7 +1012,9 @@ fn blocked_login_cleanup_is_visible_and_retried_before_settlement() {
         let args = json!({ "session_id": sid });
         let error = client.call("InterruptSession", args.clone()).unwrap_err();
         assert_eq!(error.data.unwrap()["code"], "login_cleanup_pending");
-        assert!(creds.is_file() && marker.is_file());
+        // hub #9750: a start removes every copy it can, a preserved run's too.
+        // Only the unwritable dir keeps it.
+        assert_eq!(creds.is_file(), !old_home);
         if old_home {
             std::fs::remove_file(root.join(["rsi", ".db"].concat())).unwrap();
         } else {
@@ -1043,7 +1024,7 @@ fn blocked_login_cleanup_is_visible_and_retried_before_settlement() {
         client.call("InterruptSession", args).unwrap();
         assert!(!pending(&mut client));
         assert_eq!(session(&mut client, sid).status, SessionStatus::Interrupted);
-        assert!(!creds.try_exists().unwrap() && !marker.try_exists().unwrap());
+        assert!(!creds.try_exists().unwrap());
         assert!(config.join("stand-in-config.txt").is_file());
         assert_eq!(std::fs::read(&decoys.claude_login).unwrap(), login);
     }
@@ -1067,7 +1048,6 @@ fn hold_after_seeding(
         .join(sid.to_string())
         .join(".rsi-tmp/claude-config");
     let creds = config.join(".credentials.json");
-    let marker = config.join(".rsi-login-seeded");
 
     let mut settings = std::fs::File::create(one.user_home.join(".claude/settings.json")).unwrap();
     settings.write_all(b"{}").unwrap();
@@ -1099,7 +1079,7 @@ fn hold_after_seeding(
     wait_for("lease break after login placement", || {
         // SAFETY: the lease file is still open. F_GETLEASE takes no argument.
         let lease = unsafe { libc::fcntl(fd, libc::F_GETLEASE) };
-        (lease == libc::F_RDLCK && creds.is_file() && marker.is_file()).then_some(())
+        (lease == libc::F_RDLCK && creds.is_file()).then_some(())
     });
     (settings, stream)
 }
@@ -1120,8 +1100,7 @@ fn restart_cleans_login_seeded_before_running_for_continue_and_queue() {
         wait_for_status(&mut client, sid, SessionStatus::Completed);
         let config = borrower(&one, sid, &checkout).join(".rsi-tmp/claude-config");
         let creds = config.join(".credentials.json");
-        let marker = config.join(".rsi-login-seeded");
-        assert!(!creds.exists() && !marker.exists());
+        assert!(!creds.exists());
 
         let (settings, _stream) = hold_after_seeding(&one, sid, queued);
         one.kill_hard();
@@ -1135,7 +1114,7 @@ fn restart_cleans_login_seeded_before_running_for_continue_and_queue() {
             )
             .unwrap();
         assert_eq!(status, "Starting");
-        assert!(creds.is_file() && marker.is_file());
+        assert!(creds.is_file());
         one.spawn();
         assert_eq!(
             session(&mut one.client(), sid).status,
@@ -1147,7 +1126,7 @@ fn restart_cleans_login_seeded_before_running_for_continue_and_queue() {
                 .read("ListOperatorMessages", json!({"session_id": sid}));
             assert_eq!(msgs[0]["state"], "uncertain", "{msgs:?}");
         }
-        assert!(!creds.try_exists().unwrap() && !marker.try_exists().unwrap());
+        assert!(!creds.try_exists().unwrap());
         assert_eq!(std::fs::read(&decoys.claude_login).unwrap(), login);
         assert!(config.join("stand-in-config.txt").is_file());
     }

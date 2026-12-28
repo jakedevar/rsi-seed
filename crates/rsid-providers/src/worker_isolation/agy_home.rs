@@ -1,24 +1,13 @@
 //! #8895: `<sandbox>/.rsi-tmp/agy-home` is the `HOME` of an enforced Antigravity launch, holding an access-only copy of the operator's login.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
-use rsi_common::worker_fs_isolation::WorkerFsIsolationMode;
-use rsid_core::process_control::{CaptureError, CaptureLimits, capture_bounded};
 use serde_json::{Map, Value};
 use tokio::process::Command;
 
-use super::claude_config::{
-    self, LOGIN_MIN_REMAINING, SCRATCH_NAME, SEEDED_MARKER, SeedError, fs, read_capped,
-};
-use super::login_refresh::{
-    LoginRefreshRunner, LoginRefresher, OperatorLogin, REFRESH_MIN_INTERVAL, REFRESH_TRIGGER, Read,
-    RefreshRun, RefreshedLogin, Token, prepare_refresh_cwd,
-};
+use super::claude_config::{self, LOGIN_MIN_REMAINING, SeedError, fs, read_capped};
 
 pub(crate) const DIR_NAME: &str = "agy-home";
 pub(crate) const GEMINI_DIR: &str = ".gemini";
@@ -28,7 +17,6 @@ const SETTINGS: &str = "settings.json";
 const MCP_CONFIG: &str = "mcp_config.json";
 const CONVERSATIONS: &str = "conversations";
 const SYSTEM_PROMPT: &str = "system.md";
-const REFRESH_CWD: &str = "agy-login-refresh";
 const MAX_TOKEN_BYTES: u64 = 1024 * 1024;
 const MAX_CONVERSATION_BYTES: u64 = 256 * 1024 * 1024;
 const UNREADABLE_REREAD_PAUSE: Duration = Duration::from_millis(25);
@@ -139,21 +127,6 @@ fn require_remaining(expires_at_ms: i64, now_ms: i64) -> Result<(), String> {
     ))
 }
 
-// #8895: true when written; a copy holding a later token than `login` is never replaced.
-fn place(cli: &fs::Dir, login: &Access) -> Result<bool, String> {
-    let keep = cli.read(TOKEN, MAX_TOKEN_BYTES)?.is_some_and(|held| {
-        access_only(&held).is_ok_and(|copy| {
-            copy.bytes == held
-                && copy.bytes != login.bytes
-                && copy.expires_at_ms > login.expires_at_ms
-        })
-    });
-    if !keep {
-        cli.write(TOKEN, &login.bytes)?;
-    }
-    Ok(!keep)
-}
-
 pub(crate) struct Seed<'a> {
     pub operator_cli: &'a Path,
     pub dir: &'a Path,
@@ -171,7 +144,7 @@ pub(crate) struct Seed<'a> {
 
 /// # Errors
 /// [`SeedError::Login`] for an unusable operator login, [`SeedError::Refused`] for a resumed conversation that cannot be copied whole, [`SeedError::Prepare`] for a sandbox step.
-pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<(), SeedError> {
+pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<Option<i64>, SeedError> {
     let mut login = read_login(seed.operator_cli);
     if !matches!(login, Ok(Some(_))) {
         std::thread::sleep(UNREADABLE_REREAD_PAUSE);
@@ -190,14 +163,6 @@ pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<(), SeedError> {
         .and_then(|home| home.ensure_dir(GEMINI_DIR))
         .and_then(|gemini| gemini.ensure_dir(CLI_DIR))
         .map_err(SeedError::Prepare)?;
-    {
-        let _guard = claude_config::login_copy_lock();
-        place(&cli, &login).map_err(SeedError::Prepare)?;
-        if !cli.exists(SEEDED_MARKER).map_err(SeedError::Prepare)? {
-            cli.write(SEEDED_MARKER, b"").map_err(SeedError::Prepare)?;
-        }
-        claude_config::note_seeded(root);
-    }
     if !cli.exists(SETTINGS).map_err(SeedError::Prepare)? {
         let settings = serde_json::json!({
             "trustedWorkspaces": [seed.working_dir.to_string_lossy()],
@@ -254,7 +219,9 @@ pub(crate) fn seed_for_launch(seed: &Seed<'_>) -> Result<(), SeedError> {
     if let Some(id) = seed.resume {
         copy_conversation(seed.operator_cli, &cli, id)?;
     }
-    Ok(())
+    // Last, so that a failed seed leaves no copy behind.
+    cli.write(TOKEN, &login.bytes).map_err(SeedError::Prepare)?;
+    Ok(Some(login.expires_at_ms))
 }
 
 // #8915: `Ok(None)` means missing only, so an unusable half of a conversation never reads as absent.
@@ -388,171 +355,9 @@ pub(crate) fn redirect_home(
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgyLoginSweep {
-    pub removed: u64,
-    pub refreshed: u64,
-    pub expired: u64,
-    pub held: u64,
-    pub errors: u64,
-}
-
-pub(crate) fn sweep_with(
-    mode: WorkerFsIsolationMode,
-    roots: &BTreeMap<&PathBuf, bool>,
-    operator_cli: Option<&Path>,
-    now_ms: i64,
-) -> AgyLoginSweep {
-    let enforce = mode == WorkerFsIsolationMode::Enforce;
-    let usable = operator_cli
-        .filter(|_| enforce)
-        .and_then(|dir| read_login(dir).ok().flatten())
-        .filter(|login| login.expires_at_ms > now_ms);
-    let mut report = AgyLoginSweep::default();
-    for (root, any_live) in roots {
-        let names = [SCRATCH_NAME, DIR_NAME, GEMINI_DIR, CLI_DIR];
-        let outcome = fs::open_existing(root, &names).and_then(|cli| {
-            let Some(cli) = cli else {
-                return Ok(());
-            };
-            let _guard = claude_config::login_copy_lock();
-            if !cli.exists(SEEDED_MARKER)? {
-                return Ok(());
-            }
-            cli.restrict_dir()?;
-            if !(enforce && (*any_live || claude_config::seeded_recently(root))) {
-                report.removed += u64::from(cli.remove(TOKEN)?);
-                cli.remove(SEEDED_MARKER)?;
-                return Ok(());
-            }
-            if let Some(login) = &usable {
-                report.refreshed += u64::from(place(&cli, login)?);
-                return Ok(());
-            }
-            let keep = cli.read(TOKEN, MAX_TOKEN_BYTES)?.is_some_and(|held| {
-                access_only(&held)
-                    .is_ok_and(|copy| copy.bytes == held && copy.expires_at_ms > now_ms)
-            });
-            if keep {
-                cli.restrict_file(TOKEN)?;
-                report.held += 1;
-            } else if cli.exists(TOKEN)? {
-                report.expired += u64::from(cli.remove(TOKEN)?);
-            }
-            Ok(())
-        });
-        if let Err(detail) = outcome {
-            report.errors += 1;
-            tracing::warn!(root = %root.display(), %detail, "worker_fs_isolation could not reach a sandbox Antigravity login copy");
-        }
-    }
-    report
-}
-
-pub(crate) struct AgyTokenFile {
-    operator_cli: PathBuf,
-}
-
-impl AgyTokenFile {
-    fn operator() -> Option<Self> {
-        if cfg!(any(test, feature = "test-seam")) {
-            return None;
-        }
-        super::anchors().map(|anchors| Self {
-            operator_cli: operator_cli_dir(&anchors.home),
-        })
-    }
-}
-
-impl OperatorLogin for AgyTokenFile {
-    fn read(&self) -> Read {
-        match read_login(&self.operator_cli) {
-            Ok(Some(login)) => Read::Access(Token {
-                expires_at_ms: login.expires_at_ms,
-                trigger: REFRESH_TRIGGER,
-            }),
-            Ok(None) => Read::NoAccount,
-            Err(_) => Read::Unreadable,
-        }
-    }
-}
-
-// #8895: `agy models` is the operator's own unfenced CLI; it refreshes a due token and asks no model.
-struct AgyRefreshRunner {
-    cwd: PathBuf,
-}
-
-fn refresh_command(binary: &Path, cwd: &Path) -> std::io::Result<Command> {
-    prepare_refresh_cwd(cwd)?;
-    let mut command = Command::new(binary);
-    command
-        .arg("models")
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-        .env(
-            rsi_common::identity::ENV_PROCESS_OWNERSHIP_NAMESPACE,
-            rsi_common::identity::process_ownership_namespace(),
-        );
-    crate::vault::scrub_credential_env(&mut command);
-    Ok(command)
-}
-
-#[async_trait::async_trait]
-impl LoginRefreshRunner for AgyRefreshRunner {
-    async fn run(&self) -> RefreshRun {
-        if crate::offline::is_offline() {
-            return RefreshRun::Offline;
-        }
-        let binary = tokio::task::spawn_blocking(|| {
-            crate::provider_cli::resolve_any(&["agy", "antigravity", "antigravity-cli"])
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(binary) = binary else {
-            return RefreshRun::Unavailable;
-        };
-        let command = match refresh_command(&binary, &self.cwd) {
-            Ok(command) => command,
-            Err(error) => {
-                tracing::warn!(%error, cwd = %self.cwd.display(), "worker_fs_isolation Antigravity login refresh: no working directory");
-                return RefreshRun::Unavailable;
-            }
-        };
-        let cancel = tokio_util::sync::CancellationToken::new();
-        match capture_bounded(command, CaptureLimits::catalog(), &cancel).await {
-            Ok(output) => RefreshRun::Exited {
-                code: output.status.code(),
-            },
-            Err(CaptureError::ExecutionTimedOut) => RefreshRun::TimedOut,
-            Err(_) => RefreshRun::Unavailable,
-        }
-    }
-}
-
-pub(crate) async fn run_agy_login_refresh_loop() {
-    let Some(login) = AgyTokenFile::operator() else {
-        return;
-    };
-    let cwd = super::anchors()
-        .map_or_else(std::env::temp_dir, |anchors| anchors.data_dir)
-        .join(REFRESH_CWD);
-    let refresher = LoginRefresher::new(
-        RefreshedLogin::Antigravity,
-        Arc::new(AgyRefreshRunner { cwd }),
-        REFRESH_MIN_INTERVAL,
-    );
-    loop {
-        if super::mode() == WorkerFsIsolationMode::Enforce {
-            let _ = refresher.tick(&login).await;
-        }
-        tokio::time::sleep(super::login_copy::SWEEP_INTERVAL).await;
-    }
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::super::claude_config::SCRATCH_NAME;
     use super::*;
 
     const NOW_MS: i64 = 1_795_000_000_000;
@@ -632,15 +437,11 @@ mod tests {
                 server_args: &["--seed".to_string()],
                 operator_home: &self.sandbox.with_file_name("operator"),
             })
+            .map(drop)
         }
 
         fn copy(&self) -> PathBuf {
             operator_cli_dir(&self.home).join(TOKEN)
-        }
-
-        fn sweep(&self, mode: WorkerFsIsolationMode, live: bool) -> AgyLoginSweep {
-            let roots = BTreeMap::from([(&self.sandbox, live)]);
-            sweep_with(mode, &roots, Some(&self.operator_cli), NOW_MS)
         }
     }
 
@@ -784,24 +585,6 @@ mod tests {
         assert!(matches!(missing.seed(None), Err(SeedError::Login(_))));
     }
 
-    #[test]
-    fn the_sweep_follows_the_operator_login_and_removes_finished_copies() {
-        let fixture = Fixture::new(NOW_MS + 3_600_000);
-        fixture.seed(None).unwrap();
-        std::fs::write(
-            fixture.operator_cli.join(TOKEN),
-            login(NOW_MS + 7_200_000, "access-2"),
-        )
-        .unwrap();
-        let report = fixture.sweep(WorkerFsIsolationMode::Enforce, true);
-        assert_eq!(report.refreshed, 1, "{report:?}");
-        let copy: Value = serde_json::from_slice(&std::fs::read(fixture.copy()).unwrap()).unwrap();
-        assert_eq!(copy["token"]["access_token"], "access-2");
-        let report = fixture.sweep(WorkerFsIsolationMode::Off, true);
-        assert_eq!(report.removed, 1, "{report:?}");
-        assert!(!fixture.copy().exists());
-    }
-
     fn oversized(path: &Path) {
         std::fs::File::create(path)
             .unwrap()
@@ -868,56 +651,6 @@ mod tests {
         let detail = refusal(&fixture);
         assert!(detail.starts_with("conversation_not_regular: "), "{detail}");
         assert_eq!(copied(&fixture), Vec::<String>::new());
-    }
-
-    #[test]
-    fn the_refresh_runs_in_an_empty_directory_with_auto_update_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().join(REFRESH_CWD);
-        let command = refresh_command(Path::new("agy"), &cwd).unwrap();
-        let command = command.as_std();
-        assert_eq!(command.get_current_dir(), Some(cwd.as_path()));
-        assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0);
-        assert_eq!(command.get_args().collect::<Vec<_>>(), ["models"]);
-        assert!(command.get_envs().any(|(name, value)| {
-            name == "AGY_CLI_DISABLE_AUTO_UPDATE" && value == Some(std::ffi::OsStr::new("1"))
-        }));
-    }
-
-    #[test]
-    fn an_unusable_operator_login_holds_only_an_access_only_copy() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let fixture = Fixture::new(NOW_MS + 3_600_000);
-        fixture.seed(None).unwrap();
-        std::fs::remove_file(fixture.operator_cli.join(TOKEN)).unwrap();
-        let sweep = || fixture.sweep(WorkerFsIsolationMode::Enforce, true);
-
-        std::fs::set_permissions(fixture.copy(), std::fs::Permissions::from_mode(0o644)).unwrap();
-        let report = sweep();
-        assert_eq!((report.held, report.expired), (1, 0), "{report:?}");
-        let mode = std::fs::metadata(fixture.copy())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-
-        let widened = login(NOW_MS + 3_600_000, "access-1");
-        let oversize = vec![b' '; usize::try_from(MAX_TOKEN_BYTES).unwrap() + 1];
-        for planted in [widened.into_bytes(), oversize] {
-            std::fs::write(fixture.copy(), planted).unwrap();
-            let report = sweep();
-            assert_eq!((report.held, report.expired), (0, 1), "{report:?}");
-            assert!(!fixture.copy().exists());
-        }
-
-        std::os::unix::fs::symlink("elsewhere", fixture.copy()).unwrap();
-        let report = sweep();
-        assert_eq!((report.held, report.expired), (0, 1), "{report:?}");
-        assert!(fixture.copy().symlink_metadata().is_err());
-
-        let report = sweep();
-        assert_eq!(report, AgyLoginSweep::default());
     }
 
     // #9635: Verify `seed_agent_tools: true` registers `mcpServers["seed-agent"]` with `args: ["--seed"]`.

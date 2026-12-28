@@ -192,7 +192,19 @@ fn launch_with(one: &Instance, guard: &mut StartsGuard, provider: &str, query: &
     }
     guard.set_bin(&one.bin);
     guard.track_sandbox_root(one.home.join("sandboxes"));
-    let id = call(one, "LaunchSession", params)["session_id"]
+    // The first launch into a project can find its object store still being made.
+    let mut launched = None;
+    wait(one, "the launch", || {
+        match one.client().call("LaunchSession", params.clone()) {
+            Ok(reply) => launched = Some(reply),
+            Err(error) => assert!(
+                format!("{error:?}").contains("repository_store_preparing"),
+                "{error:?}"
+            ),
+        }
+        launched.is_some()
+    });
+    let id = launched.unwrap()["session_id"]
         .as_str()
         .expect("session id")
         .to_string();
