@@ -100,7 +100,7 @@ while read -r commit; do
 done <"$tmp/commits"
 head=$(git rev-parse HEAD)
 git -c core.quotePath=false diff --name-only --no-renames "$base" "$head" >"$tmp/changed"
-sensitive=$(grep -E '^(\.rsi|\.cargo|crates/rsi-worker-fence|crates/rsi-scoped-receipt)/|^rust-toolchain|^scripts/seed/(land\.sh|verify\.)|^crates/.*(auth|credential|custody|sandbox|token)' "$tmp/changed" || true)
+sensitive=$(grep -E '^(\.rsi|\.cargo|crates/rsi-worker-fence|crates/rsi-scoped-receipt)/|^rust-toolchain|^scripts/seed/(land\.sh|verify\.)|^crates/.*(auth|credential|custody|fence|identity|isolation|keychain|keys|login|migration|sandbox|schema|token)' "$tmp/changed" || true)
 [ -z "$sensitive" ] || [ -n "$reviewed" ] || finish sensitive 1 "$sensitive"
 # The full list, then what the changed paths select from it: the builds, every
 # step of a changed package, and the store's library steps.
