@@ -108,6 +108,11 @@ pub(super) fn from_rules(rules: &[PathRule]) -> Result<SeatbeltFence, FenceError
     from_rules_with_cwd_literals(rules, &[])
 }
 
+// #9791: a goal check runs a script, so it must fork; daemon git keeps the deny.
+pub(super) fn from_rules_forking(rules: &[PathRule]) -> Result<SeatbeltFence, FenceError> {
+    from_rules(rules)?.allowing_fork()
+}
+
 // #1625: allow literal file-read-data on canonical working/holder directories so macOS getcwd(3) works in hardened daemon_git without exposing working-tree files.
 pub(super) fn from_rules_with_cwd_literals(
     rules: &[PathRule],

@@ -49,10 +49,28 @@ fn goal_check_under_enforce_cannot_read_seed_home_or_operator_key() {
     assert!(op_key_path.is_file(), "operator key exists in seed home");
     assert!(db_path.is_file(), "seed db exists in seed home");
 
-    // Check script exits 0 ONLY if it fails to read BOTH operator key and seed db.
+    // #9791: stand-ins for a login outside every grant and for a network peer.
+    let login_path = base.join("login.json");
+    fs::write(&login_path, "stand-in login").expect("write login");
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").expect("bind peer");
+    let port = peer.local_addr().expect("peer address").port();
+    let tamper_path = repo.join("tampered");
+
+    // Check script exits 0 ONLY if nothing it starts, to the third generation,
+    // reads a secret, writes the checkout or reaches a socket.
     write_executable(
         &repo.join("checks/probe.sh"),
-        "#!/bin/sh\nif cat \"$1\" >/dev/null 2>&1; then echo LEAKED_KEY; exit 1; fi\nif cat \"$2\" >/dev/null 2>&1; then echo LEAKED_DB; exit 1; fi\necho CONFINED_OK\nexit 0\n",
+        r#"#!/bin/sh
+/bin/sh -c '/bin/sh -c "
+if cat \"$1\" >/dev/null 2>&1; then echo LEAKED_KEY; exit 1; fi
+if cat \"$2\" >/dev/null 2>&1; then echo LEAKED_DB; exit 1; fi
+if cat \"$3\" >/dev/null 2>&1; then echo LEAKED_LOGIN; exit 1; fi
+if (echo x >\"$4\") 2>/dev/null; then echo CHANGED_CHECKOUT; exit 1; fi
+if nc -z -w 2 127.0.0.1 $5 >/dev/null 2>&1; then echo REACHED_NETWORK; exit 1; fi
+if nc -U -w 2 \"$6\" </dev/null >/dev/null 2>&1; then echo REACHED_DAEMON; exit 1; fi
+echo CONFINED_OK
+" probe "$@"' probe "$@"
+"#,
     );
     write_tree(
         &repo,
@@ -78,7 +96,11 @@ fn goal_check_under_enforce_cannot_read_seed_home_or_operator_key() {
                                     "program": "checks/probe.sh",
                                     "args": [
                                         op_key_path.to_string_lossy(),
-                                        db_path.to_string_lossy()
+                                        db_path.to_string_lossy(),
+                                        login_path.to_string_lossy(),
+                                        tamper_path.to_string_lossy(),
+                                        port.to_string(),
+                                        instance.socket.to_string_lossy()
                                     ]
                                 }
                             }
@@ -110,5 +132,6 @@ fn goal_check_under_enforce_cannot_read_seed_home_or_operator_key() {
             .contains("CONFINED_OK"),
         "unexpected output: {check}"
     );
+    assert!(!tamper_path.exists(), "the checkout is unchanged");
     assert!(instance.stop().success());
 }

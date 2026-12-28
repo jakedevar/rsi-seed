@@ -609,6 +609,15 @@ impl LandlockFence {
         seatbelt_route::from_rules(rules).map(Self::seatbelt)
     }
 
+    /// #9791: [`Self::from_rules`] for a goal check, which starts child processes.
+    /// The children inherit the profile. The caller must end them with
+    /// [`crate::seatbelt::kill_confined_to`].
+    #[allow(clippy::missing_errors_doc)]
+    pub fn from_rules_forking(rules: &[PathRule]) -> Result<Self, FenceError> {
+        Self::require_seatbelt()?;
+        seatbelt_route::from_rules_forking(rules).map(Self::seatbelt)
+    }
+
     // #1625: macOS-only variant granting literal file-read-data on canonical working directories for getcwd(3).
     #[allow(clippy::missing_errors_doc)]
     pub fn from_rules_with_cwd_literals(

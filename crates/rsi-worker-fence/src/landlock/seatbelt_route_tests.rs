@@ -630,6 +630,79 @@ fn from_rules_refuses_profiles_missing_hardened_denies_1618() {
 }
 
 #[test]
+fn a_goal_check_profile_differs_from_daemon_git_only_by_the_fork_deny_9791() {
+    let layout = layout();
+    let rules = explicit_rules(&layout);
+    let git = seatbelt_route::from_rules(&rules).unwrap();
+    let check = seatbelt_route::from_rules_forking(&rules).unwrap();
+    let git = git.profile().to_str().unwrap();
+    let check = check.profile().to_str().unwrap();
+    assert_eq!(git.matches("(deny process-fork)\n").count(), 1);
+    assert_eq!(check, git.replace("(deny process-fork)\n", ""));
+    assert!(seatbelt_route::verify_hardened_git_profile(check).is_err());
+}
+
+#[test]
+fn the_check_sweep_ends_its_own_sandbox_and_no_other_9791() {
+    if already_confined() {
+        emit_seatbelt_skip(
+            "the_check_sweep_ends_its_own_sandbox_and_no_other_9791",
+            "already confined",
+        );
+        return;
+    }
+    let layout = layout();
+    let fence = |dir: &Path| {
+        let rule = |path: &str, execute, system| PathRule {
+            path: path.into(),
+            read: true,
+            execute,
+            write: WriteRights::None,
+            system,
+        };
+        seatbelt_route::from_rules_forking(&[
+            rule("/bin/sleep", true, true),
+            rule(dir.to_str().unwrap(), false, false),
+        ])
+        .unwrap()
+    };
+    let start = |mut command: Command| command.arg("60").spawn().unwrap();
+    let mut own = start(fence(&layout.ro).command("/bin/sleep"));
+    let mut others = [
+        start(fence(&layout.rw).command("/bin/sleep")),
+        start(Command::new("/bin/sleep")),
+        // A foreign sandbox that reads everything, and one that reads the parent.
+        start({
+            let mut command = Command::new("/usr/bin/sandbox-exec");
+            command.args(["-p", "(version 1)(allow default)", "/bin/sleep"]);
+            command
+        }),
+        start(fence(&layout.root).command("/bin/sleep")),
+    ];
+    // Each sleeps under its profile once sandbox-exec has applied it.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(crate::seatbelt::kill_confined_to(&layout.ro));
+    let swept = own.wait().unwrap();
+    let spared: Vec<_> = others
+        .iter_mut()
+        .map(|child| {
+            let running = child.try_wait().unwrap().is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+            running
+        })
+        .collect();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&swept),
+        Some(libc::SIGKILL)
+    );
+    assert_eq!(spared, [true; 4]);
+    assert!(!crate::seatbelt::kill_confined_to(
+        &layout.root.join("gone")
+    ));
+}
+
+#[test]
 fn seatbelt_hardened_probe_entry() {
     let Some(mode) = std::env::var_os("RSI_1618_FORK_PROBE") else {
         return;

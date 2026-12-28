@@ -569,6 +569,115 @@ fn stopping_daemon_during_run_discards_even_completed_checks() {
     interrupted_run(true);
 }
 
+/// #9791: a forking check, held until the test releases it. It leaves a child in
+/// its process group, one in a group of its own and one in a session of its own.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum CheckEnd {
+    Exit,
+    Timeout,
+    DaemonStop,
+}
+
+#[cfg(target_os = "macos")]
+fn no_process_outlives_a_check(end: CheckEnd) {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "reap");
+    let mut client = instance.client();
+    let (repo, _) = make_lantern_repo(&instance.work, "Lantern", None);
+    let marker = Uuid::new_v4().to_string();
+    write_executable(
+        &repo.join("checks/pass.sh"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+cd "$TMPDIR"
+sleep 60 >/dev/null 2>&1 &
+echo $! >pids
+set -m
+sleep 60 >/dev/null 2>&1 &
+echo $! >>pids
+set +m
+/usr/bin/perl -MPOSIX -e 'fork and exit; POSIX::setsid() > 0 or die; open F, ">>", "pids"; print F "$$\n"; close F; close STDOUT; close STDERR; exec "/bin/sleep", "60"'
+while test "$(wc -l <pids)" -lt 3; do sleep 0.02; done
+mv pids {marker}
+while test -e {marker}; do sleep 0.05; done
+rm -rf "$TMPDIR"
+"#
+        ),
+    );
+    let mut tree = lantern_tree("Lantern", None);
+    if matches!(end, CheckEnd::Timeout) {
+        tree["goal"]["children"][0]["children"][0]["checks"][0]["timeout_seconds"] = json!(3);
+    }
+    write_tree(&repo, &tree);
+    commit_all(&repo, "forking check");
+    let Some(id) = register_project(&mut client, "reap", "Lantern", &repo) else {
+        return;
+    };
+    let run = start_run(&instance, id);
+    let held = ready(&marker);
+    let pids: Vec<nix::unistd::Pid> = fs::read_to_string(&held)
+        .unwrap()
+        .lines()
+        .map(|line| nix::unistd::Pid::from_raw(line.parse().unwrap()))
+        .collect();
+    assert_eq!(pids.len(), 3);
+    let alive = |pid: &nix::unistd::Pid| nix::sys::signal::kill(*pid, None).is_ok();
+    assert!(pids.iter().all(alive), "children run before the check ends");
+    match end {
+        CheckEnd::Exit => {
+            fs::remove_file(&held).unwrap();
+            let reply = run_reply(run);
+            assert!(reply.error.is_none(), "{:?}", reply.error);
+            let reply = reply.result.unwrap();
+            let check = &reply["snapshot"]["nodes"]["L1.1"]["checks"][0]["result"];
+            assert_eq!(check["passed"], true, "{check}");
+        }
+        CheckEnd::Timeout => {
+            let reply = run_reply(run).result.unwrap();
+            let check = &reply["snapshot"]["nodes"]["L1.1"]["checks"][0]["result"];
+            assert_eq!(check["timed_out"], true, "{check}");
+        }
+        CheckEnd::DaemonStop => assert!(instance.stop().success()),
+    }
+    let names = ["own group child", "new group child", "new session child"];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(alive) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let left: Vec<_> = names
+        .iter()
+        .zip(&pids)
+        .filter(|(_, pid)| alive(pid))
+        .collect();
+    for (_, pid) in &left {
+        let _ = nix::sys::signal::kill(**pid, nix::sys::signal::Signal::SIGKILL);
+    }
+    assert!(left.is_empty(), "outlived the check: {left:?}");
+    if !matches!(end, CheckEnd::DaemonStop) {
+        assert!(instance.stop().success());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_check_that_exits_leaves_no_process_behind() {
+    no_process_outlives_a_check(CheckEnd::Exit);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_timed_out_check_leaves_no_process_behind() {
+    no_process_outlives_a_check(CheckEnd::Timeout);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stopped_check_leaves_no_process_behind() {
+    no_process_outlives_a_check(CheckEnd::DaemonStop);
+}
+
 /// Statement 3: Done is derived, never typed in; a leaf is done when its checks
 /// pass at the current commit; a goal is done when its leaves are; a check that
 /// passed and now fails makes the leaf not done again and emits an event.

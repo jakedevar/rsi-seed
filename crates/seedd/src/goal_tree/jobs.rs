@@ -299,7 +299,25 @@ fn job_fence(source: &Path, scratch: &Path) -> Result<LandlockFence> {
             system: true,
         },
     ]);
-    LandlockFence::from_rules(&rules).map_err(|err| refusal(REASON_UNSUPPORTED, err.to_string()))
+    #[cfg(target_os = "macos")]
+    let fence = LandlockFence::from_rules_forking(&rules);
+    #[cfg(not(target_os = "macos"))]
+    let fence = LandlockFence::from_rules(&rules);
+    fence.map_err(|err| refusal(REASON_UNSUPPORTED, err.to_string()))
+}
+
+/// #9791: ends what the check started, however its run ends: exit, timeout,
+/// daemon stop or a dropped request.
+#[cfg(target_os = "macos")]
+struct Reap<'a>(&'a Path);
+
+#[cfg(target_os = "macos")]
+impl Drop for Reap<'_> {
+    fn drop(&mut self) {
+        if !rsi_worker_fence::seatbelt::kill_confined_to(self.0) {
+            tracing::error!("a goal check may have left processes running");
+        }
+    }
 }
 
 pub(super) async fn run(
@@ -310,6 +328,8 @@ pub(super) async fn run(
 ) -> Result<MachineCheckResult> {
     let MachineCheckRun::Command { program, args } = &machine.run;
     let scratch = private_dir()?;
+    #[cfg(target_os = "macos")]
+    let _reap = Reap(source);
     let path = source.join(program);
     let fence = job_fence(source, scratch.path())?;
     #[cfg(target_os = "macos")]

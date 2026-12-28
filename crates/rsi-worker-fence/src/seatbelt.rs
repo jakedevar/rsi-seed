@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use nix::fcntl::AtFlags;
 use nix::libc;
@@ -42,6 +43,95 @@ pub fn available() -> bool {
     !already_confined()
 }
 
+// #9791: a sweep that still finds processes after this long gives up and says so.
+const REAP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// #9791: SIGKILL every process confined to the goal check that runs the
+/// committed files in `source`, and return whether none is left.
+///
+/// A process group does not hold a check's children: one may leave it, or its
+/// session. None can leave the sandbox it inherited, so membership is read from
+/// that: sandboxed, may read `source`, may not read its parent. No other
+/// profile grants that one directory and not the directory around it. `source`
+/// must be an existing canonical directory the check cannot remove or rename.
+#[must_use]
+pub fn kill_confined_to(source: &Path) -> bool {
+    let (Some(Ok(inside)), Some(Ok(outside))) = (
+        Some(CString::new(source.as_os_str().as_bytes())),
+        source
+            .parent()
+            .map(|parent| CString::new(parent.as_os_str().as_bytes())),
+    ) else {
+        return false;
+    };
+    // The kernel answers "denied" for a path that is not there.
+    if !source.is_dir() {
+        return false;
+    }
+    let deadline = Instant::now() + REAP_DEADLINE;
+    // Two empty passes: a child born while one pass lists is seen by the next.
+    let mut empty_passes = 0;
+    while empty_passes < 2 {
+        let Some(pids) = all_pids() else {
+            return false;
+        };
+        empty_passes += 1;
+        for pid in pids {
+            // SAFETY: getpid has no preconditions.
+            if pid > 1
+                && pid != unsafe { libc::getpid() }
+                && sandboxed(pid)
+                && may_read(pid, &inside)
+                && !may_read(pid, &outside)
+            {
+                empty_passes = 0;
+                // SAFETY: pid is positive, so this signals that one process.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_pids() -> Option<Vec<libc::pid_t>> {
+    // SAFETY: a null buffer asks only for the number of processes.
+    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    let mut pids = vec![0; usize::try_from(count).ok()?.checked_mul(2)?];
+    let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
+    // SAFETY: the buffer is writable for exactly the byte length passed.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    let filled = usize::try_from(filled).ok().filter(|n| *n > 0)?;
+    // A full buffer may be a truncated list.
+    if filled >= pids.len() {
+        return None;
+    }
+    pids.truncate(filled);
+    Some(pids)
+}
+
+fn sandboxed(pid: libc::pid_t) -> bool {
+    // SAFETY: a read-only query; no operation name or filter argument is passed.
+    unsafe { sandbox_check(pid, ptr::null(), 0) == 1 }
+}
+
+fn may_read(pid: libc::pid_t, path: &CStr) -> bool {
+    const FILTER_PATH: libc::c_int = 1;
+    const NO_REPORT: libc::c_int = 0x4000_0000;
+    // SAFETY: a read-only query with a static operation name and, for the path
+    // filter, one NUL-terminated path that outlives the call.
+    unsafe {
+        sandbox_check(
+            pid,
+            c"file-read-data".as_ptr(),
+            FILTER_PATH | NO_REPORT,
+            path.as_ptr(),
+        ) == 0
+    }
+}
+
 pub struct SeatbeltFence {
     profile: CString,
     missing: Vec<PathBuf>,
@@ -49,6 +139,19 @@ pub struct SeatbeltFence {
 }
 
 impl SeatbeltFence {
+    /// #9791: the same profile without its fork deny, for goal checks only.
+    /// Fails closed unless the profile carries exactly that one rule.
+    pub(crate) fn allowing_fork(mut self) -> Result<Self, FenceError> {
+        const DENY_FORK: &str = "(deny process-fork)\n";
+        let malformed = || FenceError::Construction("expected one fork deny in the profile".into());
+        let text = self.profile.to_str().map_err(|_| malformed())?;
+        if text.matches(DENY_FORK).count() != 1 {
+            return Err(malformed());
+        }
+        self.profile = CString::new(text.replacen(DENY_FORK, "", 1)).map_err(|_| malformed())?;
+        Ok(self)
+    }
+
     #[allow(clippy::missing_errors_doc)]
     pub fn from_policy(
         policy: &SessionFsPolicy,
