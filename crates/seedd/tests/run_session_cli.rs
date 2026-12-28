@@ -130,6 +130,21 @@ fn assert_no_process_matching(needle: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn assert_no_process_matching(_needle: &Path) {}
 
+// The host cache cleanup keeps a whole build directory when it does not know
+// one of its top-level entries, so the plain programs go below Cargo's `tmp/`.
+// Judge the directory this build returns: what older builds left beside it
+// says nothing about this one.
+#[test]
+fn plain_programs_leave_only_cargo_entries_in_the_build_directory() {
+    let programs = support::bundle::plain_programs(Path::new(env!("CARGO_BIN_EXE_seedd")));
+    let tmp = env!("CARGO_TARGET_TMPDIR");
+    assert!(
+        programs.starts_with(tmp),
+        "plain programs built outside {tmp}: {}",
+        programs.display()
+    );
+}
+
 #[test]
 fn bundle_probe_rejects_a_test_seam_before_staging() {
     let scratch = disk_scratch();
