@@ -116,7 +116,7 @@ impl std::fmt::Display for ConversationRefusal {
     }
 }
 
-fn read_login(operator_cli: &Path) -> Result<Option<Access>, String> {
+pub(crate) fn read_login(operator_cli: &Path) -> Result<Option<Access>, String> {
     read_capped(&operator_cli.join(TOKEN), MAX_TOKEN_BYTES)?
         .map(|bytes| access_only(&bytes))
         .transpose()
@@ -144,13 +144,13 @@ fn place(cli: &fs::Dir, login: &Access) -> Result<bool, String> {
     let keep = cli.read(TOKEN, MAX_TOKEN_BYTES)?.is_some_and(|held| {
         access_only(&held).is_ok_and(|copy| {
             copy.bytes == held
-                && (copy.bytes == login.bytes || copy.expires_at_ms > login.expires_at_ms)
+                && copy.bytes != login.bytes
+                && copy.expires_at_ms > login.expires_at_ms
         })
     });
     if !keep {
         cli.write(TOKEN, &login.bytes)?;
     }
-    cli.restrict_file(TOKEN)?;
     Ok(!keep)
 }
 

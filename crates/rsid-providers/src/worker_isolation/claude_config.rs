@@ -26,11 +26,9 @@
 //!   login while the operator's credentials file is missing (after one
 //!   re-read) and the sandbox holds no copy with that much left (hub #7017;
 //!   an operator whose `.claude.json` names no account, or a launch on
-//!   another route, is admitted as before). The daemon's login-copy sweep
-//!   (`login_copy`) keeps a running sandbox's copy current with the operator's
-//!   login and removes it once the sandbox's sessions are terminal or the
-//!   mode leaves `enforce`. Nothing is ever written back to the operator's
-//!   file.
+//!   another route, is admitted as before). The daemon (`live_copy`) keeps a
+//!   running sandbox's copy current with the operator's login and removes it
+//!   when the run ends. Nothing is ever written back to the operator's file.
 //! - `settings.json`: the operator's user settings without `hooks` and
 //!   `statusLine` (their commands live in the shared `~/.claude`, which the
 //!   fence does not grant; RSI's own hooks arrive through `--settings`).
@@ -559,12 +557,13 @@ fn place_login(config: &fs::Dir, bytes: &[u8], expires_at_ms: i64) -> Result<Pla
         {
             Placed::KeptNewer
         }
-        _ => {
-            config.write(CREDENTIALS, bytes)?;
-            Placed::Written
-        }
+        _ => Placed::Written,
     };
-    config.restrict_file(CREDENTIALS)?;
+    // Written anew even when unchanged, which also makes the copy private
+    // without opening a name already there.
+    if placed != Placed::KeptNewer {
+        config.write(CREDENTIALS, bytes)?;
+    }
     Ok(placed)
 }
 

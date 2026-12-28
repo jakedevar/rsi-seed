@@ -214,7 +214,11 @@ fn b1_run_session_never_stops_shared_slices_and_accepts_new_shared_slice() {
     copy_scripts(&scripts_dir, &["run-session.sh", "seed-env.sh"]);
     generate_standin_tools(&scripts_dir, &tools_dir);
     // Mark both shared slices as `populated 0` so any slice-stop code path triggers.
-    fs::write(tools_dir.join("view/seed.slice/cgroup.events"), "populated 0\n").unwrap();
+    fs::write(
+        tools_dir.join("view/seed.slice/cgroup.events"),
+        "populated 0\n",
+    )
+    .unwrap();
     fs::write(
         tools_dir.join("view/seed.slice/seed-workers.slice/cgroup.events"),
         "populated 0\n",
@@ -223,7 +227,8 @@ fn b1_run_session_never_stops_shared_slices_and_accepts_new_shared_slice() {
 
     let log_file = state_dir.join("systemctl.log");
     let counter_file = state_dir.join("list.count");
-    let stub_systemctl = make_b1_systemctl(scratch.path(), "b1-run-systemctl", &log_file, &counter_file);
+    let stub_systemctl =
+        make_b1_systemctl(scratch.path(), "b1-run-systemctl", &log_file, &counter_file);
     let (account, manager, runtime) = linux_user_paths();
 
     let inner_cmd = format!(
@@ -234,28 +239,49 @@ fn b1_run_session_never_stops_shared_slices_and_accepts_new_shared_slice() {
     );
     let out = Command::new("bwrap")
         .args([
-            "--dev-bind", "/", "/",
-            "--die-with-parent", "--unshare-net", "--unshare-pid",
-            "--proc", "/proc",
-            "--tmpfs", account.to_str().unwrap(),
-            "--tmpfs", &runtime,
-            "--tmpfs", "/tmp",
-            "--ro-bind", stub_systemctl.to_str().unwrap(), "/usr/bin/systemctl",
-            "--ro-bind", tools_dir.join("systemd-run").to_str().unwrap(), "/usr/bin/systemd-run",
-            "--ro-bind", tools_dir.join("view").to_str().unwrap(), &manager,
-            "/usr/bin/env", "-i",
+            "--dev-bind",
+            "/",
+            "/",
+            "--die-with-parent",
+            "--unshare-net",
+            "--unshare-pid",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            account.to_str().unwrap(),
+            "--tmpfs",
+            &runtime,
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            stub_systemctl.to_str().unwrap(),
+            "/usr/bin/systemctl",
+            "--ro-bind",
+            tools_dir.join("systemd-run").to_str().unwrap(),
+            "/usr/bin/systemd-run",
+            "--ro-bind",
+            tools_dir.join("view").to_str().unwrap(),
+            &manager,
+            "/usr/bin/env",
+            "-i",
             &format!("HOME={}", account.display()),
             &format!("PATH={}:/usr/bin:/bin", tools_dir.display()),
             &format!("SEED_RUN_TMPDIR={}", runs_dir.display()),
             "LANG=C.UTF-8",
-            "/bin/bash", "-euo", "pipefail", "-c", &inner_cmd,
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            &inner_cmd,
         ])
         .output()
         .expect("run B1 run-session scenario");
 
     let log_text = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
-        !log_text.lines().any(|line| line.split_whitespace().any(|tok| tok == "stop")),
+        !log_text
+            .lines()
+            .any(|line| line.split_whitespace().any(|tok| tok == "stop")),
         "B1: run-session.sh must NEVER call `systemctl stop` on shared slices!\nsystemctl.log:\n{log_text}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -286,7 +312,11 @@ fn b1_try_it_never_stops_shared_slices_and_accepts_new_shared_slice() {
 
     copy_scripts(&scripts_dir, &["try-it.sh", "seed-env.sh"]);
     generate_standin_tools(&scripts_dir, &tools_dir);
-    fs::write(tools_dir.join("view/seed.slice/cgroup.events"), "populated 0\n").unwrap();
+    fs::write(
+        tools_dir.join("view/seed.slice/cgroup.events"),
+        "populated 0\n",
+    )
+    .unwrap();
     fs::write(
         tools_dir.join("view/seed.slice/seed-workers.slice/cgroup.events"),
         "populated 0\n",
@@ -295,7 +325,12 @@ fn b1_try_it_never_stops_shared_slices_and_accepts_new_shared_slice() {
 
     let log_file = state_dir.join("systemctl.log");
     let counter_file = state_dir.join("list.count");
-    let stub_systemctl = make_b1_systemctl(scratch.path(), "b1-tryit-systemctl", &log_file, &counter_file);
+    let stub_systemctl = make_b1_systemctl(
+        scratch.path(),
+        "b1-tryit-systemctl",
+        &log_file,
+        &counter_file,
+    );
     let (account, manager, runtime) = linux_user_paths();
 
     let inner_cmd = format!(
@@ -305,28 +340,49 @@ fn b1_try_it_never_stops_shared_slices_and_accepts_new_shared_slice() {
     );
     let out = Command::new("bwrap")
         .args([
-            "--dev-bind", "/", "/",
-            "--die-with-parent", "--unshare-net", "--unshare-pid",
-            "--proc", "/proc",
-            "--tmpfs", account.to_str().unwrap(),
-            "--tmpfs", &runtime,
-            "--tmpfs", "/tmp",
-            "--ro-bind", stub_systemctl.to_str().unwrap(), "/usr/bin/systemctl",
-            "--ro-bind", tools_dir.join("systemd-run").to_str().unwrap(), "/usr/bin/systemd-run",
-            "--ro-bind", tools_dir.join("view").to_str().unwrap(), &manager,
-            "/usr/bin/env", "-i",
+            "--dev-bind",
+            "/",
+            "/",
+            "--die-with-parent",
+            "--unshare-net",
+            "--unshare-pid",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            account.to_str().unwrap(),
+            "--tmpfs",
+            &runtime,
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            stub_systemctl.to_str().unwrap(),
+            "/usr/bin/systemctl",
+            "--ro-bind",
+            tools_dir.join("systemd-run").to_str().unwrap(),
+            "/usr/bin/systemd-run",
+            "--ro-bind",
+            tools_dir.join("view").to_str().unwrap(),
+            &manager,
+            "/usr/bin/env",
+            "-i",
             &format!("HOME={}", account.display()),
             &format!("PATH={}:/usr/bin:/bin", tools_dir.display()),
             &format!("SEED_DEMO_ROOT={}", demo_root.display()),
             "LANG=C.UTF-8",
-            "/bin/bash", "-euo", "pipefail", "-c", &inner_cmd,
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            &inner_cmd,
         ])
         .output()
         .expect("run B1 try-it.sh preflight scenario");
 
     let log_text = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
-        !log_text.lines().any(|line| line.split_whitespace().any(|tok| tok == "stop")),
+        !log_text
+            .lines()
+            .any(|line| line.split_whitespace().any(|tok| tok == "stop")),
         "B1/R6: try-it.sh must NEVER call `systemctl stop` on shared slices!\nsystemctl.log:\n{log_text}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -386,20 +442,37 @@ sleep 120
     );
     let child = Command::new("bwrap")
         .args([
-            "--dev-bind", "/", "/",
-            "--die-with-parent", "--unshare-net",
-            "--tmpfs", account.to_str().unwrap(),
-            "--tmpfs", &runtime,
-            "--tmpfs", "/tmp",
-            "--ro-bind", tools_dir.join("systemctl").to_str().unwrap(), "/usr/bin/systemctl",
-            "--ro-bind", tools_dir.join("systemd-run").to_str().unwrap(), "/usr/bin/systemd-run",
-            "--ro-bind", tools_dir.join("view").to_str().unwrap(), &manager,
-            "/usr/bin/env", "-i",
+            "--dev-bind",
+            "/",
+            "/",
+            "--die-with-parent",
+            "--unshare-net",
+            "--tmpfs",
+            account.to_str().unwrap(),
+            "--tmpfs",
+            &runtime,
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            tools_dir.join("systemctl").to_str().unwrap(),
+            "/usr/bin/systemctl",
+            "--ro-bind",
+            tools_dir.join("systemd-run").to_str().unwrap(),
+            "/usr/bin/systemd-run",
+            "--ro-bind",
+            tools_dir.join("view").to_str().unwrap(),
+            &manager,
+            "/usr/bin/env",
+            "-i",
             &format!("HOME={}", account.display()),
             &format!("PATH={}:/usr/bin:/bin", tools_dir.display()),
             &format!("SEED_RUN_TMPDIR={}", runs_dir.display()),
             "LANG=C.UTF-8",
-            "/bin/bash", "-euo", "pipefail", "-c", &inner_cmd,
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            &inner_cmd,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -595,21 +668,40 @@ fn r4_cleanup_failure_preserves_session_exit_code_marks_json_and_fails_smoke() {
     );
     let out = Command::new("bwrap")
         .args([
-            "--dev-bind", "/", "/",
-            "--die-with-parent", "--unshare-net", "--unshare-pid",
-            "--proc", "/proc",
-            "--tmpfs", account.to_str().unwrap(),
-            "--tmpfs", &runtime,
-            "--tmpfs", "/tmp",
-            "--ro-bind", tools_dir.join("systemctl").to_str().unwrap(), "/usr/bin/systemctl",
-            "--ro-bind", tools_dir.join("systemd-run").to_str().unwrap(), "/usr/bin/systemd-run",
-            "--bind", tools_dir.join("view").to_str().unwrap(), &manager,
-            "/usr/bin/env", "-i",
+            "--dev-bind",
+            "/",
+            "/",
+            "--die-with-parent",
+            "--unshare-net",
+            "--unshare-pid",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            account.to_str().unwrap(),
+            "--tmpfs",
+            &runtime,
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            tools_dir.join("systemctl").to_str().unwrap(),
+            "/usr/bin/systemctl",
+            "--ro-bind",
+            tools_dir.join("systemd-run").to_str().unwrap(),
+            "/usr/bin/systemd-run",
+            "--bind",
+            tools_dir.join("view").to_str().unwrap(),
+            &manager,
+            "/usr/bin/env",
+            "-i",
             &format!("HOME={}", account.display()),
             &format!("PATH={}:/usr/bin:/bin", tools_dir.display()),
             &format!("SEED_RUN_TMPDIR={}", runs_dir.display()),
             "LANG=C.UTF-8",
-            "/bin/bash", "-euo", "pipefail", "-c", &inner_cmd,
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            &inner_cmd,
         ])
         .output()
         .expect("run R4 cleanup-failure scenario");
@@ -623,14 +715,20 @@ fn r4_cleanup_failure_preserves_session_exit_code_marks_json_and_fails_smoke() {
     );
     let json = parse_single_json_object(&out);
     assert_eq!(json["status"], "Completed", "json: {json}");
-    assert_eq!(json["cleanup_ok"], false, "R4: JSON must set cleanup_ok=false: {json}");
+    assert_eq!(
+        json["cleanup_ok"], false,
+        "R4: JSON must set cleanup_ok=false: {json}"
+    );
     assert!(
         json["cleanup_error"]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty()),
         "R4: JSON must include non-empty cleanup_error: {json}"
     );
-    assert!(!stderr.trim().is_empty(), "R4: cleanup failure must also be reported on stderr");
+    assert!(
+        !stderr.trim().is_empty(),
+        "R4: cleanup failure must also be reported on stderr"
+    );
 
     // Part B: smoke-session.sh treats cleanup_ok=false as a failed smoke with exit code 13.
     let smoke_dir = make_private_dir(scratch.path(), "r4-smoke");
@@ -745,20 +843,37 @@ fn r7_exited_worker_during_unit_check_emits_no_proc_error_text() {
     );
     let out = Command::new("bwrap")
         .args([
-            "--dev-bind", "/", "/",
-            "--die-with-parent", "--unshare-net",
-            "--tmpfs", account.to_str().unwrap(),
-            "--tmpfs", &runtime,
-            "--tmpfs", "/tmp",
-            "--ro-bind", tools_dir.join("systemctl").to_str().unwrap(), "/usr/bin/systemctl",
-            "--ro-bind", tools_dir.join("systemd-run").to_str().unwrap(), "/usr/bin/systemd-run",
-            "--ro-bind", tools_dir.join("view").to_str().unwrap(), &manager,
-            "/usr/bin/env", "-i",
+            "--dev-bind",
+            "/",
+            "/",
+            "--die-with-parent",
+            "--unshare-net",
+            "--tmpfs",
+            account.to_str().unwrap(),
+            "--tmpfs",
+            &runtime,
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            tools_dir.join("systemctl").to_str().unwrap(),
+            "/usr/bin/systemctl",
+            "--ro-bind",
+            tools_dir.join("systemd-run").to_str().unwrap(),
+            "/usr/bin/systemd-run",
+            "--ro-bind",
+            tools_dir.join("view").to_str().unwrap(),
+            &manager,
+            "/usr/bin/env",
+            "-i",
             &format!("HOME={}", account.display()),
             &format!("PATH={}:/usr/bin:/bin", tools_dir.display()),
             &format!("SEED_RUN_TMPDIR={}", runs_dir.display()),
             "LANG=C.UTF-8",
-            "/bin/bash", "-euo", "pipefail", "-c", &inner_cmd,
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            &inner_cmd,
         ])
         .output()
         .expect("run R7 exited-worker scenario");
@@ -772,7 +887,9 @@ fn r7_exited_worker_during_unit_check_emits_no_proc_error_text() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(
-        !stderr.contains("/proc/") && !stderr.contains("No such process") && !stderr.contains("No such file"),
+        !stderr.contains("/proc/")
+            && !stderr.contains("No such process")
+            && !stderr.contains("No such file"),
         "R7: exited worker during check leaked proc error text to stderr:\n{stderr}"
     );
     assert_dir_empty(&runs_dir);

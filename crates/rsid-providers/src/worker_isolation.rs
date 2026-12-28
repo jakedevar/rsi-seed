@@ -58,6 +58,7 @@ pub mod claude_config;
 pub(crate) mod codex_home;
 mod codex_login_refresh;
 pub(crate) mod host_tools;
+mod live_copy;
 mod login_copy;
 mod login_refresh;
 mod manager;
@@ -101,6 +102,7 @@ pub fn take_tool_server_refusal(root: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+pub use live_copy::{end_run, remove_left_copies, run_live_copy_loop};
 pub use login_copy::{
     LoginCopySweep, SWEEP_INTERVAL, WITHDRAW_AFTER_FAILED_PASSES, run_login_copy_loop,
     sweep_login_copies,
@@ -1117,7 +1119,7 @@ pub(crate) fn enforce_claude(
         &anchors.home,
         lookup(&launch_env, "CLAUDE_CONFIG_DIR").map(PathBuf::from),
     );
-    match claude_config::seed_for_launch(
+    let seeded = claude_config::seed_for_launch(
         &master,
         &config_dir,
         config
@@ -1128,7 +1130,15 @@ pub(crate) fn enforce_claude(
         config.resume_session_id.as_deref(),
         claude_config::now_ms(),
         account_route(&launch_env),
-    ) {
+    );
+    // Recorded also when the seed fails: it may have placed the copy already,
+    // and the failed start then removes it.
+    live_copy::begin(
+        config.rsi_session_id,
+        live_copy::Source::Claude(master),
+        &config_dir,
+    );
+    match seeded {
         Ok(()) => {}
         // hub #6921: the sandbox gets no refresh token, so a login too close
         // to expiry is refused by name rather than lost part-way through.
@@ -1247,6 +1257,11 @@ pub(crate) fn enforce_codex(
         now_rfc3339: &now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         account_route: codex_account_route(config),
     });
+    live_copy::begin(
+        config.rsi_session_id,
+        live_copy::Source::Codex(master.clone()),
+        &codex_dir,
+    );
     match seeded {
         Ok(()) => {}
         Err(claude_config::SeedError::Login(detail)) => {
@@ -1290,6 +1305,7 @@ pub(crate) fn enforce_codex(
             ),
         )
     })?;
+    live_copy::add_launch_home(config.rsi_session_id, &launch_home);
     cmd.env("CODEX_HOME", &launch_home);
     sandbox.daemon_rw_dirs.push(launch_home);
     let env = env_snapshot(cmd);
@@ -1349,6 +1365,11 @@ pub(crate) fn enforce_agy(
         server_args: &crate::claude::seed_agent_mcp_args(config),
         operator_home: &anchors.home,
     });
+    live_copy::begin(
+        config.rsi_session_id,
+        live_copy::Source::Agy(operator_cli.clone()),
+        &agy_dir,
+    );
     match seeded {
         Ok(()) => {}
         Err(claude_config::SeedError::Login(detail)) => {

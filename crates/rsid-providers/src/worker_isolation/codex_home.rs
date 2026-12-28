@@ -181,7 +181,7 @@ pub(crate) fn safe_config(master: &[u8]) -> Vec<u8> {
     toml::to_string(&copy).unwrap_or_default().into_bytes()
 }
 
-fn read_login(master_home: &Path, now_rfc3339: &str) -> Result<Login, String> {
+pub(crate) fn read_login(master_home: &Path, now_rfc3339: &str) -> Result<Login, String> {
     let bytes = read_capped(&master_home.join(AUTH), MAX_AUTH_BYTES)?;
     access_only(bytes.as_deref(), now_rfc3339)
 }
@@ -516,15 +516,16 @@ fn place(home: &fs::Dir, login: &Login) -> Result<Placed, String> {
                     (held_expiry > *expires).then_some(Placed::KeptNewer)
                 });
             match kept {
-                Some(kept) => kept,
-                None => {
+                Some(Placed::KeptNewer) => Placed::KeptNewer,
+                kept => {
+                    // Written anew even when unchanged, which also makes it
+                    // private without opening a name already there.
                     home.write(AUTH, bytes)?;
-                    Placed::Written
+                    kept.unwrap_or(Placed::Written)
                 }
             }
         }
     };
-    home.restrict_file(AUTH)?;
     Ok(placed)
 }
 

@@ -429,6 +429,28 @@ impl Daemon {
     }
 }
 
+/// How often a live run's login copy is renewed, in seconds; 1 to 60.
+const LOGIN_SWEEP_INTERVAL_ENV: &str = "SEED_LOGIN_SWEEP_INTERVAL_SECS";
+
+fn login_sweep_interval() -> Res<Duration> {
+    let limit = rsid_providers::worker_isolation::SWEEP_INTERVAL;
+    let Some(value) = std::env::var_os(LOGIN_SWEEP_INTERVAL_ENV) else {
+        return Ok(limit);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .filter(|secs| (1..=limit.as_secs()).contains(secs))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!(
+                "{LOGIN_SWEEP_INTERVAL_ENV} must be a number of seconds from 1 to {}",
+                limit.as_secs()
+            )
+            .into()
+        })
+}
+
 /// Start, run start-up recovery before binding the socket, serve until a
 /// termination signal, stop cleanly.
 pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
@@ -443,7 +465,15 @@ pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
         eprintln!("seedd start-up recovery failed; refusing to serve: {error}");
         return Err(error.into());
     }
+    // hub #9750: a daemon that was killed removed none of its runs' login
+    // copies. They all go, also where recovery could not confirm the old run
+    // stopped: a copy left behind is the fault.
+    rsid_providers::worker_isolation::remove_left_copies(daemon.sandboxes.base());
+    let interval = login_sweep_interval()?;
     let listener = bind_socket(&bound.home, &bound.socket)?;
+    let copies = tokio::spawn(rsid_providers::worker_isolation::run_live_copy_loop(
+        interval,
+    ));
     let preserved_count = daemon.preserved_startup_sessions().len();
     eprintln!(
         "seedd listening: socket={} pid={} worker_fs_isolation={} turn_idle_timeout_secs={} tool_in_flight_timeout_secs={} turn_wall_timeout_secs={} startup_preserved={}",
@@ -468,6 +498,7 @@ pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
     let _ = tokio::time::timeout(Duration::from_secs(5), dispatcher).await;
     let running = daemon.turns.count();
     daemon.turns.stop_all(&daemon.tokens).await;
+    copies.abort();
     // #9664: Stop any running Seed job process groups cleanly before barrier/exit.
     daemon.jobs.stop_all().await;
     // #9521: every custody effect release already queued reaches the database.

@@ -31,9 +31,9 @@ pub mod cost_bound;
 pub mod custom_provider_launch;
 pub mod decisions;
 pub mod harness_api;
+pub mod harness_loop; // #9667: the native Harness turn of a daemon without a session manager.
 pub mod harness_tools;
 pub mod hook_ask_gate; // #8739: proof before a Claude launch names the permission prompt tool.
-pub mod harness_loop; // #9667: the native Harness turn of a daemon without a session manager.
 pub mod launch_admission; // #9520: the admission request of a launch, extracted from `rsid`.
 #[cfg(test)]
 pub(crate) mod launch_config_fixture;

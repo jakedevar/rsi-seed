@@ -1203,6 +1203,10 @@ pub(crate) async fn remove_sandbox_login_copy(
     inv: Inv,
     sandbox_root: Option<&Path>,
 ) -> Result<()> {
+    let ended = rsid_providers::worker_isolation::end_run(session_id);
+    if let Err(detail) = ended {
+        return Err(preserve(daemon, session_id, inv, detail).await);
+    }
     let Some(root) = sandbox_root.map(Path::to_path_buf) else {
         return Ok(());
     };
