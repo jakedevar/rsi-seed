@@ -89,6 +89,15 @@ check 'sensitive path' 1 '.status == "sensitive" and .files == ["scripts/seed/ve
 [ "$(tip)" = "$base" ]
 land --reviewed "$sha"; check 'sensitive path, reviewed' 0 '.status == "landed"'
 
+fixture; commit "crates/a/tab	name"; land "$sha"
+check 'a path that git quotes' 2 '.status == "error" and .steps == []'
+[ "$(tip)" = "$base" ]
+
+fixture; : >scripts/seed/steps; git commit -qam empty; git push -q origin rolling; base=$(git rev-parse HEAD)
+commit note; land "$sha"
+check 'an empty list' 2 '.status == "error" and .steps == []'
+[ "$(tip)" = "$base" ]
+
 fixture; commit crates/b/new; land --check-only "$sha"
 check 'check only' 0 '.status == "checked"'
 [ "$(tip)" = "$base" ]; ran 'check helpers b-lib'

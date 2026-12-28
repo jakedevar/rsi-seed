@@ -3,7 +3,7 @@
 # checks, push a fast-forward, run the rest of the list. Prints one JSON object.
 # Exit: 0 green, 1 not landed, 2 error, 3 landed and something is red.
 set -euo pipefail
-check_only='' reviewed=''
+check_only='' reviewed='' code=0
 while :; do
     case ${1-} in --check-only) check_only=1 ;; --reviewed) reviewed=1 ;; *) break ;; esac
     shift
@@ -70,6 +70,7 @@ must() { limited "$tmp/log" "$@" || die "$* failed or timed out: $(tail -n 20 "$
 step() { # NAME ARGV-AS-JSON: run one check and record it
     local word argv=() started=$SECONDS status=0 result=ok log=''
     while IFS= read -r word; do argv+=("$word"); done < <(jq -r '.[]' <<<"$2")
+    [ ${#argv[@]} -gt 0 ] || die "no command for $1"
     echo "land: $1" >&2
     limited "$tmp/log" "${argv[@]}" || status=$?
     if [ "$status" != 0 ]; then
@@ -80,9 +81,9 @@ step() { # NAME ARGV-AS-JSON: run one check and record it
     fi
     jq -nc --arg name "$1" --argjson seconds $((SECONDS - started)) --arg result "$result" --arg log "$log" \
         '{$name, $seconds, $result} + if $log == "" then {} else {$log} end' >>"$tmp/steps"
+    [ "$result" = ok ]
 }
 step_line() { step "$(jq -r .name <<<"$1")" "$(jq -c .argv <<<"$1")"; } # a verify.sh line
-red() { jq -es 'any(.result != "ok")' "$tmp/steps" >/dev/null; }
 cd "$root"
 for commit; do
     git rev-parse --verify -q "$commit^{commit}" >>"$tmp/commits" || die "unknown commit $commit"
@@ -100,12 +101,14 @@ while read -r commit; do
 done <"$tmp/commits"
 head=$(git rev-parse HEAD)
 git -c core.quotePath=false diff --name-only --no-renames "$base" "$head" >"$tmp/changed"
-sensitive=$(grep -E '^(\.rsi|\.cargo|crates/rsi-worker-fence|crates/rsi-scoped-receipt)/|^rust-toolchain|^scripts/seed/(land\.sh|verify\.)|^crates/.*(auth|credential|custody|fence|identity|isolation|keychain|keys|login|migration|sandbox|schema|token)' "$tmp/changed" || true)
+! grep '^"' "$tmp/changed" >&2 || die 'a changed path has a character that git quotes'
+sensitive=$(grep -E '^(\.rsi|\.cargo|crates/rsi-worker-fence|crates/rsi-scoped-receipt)/|^rust-toolchain|^scripts/seed/(land\.sh|verify\.)|^crates/.*(auth|credential|custody|fence|grant|identity|isolation|keychain|keys|login|migration|sandbox|schema|secret|token|vault|_v[0-9])' "$tmp/changed" || true)
 [ -z "$sensitive" ] || [ -n "$reviewed" ] || finish sensitive 1 "$sensitive"
 # The full list, then what the changed paths select from it: the builds, every
 # step of a changed package, and the store's library steps.
 must scripts/seed/verify.sh --list
 cp "$tmp/log" "$tmp/full"
+jq -es 'length > 0 and all(.name and .package and (.argv | length > 0))' "$tmp/full" >/dev/null || die 'the list of steps is empty or broken'
 packages=$(sed -n 's|^crates/\([^/]*\)/.*|\1|p' "$tmp/changed" | sort -u)
 store=false
 for package in $packages; do
@@ -127,24 +130,21 @@ short=$(sed -n 's/^verification *= *\(\[.*\]\) *$/\1/p' .rsi/project.toml | jq -
 for name in $short; do
     command=$(awk -v section="[recipes.$name]" '$0 == section {f = 1; next} /^\[/ {f = 0} f && sub(/^argv *= */, "")' .rsi/project.toml)
     jq -e 'length > 0 and all(type == "string")' <<<"$command" >/dev/null || die "no argv for recipe $name"
-    step "$name" "$command"
-    ! red || finish red 1
+    step "$name" "$command" || finish red 1
 done
 while read -r line <&4; do
-    step_line "$line"
-    ! red || finish red 1
+    step_line "$line" || finish red 1
 done 4<"$tmp/selected"
 [ -z "$check_only" ] || finish checked 0
 must git ls-remote origin refs/heads/rolling
 [ "$(cut -f1 "$tmp/log")" = "$base" ] || finish moved 1
-if ! limited "$tmp/log" git push -q origin "$head:refs/heads/rolling"; then # never forced
+if ! limited "$tmp/log" git push -q origin "$head^{commit}:refs/heads/rolling"; then # never forced
     error=$(tail -n 5 "$tmp/log")
     must git ls-remote origin refs/heads/rolling
     [ "$(cut -f1 "$tmp/log")" != "$base" ] || die "push failed: $error"
     finish moved 1
 fi
 while read -r line <&4; do
-    grep -qxF -- "$line" "$tmp/selected" || step_line "$line"
+    grep -qxF -- "$line" "$tmp/selected" || step_line "$line" || code=3
 done 4<"$tmp/full"
-! red || finish landed 3
-finish landed 0
+finish landed "$code"
