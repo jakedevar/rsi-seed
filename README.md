@@ -28,6 +28,13 @@ the export rehearsal against committed HEAD. It reports all failed steps
 at the end and exits nonzero even for known failures. Use `--list` to print
 the steps as JSON lines without running them.
 
+Run the full verification outside a fenced worker session. A session cannot
+allocate a pseudo-terminal or create the nested sandbox needed by some tests.
+Its fence also denies writes to `/tmp` and `/var/tmp`; some scripts and tests
+still use those paths directly. Socket tests that use a short `/tmp` path may
+also fail if moved to a long session `TMPDIR`, because Unix socket paths have
+a small length limit.
+
 ## Try it offline
 
 Keep the same shell. Use an interactive terminal with jq. On Linux you need
