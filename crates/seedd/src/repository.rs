@@ -16,15 +16,12 @@
 //! below was written for. What it then resolves is asked of
 //! `identity::check_not_old_harness` (`working_dir_is_old_harness_property`).
 //!
-//! Two passes. The first reads the filesystem only, so that a repository of
-//! the old harness, or one of an unknown kind, is refused before git is run
-//! in it even to read. The second asks git itself and must agree. The
-//! daemon's own environment gives git no other way: `main` removes every
-//! `GIT_*` variable before anything runs.
-//!
-//! This is a walk, and a walk is not a wall: the durable answer is a kernel
-//! domain around the git processes the daemon starts (not built here).
+//! The first pass inspects the filesystem and asks Git to list the config as
+//! data in a single-file read domain. Only after admission may Git discover
+//! the checkout and apply its configuration, inside the phase's kernel domain.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use rsi_common::identity;
@@ -76,6 +73,7 @@ mod admitted {
         "objects/info/alternates",
         "objects/pack",
     ];
+    pub const FILE_BYTES: u64 = 1024 * 1024;
     /// How far a chain of `alternates` is followed (git itself stops at 5).
     pub const ALTERNATES_DEPTH: usize = 5;
     pub const ALTERNATES_PER_FILE: usize = 32;
@@ -125,23 +123,11 @@ fn resolved(what: &str, path: &Path) -> Result<PathBuf> {
     Ok(real)
 }
 
-/// `pointer` as written in a file inside `base`: absolute, or from `base`.
-fn pointed(base: &Path, pointer: &str) -> PathBuf {
-    let pointer = Path::new(pointer.trim());
-    if pointer.is_absolute() {
-        pointer.to_path_buf()
-    } else {
-        base.join(pointer)
-    }
-}
-
-/// A small regular file of git (a gitfile, `commondir`, `alternates`,
-/// `config`), never through a link. `None` when it is absent.
-fn plain_file(what: &str, path: &Path) -> Result<Option<String>> {
-    const CAP: u64 = 1024 * 1024;
+/// Require a small regular file when present, without following a link.
+fn plain_file_exists(what: &str, path: &Path) -> Result<bool> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(shape(format!("{what} {}: {error}", path.display()))),
     };
     if meta.file_type().is_symlink() {
@@ -150,139 +136,62 @@ fn plain_file(what: &str, path: &Path) -> Result<Option<String>> {
         resolved(what, path)?;
         return Err(shape(format!("{what} {} is a link", path.display())));
     }
-    if !meta.is_file() || meta.len() > CAP {
+    if !meta.is_file() || meta.len() > admitted::FILE_BYTES {
         return Err(shape(format!(
             "{what} {} is not a regular file of a sane size",
             path.display()
         )));
     }
-    std::fs::read_to_string(path)
-        .map(Some)
-        .map_err(|error| shape(format!("{what} {}: {error}", path.display())))
-}
-
-/// One `key = value` of a git configuration file, with its section.
-struct Setting {
-    section: String,
-    subsection: Option<String>,
-    key: String,
-    value: String,
-}
-
-/// The repository's own configuration file, read as far as this module
-/// needs it: sections, keys and values. A line it cannot place is a refusal.
-fn parse_config(path: &Path, text: &str) -> Result<Vec<Setting>> {
-    let mut settings = Vec::new();
-    let mut section: Option<(String, Option<String>)> = None;
-    let mut lines = text.lines();
-    while let Some(first) = lines.next() {
-        // A value continued over lines.
-        let mut line = first.to_string();
-        while line.ends_with('\\') {
-            line.pop();
-            line.push_str(lines.next().unwrap_or_default());
-        }
-        let mut line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        while line.starts_with('[') {
-            // The closing bracket: the first one outside a quoted
-            // subsection, read as git reads it (a backslash inside the
-            // quotes takes the next character). A quote or a bracket in a
-            // comment behind the header is not part of it (review da6d4b66
-            // of #9525, `parse_config_comment_quote_bypass`).
-            let mut end = None;
-            let (mut quoted, mut escaped) = (false, false);
-            for (at, character) in line.char_indices().skip(1) {
-                match character {
-                    _ if escaped => escaped = false,
-                    '\\' if quoted => escaped = true,
-                    '"' => quoted = !quoted,
-                    ']' if !quoted => {
-                        end = Some(at);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            let Some(end) = end else {
-                return Err(shape(format!(
-                    "{} has a section this daemon cannot read",
-                    path.display()
-                )));
-            };
-            let header = line[1..end].trim();
-            section = Some(match header.split_once(char::is_whitespace) {
-                Some((name, sub)) => (
-                    name.to_ascii_lowercase(),
-                    Some(sub.trim().trim_matches('"').to_string()),
-                ),
-                // The old `[section.subsection]` spelling.
-                None => match header.split_once('.') {
-                    Some((name, sub)) => (name.to_ascii_lowercase(), Some(sub.to_string())),
-                    None => (header.to_ascii_lowercase(), None),
-                },
-            });
-            // Git allows a setting on the header's own line.
-            line = line[end + 1..].trim();
-        }
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((name, subsection)) = section.clone() else {
-            return Err(shape(format!(
-                "{} has a setting outside any section",
-                path.display()
-            )));
-        };
-        let (key, value) = match line.split_once('=') {
-            Some((key, value)) => (key.trim(), value.trim()),
-            None => (line, "true"),
-        };
-        settings.push(Setting {
-            section: name,
-            subsection,
-            key: key.to_ascii_lowercase(),
-            value: value.trim_matches('"').to_string(),
-        });
-    }
-    Ok(settings)
+    Ok(true)
 }
 
 /// The repository's configuration is of the admitted kind, and no place it
 /// names belongs to the old harness. `top` is where a relative hooks path
 /// starts.
-fn check_config(common: &Path, top: Option<&Path>) -> Result<()> {
+fn check_config(common: &Path, top: &Path) -> Result<()> {
     let path = common.join("config");
-    let Some(text) = plain_file("the repository's configuration", &path)? else {
+    if !plain_file_exists("the repository's configuration", &path)? {
         return Err(shape(format!(
             "{} has no configuration file",
             common.display()
         )));
-    };
-    for setting in parse_config(&path, &text)? {
-        let Setting {
-            section,
-            subsection,
-            key,
-            value,
-        } = &setting;
-        match (section.as_str(), subsection.as_deref(), key.as_str()) {
+    }
+    let listing = crate::daemon_git::list_config(&path).map_err(|why| {
+        shape(format!(
+            "the repository's configuration {}: {why}",
+            path.display()
+        ))
+    })?;
+    if !listing.is_empty() && !listing.ends_with('\0') {
+        return Err(shape(format!(
+            "incomplete Git config listing for {}",
+            path.display()
+        )));
+    }
+    for record in listing.split_terminator('\0') {
+        let (name, value) = record.split_once('\n').unwrap_or((record, "true"));
+        let (section, rest) = name.split_once('.').ok_or_else(|| {
+            shape(format!(
+                "{} has a setting outside any section",
+                path.display()
+            ))
+        })?;
+        // Git folds the section and variable names. A subsection retains
+        // case and may itself contain dots, including a leading or trailing dot.
+        let (subsection, key) = rest
+            .rsplit_once('.')
+            .map_or((None, rest), |(sub, key)| (Some(sub), key));
+        match (section, subsection, key) {
             (name, _, _) if admitted::NO_SECTIONS.contains(&name) => {
                 // Named as the old harness's when that is where it reads from.
-                check_path(
-                    top.unwrap_or(common),
-                    "an included configuration file",
-                    value,
-                )?;
+                check_path(top, "an included configuration file", value)?;
                 return Err(shape(format!(
                     "{} reads configuration from elsewhere ([{name}])",
                     path.display()
                 )));
             }
             ("core", None, "repositoryformatversion")
-                if !admitted::FORMAT_VERSIONS.contains(&value.as_str()) =>
+                if !admitted::FORMAT_VERSIONS.contains(&value) =>
             {
                 return Err(shape(format!(
                     "{} has repository format version {value}",
@@ -318,23 +227,15 @@ fn check_config(common: &Path, top: Option<&Path>) -> Result<()> {
                 )));
             }
             ("core", None, "hookspath") => {
-                check_path(
-                    top.unwrap_or(common),
-                    "the hooks path of the repository",
-                    value,
-                )?;
+                check_path(top, "the hooks path of the repository", value)?;
             }
             ("remote", Some(_), "url" | "pushurl") => {
-                check_configured(top.unwrap_or(common), "a remote of the repository", value)?;
+                check_configured(top, "a remote of the repository", value)?;
             }
             // `[url "<base>"] insteadOf = …`: every such base is where a
             // remote of this repository may really lead.
             ("url", Some(base), _) => {
-                check_configured(
-                    top.unwrap_or(common),
-                    "a rewritten remote of the repository",
-                    base,
-                )?;
+                check_configured(top, "a rewritten remote of the repository", base)?;
             }
             _ => {}
         }
@@ -381,7 +282,6 @@ fn check_path(base: &Path, what: &str, value: &str) -> Result<()> {
 }
 
 fn check_location(base: &Path, what: &str, value: &str, path_only: bool) -> Result<()> {
-    let value = value.trim();
     if value.is_empty() {
         return Ok(());
     }
@@ -414,7 +314,7 @@ fn check_location(base: &Path, what: &str, value: &str, path_only: bool) -> Resu
         }
         return Ok(());
     }
-    let path = pointed(base, &local);
+    let path = base.join(&local);
     // As written and, where it exists, with its links resolved.
     not_old_harness(what, &path)?;
     if let Ok(real) = std::fs::canonicalize(&path) {
@@ -431,9 +331,14 @@ fn check_alternates(objects: &Path, depth: usize) -> Result<()> {
         resolved("the info directory of an object store", &info)?;
         return Err(shape(format!("{} is a link", info.display())));
     }
-    let Some(text) = plain_file("the alternates file", &info.join("alternates"))? else {
+    // Git reports usable alternates for an entire repository, not the entries
+    // of one file (including missing targets) needed for the depth and fanout checks.
+    let path = info.join("alternates");
+    if !plain_file_exists("the alternates file", &path)? {
         return Ok(());
-    };
+    }
+    let text = rsid_core::bounded_read::read_text_bounded_nofollow(&path, admitted::FILE_BYTES)
+        .map_err(|error| shape(format!("the alternates file {}: {error}", path.display())))?;
     if depth == 0 {
         return Err(shape(format!(
             "the object alternates of {} chain deeper than {}",
@@ -454,7 +359,7 @@ fn check_alternates(objects: &Path, depth: usize) -> Result<()> {
         )));
     }
     for line in lines {
-        let alternate = resolved("an object alternate", &pointed(objects, line))?;
+        let alternate = resolved("an object alternate", &objects.join(line))?;
         if alternate.file_name().is_some_and(|name| name == "objects")
             && let Some(git_dir) = alternate.parent()
         {
@@ -475,7 +380,7 @@ fn plain_object_store(git_dir: &Path) -> Result<()> {
 
 /// Everything below a common git directory that the allocator's git reads
 /// or writes is of the admitted kind.
-fn check_common(common: &Path, top: Option<&Path>) -> Result<()> {
+fn check_common(common: &Path, top: &Path) -> Result<()> {
     for entry in admitted::ABSENT {
         let path = common.join(entry);
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
@@ -511,55 +416,6 @@ fn is_repository(git_dir: &Path, common: &Path) -> bool {
         && common.join("refs").is_dir()
 }
 
-/// The git directory and the common directory behind a `.git` entry, read
-/// from the files alone.
-fn follow_entry(entry: &Path) -> Result<(PathBuf, PathBuf)> {
-    let meta = std::fs::symlink_metadata(entry)
-        .map_err(|error| shape(format!("{}: {error}", entry.display())))?;
-    let git_dir = if meta.file_type().is_dir() {
-        resolved("the git directory", entry)?
-    } else if meta.file_type().is_symlink() {
-        // A link to a directory only. Git reads a gitfile behind a link from
-        // the link's own directory and this walk would read it from the
-        // target's, so that shape is not followed at all.
-        let target = resolved("the link at .git", entry)?;
-        if !target.is_dir() {
-            return Err(shape(format!(
-                "{} is a link that does not lead to a directory",
-                entry.display()
-            )));
-        }
-        target
-    } else {
-        let text = plain_file("the gitfile", entry)?
-            .ok_or_else(|| shape(format!("{} vanished", entry.display())))?;
-        let pointer = text
-            .lines()
-            .find_map(|line| line.strip_prefix("gitdir:"))
-            .ok_or_else(|| {
-                shape(format!(
-                    "{} is neither a git directory nor a gitfile",
-                    entry.display()
-                ))
-            })?;
-        let base = entry.parent().unwrap_or(Path::new("/"));
-        resolved("the git directory a gitfile names", &pointed(base, pointer))?
-    };
-    let common = match plain_file("the commondir pointer", &git_dir.join("commondir"))? {
-        Some(pointer) => resolved("the common git directory", &pointed(&git_dir, &pointer))?,
-        None => git_dir.clone(),
-    };
-    if !is_repository(&git_dir, &common) {
-        // Git would walk on to the parent directories here; this walk does
-        // not guess where that ends.
-        return Err(shape(format!(
-            "{} is not a repository (no HEAD, objects or refs)",
-            entry.display()
-        )));
-    }
-    Ok((git_dir, common))
-}
-
 /// The per-worktree git directory of a linked worktree: nothing git reads
 /// or writes there for this launch may be a link.
 fn check_worktree_dir(git_dir: &Path) -> Result<()> {
@@ -587,34 +443,61 @@ fn check_worktree_dir(git_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// One read-only git answer in `dir`, after the files alone were accepted.
-fn git_answer(dir: &Path, what: &str, args: &[&str]) -> Result<String> {
-    git_worktree::review_git_read_bounded(dir, args)
-        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-        .map_err(|error| {
-            shape(format!(
-                "git could not tell {what} of {}: {error}",
-                dir.display()
-            ))
-        })
+/// Git terminates a path with one newline. Other whitespace is part of the path.
+fn git_path<S: AsRef<OsStr>>(
+    dir: &Path,
+    what: &str,
+    args: impl IntoIterator<Item = S>,
+) -> Result<PathBuf> {
+    let failed = |why: String| {
+        shape(format!(
+            "git could not tell {what} of {}: {why}",
+            dir.display()
+        ))
+    };
+    let mut command = git_worktree::git_command();
+    command
+        .current_dir(dir)
+        .args(["--no-optional-locks", "rev-parse"])
+        .args(args);
+    let output = git_worktree::capture_command_bounded_for(
+        command,
+        "resolve repository path",
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|error| failed(error.to_string()))?;
+    if !output.status.success() {
+        return Err(failed(
+            String::from_utf8_lossy(&output.stderr).trim_end().into(),
+        ));
+    }
+    let bytes = output
+        .stdout
+        .strip_suffix(b"\n")
+        .ok_or_else(|| failed("incomplete path".into()))?;
+    resolved(what, Path::new(OsStr::from_bytes(bytes)))
 }
 
 /// The repository of a launch in `dir` (canonical, already outside the old
 /// harness's property): `None` when `dir` is in no working tree, else the
-/// top of its working tree. Refused, typed, when the repository is not of
+/// top of its working tree and the result of `before_probe`, run after the
+/// filesystem checks. Refused, typed, when the repository is not of
 /// the admitted kind or any place it keeps its git state belongs to the old
 /// harness. Blocking.
 ///
 /// Called before the allocator for a fresh launch, and again before a
 /// sandboxed session's repository is used for a later turn.
-pub fn check(dir: &Path) -> Result<Option<PathBuf>> {
+pub fn check<T>(
+    dir: &Path,
+    before_probe: impl FnOnce(&Path) -> Result<T>,
+) -> Result<Option<(PathBuf, T)>> {
     if dir
         .components()
         .any(|part| matches!(part, Component::ParentDir))
     {
         return Err(shape(format!("{} is not a resolved path", dir.display())));
     }
-    // Pass 1: the files, as git's discovery walks them. No git runs yet.
+    // Pass 1: locate the repository and inspect its config without loading it.
     let mut entry = None;
     for ancestor in dir.ancestors() {
         let candidate = ancestor.join(".git");
@@ -631,35 +514,62 @@ pub fn check(dir: &Path) -> Result<Option<PathBuf>> {
     let Some((holder, entry)) = entry else {
         return Ok(None);
     };
-    let (git_dir, common) = follow_entry(&entry)?;
-    check_common(&common, Some(&holder))?;
+    let (git_dir, common) =
+        crate::daemon_git::Domain::repository_dirs(&holder).ok_or_else(|| {
+            shape(format!(
+                "the repository of {} changed during inspection",
+                holder.display()
+            ))
+        })?;
+    let meta = std::fs::symlink_metadata(&entry)
+        .map_err(|error| shape(format!("{}: {error}", entry.display())))?;
+    if meta.is_symlink() && !resolved("the link at .git", &entry)?.is_dir() {
+        return Err(shape(format!(
+            "{} is a link that does not lead to a directory",
+            entry.display()
+        )));
+    }
+    if !is_repository(&git_dir, &common) {
+        return Err(shape(format!(
+            "{} is not a repository (no HEAD, objects or refs)",
+            entry.display()
+        )));
+    }
+    check_common(&common, &holder)?;
     if git_dir != common {
         check_worktree_dir(&git_dir)?;
     }
+    // This form of rev-parse can validate a gitfile from outside the checkout,
+    // after its target HEAD and commondir have passed the filesystem checks.
+    let actual = if meta.is_file() {
+        git_path(
+            Path::new("/"),
+            "the git directory a gitfile names",
+            [OsStr::new("--resolve-git-dir"), entry.as_os_str()],
+        )?
+    } else {
+        resolved("the git directory", &entry)?
+    };
+    if actual != git_dir {
+        return Err(shape(format!(
+            "{} no longer names {}",
+            entry.display(),
+            git_dir.display()
+        )));
+    }
 
     // Pass 2: git's own answer, which must name the same places.
+    let checked = before_probe(&holder)?;
     if !git_worktree::origin_admits_sandbox(dir) {
         return Ok(None);
     }
-    let top = resolved(
-        "the top of the working tree",
-        Path::new(&git_answer(
-            dir,
-            "the working tree",
-            &["rev-parse", "--show-toplevel"],
-        )?),
+    let top = git_path(dir, "the top of the working tree", ["--show-toplevel"])?;
+    let told_git_dir = git_path(dir, "the git directory", ["--absolute-git-dir"])?;
+    let told_common = git_path(
+        dir,
+        "the common git directory",
+        ["--path-format=absolute", "--git-common-dir"],
     )?;
-    let told_git_dir = resolved(
-        "the git directory",
-        Path::new(&git_answer(
-            dir,
-            "the git directory",
-            &["rev-parse", "--path-format=absolute", "--git-dir"],
-        )?),
-    )?;
-    let told_common = git_worktree::repository_identity_path(dir)
-        .map_err(|error| shape(format!("git could not tell the common directory: {error}")))?;
-    not_old_harness("the common git directory", &told_common)?;
     if told_git_dir != git_dir || told_common != common {
         return Err(shape(format!(
             "git places the repository of {} at {} (common {}), its files say {} (common {})",
@@ -681,7 +591,7 @@ pub fn check(dir: &Path) -> Result<Option<PathBuf>> {
             holder.display()
         )));
     }
-    Ok(Some(top))
+    Ok(Some((top, checked)))
 }
 
 /// A sandbox this daemon made keeps its git state in a real directory of
@@ -717,5 +627,5 @@ pub fn check_sandbox_root(root: &Path) -> Result<()> {
             root.display()
         )));
     }
-    check_common(&git_dir, Some(root))
+    check_common(&git_dir, root)
 }

@@ -1727,10 +1727,16 @@ pub fn assert_hold_ends_with_its_directory(
     // is still the one this check started.
     let within = |limit: Duration, done: &mut dyn FnMut() -> bool| {
         let deadline = Instant::now() + limit;
-        while !done() && Instant::now() < deadline {
+        // The first yes counts: what `done` saw may be gone when asked again.
+        loop {
+            if done() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        done()
     };
     let exited = || stat_of(pid).is_none_or(|(_, state, _)| state == "Z");
     let waiting = || {

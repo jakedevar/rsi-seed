@@ -240,6 +240,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fenced_shell_drops_the_agent_and_keeps_git_ssh_settings() {
+        if !landlock_ready() {
+            return;
+        }
+        let fixture = fixture();
+        let fence = HostToolFence::new(fixture.policy.clone(), ScopedChildren::PreExec).unwrap();
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .env("SSH_AUTH_SOCK", "/tmp/agent")
+            .env("GIT_SSH_COMMAND", "custom ssh");
+        fence.confine_unscoped(&mut command).unwrap();
+        let status = command
+            .args([
+                "-c",
+                r#"test -z "${SSH_AUTH_SOCK+x}" && test "$GIT_SSH_COMMAND" = "custom ssh""#,
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[tokio::test]
     async fn a_confined_child_cannot_open_credential_files_and_keeps_its_sandbox() {
         if !landlock_ready() {
             return;

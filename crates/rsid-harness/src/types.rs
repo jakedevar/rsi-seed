@@ -473,6 +473,8 @@ pub struct ChatResponse {
 /// Token usage from a provider response.
 #[derive(Debug, Clone, Default)]
 pub struct TokenUsage {
+    /// Whether each token counter was present in the provider response.
+    pub reported: ReportedUsage,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
@@ -482,6 +484,15 @@ pub struct TokenUsage {
     /// Provider-reported USD cost of this response (OpenRouter `usage.cost`).
     /// `None` when the provider reported none; never an estimate.
     pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReportedUsage {
+    pub prompt: bool,
+    pub output: bool,
+    pub cache_creation: bool,
+    pub cache_read: bool,
+    pub reasoning: bool,
 }
 
 /// A single chunk from a streaming response.

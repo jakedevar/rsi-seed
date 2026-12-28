@@ -109,7 +109,7 @@ fn issue(store: &Store, project: Uuid, title: &str) -> (Uuid, i64) {
 
 /// A worker launched for `issue` through the real manager-action seed path,
 /// with the Issue binding journalled as the launch writes it.
-fn bind_worker(store: &Store, config: &HarnessManagerConfigV1, issue: Uuid, worker: Uuid) {
+fn bind_worker(store: &Store, config: &HarnessManagerConfigV1, issue: Uuid, worker: Uuid) -> Uuid {
     let number = store.get_issue(issue).unwrap().unwrap().display_number;
     let id = store
         .seed_manager_action_with_context_for_test(
@@ -136,7 +136,6 @@ fn bind_worker(store: &Store, config: &HarnessManagerConfigV1, issue: Uuid, work
         .unwrap();
     let mut op = store.manager_action_operation(id).unwrap().unwrap();
     op.context.issue_binding = Some(ManagerIssueBindingV1 {
-        ticket_budget: None,
         issue_id: issue,
         display_number: number,
         continue_from: None,
@@ -172,6 +171,61 @@ fn bind_worker(store: &Store, config: &HarnessManagerConfigV1, issue: Uuid, work
             ],
         )
         .unwrap();
+    id
+}
+
+#[test]
+fn upgraded_seed_home_reads_action_with_legacy_ticket_budget_9699() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("seed.db");
+    let legacy = Store::open(&path).unwrap();
+    let project = project(&legacy, "legacy launch");
+    let manager = session(&legacy, project, [0; 4], None);
+    let worker = session(&legacy, project, [0; 4], None);
+    let config = appoint(&legacy, project, manager);
+    let (issue, number) = issue(&legacy, project, "legacy Issue");
+    let action = bind_worker(&legacy, &config, issue, worker);
+    let budget = serde_json::json!({"issue_id": issue, "limit_micro_usd": 500_000});
+    for sql in [
+        "UPDATE harness_manager_v2_operations
+         SET payload_json=json_set(payload_json,'$.issue_binding.ticket_budget',json(?2))
+         WHERE id=?1",
+        "UPDATE harness_manager_v2_records
+         SET payload_json=json_set(payload_json,'$.issue_binding.ticket_budget',json(?2))
+         WHERE kind='lifecycle_context' AND record_key=?1",
+    ] {
+        assert_eq!(
+            legacy
+                .conn
+                .execute(sql, params![action.to_string(), budget.to_string()])
+                .unwrap(),
+            1
+        );
+    }
+    drop(legacy);
+
+    let seed = Store::open_seed(&path).unwrap();
+    let stored_limit: i64 = seed
+        .conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.issue_binding.ticket_budget.limit_micro_usd')
+             FROM harness_manager_v2_operations WHERE id=?1",
+            [action.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_limit, 500_000);
+    let action = seed.manager_action_operation(action).unwrap().unwrap();
+    assert_eq!(action.context.target_session_id, Some(worker));
+    let binding = action.context.issue_binding.unwrap();
+    assert_eq!(binding.issue_id, issue);
+    assert_eq!(binding.display_number, number);
+    assert!(
+        serde_json::to_value(binding)
+            .unwrap()
+            .get("ticket_budget")
+            .is_none()
+    );
 }
 
 struct Entry<'a> {

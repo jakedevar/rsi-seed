@@ -50,6 +50,7 @@ use rsi_common::worker_fs_isolation::{
     REASON_UNSUPPORTED, SessionFsPolicy, WorkerFsIsolationMode, WorkerIsolationStatus,
 };
 use rsid_leaf::worker_fs_isolation::{canary, host, landlock, state};
+use rsid_store::sandbox::execution_scratch::SandboxExecutionScratch;
 use rsid_store::sandbox::target_unshare::privatize_target;
 use tokio::process::Command;
 
@@ -61,6 +62,7 @@ pub(crate) mod host_tools;
 mod login_copy;
 mod login_refresh;
 mod manager;
+pub mod pinned_toolchain;
 pub mod scoped_env;
 
 pub use agy_home::AgyLoginSweep;
@@ -408,17 +410,27 @@ fn provider_config_dir(sandbox: &host::SandboxFsFacts, dir_name: &str) -> Option
 fn sandbox_facts(config: &LaunchConfig) -> Option<host::SandboxFsFacts> {
     let working_dir = config.working_dir.clone()?;
     let scratch = config.execution_scratch.as_ref();
-    Some(host::SandboxFsFacts {
-        working_dir,
-        cargo_target_dir: scratch
-            .map(|scratch| scratch.target().to_path_buf())
-            .or_else(|| config.cargo_target_dir.clone()),
-        tmpdir: scratch.map(|scratch| canonical_scratch_temp(scratch.temp())),
-        git_common_dir: scratch
-            .and_then(|scratch| scratch.git_common_dir())
-            .map(Path::to_path_buf),
-        daemon_rw_dirs: Vec::new(),
+    Some(match scratch {
+        Some(scratch) => scratch_facts(working_dir, scratch),
+        None => host::SandboxFsFacts {
+            working_dir,
+            cargo_target_dir: config.cargo_target_dir.clone(),
+            ..host::SandboxFsFacts::default()
+        },
     })
+}
+
+pub(crate) fn scratch_facts(
+    working_dir: PathBuf,
+    scratch: &SandboxExecutionScratch,
+) -> host::SandboxFsFacts {
+    host::SandboxFsFacts {
+        working_dir,
+        cargo_target_dir: Some(scratch.target().to_path_buf()),
+        tmpdir: Some(canonical_scratch_temp(scratch.temp())),
+        git_common_dir: scratch.git_common_dir().map(Path::to_path_buf),
+        daemon_rw_dirs: Vec::new(),
+    }
 }
 
 /// Decide this launch's fence. `binary` is the provider executable and `cmd`
@@ -432,7 +444,14 @@ pub(crate) fn plan(
     binary: &Path,
     cmd: &mut Command,
 ) -> Result<FencePlan> {
-    plan_with(mode(), provider, config, binary, cmd)
+    let plan = plan_with(mode(), provider, config, binary, cmd)?;
+    // After the grants are gathered from PATH, so a pin adds none.
+    if let Some(facts) = sandbox_facts(config)
+        && let Err(line) = pinned_toolchain::put_first(cmd, &facts)
+    {
+        tracing::warn!(session = ?config.rsi_session_id, "{line}");
+    }
+    Ok(plan)
 }
 
 // #1624: capture OS and Seatbelt/Landlock availability separately so plan_with decision logic is testable without applying a profile.
@@ -591,8 +610,7 @@ fn unfenceable_command(provider: FenceProvider) -> DaemonError {
     )
 }
 
-// #1646: prepend a trusted macOS developer git directory ahead of PATH without duplicating a leading entry.
-#[cfg(target_os = "macos")]
+// #1646: prepend a trusted directory ahead of PATH without duplicating a leading entry.
 fn prepend_path_dir(base: Option<&std::ffi::OsStr>, dir: &Path) -> OsString {
     let base = base
         .filter(|value| !value.is_empty())
@@ -628,6 +646,8 @@ fn enforce_command(
         let base = lookup(&env_snapshot(cmd), "PATH");
         cmd.env("PATH", prepend_path_dir(base.as_deref(), &dev_bin));
     }
+    // The provider's own shell calls inherit this.
+    cmd.envs([rsid_ops::shell_env::FENCED_SHELL_LEVEL]);
     match provider {
         FenceProvider::ClaudeCli => {
             enforce_claude(provider, config, binary, cmd, anchors, sandbox, extra)
@@ -1637,7 +1657,12 @@ fn launch_policy(inputs: &EnforceInputs, spool: Option<&Path>) -> SessionFsPolic
         &|name| lookup(&inputs.env, name),
         &inputs.extra,
     );
-    SessionFsPolicy::for_launch(&launch, &inputs.anchors)
+    SessionFsPolicy::for_session_build(
+        &launch,
+        &inputs.anchors,
+        rsid_core::build_volume::root().as_deref(),
+        sandbox.cargo_target_dir.as_deref(),
+    )
 }
 
 fn anchors() -> Option<HostAnchors> {
@@ -2156,6 +2181,47 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&seeded).unwrap(), "pool library");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fenced_provider_shell_on_a_socket_says_nothing_about_the_unreadable_bashrc() {
+        use crate::worker_isolation::host_tools::tests::{
+            fixture_home, stderr_of_bash_on_a_socket,
+        };
+        if landlock::kernel_abi().unwrap_or(0) < 3 {
+            return;
+        }
+        let fixture = fixture_home();
+        let mut config = crate::launch_config_fixture::launch_config_for_provider_test("q");
+        config.working_dir = Some(fixture.sandbox.clone());
+        let mut cmd = Command::new("/bin/bash");
+        // A daemon started by systemd has no SHLVL.
+        cmd.args(["-c", ":"])
+            .env("HOME", &fixture.home)
+            .env("SHELL", "/usr/bin/fish")
+            .env_remove("SHLVL")
+            .env_remove("SSH_CLIENT")
+            .env_remove("CLAUDE_CONFIG_DIR");
+        for name in claude_config::NON_ACCOUNT_ROUTE_ENV {
+            cmd.env_remove(name);
+        }
+        let plan = enforce_command(
+            FenceProvider::ClaudeCli,
+            &config,
+            Path::new("/bin/bash"),
+            &mut cmd,
+            fixture.anchors.clone(),
+            host::SandboxFsFacts {
+                working_dir: fixture.sandbox.clone(),
+                tmpdir: Some(fixture.sandbox.join(".rsi-tmp")),
+                ..host::SandboxFsFacts::default()
+            },
+            Arc::default(),
+        )
+        .unwrap();
+        plan.apply(&mut cmd, None).unwrap();
+        assert_eq!(stderr_of_bash_on_a_socket(&mut cmd, &fixture).await, "");
     }
 
     /// `off` and `probe` plans leave program, argv, env and cwd untouched;
@@ -3819,8 +3885,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 0);
     }
 
-    // #1646: verify prepend_path_dir prepends a macOS developer git dir, avoids duplicating a leading entry, and falls back when base PATH is absent.
-    #[cfg(target_os = "macos")]
+    // #1646: verify prepend_path_dir prepends a directory, avoids duplicating a leading entry, and falls back when base PATH is absent.
     #[test]
     fn prepend_path_dir_prepends_dedupes_and_falls_back_1646() {
         let dev_bin = Path::new("/Applications/Xcode.app/Contents/Developer/usr/bin");

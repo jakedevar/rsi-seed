@@ -641,3 +641,15 @@ mod fenced {
         assert!(resolved.is_empty(), "{resolved:?}");
     }
 }
+
+#[test]
+fn invocation_usage_keeps_missing_counts_unknown_and_reported_zero() {
+    let price = (price(1.0, 2.0).unwrap(), PriceBasis::Documented);
+    let mut usage = TokenUsage::default();
+    let missing = call_usage(&usage, price);
+    assert_eq!((missing.input_tokens, missing.output_tokens), (None, None));
+    usage.reported.prompt = true;
+    usage.reported.output = true;
+    let zero = call_usage(&usage, price);
+    assert_eq!((zero.input_tokens, zero.output_tokens), (Some(0), Some(0)));
+}

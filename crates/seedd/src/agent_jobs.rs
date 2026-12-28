@@ -25,6 +25,7 @@ use nix::sys::stat::{Mode, SFlag, fchmod, fstat, mkdirat};
 use nix::unistd::Pid;
 #[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
+use rsi_common::agent_jobs::JOB_TOOLCHAIN_MISMATCH;
 use rsi_common::identity;
 use rsi_common::rpc::INVALID_PARAMS;
 use rsi_common::seed_verbs::{
@@ -45,6 +46,7 @@ use rsi_common::worker_fs_isolation::{
 };
 use rsid_core::error::{DaemonError, Result};
 use rsid_core::process_control::OwnedGroupLeader;
+use rsid_providers::worker_isolation::pinned_toolchain;
 use rsid_store::store::canonical_timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -199,6 +201,19 @@ impl SeedJobs {
         Self {
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_JOB_PROCS)),
             running: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    // Operator checks share the daemon job budget. The bounded capture owns
+    // the child group and observes daemon shutdown directly.
+    pub(crate) async fn goal_permit(
+        &self,
+        shutdown: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit> {
+        tokio::select! {
+            _ = shutdown.cancelled() => Err(DaemonError::Process("daemon stopping".into())),
+            permit = Arc::clone(&self.semaphore).acquire_owned() =>
+                permit.map_err(|_| DaemonError::Process("job queue closed".into())),
         }
     }
 
@@ -1016,52 +1031,45 @@ fn remove_dir_tree_at(parent: BorrowedFd<'_>, name: &std::ffi::CStr, depth: usiz
     let _ = unlinkat(parent, name, UnlinkatFlags::RemoveDir);
 }
 
-// #9664: Prepared per-job child-writable directories strictly inside `<cwd>/.rsi-tmp/seed-jobs/`.
-#[derive(Debug, Clone)]
 struct JobScratchDirs {
     target_dir: PathBuf,
     tmp_dir: PathBuf,
     home_dir: PathBuf,
 }
 
-// #9664: Create and verify `<cwd>/.rsi-tmp/seed-jobs/{target,tmp-<job_id>,home-<job_id>}` (`0700`)
-// #9664: strictly through descriptor-relative `mkdirat`/`openat(O_NOFOLLOW)` + `fstat`.
-#[cfg(unix)]
-fn prepare_job_scratch_dirs(cwd: &Path, job_id: Uuid) -> Result<JobScratchDirs> {
+// At admission create the scratch. After queueing, reopen every directory
+// without following links. Job HOME and TMPDIR must survive a cargo clean.
+fn job_scratch_dirs(
+    cwd: &Path,
+    source: Uuid,
+    job_id: Uuid,
+    create: bool,
+) -> Result<JobScratchDirs> {
     let euid = geteuid().as_raw();
+    let child = |parent: &OwnedFd, name: &str, exclusive| {
+        if create {
+            ensure_subdir_at(parent.as_fd(), name, Mode::S_IRWXU, exclusive, euid)
+        } else {
+            open_existing_subdir_at(parent.as_fd(), name, euid)
+        }
+    };
     let cwd_fd = open_verified_dir_root(cwd)?;
-    let rsi_tmp_fd = ensure_subdir_at(cwd_fd.as_fd(), ".rsi-tmp", Mode::S_IRWXU, false, euid)?;
-    let seed_jobs_fd =
-        ensure_subdir_at(rsi_tmp_fd.as_fd(), "seed-jobs", Mode::S_IRWXU, false, euid)?;
-    let _target_fd = ensure_subdir_at(seed_jobs_fd.as_fd(), "target", Mode::S_IRWXU, false, euid)?;
+    let tmp = child(&cwd_fd, ".rsi-tmp", false)?;
+    let jobs = child(&tmp, "seed-jobs", false)?;
+    let base = cwd.join(".rsi-tmp/seed-jobs");
+    let target_dir = match crate::build_output::job_directory(source, create)? {
+        Some(target) => target,
+        None => {
+            child(&jobs, "target", false)?;
+            base.join("target")
+        }
+    };
     let tmp_name = format!("tmp-{job_id}");
     let home_name = format!("home-{job_id}");
-    let _tmp_fd = ensure_subdir_at(seed_jobs_fd.as_fd(), &tmp_name, Mode::S_IRWXU, true, euid)?;
-    let _home_fd = ensure_subdir_at(seed_jobs_fd.as_fd(), &home_name, Mode::S_IRWXU, true, euid)?;
-    let base = cwd.join(".rsi-tmp").join("seed-jobs");
+    child(&jobs, &tmp_name, true)?;
+    child(&jobs, &home_name, true)?;
     Ok(JobScratchDirs {
-        target_dir: base.join("target"),
-        tmp_dir: base.join(tmp_name),
-        home_dir: base.join(home_name),
-    })
-}
-
-// #9664: Re-verify all scratch directories right before spawn strictly via descriptor-relative
-// #9664: `openat(O_NOFOLLOW | O_DIRECTORY)` + `fstat` without following any symlink.
-#[cfg(unix)]
-fn reverify_job_scratch_dirs(cwd: &Path, job_id: Uuid) -> Result<JobScratchDirs> {
-    let euid = geteuid().as_raw();
-    let cwd_fd = open_verified_dir_root(cwd)?;
-    let rsi_tmp_fd = open_existing_subdir_at(cwd_fd.as_fd(), ".rsi-tmp", euid)?;
-    let seed_jobs_fd = open_existing_subdir_at(rsi_tmp_fd.as_fd(), "seed-jobs", euid)?;
-    let _target_fd = open_existing_subdir_at(seed_jobs_fd.as_fd(), "target", euid)?;
-    let tmp_name = format!("tmp-{job_id}");
-    let home_name = format!("home-{job_id}");
-    let _tmp_fd = open_existing_subdir_at(seed_jobs_fd.as_fd(), &tmp_name, euid)?;
-    let _home_fd = open_existing_subdir_at(seed_jobs_fd.as_fd(), &home_name, euid)?;
-    let base = cwd.join(".rsi-tmp").join("seed-jobs");
-    Ok(JobScratchDirs {
-        target_dir: base.join("target"),
+        target_dir,
         tmp_dir: base.join(tmp_name),
         home_dir: base.join(home_name),
     })
@@ -1298,7 +1306,7 @@ fn build_cargo_args(spec: &SeedJobSpec) -> Vec<OsString> {
 // #9664: Resolve sanitized toolchain `PATH`, `cargo` executable, and optional read-only
 // #9664: `RUSTUP_HOME` / `CARGO_HOME` outside `<SEED_HOME>` and old-harness property.
 struct ResolvedToolchain {
-    cargo_bin: PathBuf,
+    cargo_bin: Option<PathBuf>,
     sanitized_path: OsString,
     rustup_home: Option<PathBuf>,
     cargo_home: Option<PathBuf>,
@@ -1346,12 +1354,6 @@ fn resolve_toolchain(
             break;
         }
     }
-    let Some(cargo_bin) = cargo_bin else {
-        return Err(structured_refusal(
-            REASON_UNSUPPORTED,
-            "could not locate a safe `cargo` executable on sanitized PATH",
-        ));
-    };
     let sanitized_path = std::env::join_paths(&safe_dirs).map_err(|err| {
         DaemonError::Process(format!("failed to join sanitized PATH for Seed job: {err}"))
     })?;
@@ -1401,7 +1403,7 @@ fn resolve_toolchain(
 
 // #9664: Build the confined (under `Enforce`) or wiped-env (under `Off`/`Probe`) Cargo command.
 // #9664: Always enforces `fence_floor`, clears `policy.unix_sockets`, wipes inherited env vars,
-// #9664: sets `process_group(0)`, and keeps all writable child scratch inside `<cwd>/.rsi-tmp/seed-jobs/`.
+// #9664: sets `process_group(0)`, and uses only the verified job scratch paths.
 fn build_confined_cargo_command(
     daemon: &Daemon,
     cwd: &Path,
@@ -1425,6 +1427,28 @@ fn build_confined_cargo_command(
     let anchors = anchors.canonicalized();
     let rules = never_grant(&anchors);
     let toolchain = resolve_toolchain(&daemon.home, &anchors, &rules)?;
+    let sandbox = rsi_worker_fence::host::SandboxFsFacts {
+        working_dir: cwd.to_path_buf(),
+        cargo_target_dir: Some(scratch.target_dir.clone()),
+        tmpdir: Some(scratch.tmp_dir.clone()),
+        git_common_dir: None,
+        daemon_rw_dirs: Vec::new(),
+    };
+    let unmet = |line: String| structured_refusal(JOB_TOOLCHAIN_MISMATCH, line);
+    let pinned = pinned_toolchain::for_session(&sandbox).map_err(unmet)?;
+    let (cargo_bin, path) = match (&pinned, &toolchain.cargo_bin) {
+        (Some(pinned), _) => (
+            pinned.cargo(),
+            pinned.path_before(Some(&toolchain.sanitized_path)),
+        ),
+        (None, Some(cargo_bin)) => (cargo_bin.clone(), toolchain.sanitized_path.clone()),
+        (None, None) => {
+            return Err(structured_refusal(
+                REASON_UNSUPPORTED,
+                "could not locate a safe `cargo` executable on sanitized PATH",
+            ));
+        }
+    };
     let args = build_cargo_args(spec);
 
     let configure_common = |cmd: &mut tokio::process::Command| {
@@ -1435,7 +1459,7 @@ fn build_confined_cargo_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
-            .env("PATH", &toolchain.sanitized_path)
+            .env("PATH", &path)
             .env("HOME", &scratch.home_dir)
             .env("TMPDIR", &scratch.tmp_dir)
             .env("CARGO_TARGET_DIR", &scratch.target_dir)
@@ -1451,13 +1475,14 @@ fn build_confined_cargo_command(
     };
 
     if status.mode != WorkerFsIsolationMode::Enforce {
-        let mut cmd = tokio::process::Command::new(&toolchain.cargo_bin);
+        let mut cmd = tokio::process::Command::new(&cargo_bin);
         configure_common(&mut cmd);
         return Ok(cmd);
     }
 
     // #9664: Build strict `SessionFsPolicy` for the confined Cargo tree with zero daemon socket
     // #9664: access (`policy.unix_sockets.clear()`), zero provider config dir, and zero SSH grants.
+    // The pinned directory stays out of these facts, so a pin adds no grant.
     let env_path = toolchain.sanitized_path.clone();
     let env_rustup = toolchain.rustup_home.clone();
     let env_cargo = toolchain.cargo_home.clone();
@@ -1470,7 +1495,7 @@ fn build_confined_cargo_command(
         }
     };
     let mut host =
-        rsi_worker_fence::host::gather_host(&anchors, &env_lookup, Some(&toolchain.cargo_bin));
+        rsi_worker_fence::host::gather_host(&anchors, &env_lookup, toolchain.cargo_bin.as_deref());
     host.install_dir = None;
     host.guard_tools = None;
     host.provider_config_dir = None;
@@ -1479,16 +1504,14 @@ fn build_confined_cargo_command(
     host.messaging_socket_dir = None;
     host.ssh = SshInputs::default();
 
-    let sandbox = rsi_worker_fence::host::SandboxFsFacts {
-        working_dir: cwd.to_path_buf(),
-        cargo_target_dir: Some(scratch.target_dir.clone()),
-        tmpdir: Some(scratch.tmp_dir.clone()),
-        git_common_dir: None,
-        daemon_rw_dirs: Vec::new(),
-    };
     let extra = daemon.runtime.worker_fs_isolation_extra_paths();
     let inputs = rsi_worker_fence::host::launch_inputs(&host, &sandbox, &|_| None, &extra);
-    let mut policy = SessionFsPolicy::for_launch(&inputs, &anchors);
+    let mut policy = SessionFsPolicy::for_session_build(
+        &inputs,
+        &anchors,
+        rsid_core::build_volume::root().as_deref(),
+        Some(&scratch.target_dir),
+    );
     // #9664: Confined Cargo jobs NEVER receive any pathname Unix socket grant (blocks `<SEED_HOME>/daemon.sock`).
     policy.unix_sockets.clear();
     if let Some(refused) = policy.required_refusal() {
@@ -1500,6 +1523,9 @@ fn build_confined_cargo_command(
             ),
         ));
     }
+    if let Some(pinned) = &pinned {
+        pinned.check(&policy).map_err(unmet)?;
+    }
 
     // #9664: Construct the OS-native kernel fence via `LandlockFence::from_policy` (Landlock on
     // #9664: Linux; Seatbelt with object-store + protected-path routing on macOS).
@@ -1510,18 +1536,23 @@ fn build_confined_cargo_command(
         )
     })?;
 
+    // What the job runs under cargo (build scripts, tests) inherits this.
+    let shell_level = [rsid_ops::shell_env::FENCED_SHELL_LEVEL];
+
     #[cfg(not(target_os = "macos"))]
     {
-        let mut cmd = tokio::process::Command::new(&toolchain.cargo_bin);
+        let mut cmd = tokio::process::Command::new(&cargo_bin);
         configure_common(&mut cmd);
+        cmd.envs(shell_level);
         fence.confine_tokio(&mut cmd);
         Ok(cmd)
     }
 
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = fence.tokio_command(&toolchain.cargo_bin);
+        let mut cmd = fence.tokio_command(&cargo_bin);
         configure_common(&mut cmd);
+        cmd.envs(shell_level);
         Ok(cmd)
     }
 }
@@ -2015,7 +2046,8 @@ async fn run_seed_job_task(input: JobRunnerTaskInput) {
                         "job working directory changed before spawn",
                     ))
                 } else {
-                    reverify_job_scratch_dirs(&cwd, job_id)
+                    crate::build_output::admit(&cwd, &daemon.runtime)?;
+                    job_scratch_dirs(&cwd, source_session_id, job_id, false)
                 }
             })
             .and_then(|scratch| build_confined_cargo_command(&daemon, &cwd, &scratch, &spec))
@@ -2470,7 +2502,8 @@ async fn submit_job_inner(
     fence_floor(RuntimeSandboxStatus::from_worker_status(&status))?;
 
     let job_id = Uuid::new_v4();
-    let scratch = prepare_job_scratch_dirs(&cwd, job_id)?;
+    crate::build_output::admit(&cwd, &daemon.runtime)?;
+    let scratch = job_scratch_dirs(&cwd, source_session_id, job_id, true)?;
 
     // #9664: Validate confinement ruleset construction up front so an unconfinable host or
     // #9664: symlinked scratch fails closed BEFORE creating `main.agent_jobs` or `<SEED_HOME>/jobs`.

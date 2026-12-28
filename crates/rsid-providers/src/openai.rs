@@ -453,6 +453,10 @@ fn bash_tool_command_with_env(
             command_process.env(var, value);
         }
     }
+    // Only `enforce` gives a session a host tool fence.
+    if host_tool_fence.is_some() {
+        command_process.envs([rsid_ops::shell_env::FENCED_SHELL_LEVEL]);
+    }
     command_process.env(
         rsi_common::identity::ENV_PROCESS_OWNERSHIP_NAMESPACE,
         rsi_common::identity::process_ownership_namespace(),
@@ -585,8 +589,8 @@ async fn read_sse_stream(
     session_tag: &str,
     event_tx: &mpsc::Sender<StreamEvent>,
     cancel: &CancellationToken,
-    attempt_input_tokens: &mut u64,
-    attempt_output_tokens: &mut u64,
+    attempt_input_tokens: &mut Option<u64>,
+    attempt_output_tokens: &mut Option<u64>,
     attempt_cost_usd: &mut Option<f64>,
 ) -> Result<(String, Vec<AccumulatedToolCall>, Option<String>)> {
     let mut content_text = String::new();
@@ -651,12 +655,12 @@ async fn read_sse_stream(
                     .get("prompt_tokens")
                     .or_else(|| usage.get("input_tokens"))
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                    .or(*attempt_input_tokens);
                 *attempt_output_tokens = usage
                     .get("completion_tokens")
                     .or_else(|| usage.get("output_tokens"))
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                    .or(*attempt_output_tokens);
                 *attempt_cost_usd =
                     rsid_harness::sse::reported_cost_usd(usage).or(*attempt_cost_usd);
             }
@@ -784,8 +788,8 @@ async fn run_agentic_loop(
         .await
         .map_err(|_| DaemonError::ChannelClosed)?;
 
-    let mut total_input_tokens: u64 = 0;
-    let mut total_output_tokens: u64 = 0;
+    let mut total_input_tokens: Option<u64> = None;
+    let mut total_output_tokens: Option<u64> = None;
 
     for iteration in 0..MAX_ITERATIONS {
         if cancel.is_cancelled() {
@@ -845,8 +849,8 @@ async fn run_agentic_loop(
             )));
         }
 
-        let mut attempt_input_tokens = 0;
-        let mut attempt_output_tokens = 0;
+        let mut attempt_input_tokens = None;
+        let mut attempt_output_tokens = None;
         let mut attempt_cost_usd: Option<f64> = None;
         let stream_result = read_sse_stream(
             resp,
@@ -873,19 +877,29 @@ async fn run_agentic_loop(
             .complete(
                 settlement,
                 ModelCallUsage {
-                    input_tokens: Some(attempt_input_tokens),
-                    output_tokens: Some(attempt_output_tokens),
+                    input_tokens: attempt_input_tokens,
+                    output_tokens: attempt_output_tokens,
                     estimated_cost_usd: attempt_cost_usd,
                     wall_time_ms: Some(
                         started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
                     ),
-                    confidence: Some(rsi_common::model_control::ModelUsageConfidence::Measured),
+                    confidence: Some(
+                        if attempt_input_tokens.is_some() || attempt_output_tokens.is_some() {
+                            rsi_common::model_control::ModelUsageConfidence::Measured
+                        } else {
+                            rsi_common::model_control::ModelUsageConfidence::Unavailable
+                        },
+                    ),
                     ..ModelCallUsage::default()
                 },
             )
             .await?;
-        total_input_tokens = total_input_tokens.saturating_add(attempt_input_tokens);
-        total_output_tokens = total_output_tokens.saturating_add(attempt_output_tokens);
+        if let Some(value) = attempt_input_tokens {
+            total_input_tokens = Some(total_input_tokens.unwrap_or(0).saturating_add(value));
+        }
+        if let Some(value) = attempt_output_tokens {
+            total_output_tokens = Some(total_output_tokens.unwrap_or(0).saturating_add(value));
+        }
 
         // Emit final assistant text event (for the complete message, used by event persistence)
         if !content_text.is_empty() {
@@ -914,8 +928,8 @@ async fn run_agentic_loop(
                         "subtype": "turn_completed",
                         "usage": {
                             "input_tokens": total_input_tokens,
-                            "cache_creation_input_tokens": 0,
-                            "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": null,
+                            "cache_read_input_tokens": null,
                             "output_tokens": total_output_tokens,
                         },
                     }),
@@ -1015,8 +1029,8 @@ async fn run_agentic_loop(
                 "subtype": "turn_completed",
                 "usage": {
                     "input_tokens": total_input_tokens,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": null,
+                    "cache_read_input_tokens": null,
                     "output_tokens": total_output_tokens,
                 },
             }),
@@ -1249,6 +1263,34 @@ mod tests {
             Some(invocation_id.to_string()),
         );
         assert_eq!(child, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn a_fenced_local_shell_on_a_socket_says_nothing_about_the_unreadable_bashrc() {
+        use crate::worker_isolation::host_tools::tests::{
+            fixture_fence, fixture_home, stderr_of_bash_on_a_socket,
+        };
+        if rsid_leaf::worker_fs_isolation::landlock::kernel_abi().unwrap_or(0) < 3 {
+            return;
+        }
+        let fixture = fixture_home();
+        let fence = fixture_fence(&fixture);
+        let mut command = bash_tool_command_with_env(
+            &fixture.sandbox,
+            None,
+            uuid::Uuid::new_v4(),
+            ":",
+            Some(&fence),
+            |name| match name {
+                "PATH" => Some("/usr/bin:/bin".into()),
+                "SHELL" => Some("/usr/bin/fish".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(stderr_of_bash_on_a_socket(&mut command, &fixture).await, "");
     }
 
     /// The real child runs and sees an allowlisted harmless var while a
@@ -1522,7 +1564,7 @@ mod tests {
                 .await
                 .expect("SSE response");
             let (events, _rx) = mpsc::channel(10);
-            let (mut input, mut output, mut cost) = (0, 0, None);
+            let (mut input, mut output, mut cost) = (None, None, None);
             read_sse_stream(
                 response,
                 "usage-test",
@@ -1536,7 +1578,7 @@ mod tests {
             .expect("streamed usage");
             server.await.expect("loopback server");
             assert_eq!(requests.load(Ordering::SeqCst), 1);
-            assert_eq!((input, output, cost), (3, 2, expected));
+            assert_eq!((input, output, cost), (Some(3), Some(2), expected));
         }
     }
 

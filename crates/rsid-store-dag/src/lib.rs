@@ -56,7 +56,6 @@ pub mod standing_directives;
 pub mod stream_groups;
 pub mod successor_reservations;
 pub mod terminal_reclaim_page;
-pub mod ticket_budget;
 mod topologies;
 pub mod unsettled_model_invocations;
 mod usage;
@@ -119,7 +118,6 @@ pub mod prelude {
     pub use crate::stream_groups::StreamGroupStore;
     pub use crate::successor_reservations::{SuccessorReservationStore, UnpublishedSuccessorStore};
     pub use crate::terminal_reclaim_page::TerminalReclaimPageStore;
-    pub use crate::ticket_budget::TicketBudgetStore;
     pub use crate::topologies::TopologyStore;
     pub use crate::unsettled_model_invocations::UnsettledInvocationStore;
     pub use crate::usage::UsageStore;

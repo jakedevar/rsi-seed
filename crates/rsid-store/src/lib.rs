@@ -50,7 +50,6 @@ pub mod store;
 pub mod store_support;
 #[cfg(any(test, feature = "test-seam"))]
 pub mod test_support;
-pub mod ticket_budget_ports;
 pub use rsid_config::vault;
 
 pub use store::daemon_restart_persistence;

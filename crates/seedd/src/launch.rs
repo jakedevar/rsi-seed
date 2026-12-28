@@ -459,6 +459,23 @@ async fn harness_history(
         .await
 }
 
+/// A session whose pinned toolchain cannot be used starts all the same. Its
+/// first event says why.
+async fn say_unmet_pin(
+    daemon: &Daemon,
+    session_id: Uuid,
+    config: &LaunchConfig,
+    sequence: &mut i32,
+) {
+    let Some(line) = rsid_providers::worker_isolation::pinned_toolchain::unmet(config) else {
+        return;
+    };
+    match policy::record_system_event(daemon, session_id, &line, None).await {
+        Ok(recorded) => *sequence = recorded,
+        Err(error) => tracing::warn!(%session_id, %error, "{line}"),
+    }
+}
+
 /// Options of `LaunchSession` that belong to something this step does not
 /// have. Each is refused by name: accepting one and dropping it would start
 /// a session that is not the one that was asked for.
@@ -981,6 +998,7 @@ async fn spawn_checked(
         let events = harness_history(daemon, provider, config, session_id).await?;
         let _config = daemon.config_update.lock().await;
         check_runnable(daemon, session_id, permit, provider, config).await?;
+        crate::build_output::admit(daemon.sandboxes.base(), &daemon.runtime)?;
         // #9667: a Harness turn is refused before its message is committed, under the configuration it would start with.
         let harness = (provider == SessionProvider::Harness)
             .then(|| {
@@ -1624,6 +1642,21 @@ async fn run_turn(
     let mut turn_number = prior_turn_number;
     let mut live_prompt_tokens = session.total_prompt_tokens.unwrap_or(0);
     let mut live_output_tokens = session.total_output_tokens.unwrap_or(0);
+    let codex_prior_prompt = live_prompt_tokens;
+    let codex_prior_output = live_output_tokens;
+    let codex_prior_cache = session.total_cache_read_tokens.unwrap_or(0);
+    // Transcript polling can first observe a later model call. A fresh thread
+    // starts at zero; a resumed thread starts at the persisted thread totals.
+    let mut codex_bases = if exp_native.is_some() {
+        [
+            session.total_prompt_tokens,
+            session.total_output_tokens,
+            session.total_cache_read_tokens,
+        ]
+    } else {
+        [Some(0), Some(0), Some(0)]
+    };
+    let mut codex_running = [None; 3];
 
     loop {
         // #9655: Drain any confirmed mid-turn boundary mail before awaiting the next stream event
@@ -1749,6 +1782,76 @@ async fn run_turn(
                 .and_then(Value::as_str)
             {
                 session.provider_cli_version = Some(version.to_string());
+            }
+        }
+        if stream.event_type == "codex_token_count" {
+            let info = stream.data.get("info");
+            let total = info.and_then(|v| v.get("total_token_usage"));
+            let last = info.and_then(|v| v.get("last_token_usage"));
+            let turn = stream.data.get("turn_usage");
+            for (i, (total_key, turn_key)) in [
+                ("input_tokens", "input_tokens"),
+                ("output_tokens", "output_tokens"),
+                ("cached_input_tokens", "cache_read_tokens"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let get = |v: Option<&Value>, key: &str| {
+                    v.and_then(|v| v.get(key)).and_then(Value::as_u64)
+                };
+                if let (Some(total), Some(last)) = (get(total, total_key), get(last, total_key)) {
+                    let base = *codex_bases[i].get_or_insert(total.saturating_sub(last));
+                    codex_running[i] = Some(total.saturating_sub(base));
+                } else if let Some(value) = get(turn, turn_key) {
+                    codex_running[i] = Some(codex_running[i].unwrap_or(0u64).saturating_add(value));
+                }
+            }
+            if let Some(prompt) = codex_running[0] {
+                // App-server input excludes cache reads; CLI input includes them.
+                let prompt = if total.is_none() {
+                    prompt.saturating_add(codex_running[2].unwrap_or(0))
+                } else {
+                    prompt
+                };
+                live_prompt_tokens = codex_prior_prompt.saturating_add(prompt);
+                session.total_prompt_tokens = Some(live_prompt_tokens);
+            }
+            if let Some(output) = codex_running[1] {
+                live_output_tokens = codex_prior_output.saturating_add(output);
+                session.total_output_tokens = Some(live_output_tokens);
+            }
+            if let Some(cache) = codex_running[2] {
+                session.total_cache_read_tokens = Some(codex_prior_cache.saturating_add(cache));
+            }
+            if codex_running.iter().any(Option::is_some) {
+                if session.context_usage_confidence == ContextUsageConfidence::Missing {
+                    session.context_usage_confidence = ContextUsageConfidence::Partial;
+                }
+                if let Err(error) = daemon
+                    .persistence
+                    .update_session_snapshot_metadata(session.clone())
+                    .await
+                {
+                    store_error = Some(error);
+                    break;
+                }
+            }
+            continue;
+        }
+        // A Codex result reports the same turn usage as the live snapshots.
+        if session.provider == SessionProvider::Codex
+            && stream.event_type == "result"
+            && let Some(usage) = extract_token_usage(&stream)
+        {
+            if usage.reported.output {
+                live_output_tokens = codex_prior_output;
+            }
+            if usage.reported.prompt && !usage.prompt_tokens_cumulative {
+                live_prompt_tokens = codex_prior_prompt;
+            }
+            if usage.reported.cache_read {
+                session.total_cache_read_tokens = Some(codex_prior_cache);
             }
         }
         // #9667: the loop repeats one cumulative usage on its last answer and its result; the result counts.
@@ -2328,6 +2431,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         None
     };
 
+    crate::build_output::admit(daemon.sandboxes.base(), &daemon.runtime)?;
     let session_id = Uuid::new_v4();
     let original_query = params.query;
     let model_pinned_by_operator = params
@@ -2503,7 +2607,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
     // #9679: the session row exists now, so a dropped policy can be named on it.
-    let policy_sequence = policy::record_policy_failure(daemon, policy_failure).await;
+    let mut first_sequence = policy::record_policy_failure(daemon, policy_failure).await;
     // #9598, #9668: record immutable launch (working_dir, project_id) and operator
     // pin provenance durably at admission before dropping REGISTRATIONS or spawning
     // the provider (including when policy is absent/disabled).
@@ -2558,6 +2662,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         .sandboxes
         .open(
             &daemon.store,
+            &daemon.runtime,
             &session,
             SandboxCustodyTransitionV1::FreshLaunch,
         )
@@ -2566,6 +2671,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         Ok(workspace) => {
             config.working_dir = Some(workspace.cwd);
             config.execution_scratch = workspace.scratch;
+            say_unmet_pin(daemon, session_id, &config, &mut first_sequence).await;
             config.seed_agent_tools = true;
             // The gate refuses when the fence this daemon enforces cannot be
             // given (`sandbox::fence_floor`).
@@ -2628,7 +2734,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                     kill_guard,
                     process,
                     events,
-                    sequence: policy_sequence,
+                    sequence: first_sequence,
                     prior_turn_number: 0,
                     prior_meaningful_output: false,
                     prior_cost_usd: None,
@@ -2701,6 +2807,7 @@ pub(crate) async fn launch_child_session(
     if daemon.shutdown.is_cancelled() {
         return Err(refusal("daemon_stopping", "this daemon is stopping"));
     }
+    crate::build_output::admit(daemon.sandboxes.base(), &daemon.runtime)?;
     let child_session_id = Uuid::new_v4();
     let original_query = spec.query;
     let mut config = LaunchConfig {
@@ -2894,7 +3001,7 @@ pub(crate) async fn launch_child_session(
         return Err(unstart(daemon, permit, &reservation, error).await);
     }
 
-    let policy_sequence = policy::record_policy_failure(daemon, policy_failure).await;
+    let mut first_sequence = policy::record_policy_failure(daemon, policy_failure).await;
 
     // #9646, #9668: Atomically recheck caller's current `sessions.project_id` (guarding against
     // #9646, #9668: concurrent `UpdateSessionProject` during `Sandboxes::allocate` for both bound
@@ -3014,6 +3121,7 @@ pub(crate) async fn launch_child_session(
         .sandboxes
         .open(
             &daemon.store,
+            &daemon.runtime,
             &session,
             SandboxCustodyTransitionV1::FreshLaunch,
         )
@@ -3022,6 +3130,7 @@ pub(crate) async fn launch_child_session(
         Ok(workspace) => {
             config.working_dir = Some(workspace.cwd);
             config.execution_scratch = workspace.scratch;
+            say_unmet_pin(daemon, child_session_id, &config, &mut first_sequence).await;
             config.seed_agent_tools = true;
             match daemon.sandboxes.spawn_gate().await {
                 Ok(g) => match daemon.tokens.mint(child_session_id, permit.invocation_id()) {
@@ -3120,7 +3229,7 @@ pub(crate) async fn launch_child_session(
                     kill_guard,
                     process,
                     events,
-                    sequence: policy_sequence,
+                    sequence: first_sequence,
                     prior_turn_number: 0,
                     prior_meaningful_output: false,
                     prior_cost_usd: None,
@@ -3662,6 +3771,7 @@ async fn start_continued_turn(
         .sandboxes
         .open(
             &daemon.store,
+            &daemon.runtime,
             &session,
             SandboxCustodyTransitionV1::Continue,
         )

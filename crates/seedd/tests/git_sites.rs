@@ -49,9 +49,9 @@ const SITES: &[(&str, usize, &str)] = &[
         "macOS git arguments for the hardener only, never spawned",
     ),
     (
-        "seedd/daemon_git.rs:git_programs",
+        "seedd/daemon_git.rs:isolated_git",
         1,
-        "startup query with its own Landlock and seccomp",
+        "startup and config queries with explicit executable and child confinement",
     ),
     (
         "seedd/probation_gate.rs:init_canary_git_repo",

@@ -15,7 +15,7 @@
 //! 3. `CustodyService::authorize_live_holding` proves the root on disk, and
 //!    `CustodyService::begin_effect` gives the one `ContextRead` permit.
 //! 4. `SandboxExecutionScratch::from_context_permit` makes the execution
-//!    scratch (`<sandbox>/target`, `<sandbox>/.rsi-tmp`) from that permit, the
+//!    scratch (the session target and temporary directory) from that permit, the
 //!    only way a plain build can make one. The permit is dropped before the
 //!    provider starts, as the old launch dropped it.
 //!
@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::daemon_git::Domain;
+use crate::daemon_git::{Domain, checkout_identity};
 use rsi_common::identity;
 use rsi_common::rpc::INVALID_PARAMS;
 use rsi_common::types::{SandboxCustodyTransitionV1, SandboxKind, Session, SessionStatus};
@@ -61,21 +61,6 @@ use rsid_store::store::custody_lock_order::{
 use rsid_store::store::sandbox_custody::{CustodyCause, NewCustodyRoot, SessionCustodyBinding};
 use serde_json::json;
 use uuid::Uuid;
-
-#[cfg(target_os = "linux")]
-fn is_memory_filesystem(path: &Path) -> bool {
-    nix::sys::statfs::statfs(path).is_ok_and(|filesystem| {
-        filesystem.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC
-            || filesystem.filesystem_type() == nix::sys::statfs::FsType(0x8584_58f6)
-    })
-}
-
-// #1612: macOS names the filesystem type instead of a magic number.
-#[cfg(not(target_os = "linux"))]
-fn is_memory_filesystem(path: &Path) -> bool {
-    nix::sys::statfs::statfs(path)
-        .is_ok_and(|filesystem| matches!(filesystem.filesystem_type_name(), "tmpfs" | "mfs"))
-}
 
 /// A typed refusal of this module: `INVALID_PARAMS` whose message and
 /// `data.code` lead with a stable code.
@@ -201,7 +186,7 @@ impl Sandboxes {
     pub(crate) async fn checked_origin(
         working_dir: &Path,
         project: bool,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<(PathBuf, checkout_identity::Identity)>> {
         // Review 6d777bc2: the directory can be outside the old harness's
         // property while its repository is inside it. Everything the kept
         // allocator can be led to (the git and common directories, refs,
@@ -225,9 +210,18 @@ impl Sandboxes {
         let dir = working_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let check = || {
-                let top = crate::repository::check(&dir)?;
+                // Invalid identity settings also make rev-parse fail. Ask
+                // first so the work-tree probe cannot hide the reason.
+                let checkout = crate::repository::check(&dir, |origin| {
+                    checkout_identity::read(origin).map_err(|why| {
+                        refusal(
+                            "sandbox_allocation_failed",
+                            format!("cannot read commit identity at {}: {why}", origin.display()),
+                        )
+                    })
+                })?;
                 if project {
-                    let Some(origin) = &top else {
+                    let Some((origin, _)) = &checkout else {
                         return Err(refusal(
                             rsi_common::worker_fs_isolation::REASON_UNSUPPORTED,
                             format!(
@@ -266,7 +260,7 @@ impl Sandboxes {
                         )
                     })?;
                 }
-                Ok(top)
+                Ok(checkout)
             };
             match reading {
                 Some(reading) => crate::daemon_git::sync_scope(reading, check),
@@ -315,10 +309,16 @@ impl Sandboxes {
         working_dir: &Path,
         project_path: Option<&Path>,
     ) -> Result<Option<Allocated>> {
-        let top = Self::checked_origin(working_dir, project_path.is_some()).await?;
+        let Some((origin, commit_identity)) =
+            Self::checked_origin(working_dir, project_path.is_some()).await?
+        else {
+            return Ok(None);
+        };
         if let Some(path) = project_path
             && path != working_dir
-            && Self::checked_origin(path, true).await? != top
+            && Self::checked_origin(path, true)
+                .await?
+                .is_none_or(|(top, _)| top != origin)
         {
             return Err(refusal(
                 "project_repository_mismatch",
@@ -329,15 +329,12 @@ impl Sandboxes {
                 ),
             ));
         }
-        let Some(origin) = top else {
-            return Ok(None);
-        };
 
         // The kept execution scratch refuses a sandbox on a memory filesystem
         // (`reject_memory_filesystem`). Asked here, before anything is made,
         // so such a home leaves no sandbox it could never have used.
         // (`RAMFS_MAGIC` as the kept check spells it; `nix` names only tmpfs.)
-        if is_memory_filesystem(self.base()) {
+        if crate::build_output::is_memory_filesystem(self.base()) {
             return Err(refusal(
                 "sandbox_scratch_unavailable",
                 format!(
@@ -357,6 +354,7 @@ impl Sandboxes {
             .ok_or_else(|| refusal("repository_store_preparing",
                 "The project's repository object store is being prepared. Retry this launch shortly."))?;
         let permit = self.capacity_permit(runtime).await?;
+        crate::build_output::admit(self.base(), runtime)?;
         // #9525: the daemon makes the root itself, empty, so that the domain
         // of the allocation's git can name it and nothing beside it: a rule
         // needs a directory that exists, and the alternative would be the
@@ -401,6 +399,8 @@ impl Sandboxes {
                     "HEAD",
                     None,
                 )?;
+                checkout_identity::write(&allocation.root, &commit_identity)
+                    .map_err(DaemonError::Process)?;
                 // What the custody row records is read from the allocation
                 // the allocator returned, never from the caller's path.
                 let source_commit = git_worktree::observe_head_bounded(&allocation.root)?;
@@ -488,9 +488,11 @@ impl Sandboxes {
     pub async fn open(
         &self,
         store: &Arc<Mutex<Store>>,
+        runtime: &RuntimeConfig,
         session: &Session,
         transition: SandboxCustodyTransitionV1,
     ) -> Result<Workspace> {
+        crate::build_output::admit(self.base(), runtime)?;
         if CustodyService::classify(session)? == CustodyClassification::OrdinaryUnsandboxed {
             return Ok(Workspace {
                 cwd: session.working_dir.clone(),
@@ -540,9 +542,10 @@ impl Sandboxes {
         let borrowing = confined.objects().is_some();
         let origin = session.working_dir.clone();
         tokio::task::spawn_blocking(move || {
-            crate::daemon_git::sync_scope(confined, || {
-                crate::repository::check_sandbox_root(&root)?;
-                crate::repository::check(&origin).map(drop)
+            crate::repository::check_sandbox_root(&root)?;
+            let reading = Domain::for_repository(&origin).map_err(unconfined)?;
+            crate::daemon_git::sync_scope(reading, || {
+                crate::repository::check(&origin, |_| Ok(())).map(drop)
             })
         })
         .await

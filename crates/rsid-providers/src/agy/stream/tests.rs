@@ -117,3 +117,13 @@ fn invalid_model_selection_is_its_own_non_retryable_class_8786() {
         rsid_store::store_support::provider_defaults::AGY_INVALID_MODEL_SELECTION_STOP_REASON
     );
 }
+
+#[test]
+fn result_without_usage_keeps_token_counts_unknown() {
+    let events =
+        decode_all(r#"{"event":"result","result":{"status":"SUCCESS","response":"done"}}"#);
+    let usage = crate::monitor::extract_token_usage(&events[0]).unwrap();
+    assert!(!usage.reported.prompt);
+    assert!(!usage.reported.output);
+    assert!(!usage.reported.cache_read);
+}

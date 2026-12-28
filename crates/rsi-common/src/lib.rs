@@ -221,7 +221,6 @@ pub mod supervisor_restarts;
 pub mod systemd_run_compat;
 pub mod tag;
 pub mod target_pool;
-pub mod ticket_budget;
 pub mod todo_command_plan;
 pub mod todo_rpc_command;
 pub mod topology_agent;
@@ -270,6 +269,8 @@ pub use verification_manifest::{
 };
 
 pub mod bounded_command;
+pub mod goal_tree;
+pub mod goal_tree_html;
 pub mod host_tuning;
 pub mod host_tuning_plan;
 pub mod manager_reseat;

@@ -342,76 +342,37 @@ fn a_repository_of_a_kind_the_walk_does_not_know_is_refused_before_anything_is_w
         &[SHAPE, FOREIGN],
     ));
 
-    // An extension the walk was not written for.
-    let extension = repository(&base.join("extension"));
-    git(&extension, &["config", "extensions.seedunknown", "true"]);
-    cases.push(("an unknown extension", extension, &[SHAPE]));
-
-    // Configuration read from elsewhere.
-    let include = repository(&base.join("include"));
-    git(
-        &include,
-        &[
-            "config",
-            "include.path",
-            old_home.join("gitconfig").to_str().expect("utf-8"),
-        ],
-    );
-    cases.push((
-        "an include in the repository's configuration",
-        include,
-        &[SHAPE, FOREIGN],
-    ));
-
-    // A hooks path and an origin in the old harness (the first of two URLs).
-    let hooks = repository(&base.join("hooks"));
-    git(
-        &hooks,
-        &[
-            "config",
-            "core.hooksPath",
-            old_home.join("hooks").to_str().expect("utf-8"),
-        ],
-    );
-    cases.push(("a hooks path in the old harness", hooks, &[FOREIGN]));
-    let origins = repository(&base.join("origins"));
-    git(
-        &origins,
-        &[
-            "config",
-            "--add",
-            "remote.origin.url",
-            old.to_str().expect("utf-8"),
-        ],
-    );
-    git(
-        &origins,
-        &[
-            "config",
-            "--add",
-            "remote.origin.url",
-            "https://example.invalid/x.git",
-        ],
-    );
-    cases.push((
-        "an origin in the old harness beside another",
-        origins,
-        &[FOREIGN],
-    ));
-    let rewritten = repository(&base.join("rewritten"));
-    git(
-        &rewritten,
-        &[
-            "config",
-            &format!("url.{}/.insteadOf", old.display()),
-            "https://example.invalid/",
-        ],
-    );
-    cases.push((
-        "an insteadOf rule that leads into the old harness",
-        rewritten,
-        &[FOREIGN],
-    ));
+    // All local values, including the first of multiple remotes, are checked.
+    let shape = &[SHAPE][..];
+    let foreign = &[FOREIGN][..];
+    for (name, settings, expected) in [
+        ("extension", "[extensions] seedunknown = true", shape),
+        ("include", "[include] path = {old}/gitconfig", foreign),
+        (
+            "escaped-backslash",
+            "[test]\n value = ends\\\\\n[include]\n path = extra.inc",
+            shape,
+        ),
+        ("hooks", "[core] hooksPath = {old}/hooks", foreign),
+        (
+            "origins",
+            "[remote \"origin\"]\n url = {old}/checkout\n url = https://example.invalid/x.git",
+            foreign,
+        ),
+        (
+            "rewritten",
+            "[url \"{old}/checkout/\"] insteadOf = https://example.invalid/",
+            foreign,
+        ),
+    ] {
+        let dir = repository(&base.join(name));
+        std::fs::write(
+            dir.join(".git/config"),
+            settings.replace("{old}", old_home.to_str().unwrap()),
+        )
+        .unwrap();
+        cases.push((name, dir, expected));
+    }
 
     // A loose-object directory linked into the old harness.
     let objects = repository(&base.join("objects-linked"));
@@ -663,4 +624,126 @@ fn a_repository_whose_work_tree_is_set_elsewhere_is_refused_and_ordinary_shapes_
         &with_submodule,
     );
     assert!(one.stop().success());
+}
+
+#[path = "../src/repository.rs"]
+#[allow(dead_code)]
+mod admission;
+#[path = "../src/daemon_git.rs"]
+#[allow(dead_code, unused_imports)]
+mod daemon_git;
+
+fn install_config_reader() {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap();
+        daemon_git::install(home.path()).unwrap();
+        daemon_git::require().unwrap();
+        home
+    });
+}
+
+fn check_configs(configs: &[&str], refusal: Option<(&str, &str)>) {
+    if support::skip_if_already_seatbelt_confined("repository config admission") {
+        return;
+    }
+    install_config_reader();
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    let old = base.join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join(["rsi", ".db"].concat()), "").unwrap();
+    let dir = repository(&base.join("checkout"));
+    std::fs::write(dir.join(".git/info/identity.inc"), "[invalid").unwrap();
+    let domain = daemon_git::Domain::for_repository(&dir).unwrap();
+    for config in configs {
+        std::fs::write(
+            dir.join(".git/config"),
+            config.replace("{base}", base.to_str().unwrap()),
+        )
+        .unwrap();
+        let result = daemon_git::sync_scope(domain.clone(), || {
+            admission::check(&dir, |_| {
+                assert!(refusal.is_none(), "identity was reached for {config}");
+                Ok(())
+            })
+        });
+        if let Some((code, detail)) = refusal {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(code) && error.contains(detail), "{error}");
+        } else {
+            assert_eq!(result.unwrap().unwrap().0, dir);
+        }
+    }
+}
+
+#[test]
+fn config_comment_ending_in_backslash() {
+    check_configs(
+        &[
+            "[test]\n# \\\n[include]\n path = info/identity.inc\n",
+            "[test]\n x = 1 ; \\\n[include]\n path = info/identity.inc\n",
+        ],
+        Some((
+            "repository_shape_refused",
+            "reads configuration from elsewhere ([include])",
+        )),
+    );
+}
+
+#[test]
+fn config_quotes_inside_a_value() {
+    check_configs(
+        &["[remote \"origin\"]\n url = {base}/o\"l\"d/checkout\n"],
+        Some((
+            "working_dir_is_old_harness_property",
+            "a remote of the repository",
+        )),
+    );
+}
+
+#[test]
+fn config_escape_in_a_quoted_subsection() {
+    check_configs(
+        &["[url \"{base}/o\\ld/a.b\"]\n insteadOf = project:\n"],
+        Some((
+            "working_dir_is_old_harness_property",
+            "a rewritten remote of the repository",
+        )),
+    );
+}
+
+#[test]
+fn config_unusual_valid_files_are_admitted() {
+    check_configs(
+        &[
+            "\u{feff}[core]\r\n repositoryFormatVersion = \"0\" ; version\r\n",
+            "[core] repositoryFormatVersion = 1\n[extensions] objectFormat = s\"ha\"1 # format\n",
+            "[test \"a.b]c\"]\n bare\n empty =\n multi = one\\ntwo\n continued = one\\\ntwo",
+        ],
+        None,
+    );
+}
+
+#[test]
+fn config_syntax_error_reports_gits_reason() {
+    check_configs(
+        &["[test]\n value = \"unfinished\n"],
+        Some(("repository_shape_refused", "bad config line 2")),
+    );
+}
+
+#[test]
+fn a_gitfile_names_the_directory_git_resolves() {
+    if support::skip_if_already_seatbelt_confined("gitfile admission") {
+        return;
+    }
+    install_config_reader();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = repository(&scratch.path().join("checkout"));
+    std::fs::rename(root.join(".git"), root.join("git\ndata")).unwrap();
+    std::fs::write(root.join(".git"), "gitdir: git\ndata\n").unwrap();
+    let domain = daemon_git::Domain::for_repository(&root).unwrap();
+    let checkout = daemon_git::sync_scope(domain, || admission::check(&root, |_| Ok(()))).unwrap();
+    assert_eq!(checkout.unwrap().0, root);
 }

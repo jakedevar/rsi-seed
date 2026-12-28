@@ -565,7 +565,6 @@ impl Fixture {
         }
         let id = self.seed(operation, state, target);
         let binding = ManagerIssueBindingV1 {
-            ticket_budget: None,
             issue_id: Uuid::new_v4(),
             display_number: 1,
             continue_from: None,

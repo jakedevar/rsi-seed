@@ -134,7 +134,6 @@ impl World {
             .unwrap();
         let mut op = self.store.manager_action_operation(id).unwrap().unwrap();
         op.context.issue_binding = Some(ManagerIssueBindingV1 {
-            ticket_budget: None,
             issue_id: self.issue,
             display_number: 1,
             continue_from: previous.map(|s| s.id),

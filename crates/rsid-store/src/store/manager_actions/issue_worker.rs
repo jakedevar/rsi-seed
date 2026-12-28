@@ -1157,7 +1157,6 @@ impl Store {
             .get_issue_by_display_number(config.project_id, request.issue)?
             .ok_or_else(|| refused("manager_issue_worker_issue_unavailable"))?;
         let binding = ManagerIssueBindingV1 {
-            ticket_budget: None,
             qa_lane: false,
             capacity_override: None,
             cap_exempt: None,

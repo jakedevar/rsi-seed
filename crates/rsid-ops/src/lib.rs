@@ -124,7 +124,6 @@ pub mod target_pool;
 /// `test-seam` feature of its dev-dependency.
 #[cfg(any(test, feature = "test-seam"))]
 pub mod test_support;
-pub mod ticket_budget;
 pub mod tool_spec;
 pub mod wake_policy;
 pub mod watch_notice; // #782: what a terminal watch tells its owner.

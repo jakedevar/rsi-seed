@@ -300,6 +300,20 @@ fn valid_candidate_passes_probation_gate_on_populated_l14_db_leaving_live_db_unt
     let repo = repository(&scratch.path().join("live-repo"));
     let live_db = live_home.join("seed.db");
     populate_l14_seed_db(&live_db, &repo);
+    let builds = scratch.path().join("builds");
+    fs::create_dir(&builds).unwrap();
+    fs::set_permissions(&builds, fs::Permissions::from_mode(0o700)).unwrap();
+    let floor = u32::MAX.to_string();
+    let settings = [
+        ("build_volume_dir", builds.to_str().unwrap()),
+        ("build_min_free_gib", floor.as_str()),
+    ];
+    {
+        let store = Store::open_seed(&live_db).unwrap();
+        for (key, value) in settings {
+            store.set_daemon_setting(key, value).unwrap();
+        }
+    }
 
     let candidate = scratch.path().join("candidates/good-seedd");
     let expected_sha256 = copy_seedd_candidate(&candidate);
@@ -381,6 +395,14 @@ fn valid_candidate_passes_probation_gate_on_populated_l14_db_leaving_live_db_unt
     );
     assert!(!sidecar_path(&live_db, "-wal").exists());
     assert!(!sidecar_path(&live_db, "-shm").exists());
+
+    {
+        let store = Store::open_seed(&live_db).unwrap();
+        for (key, value) in settings {
+            let stored = store.get_daemon_setting(key).unwrap();
+            assert_eq!(stored.as_deref(), Some(value));
+        }
+    }
 
     // #9604: empty `--home` (no `seed.db` yet) initializes a clean baseline in scratch without creating anything inside `--home`.
     let empty_home = scratch.path().join("empty-home");

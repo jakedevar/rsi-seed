@@ -688,7 +688,7 @@ fn the_first_daemon_is_stopped_with_sigterm_and_its_socket_checked() {
 fn the_stand_in_provider_is_the_seed_daemons_own_copied_verbatim() {
     // #9632: pin the exact SHA-256 digest of seedd's FAKE_CLAUDE so standalone terminal-rsi-seed still proves byte-for-byte parity without crates/seedd.
     const EXPECTED_FAKE_CLAUDE_SHA256: &str =
-        "sha256:0c735e1b5528db9634177c63ee8d8bb25c7df590ceea4949a894f7728fc6f2cb";
+        "sha256:ebf43f44b77f52e6bdf5d0baf91ebf5864fe3a3b7f87c964f7e24571e5892205";
     let text = first_daemon_text();
     let ours = fake_claude(&text);
     assert_eq!(

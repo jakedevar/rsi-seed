@@ -5772,7 +5772,7 @@ const TOPOLOGY_EXECUTE_SCHEMA: &str = r##"{
         "null"
       ],
       "default": null,
-      "description": "Run inputs; issue is an Issue display number. Optional ticket_budget_micro_usd (1000000 = USD 1, needs issue) sets a finite model-spend budget on the Issue's first run; later runs inherit it, a different value refuses ticket_budget_policy_conflict. Budgeted work runs only on a Harness route with a priced, bounded Claude model and web access disabled"
+      "description": "Run inputs. If supplied, issue is an Issue display number."
     },
     "on_call": {
       "description": "Seat that answers node questions: {\"kind\":\"project_manager\"} (default: the project manager, else the covering portfolio seat) or {\"kind\":\"portfolio\",\"node_id\":uuid}",

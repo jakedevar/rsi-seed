@@ -5,9 +5,14 @@
 //!   return an exit code other than `0` even if `GetConversation` fails.
 
 use std::collections::VecDeque;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use rsi_common::identity::ENV_TEST_SEAM_BINARY;
 use rsi_common::rpc::RpcResponse;
 use rsi_common::seed_run_session::{
     EXIT_COMPLETED, EXIT_TIMEOUT, RpcTransport, ValidatedRunSession, execute,
@@ -35,6 +40,7 @@ fn base_req(project_dir: PathBuf, timeout: Duration) -> ValidatedRunSession {
         poll_interval: Duration::from_millis(20),
         tag: "cli".into(),
         expect_daemon_pid: None,
+        reconnect: Duration::from_secs(60),
     }
 }
 
@@ -232,4 +238,135 @@ fn point5_missing_truncated_and_unavailable_reply_named_in_json() {
     assert_eq!(val["status"], "Completed", "json: {val}");
     assert_eq!(val["reply_status"], "unavailable", "json: {val}");
     assert!(val["last_reply"].is_null(), "json: {val}");
+}
+
+/// A daemon on a real socket that answers until the first `GetSession` and then
+/// stops listening. `clean` removes its socket as a stop does; a hard-killed
+/// daemon leaves it behind.
+fn daemon_that_goes_away(socket: PathBuf, clean: bool) {
+    let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept");
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let request: Value = serde_json::from_str(&line).expect("request");
+            let method = request["method"].as_str().expect("method");
+            let result = match method {
+                "GetHealthStatus" => healthy(),
+                "ListProjects" => json!([]),
+                "CreateProject" => json!({ "id": Uuid::new_v4() }),
+                "LaunchSession" => json!({ "session_id": Uuid::new_v4() }),
+                _ => json!({ "status": "Running" }),
+            };
+            let reply = RpcResponse::success(Some(json!(1)), result);
+            writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).expect("reply");
+            if method == "GetSession" {
+                break;
+            }
+        }
+        if clean {
+            std::fs::remove_file(&socket).expect("remove socket");
+        }
+    });
+}
+
+/// Run `seed-rpc run-session` against that daemon with a ten-minute time limit.
+/// Returns its exit code and JSON once it ends by itself.
+fn run_until_it_ends(clean: bool, extra: &[&str], config: &str) -> (Option<i32>, Value) {
+    // A short prefix: the socket path has to fit `sun_path`.
+    let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
+    let project_dir = dir.path().canonicalize().unwrap();
+    let socket = project_dir.join("s");
+    std::fs::write(project_dir.join("c"), config).unwrap();
+    daemon_that_goes_away(socket.clone(), clean);
+    let mut client = Command::new(env!("CARGO_BIN_EXE_seed-rpc"))
+        .env_clear()
+        .env(ENV_TEST_SEAM_BINARY, "1")
+        .args(["run-session", "--operator-key-stdin", "--prompt", "wait"])
+        .args(["--timeout", "600"])
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--project-dir")
+        .arg(&project_dir)
+        .arg("--config")
+        .arg(project_dir.join("c"))
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn seed-rpc");
+    client.stdin.take().unwrap().write_all(&[7; 32]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while client.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = client.kill();
+            let _ = client.wait();
+            panic!("the client still waits for a daemon that is gone (clean={clean})");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = client.wait_with_output().unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out.status.code(), json)
+}
+
+#[test]
+fn client_ends_when_its_pinned_daemon_is_gone() {
+    for clean in [true, false] {
+        let (code, out) = run_until_it_ends(clean, &["--expect-daemon-pid", "1001"], "{}");
+        assert_eq!(code, Some(1), "clean={clean}: {out}");
+        assert_eq!(out["reason"], "daemon_gone", "clean={clean}: {out}");
+        assert_eq!(out["status"], "Running", "clean={clean}: {out}");
+        assert_eq!(out["timed_out"], false, "clean={clean}: {out}");
+    }
+}
+
+// Without a pinned daemon another may take over the socket, so the wait is the
+// configured one.
+#[test]
+fn client_without_a_pinned_daemon_stops_reconnecting_after_reconnect_secs() {
+    let (code, out) = run_until_it_ends(true, &[], r#"{"reconnect_secs": 1}"#);
+    assert_eq!(code, Some(1), "{out}");
+    assert_eq!(out["reason"], "daemon_gone", "{out}");
+}
+
+#[test]
+fn a_briefly_refused_connect_does_not_end_the_run() {
+    struct Busy {
+        refusals: u32,
+        sid: Uuid,
+    }
+    impl RpcTransport for Busy {
+        fn call(&mut self, method: &str, _: Value, _: Duration) -> std::io::Result<RpcResponse> {
+            let result = match method {
+                "GetHealthStatus" => healthy(),
+                "CreateProject" => json!({ "id": Uuid::new_v4() }),
+                "LaunchSession" => json!({ "session_id": self.sid }),
+                "GetSession" => json!({ "status": "Completed" }),
+                _ => json!([]),
+            };
+            Ok(RpcResponse::success(Some(json!(1)), result))
+        }
+
+        fn daemon_listening(&mut self) -> bool {
+            self.refusals = self.refusals.saturating_sub(1);
+            self.refusals == 0
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = base_req(dir.path().canonicalize().unwrap(), Duration::from_secs(30));
+    req.expect_daemon_pid = Some(1001);
+    let mut busy = Busy {
+        refusals: 4,
+        sid: Uuid::new_v4(),
+    };
+
+    let (code, out) = execute(&req, &mut busy).expect("JSON result");
+    assert_eq!(code, EXIT_COMPLETED, "{}", out.reason);
+    assert_eq!(busy.refusals, 0);
 }

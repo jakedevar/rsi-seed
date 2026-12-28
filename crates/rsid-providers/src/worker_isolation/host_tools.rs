@@ -106,7 +106,12 @@ pub(crate) fn in_process_policy(
     host.provider_config_dir = None;
     host.provider_config_dir_shared = false;
     let launch = host::launch_inputs(&host, sandbox, &env, extra);
-    SessionFsPolicy::for_launch(&launch, anchors)
+    SessionFsPolicy::for_session_build(
+        &launch,
+        anchors,
+        rsid_core::build_volume::root().as_deref(),
+        sandbox.cargo_target_dir.as_deref(),
+    )
 }
 
 pub(crate) fn enforce_in_process(
@@ -185,6 +190,24 @@ where
 pub(crate) mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    /// Run `command`, a bash command line, with a socket as standard input and
+    /// the fixture's home, whose `.bashrc` the fence keeps unreadable.
+    pub(crate) async fn stderr_of_bash_on_a_socket(
+        command: &mut tokio::process::Command,
+        fixture: &FixtureHome,
+    ) -> String {
+        std::fs::write(fixture.home.join(".bashrc"), "# the user's profile\n").unwrap();
+        let (stdin, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let output = command
+            .env("HOME", &fixture.home)
+            .stdin(std::os::fd::OwnedFd::from(stdin))
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
 
     pub(crate) struct FixtureHome {
         _dir: tempfile::TempDir,
