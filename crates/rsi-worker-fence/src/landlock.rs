@@ -1799,6 +1799,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn helper_copies_both_descriptors_even_when_the_slots_are_reversed() {
+        use nix::libc;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = std::fs::File::open(dir.path()).unwrap();
+        let rule = std::fs::File::open("/dev/null").unwrap();
+        let mut child = Command::new("/bin/sh");
+        child
+            .args([
+                "-c",
+                "test /proc/self/fd/200 -ef /dev/null && test /proc/self/fd/201 -ef \"$1\"",
+                "probe",
+            ])
+            .arg(dir.path());
+        // SAFETY: child-only descriptor copies. The source files are CLOEXEC.
+        unsafe {
+            child.pre_exec(move || {
+                if libc::dup2(source.as_raw_fd(), HELPER_RULESET_FD) < 0
+                    || libc::dup2(rule.as_raw_fd(), HELPER_TMP_FD) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let tmp =
+                    std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(HELPER_RULESET_FD));
+                let ruleset = std::mem::ManuallyDrop::new(OwnedFd::from_raw_fd(HELPER_TMP_FD));
+                linux::to_helper_fds(&ruleset, Some(&tmp))
+            });
+        }
+        assert!(child.status().unwrap().success());
+    }
+
     /// The test binary doubles as the exec helper's payload (see
     /// `the_exec_helper_installs_the_ruleset_after_the_launcher`): when the
     /// marker is set it execs the confined program on descriptor 200 and never

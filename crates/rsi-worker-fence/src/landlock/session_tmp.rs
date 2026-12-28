@@ -209,6 +209,41 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_namespace_probe_is_recorded_once_and_a_peer_path_is_no_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.path().join(".rsi-tmp"))
+            .unwrap();
+        let record = root.path().join("record");
+        let mut policy = SessionFsPolicy::default();
+        policy.grants.push(super::super::grant_tests::grant(
+            Path::new("/tmp-other"),
+            FsAccess::Ro,
+        ));
+        let stopped = |_: Arc<File>| Err(io::Error::from_raw_os_error(nix::libc::EPERM));
+        assert!(
+            prepare_at(root.path(), &record, &policy, false, stopped)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fs::read_to_string(&record)
+                .unwrap()
+                .contains("namespace probe failed")
+        );
+        assert!(
+            prepare_at(root.path(), &record, &policy, true, |_| panic!(
+                "job reprobed"
+            ))
+            .unwrap()
+            .is_none()
+        );
+        policy.grants[0].path = "/tmp/tools".into();
+        assert!(conflict(&policy).unwrap().contains("/tmp/tools"));
+    }
+
+    #[test]
     fn a_required_socket_under_tmp_keeps_the_same_view_for_jobs() {
         let root = tempfile::tempdir().unwrap();
         let record = root.path().join("record");
