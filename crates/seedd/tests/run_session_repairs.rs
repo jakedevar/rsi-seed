@@ -716,11 +716,7 @@ fn f6_failing_smoke_session_prints_result_and_exits_nonzero() {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(10),
-        "expected exit 10, stderr:\n{stderr}"
-    );
+    assert_eq!(out.status.code(), Some(10), "expected exit 10, stderr:\n{stderr}");
     let combined = format!("{stdout}\n{stderr}");
     assert!(
         combined.contains("synthetic_fail"),
@@ -807,10 +803,7 @@ fn f9_stale_socket_and_key_with_home_succeeds_on_next_run() {
         json["last_reply"], "PONG from the stand-in provider",
         "json: {json}"
     );
-    assert!(
-        !stale_sock.exists(),
-        "socket must be removed after clean stop"
-    );
+    assert!(!stale_sock.exists(), "socket must be removed after clean stop");
     assert_dir_empty(&runs_dir);
 }
 
