@@ -62,6 +62,11 @@ case "$0" in
     echo '{"event":"step_update","step_update":{"step_index":0,"step_type":"agent_response","state":"DONE","text_delta":"agy-ok"}}'
     echo '{"event":"result","result":{"conversation_id":"agy-login","status":"SUCCESS","response":"agy-ok","num_turns":1}}' ;;
   *)
+    # The item's attributes only, never its secret; only the exit status is kept.
+    if [ "$prompt" = keychain ]; then
+      HOME="$(eval echo "~$(id -un)")" /usr/bin/security find-generic-password -s 'Claude Code-credentials' >/dev/null 2>&1
+      echo "$?" > .keychain
+    fi
     printf '{"type":"system","subtype":"init","session_id":"%s","claude_code_version":"0.0.0-fake"}\n' "$native"
     hold
     printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"claude-ok"}]}}'
@@ -166,13 +171,17 @@ struct Launched {
 
 /// A fenced turn that is running and holding, with its copy written.
 fn launch(one: &Instance, guard: &mut StartsGuard, provider: &str) -> Launched {
+    launch_with(one, guard, provider, "hold")
+}
+
+fn launch_with(one: &Instance, guard: &mut StartsGuard, provider: &str, query: &str) -> Launched {
     let (model, effort) = match provider {
         "Claude" => ("claude-opus-4-6", Some("max")),
         "Codex" => ("gpt-5.4", Some("high")),
         _ => ("gemini-4-neon-medium", None),
     };
     let mut params = json!({
-        "query": "hold",
+        "query": query,
         "working_dir": one.work,
         "provider": provider,
         "model": model,
@@ -419,6 +428,38 @@ fn a_hard_link_at_the_copys_name_keeps_its_mode_and_content() {
             "{provider}"
         );
     }
+    assert!(one.stop().success());
+}
+
+/// The fence keeps a session from the Keychain item the daemon reads.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_fenced_session_cannot_read_the_keychain_item() {
+    let unfenced = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", "Claude Code-credentials"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    // Without the item, a refusal inside the fence would show nothing.
+    if !enforce_sandbox_available() || !unfenced.success() {
+        eprintln!("no fence or no Keychain item here; nothing was tested");
+        return;
+    }
+    let scratch = disk_scratch();
+    let mut guard = StartsGuard::default();
+    let mut one = daemon(scratch.path(), "keychain", "60");
+    let session = launch_with(&one, &mut guard, "Claude", "keychain");
+    let answer = session.sandbox.join(".keychain");
+    wait(&one, "the session's query", || !text(&answer).is_empty());
+    assert_ne!(
+        text(&answer).trim(),
+        "0",
+        "the fenced session found the item"
+    );
+    release(&session);
+    settle(&one, &session, "Completed");
     assert!(one.stop().success());
 }
 

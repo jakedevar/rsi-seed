@@ -55,6 +55,7 @@ use tokio::process::Command;
 
 mod agy_home;
 pub mod claude_config;
+mod claude_keychain;
 pub(crate) mod codex_home;
 mod codex_login_refresh;
 pub(crate) mod host_tools;

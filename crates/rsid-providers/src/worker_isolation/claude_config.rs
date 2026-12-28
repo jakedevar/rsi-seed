@@ -141,7 +141,13 @@ impl Master {
     }
 
     /// The operator's login as a fenced sandbox may hold it ([`access_only`]).
+    /// On macOS the newer of the file and the CLI's Keychain item
+    /// (`claude_keychain`).
     pub(crate) fn login(&self) -> Result<Login, String> {
+        super::claude_keychain::login(self).0
+    }
+
+    pub(super) fn file_login(&self) -> Result<Login, String> {
         let bytes = read_capped(&self.dir.join(CREDENTIALS), MAX_CONFIG_BYTES)?;
         access_only(bytes.as_deref())
     }
@@ -338,19 +344,26 @@ pub(crate) fn seed_for_launch(
         ));
     }
     // The login is judged before the sandbox is touched.
-    let mut login = master.login().map_err(SeedError::Login)?;
+    let (login, note) = super::claude_keychain::login(master);
+    // hub #9781: a refusal also says why the Keychain item did not help.
+    let refused = |detail: String| {
+        SeedError::Login(match &note {
+            Some(note) => format!("{detail}; {note}"),
+            None => detail,
+        })
+    };
+    let mut login = login.map_err(refused)?;
     // hub #7017: a launch that needs the operator's account login while its
     // credentials file is missing.
     let needs_missing_account =
         account_route && login == Login::Missing && master.names_account_login();
     if needs_missing_account {
         std::thread::sleep(MISSING_LOGIN_REREAD_PAUSE);
-        login = master.login().map_err(SeedError::Login)?;
+        login = master.login().map_err(refused)?;
     }
     match &login {
         Login::Access { expires_at_ms, .. } => {
-            require_remaining(*expires_at_ms, now_ms, LOGIN_MIN_REMAINING)
-                .map_err(SeedError::Login)?;
+            require_remaining(*expires_at_ms, now_ms, LOGIN_MIN_REMAINING).map_err(refused)?;
         }
         // Still missing: only a login copy this sandbox already holds, with
         // the launch floor left, can carry the turn (hub #6933 keeps it).
@@ -373,7 +386,7 @@ pub(crate) fn seed_for_launch(
                     login = held;
                 }
                 _ => {
-                    return Err(SeedError::Login(format!(
+                    return Err(refused(format!(
                         "the operator's Claude credentials file is missing while its .claude.json names a Claude account login, and this sandbox holds no login copy with the {}s a fenced launch needs; a fenced sandbox holds no refresh token, so restore the operator's login on the host (run claude there) and relaunch",
                         LOGIN_MIN_REMAINING.as_secs()
                     )));
