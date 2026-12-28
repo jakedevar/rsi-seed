@@ -1616,32 +1616,38 @@ fn helper_program() -> PathBuf {
 /// `<fd> -- <program> <args>...`. Installs the ruleset passed on `<fd>` and
 /// execs the program; returns the exit code only when it could not (the
 /// program never runs unfenced).
-// Usage: `<fd> --private-devpts <rights> -- <program> <args>...`
+// Usage: `<fd> [--private-tmp] [--private-devpts <rights>] -- <program> <args>...`
 #[must_use]
 pub fn exec_helper_main(args: &[OsString]) -> i32 {
+    let Some((_, args)) = args.split_first().filter(|(fd, _)| {
+        fd.to_str().and_then(|s| s.parse().ok()) == Some(landlock::HELPER_RULESET_FD)
+    }) else {
+        return 2;
+    };
+    let (tmp, args) = match args {
+        [flag, rest @ ..] if flag == landlock::HELPER_TMP_FLAG => (true, rest),
+        _ => (false, args),
+    };
     let parsed = match args {
-        [fd, flag, rights, dash, program, rest @ ..]
+        [flag, rights, dash, program, rest @ ..]
             if flag == landlock::HELPER_DEVPTS_FLAG && dash == "--" =>
         {
             rights
                 .to_str()
                 .and_then(|rights| rights.parse::<u64>().ok())
-                .map(|rights| (fd, Some(rights), program, rest))
+                .map(|rights| (Some(rights), program, rest))
         }
-        [fd, dash, program, rest @ ..] if dash == "--" => Some((fd, None, program, rest)),
+        [dash, program, rest @ ..] if dash == "--" => Some((None, program, rest)),
         _ => None,
-    }
-    .filter(|(fd, ..)| {
-        fd.to_str().and_then(|fd| fd.parse::<i32>().ok()) == Some(landlock::HELPER_RULESET_FD)
-    });
-    let Some((_, devpts, program, rest)) = parsed else {
+    };
+    let Some((devpts, program, rest)) = parsed else {
         eprintln!(
-            "rsid: usage: --worker-fence-exec {} [--private-devpts <rights>] -- <program> [args]",
+            "rsid: usage: --worker-fence-exec {} [--private-tmp] [--private-devpts <rights>] -- <program> [args]",
             landlock::HELPER_RULESET_FD
         );
         return 2;
     };
-    let error = landlock::exec_confined(landlock::HELPER_RULESET_FD, devpts, program, rest);
+    let error = landlock::exec_confined(landlock::HELPER_RULESET_FD, devpts, tmp, program, rest);
     eprintln!(
         "rsid: worker fence exec of {} failed: {error}",
         program.to_string_lossy()
