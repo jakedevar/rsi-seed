@@ -10,7 +10,7 @@ use nix::libc;
 
 const DEVPTS: &CStr = c"/dev/pts";
 
-pub(crate) struct PrivateMounts {
+pub(super) struct PrivateMounts {
     uid_map: String,
     gid_map: String,
     pub(super) rights: Option<u64>,
@@ -19,16 +19,17 @@ pub(crate) struct PrivateMounts {
 }
 
 impl PrivateMounts {
-    pub(crate) fn new(rights: Option<u64>, tmp: Option<Arc<File>>) -> Self {
+    pub(super) fn new(rights: Option<u64>, tmp: Option<Arc<File>>) -> Self {
         // SAFETY: plain queries of the process credentials.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         Self {
             uid_map: format!("{uid} {uid} 1\n"),
             gid_map: format!("{gid} {gid} 1\n"),
             rights,
-            source: tmp
-                .as_ref()
-                .map(|dir| CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap()),
+            source: tmp.as_ref().map(|dir| {
+                CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+                    .expect("a decimal file descriptor contains no NUL")
+            }),
             tmp,
         }
     }
@@ -57,7 +58,7 @@ impl PrivateMounts {
     }
 
     // #9025: `unshare` of a user namespace needs a single-threaded caller: a forked child or the helper.
-    pub(crate) fn enter(&self) -> io::Result<()> {
+    pub(super) fn enter(&self) -> io::Result<()> {
         // SAFETY: plain system calls with constant, NUL-terminated arguments.
         unsafe {
             check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
@@ -93,11 +94,14 @@ impl PrivateMounts {
             // three sets before Landlock, including for a daemon running as uid 0.
             let header = [0x2008_0522_u32, 0]; // _LINUX_CAPABILITY_VERSION_3, self
             let empty = [0_u32; 6];
-            check(libc::syscall(libc::SYS_capset, header.as_ptr(), empty.as_ptr()) as libc::c_int)
+            if libc::syscall(libc::SYS_capset, header.as_ptr(), empty.as_ptr()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
 
-    pub(crate) fn allow(&self, ruleset: &OwnedFd) -> io::Result<()> {
+    pub(super) fn allow(&self, ruleset: &OwnedFd) -> io::Result<()> {
         let Some(rights) = self.rights else {
             return Ok(());
         };
@@ -140,8 +144,12 @@ fn write_proc(path: &CStr, bytes: &[u8]) -> io::Result<()> {
         let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
         check(fd)?;
         let file = OwnedFd::from_raw_fd(fd);
-        if libc::write(file.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) < 0 {
+        let written = libc::write(file.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+        if written < 0 {
             return Err(io::Error::last_os_error());
+        }
+        if written.unsigned_abs() != bytes.len() {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
         }
     }
     Ok(())

@@ -1002,6 +1002,8 @@ impl LandlockFence {
         self.private_mounts.as_ref()?.tmp.clone()
     }
 
+    /// # Errors
+    /// The kernel refused a private devpts instance alongside the session mounts.
     pub fn isolate_devpts(&mut self) -> Result<(), FenceError> {
         let mounts = std::sync::Arc::new(mounts::PrivateMounts::new(
             Some(self.tty_rights),
