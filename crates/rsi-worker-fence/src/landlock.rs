@@ -261,6 +261,10 @@ pub fn exec_confined(
 
 #[cfg(target_os = "linux")]
 mod devpts;
+#[cfg(target_os = "linux")]
+pub(crate) mod session_tmp;
+#[cfg(target_os = "linux")]
+pub use session_tmp::{install_session_tmp, skipped_tmp};
 
 #[cfg(target_os = "linux")]
 mod linux {

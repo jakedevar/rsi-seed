@@ -24,6 +24,8 @@ struct Inner {
     children: SessionFsPolicy,
     in_process: SessionFsPolicy,
     scoped: ScopedChildren,
+    #[cfg(target_os = "linux")]
+    tmp: Option<Arc<std::fs::File>>,
 }
 
 impl std::fmt::Debug for HostToolFence {
@@ -49,6 +51,8 @@ impl HostToolFence {
         LandlockFence::from_policy(&children)?;
         LandlockFence::from_policy(&in_process)?;
         Ok(Self(Arc::new(Inner {
+            #[cfg(target_os = "linux")]
+            tmp: crate::landlock::session_tmp::prepare(&children, false)?,
             children,
             in_process,
             scoped,
@@ -170,9 +174,16 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        fixture_at(tempfile::tempdir().unwrap())
+    }
+
+    fn fixture_at(dir: tempfile::TempDir) -> Fixture {
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let (home, sandbox) = (root.join("home"), root.join("home/.rsi/sandboxes/s"));
+        let (home, sandbox) = (
+            root.join("home"),
+            root.join("home/.rsi/sandboxes")
+                .join(uuid::Uuid::new_v4().to_string()),
+        );
         std::fs::create_dir_all(home.join(".aws")).unwrap();
         std::fs::create_dir_all(&sandbox).unwrap();
         std::fs::write(home.join(".npmrc"), "//registry/:_authToken=npm-secret\n").unwrap();
@@ -204,9 +215,20 @@ mod tests {
         if !landlock_ready() {
             return;
         }
-        let fixture = fixture();
+        let fixture = fixture_at(
+            tempfile::tempdir_in(if std::env::temp_dir().starts_with("/tmp") {
+                "/var/tmp".into()
+            } else {
+                std::env::temp_dir()
+            })
+            .unwrap(),
+        );
+        crate::landlock::install_session_tmp(fixture.sandbox.parent().unwrap(), &fixture.home)
+            .unwrap();
         let scratch = fixture.sandbox.join(".rsi-tmp");
         std::fs::create_dir(&scratch).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&fixture.home, scratch.join("tmp")).unwrap();
         let result = HostToolFence::new(fixture.policy, ScopedChildren::PreExec);
         assert!(
