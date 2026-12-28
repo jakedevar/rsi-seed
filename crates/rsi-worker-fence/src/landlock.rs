@@ -54,6 +54,8 @@
 //! Landlock's ptrace rule keeps a confined process from reading
 //! `/proc/<pid>/environ` of anything outside its domain (F8), which the canary
 //! checks.
+//! #9782: nor are the kernel's key calls (`keyctl`, `add_key`, `request_key`),
+//! and `/proc/keys` opens under the `/proc` grant.
 
 mod git_process;
 pub use git_process::restrict_git_process;
@@ -801,7 +803,7 @@ impl LandlockFence {
     /// [`FenceError::Construction`] when a rule cannot be added.
     pub fn from_policy(policy: &SessionFsPolicy) -> Result<Self, FenceError> {
         use nix::libc;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
         let abi = linux::kernel_abi()
             .map_err(|error| unsupported(format!("the kernel has no usable Landlock ({error})")))?;
@@ -897,6 +899,19 @@ impl LandlockFence {
                         source: socket.source.clone(),
                     },
                 )?;
+                // #9782: on a directory the right covers every socket below
+                // it. Only a system directory is granted as one.
+                if socket.source != SYSTEM_SOURCE
+                    && !handle
+                        .metadata()
+                        .is_ok_and(|meta| meta.file_type().is_socket())
+                {
+                    return Err(FenceError::Construction(format!(
+                        "granted socket {} ({}) is not a socket",
+                        socket.path.display(),
+                        socket.source
+                    )));
+                }
                 add_path_rule(&ruleset, &handle, linux::RESOLVE_UNIX, &socket.path)?;
             }
         }
@@ -1129,6 +1144,9 @@ impl LandlockFence {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "landlock/seatbelt_route_tests.rs"]
 mod seatbelt_route_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod replaced_grant_tests;
 
 #[cfg(test)]
 mod grant_tests {
@@ -1512,7 +1530,7 @@ mod tests {
         }
     }
 
-    fn socket_grant(path: &Path) -> rsi_common::worker_fs_isolation::SocketGrant {
+    pub(super) fn socket_grant(path: &Path) -> rsi_common::worker_fs_isolation::SocketGrant {
         rsi_common::worker_fs_isolation::SocketGrant {
             path: path.to_path_buf(),
             source: "test".into(),
@@ -1525,7 +1543,12 @@ mod tests {
     /// its flags from the spawn error: bit 0 granted socket connected, bit 1
     /// denied socket connected, bit 2 the denied connect failed `EACCES`, bit 3
     /// the tree's own socket (bind, listen, connect) worked.
-    fn connect_flags(fence: &LandlockFence, granted: &Path, denied: &Path, own: &Path) -> i32 {
+    pub(super) fn connect_flags(
+        fence: &LandlockFence,
+        granted: &Path,
+        denied: &Path,
+        own: &Path,
+    ) -> i32 {
         use nix::libc;
         let addr = |path: &Path| {
             use std::os::unix::ffi::OsStrExt;
