@@ -1,0 +1,43 @@
+{
+  "defaults": {
+    "provider": "Claude",
+    "session_timeout_secs": 1200,
+    "judge_timeout_secs": 2400,
+    "judge_env": {
+      "CARGO_BUILD_JOBS": "4",
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_PROFILE_DEV_DEBUG": "0",
+      "CARGO_PROFILE_TEST_DEBUG": "0"
+    }
+  },
+  "tasks": [
+    {
+      "issue": 9719,
+      "base": "9c6bc0d7396992c0971b4aeb2d45864197c704c8",
+      "solve": "969114b952d10737b09b1c6a8ffde30c9f2007cd",
+      "text": "replay-tasks/9719.md",
+      "tests": ["crates/rsi-common/tests/prove_upgrade_cleanup.rs"],
+      "judge": [["cargo", "test", "--locked", "-p", "rsi-common", "--test", "prove_upgrade_cleanup"]]
+    },
+    {
+      "issue": 9720,
+      "base": "c3e8ecc075cfb627d4a0be924278b8fd9759d414",
+      "solve": "5d8c76a1b17a8156ef5c193f37d029762ec00d05",
+      "text": "replay-tasks/9720.md",
+      "tests": ["crates/seedd/tests/run_session_cli.rs"],
+      "judge": [["cargo", "test", "--locked", "-p", "seedd", "--test", "run_session_cli", "--", "--exact",
+                 "plain_programs_leave_only_cargo_entries_in_the_build_directory"]]
+    },
+    {
+      "issue": 9721,
+      "base": "c3e8ecc075cfb627d4a0be924278b8fd9759d414",
+      "solve": "6160e3ac3cef6c2e36d2161a5837cb644a303ab5",
+      "text": "replay-tasks/9721.md",
+      "tests": ["crates/seedd/tests/run_session_cli.rs"],
+      "judge": [["cargo", "test", "--locked", "-p", "seedd", "--test", "run_session_cli", "--", "--exact",
+                 "standin_run_session_reports_usage_and_null_for_unreported_counters",
+                 "standin_run_session_failed_exits_with_failed_code_and_named_reason",
+                 "attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt"]]
+    }
+  ]
+}
