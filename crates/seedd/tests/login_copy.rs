@@ -412,6 +412,36 @@ fn a_login_still_refused_after_the_retry_fails_and_says_what_to_do() {
     assert!(one.stop().success());
 }
 
+#[test]
+fn a_retry_that_cannot_start_leaves_the_turn_failed_and_no_copy() {
+    let scratch = disk_scratch();
+    let mut guard = StartsGuard::default();
+    let mut one = daemon(scratch.path(), "noretry", None);
+    let session = launch(&one, &mut guard, "Claude", "REVOKED work");
+    plant_copies(&one, &session.sandbox, "Claude");
+    if !enforce_sandbox_available() {
+        set_fence(&one, "off");
+    }
+    fs::write(session.sandbox.join(".works-with"), "newer-access").unwrap();
+    claude_login(&one, "newer-access", 25);
+    // The running turn keeps its program; no second one can be made of this.
+    write_atomically(&one.bin.join("claude"), "#!/nonexistent/interpreter\n");
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(one.bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    release(&session);
+    let failed = settle(&one, &session, "Failed");
+    assert_eq!(starts(&session), 1, "{failed}");
+    let said = said(&one, &session.id);
+    assert!(said.contains("The retry did not start"), "{said}");
+    assert!(said.contains("/login"), "no remedy is named: {said}");
+    assert_no_token(&said);
+    wait(&one, "the failed retry to remove its copy", || {
+        copies(&one, &session.sandbox).is_empty()
+    });
+    assert!(one.stop().success());
+}
+
 /// Rule 4 for the other providers, at the end of the turn itself: the default
 /// interval leaves no sweep to do it.
 #[test]
