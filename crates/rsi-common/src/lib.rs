@@ -210,6 +210,7 @@ pub mod seed_policy; // #9603: P4/D3c narrow constrained turn-policy wire contra
 pub mod seed_run_session; // #9681: typed single-session CLI driver (`seed-rpc run-session`).
 pub mod seed_verbs; // #9635: closed Seed agent verb catalog (`SEED_VERBS`) and authority catalog renderer.
 pub mod session_git_state;
+pub mod session_profile; // #9764: typed per-launch session prompt and tool-list profiles.
 pub mod session_refs;
 pub mod session_token_redaction;
 pub mod sleep_hold;

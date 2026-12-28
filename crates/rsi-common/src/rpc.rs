@@ -447,6 +447,9 @@ pub struct LaunchSessionParams {
     // #9639: Optional project Issue to bind this launched session to (`seed_issue_binding:<session_id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<SeedIssueRef>,
+    // #9764: Optional per-launch session prompt and tool-list profile (`default` or `lean`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 impl LaunchSessionParams {

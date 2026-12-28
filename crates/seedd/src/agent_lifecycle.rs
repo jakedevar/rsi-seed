@@ -409,6 +409,7 @@ enum SpawnPreflight {
         project: Option<Project>,
         project_id: Option<Uuid>,
         provider: SessionProvider,
+        session_profile: rsi_common::session_profile::SessionProfileId,
         bound_issue: Option<(Uuid, i64)>,
         fingerprint: String,
         slot_guard: ChildSpawnSlotGuard,
@@ -616,6 +617,12 @@ async fn spawn_child_inner(
                 stale_pending_receipt = true;
             }
 
+            let session_profile = crate::launch::read_session_profile(
+                &store.conn,
+                caller_session_id,
+                child_provider,
+            )?;
+
             // #9646: Resolve child's `project_id` strictly from caller's current `sessions.project_id`
             // #9646: (consistent with S2 `Reach` after `UpdateSessionProject`). Inherit `working_dir`
             // #9646: from launch provenance only while its `launch_project_id` matches current project.
@@ -694,6 +701,7 @@ async fn spawn_child_inner(
                 project,
                 project_id: inherited_project_id,
                 provider: child_provider,
+                session_profile,
                 bound_issue,
                 fingerprint,
                 slot_guard,
@@ -713,6 +721,7 @@ async fn spawn_child_inner(
             project,
             project_id,
             provider,
+            session_profile,
             bound_issue,
             fingerprint,
             slot_guard,
@@ -745,6 +754,7 @@ async fn spawn_child_inner(
                     query: redacted_query,
                     model: redacted_model,
                     effort: redacted_effort,
+                    session_profile,
                     bound_issue,
                     receipt_key,
                     receipt_fingerprint: fingerprint,
