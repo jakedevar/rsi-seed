@@ -981,6 +981,7 @@ async fn spawn_checked(
         let events = harness_history(daemon, provider, config, session_id).await?;
         let _config = daemon.config_update.lock().await;
         check_runnable(daemon, session_id, permit, provider, config).await?;
+        crate::build_output::admit(daemon.sandboxes.base(), &daemon.runtime)?;
         // #9667: a Harness turn is refused before its message is committed, under the configuration it would start with.
         let harness = (provider == SessionProvider::Harness)
             .then(|| {
@@ -2298,6 +2299,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         None
     };
 
+    crate::build_output::admit(daemon.sandboxes.base(), &daemon.runtime)?;
     let session_id = Uuid::new_v4();
     let original_query = params.query;
     let model_pinned_by_operator = params
@@ -2528,6 +2530,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         .sandboxes
         .open(
             &daemon.store,
+            &daemon.runtime,
             &session,
             SandboxCustodyTransitionV1::FreshLaunch,
         )
@@ -2671,6 +2674,7 @@ pub(crate) async fn launch_child_session(
     if daemon.shutdown.is_cancelled() {
         return Err(refusal("daemon_stopping", "this daemon is stopping"));
     }
+    crate::build_output::admit(daemon.sandboxes.base(), &daemon.runtime)?;
     let child_session_id = Uuid::new_v4();
     let original_query = spec.query;
     let mut config = LaunchConfig {
@@ -2984,6 +2988,7 @@ pub(crate) async fn launch_child_session(
         .sandboxes
         .open(
             &daemon.store,
+            &daemon.runtime,
             &session,
             SandboxCustodyTransitionV1::FreshLaunch,
         )
@@ -3632,6 +3637,7 @@ async fn start_continued_turn(
         .sandboxes
         .open(
             &daemon.store,
+            &daemon.runtime,
             &session,
             SandboxCustodyTransitionV1::Continue,
         )

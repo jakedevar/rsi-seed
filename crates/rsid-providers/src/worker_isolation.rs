@@ -1615,7 +1615,12 @@ fn launch_policy(inputs: &EnforceInputs, spool: Option<&Path>) -> SessionFsPolic
         &|name| lookup(&inputs.env, name),
         &inputs.extra,
     );
-    SessionFsPolicy::for_launch(&launch, &inputs.anchors)
+    SessionFsPolicy::for_session_build(
+        &launch,
+        &inputs.anchors,
+        rsid_core::build_volume::root().as_deref(),
+        sandbox.cargo_target_dir.as_deref(),
+    )
 }
 
 fn anchors() -> Option<HostAnchors> {

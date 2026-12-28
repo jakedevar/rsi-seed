@@ -20,6 +20,7 @@ mod agent_lifecycle; // #9646: S6/S4c Seed agent child lifecycle controls (Agent
 mod agent_reads; // #9642: S3/S5 Seed agent session status & event reads under R2 seed_controls.
 mod agent_wakes; // #9661: S4b Seed wakes runner & Agent{ScheduleWake,ListWakes,CancelWake}.
 mod authority;
+mod build_output;
 mod daemon;
 mod daemon_git;
 mod harness_keys;

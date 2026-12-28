@@ -15,7 +15,7 @@
 //! 3. `CustodyService::authorize_live_holding` proves the root on disk, and
 //!    `CustodyService::begin_effect` gives the one `ContextRead` permit.
 //! 4. `SandboxExecutionScratch::from_context_permit` makes the execution
-//!    scratch (`<sandbox>/target`, `<sandbox>/.rsi-tmp`) from that permit, the
+//!    scratch (the session target and temporary directory) from that permit, the
 //!    only way a plain build can make one. The permit is dropped before the
 //!    provider starts, as the old launch dropped it.
 //!
@@ -61,21 +61,6 @@ use rsid_store::store::custody_lock_order::{
 use rsid_store::store::sandbox_custody::{CustodyCause, NewCustodyRoot, SessionCustodyBinding};
 use serde_json::json;
 use uuid::Uuid;
-
-#[cfg(target_os = "linux")]
-fn is_memory_filesystem(path: &Path) -> bool {
-    nix::sys::statfs::statfs(path).is_ok_and(|filesystem| {
-        filesystem.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC
-            || filesystem.filesystem_type() == nix::sys::statfs::FsType(0x8584_58f6)
-    })
-}
-
-// #1612: macOS names the filesystem type instead of a magic number.
-#[cfg(not(target_os = "linux"))]
-fn is_memory_filesystem(path: &Path) -> bool {
-    nix::sys::statfs::statfs(path)
-        .is_ok_and(|filesystem| matches!(filesystem.filesystem_type_name(), "tmpfs" | "mfs"))
-}
 
 /// A typed refusal of this module: `INVALID_PARAMS` whose message and
 /// `data.code` lead with a stable code.
@@ -337,7 +322,7 @@ impl Sandboxes {
         // (`reject_memory_filesystem`). Asked here, before anything is made,
         // so such a home leaves no sandbox it could never have used.
         // (`RAMFS_MAGIC` as the kept check spells it; `nix` names only tmpfs.)
-        if is_memory_filesystem(self.base()) {
+        if crate::build_output::is_memory_filesystem(self.base()) {
             return Err(refusal(
                 "sandbox_scratch_unavailable",
                 format!(
@@ -375,6 +360,7 @@ impl Sandboxes {
             )
         })?;
         let permit = self.capacity_permit(runtime).await?;
+        crate::build_output::admit(self.base(), runtime)?;
         // #9525: the daemon makes the root itself, empty, so that the domain
         // of the allocation's git can name it and nothing beside it: a rule
         // needs a directory that exists, and the alternative would be the
@@ -508,9 +494,11 @@ impl Sandboxes {
     pub async fn open(
         &self,
         store: &Arc<Mutex<Store>>,
+        runtime: &RuntimeConfig,
         session: &Session,
         transition: SandboxCustodyTransitionV1,
     ) -> Result<Workspace> {
+        crate::build_output::admit(self.base(), runtime)?;
         if CustodyService::classify(session)? == CustodyClassification::OrdinaryUnsandboxed {
             return Ok(Workspace {
                 cwd: session.working_dir.clone(),
