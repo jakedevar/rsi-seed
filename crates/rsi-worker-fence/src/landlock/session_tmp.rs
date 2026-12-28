@@ -1,0 +1,201 @@
+// The daemon keeps the identity outside the writable checkout. A fresh launch
+// must create the child itself. Jobs and later turns must find that same child.
+use super::{FenceError, FsAccess, SessionFsPolicy};
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::{Mode, mkdirat};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+static BINDINGS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+
+pub fn install_session_tmp(base: &Path, home: &Path) -> io::Result<()> {
+    BINDINGS
+        .set((base.to_owned(), home.join("daemon.session-tmp")))
+        .map_err(|_| io::Error::other("session /tmp already configured"))
+}
+
+fn binding(root: &Path) -> Option<PathBuf> {
+    let (base, records) = BINDINGS.get()?;
+    let id = root.file_name()?.to_str()?.parse::<uuid::Uuid>().ok()?;
+    (root.parent()? == base).then(|| records.join(id.to_string()))
+}
+
+pub fn skipped_tmp(root: &Path) -> Option<String> {
+    let record = fs::read_to_string(binding(root)?).ok()?;
+    record.strip_prefix("skip ").map(str::to_owned)
+}
+
+const FLAGS: OFlag = OFlag::O_DIRECTORY
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
+
+fn checked_child(parent: &File, name: &str) -> io::Result<File> {
+    let file = File::from(openat(parent, name, FLAGS, Mode::empty())?);
+    let meta = file.metadata()?;
+    if meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o7777 != 0o700
+        || meta.dev() != parent.metadata()?.dev()
+    {
+        return Err(io::Error::other(format!(
+            "expected a private daemon-owned {name} directory on the sandbox disk"
+        )));
+    }
+    Ok(file)
+}
+
+fn identity(dir: &File) -> io::Result<String> {
+    let meta = dir.metadata()?;
+    Ok(format!(
+        "{} {} {:?}",
+        meta.dev(),
+        meta.ino(),
+        meta.created().ok()
+    ))
+}
+
+fn conflict(policy: &SessionFsPolicy) -> Option<String> {
+    policy
+        .grants
+        .iter()
+        .map(|g| (&g.path, &g.source))
+        .chain(policy.unix_sockets.iter().map(|s| (&s.path, &s.source)))
+        .find(|(path, _)| path.starts_with("/tmp"))
+        .map(|(path, source)| format!("{source} needs {}", path.display()))
+}
+
+pub(crate) fn prepare(
+    policy: &SessionFsPolicy,
+    job: bool,
+) -> Result<Option<Arc<File>>, FenceError> {
+    let Some(root) = policy
+        .grants
+        .iter()
+        .find(|g| g.source == "sandbox" && g.access == FsAccess::Rw)
+    else {
+        return Ok(None);
+    };
+    let Some(record) = binding(&root.path) else {
+        return Ok(None);
+    };
+    prepare_at(&root.path, &record, policy, job).map_err(|error| {
+        FenceError::Construction(format!(
+            "cannot authenticate private /tmp for {}: {error}",
+            root.path.display()
+        ))
+    })
+}
+
+fn prepare_at(
+    root: &Path,
+    record: &Path,
+    policy: &SessionFsPolicy,
+    job: bool,
+) -> io::Result<Option<Arc<File>>> {
+    let saved = match fs::read_to_string(record) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if saved
+        .as_deref()
+        .is_some_and(|text| text.starts_with("skip "))
+    {
+        return Ok(None);
+    }
+    if job && saved.is_none() {
+        return Err(io::Error::other("missing session /tmp binding"));
+    }
+    let save = |text: &str| -> io::Result<()> {
+        use std::io::Write;
+        fs::create_dir_all(record.parent().unwrap())?;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(record)?
+            .write_all(text.as_bytes())
+    };
+    if let Some(reason) = conflict(policy) {
+        if saved.is_some() {
+            return Err(io::Error::other(reason));
+        }
+        save(&format!("skip {reason}"))?;
+        return Ok(None);
+    }
+    let sandbox = File::from(open(root, FLAGS, Mode::empty())?);
+    let scratch = checked_child(&sandbox, rsi_common::identity::SESSION_TEMP_DIR_NAME)?;
+    if saved.is_none() {
+        mkdirat(&scratch, "tmp", Mode::S_IRWXU)?;
+    }
+    let dir = Arc::new(checked_child(&scratch, "tmp")?);
+    let key = format!("{} {}", identity(&scratch)?, identity(&dir)?);
+    if let Some(saved) = saved {
+        if saved != key {
+            return Err(io::Error::other("session /tmp directory changed"));
+        }
+    } else {
+        save(&key)?;
+    }
+    Ok(Some(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    #[test]
+    fn a_job_refuses_even_a_private_replacement_and_the_pin_survives_the_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let record = root.path().join("record");
+        let scratch = root.path().join(".rsi-tmp");
+        let make = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        make(&scratch);
+        let policy = SessionFsPolicy::default();
+        let start = |job| prepare_at(root.path(), &record, &policy, job);
+        let pinned = start(false).unwrap().unwrap();
+        let id = identity(&pinned).unwrap();
+        assert_eq!(identity(&start(true).unwrap().unwrap()).unwrap(), id);
+        let child = scratch.join("tmp");
+        fs::rename(&child, scratch.join("old")).unwrap();
+        make(&child);
+        assert!(start(true).is_err());
+        assert!(start(false).is_err());
+        assert_eq!(identity(&pinned).unwrap(), id);
+        fs::rename(&scratch, root.path().join("old")).unwrap();
+        symlink(root.path().join("old"), &scratch).unwrap();
+        assert!(start(false).is_err());
+    }
+
+    #[test]
+    fn a_required_socket_under_tmp_keeps_the_same_view_for_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let record = root.path().join("record");
+        let mut policy = SessionFsPolicy::default();
+        policy
+            .unix_sockets
+            .push(rsi_common::worker_fs_isolation::SocketGrant {
+                path: "/tmp/daemon.sock".into(),
+                source: "daemon_socket".into(),
+            });
+        assert!(
+            prepare_at(root.path(), &record, &policy, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fs::read_to_string(&record)
+                .unwrap()
+                .contains("daemon_socket needs /tmp/daemon.sock")
+        );
+        policy.unix_sockets.clear();
+        assert!(
+            prepare_at(root.path(), &record, &policy, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
