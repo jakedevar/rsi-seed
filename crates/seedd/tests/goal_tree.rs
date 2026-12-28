@@ -286,7 +286,6 @@ fn with_peer_cgroup(root: &Path, name: &str) -> (Instance, PathBuf) {
     (instance, view)
 }
 
-#[cfg(target_os = "linux")]
 fn wait_for<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -472,6 +471,153 @@ fn s2_one_command_runs_every_leaf_machine_check_as_bounded_job_and_records_resul
     assert_eq!(timed["commit"], commit2);
 
     assert!(instance.stop().success());
+}
+
+// A check can signal readiness only through its private scratch directory.
+// A unique marker lets the test release just that check.
+fn hold_check(repo: &Path, script: &str) -> String {
+    let marker = Uuid::new_v4().to_string();
+    write_executable(
+        &repo.join("checks").join(script),
+        &format!(
+            "#!/bin/sh\nset -eu\ncd \"$TMPDIR\"\ntouch {marker}\nwhile test -e {marker}; do sleep 0.05; done\n"
+        ),
+    );
+    marker
+}
+
+fn ready(marker: &str) -> PathBuf {
+    wait_for("check to start", || {
+        fs::read_dir(&rsi_common::goal_tree::POLICY.scratch_parent)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"seed-goal-"))
+            .map(|e| e.path().join(marker))
+            .find(|path| path.is_file())
+    })
+}
+
+fn start_run(instance: &Instance, id: Uuid) -> BufReader<UnixStream> {
+    let mut stream = UnixStream::connect(&instance.socket).unwrap();
+    let request = instance.operator_request("GoalTreeRun", json!({"project_id":id}));
+    writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    BufReader::new(stream)
+}
+
+fn run_reply(mut stream: BufReader<UnixStream>) -> RpcResponse {
+    let mut line = String::new();
+    stream.read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[test]
+fn queued_project_gets_a_slot_between_checks() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "slots");
+    let mut client = instance.client();
+    let mut runs = Vec::new();
+    for name in ["One", "Two"] {
+        let (repo, _) = make_lantern_repo(&instance.work.join(name), name, None);
+        let first = hold_check(&repo, "pass.sh");
+        let second = hold_check(&repo, "fail.sh");
+        commit_all(&repo, "pause both checks");
+        let Some(id) = register_project(&mut client, "slots", name, &repo) else {
+            return;
+        };
+        let run = start_run(&instance, id);
+        runs.push((run, ready(&first), second));
+    }
+    let (repo, _) = make_lantern_repo(&instance.work.join("Three"), "Three", None);
+    let id = register_project(&mut client, "slots", "Three", &repo).unwrap();
+    let mut third = start_run(&instance, id);
+    // Both slots are occupied. Give the third request time to queue.
+    third
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let err = third.fill_buf().unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+    third
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    fs::remove_file(&runs[0].1).unwrap();
+    // The third project's first check must run before One starts its second.
+    let second = ready(&runs[0].2);
+    fs::remove_file(second).unwrap();
+    fs::remove_file(&runs[1].1).unwrap();
+    fs::remove_file(ready(&runs[1].2)).unwrap();
+    let third = run_reply(third).result.unwrap();
+    let one = run_reply(runs.remove(0).0).result.unwrap();
+    assert!(run_reply(runs.remove(0).0).error.is_none());
+    let started = |run: &Value, leaf: &str| {
+        DateTime::parse_from_rfc3339(
+            run["snapshot"]["nodes"][leaf]["checks"][0]["result"]["ran_at"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(
+        started(&third, "L1.1") < started(&one, "L1.2"),
+        "one run monopolized the slot"
+    );
+    assert!(instance.stop().success());
+}
+
+fn interrupted_run(stop: bool) {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "interrupted");
+    let (repo, _) = make_lantern_repo(&instance.work, "Lantern", None);
+    let second = hold_check(&repo, "fail.sh");
+    commit_all(&repo, "hold second check after first passes");
+    let Some(id) = register_project(&mut instance.client(), "interrupted", "Lantern", &repo) else {
+        return;
+    };
+    let run = start_run(&instance, id);
+    let marker = ready(&second);
+    if stop {
+        assert!(instance.stop().success());
+        instance.spawn();
+    } else {
+        fs::write(repo.join("greeting"), "Changed").unwrap();
+        commit_all(&repo, "move HEAD while checking");
+        fs::remove_file(marker).unwrap();
+        let err = run_reply(run)
+            .error
+            .expect("moved HEAD must refuse the run");
+        assert!(err.message.contains("HEAD changed"), "{err:?}");
+    }
+    let snap = instance
+        .client()
+        .call("GoalTreeGet", json!({"project_id":id}))
+        .unwrap();
+    assert!(snap["last_run"].is_null());
+    for leaf in ["L1.1", "L1.2"] {
+        let check = &snap["nodes"][leaf]["checks"][0];
+        assert!(
+            check["result"].is_null(),
+            "partial result for {leaf}: {check}"
+        );
+        assert_eq!(check["status"], "not_run");
+    }
+    assert!(instance.stop().success());
+}
+
+#[test]
+fn moving_head_during_run_discards_even_completed_checks() {
+    interrupted_run(false);
+}
+
+#[test]
+fn stopping_daemon_during_run_discards_even_completed_checks() {
+    interrupted_run(true);
 }
 
 /// Statement 3: Done is derived, never typed in; a leaf is done when its checks

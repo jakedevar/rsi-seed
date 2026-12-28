@@ -286,7 +286,6 @@ async fn handle_run(daemon: &Arc<Daemon>, params: GoalTreeProjectParams) -> Resu
     let started_at = Utc::now();
     let mut regressed = Vec::new();
 
-    let _permit = daemon.jobs.goal_permit(&daemon.shutdown).await?;
     let mut source = None;
     for leaf in tree.leaves() {
         let entry = stored.leaves.entry(leaf.id.clone()).or_default();
@@ -295,6 +294,7 @@ async fn handle_run(daemon: &Arc<Daemon>, params: GoalTreeProjectParams) -> Resu
         let mut previous = None;
         for check in &leaf.checks {
             if let GoalCheck::Machine(machine) = check {
+                let _permit = daemon.jobs.goal_permit(&daemon.shutdown).await?;
                 if source.is_none() {
                     source = Some(jobs::snapshot(daemon, &project_dir, &commit, &tree).await?);
                 }
