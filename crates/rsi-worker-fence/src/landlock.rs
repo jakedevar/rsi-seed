@@ -22,8 +22,9 @@
 //! kernel cannot enforce the ruleset completely (no Landlock, ABI below 3, a
 //! rule the kernel refuses). [`LandlockFence::confine_std`] /
 //! [`LandlockFence::confine_tokio`] install a `pre_exec` that sets
-//! `PR_SET_NO_NEW_PRIVS` and then calls `landlock_restrict_self`; if either
-//! fails the spawn fails, so the child never runs unfenced. The ruleset
+//! `PR_SET_NO_NEW_PRIVS`, calls `landlock_restrict_self` and installs the
+//! filter of `keys`; if any of them fails the spawn fails, so the child never
+//! runs unfenced. The ruleset
 //! descriptor is owned by the closure (an `Arc`), so it lives exactly as long
 //! as the command that will use it.
 //!
@@ -54,10 +55,14 @@
 //! Landlock's ptrace rule keeps a confined process from reading
 //! `/proc/<pid>/environ` of anything outside its domain (F8), which the canary
 //! checks.
-//! #9782: nor are the kernel's key calls (`keyctl`, `add_key`, `request_key`),
-//! and `/proc/keys` opens under the `/proc` grant.
+//! #9782: nor are the kernel's key calls, so `keys` refuses them with a filter
+//! installed right after the ruleset. `/proc/keys` and `/proc/key-users` stay
+//! readable under the `/proc` grant: a rule cannot leave a file out. They show
+//! names and sizes of keys, never what a key holds.
 
 mod git_process;
+#[cfg(target_os = "linux")]
+mod keys;
 pub use git_process::restrict_git_process;
 
 use std::path::PathBuf;
@@ -322,8 +327,9 @@ mod linux {
     pub(super) const CREATE_RULESET_VERSION: u32 = 1;
     pub(super) const RULE_PATH_BENEATH: u32 = 1;
 
-    /// The `pre_exec` body: no new privileges, then the ruleset. Only raw,
-    /// async-signal-safe system calls; never allocates.
+    /// The `pre_exec` body: no new privileges, the ruleset, then the filter
+    /// against the kernel's key calls. Only raw, async-signal-safe system
+    /// calls; never allocates.
     pub(super) fn restrict(ruleset: &std::os::fd::OwnedFd) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         // SAFETY: plain system calls on an owned, open descriptor.
@@ -335,7 +341,7 @@ mod linux {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        Ok(())
+        super::keys::refuse()
     }
 
     pub(super) fn to_helper_fd(ruleset: &std::os::fd::OwnedFd) -> std::io::Result<()> {
@@ -452,6 +458,17 @@ fn unsupported(detail: String) -> FenceError {
         "{}: {detail}",
         rsi_common::worker_fs_isolation::REASON_UNSUPPORTED
     ))
+}
+
+/// #9782: a fence needs the filter of [`keys`] too. A command it could not be
+/// installed on fails to start; this says why before one is tried.
+#[cfg(target_os = "linux")]
+fn require_key_filter() -> Result<(), FenceError> {
+    keys::can_refuse().map_err(|error| {
+        unsupported(format!(
+            "the kernel cannot install the system call filter that refuses its key calls ({error}); it needs CONFIG_SECCOMP_FILTER on x86_64 or aarch64"
+        ))
+    })
 }
 
 /// One new ruleset that handles `handled_fs` and, when it is not zero,
@@ -716,6 +733,7 @@ impl LandlockFence {
                 "Landlock ABI {abi} cannot deny truncation (ABI {MIN_ABI} or newer is required)"
             )));
         }
+        require_key_filter()?;
         let mut handled = linux::READ | linux::WRITE;
         if abi >= linux::IOCTL_DEV_MIN_ABI {
             handled |= linux::IOCTL_DEV;
@@ -813,6 +831,7 @@ impl LandlockFence {
                 MIN_ABI
             )));
         }
+        require_key_filter()?;
         let mut handled = linux::READ | linux::WRITE;
         if abi >= linux::IOCTL_DEV_MIN_ABI {
             handled |= linux::IOCTL_DEV;
@@ -1762,6 +1781,10 @@ mod tests {
                 |()| 0,
             ));
         }
+        if rsi_common::identity::env_var_os("SEED_FENCE_TEST_KEYS").is_some() {
+            let refused = replaced_grant_tests::own_keyring_errno() == nix::libc::EACCES;
+            std::process::exit(if refused { 0 } else { 96 });
+        }
         if rsi_common::identity::env_var_os("SEED_FENCE_TEST_HELPER").is_none() {
             return;
         }
@@ -1855,7 +1878,8 @@ mod tests {
             String::new()
         };
         let payload = format!(
-            "{pty}cat '{}' >/dev/null && ! cat '{}' 2>/dev/null && [ ! -e /proc/self/fd/200 ] && echo ok > '{}'",
+            "{pty}SEED_FENCE_TEST_KEYS=1 '{}' --exact landlock::tests::exec_helper_entry --test-threads=1 && cat '{}' >/dev/null && ! cat '{}' 2>/dev/null && [ ! -e /proc/self/fd/200 ] && echo ok > '{}'",
+            test_binary.display(),
             inside.join("file").display(),
             outside.join("secret").display(),
             inside.join("result").display()
