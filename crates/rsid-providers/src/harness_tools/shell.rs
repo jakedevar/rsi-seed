@@ -292,6 +292,9 @@ pub fn scoped_shell_command(
         cmd.env(key, value);
     }
     cmd.envs(shell_level);
+    if fenced.is_some() {
+        cmd.env_remove("SSH_AUTH_SOCK");
+    }
     if let (Some(session_id), Some(_)) = (identity.session_id, &identity.execution_scratch) {
         let git_env = env
             .iter()

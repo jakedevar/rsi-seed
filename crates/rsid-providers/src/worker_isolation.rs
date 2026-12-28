@@ -1562,6 +1562,7 @@ impl FencePlan {
                 *cmd = child;
             }
         }
+        cmd.env_remove("SSH_AUTH_SOCK");
         state::record_confined(inputs.session);
         state::record_fence_build(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         tracing::info!(
