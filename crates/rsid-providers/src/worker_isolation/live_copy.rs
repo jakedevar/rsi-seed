@@ -1,11 +1,6 @@
-//! The login copies of this daemon's live fenced runs (hub #9750).
-//!
-//! The launch seed writes a run's copy and records it here: the session, the
-//! operator's login it came from and the directory the daemon made for it.
-//! Only those copies are renewed, and only from that provider's login, so
-//! nothing a session writes in its sandbox decides what the daemon writes.
-//! The copies go when the run ends; what a killed daemon left goes at the next
-//! start, by the daemon's fixed names.
+//! The login copies of this daemon's live fenced runs (hub #9750). A launch
+//! records its copy here; only recorded copies are renewed, each from its own
+//! provider's login, so nothing in a sandbox decides what is written.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,19 +21,12 @@ pub(crate) enum Source {
     Agy(PathBuf),
 }
 
-const CLAUDE: &[&str] = &[SCRATCH_NAME, claude_config::DIR_NAME];
-const CODEX: &[&str] = &[SCRATCH_NAME, codex_home::DIR_NAME];
-const AGY: &[&str] = &[
-    SCRATCH_NAME,
-    agy_home::DIR_NAME,
-    agy_home::GEMINI_DIR,
-    agy_home::CLI_DIR,
-];
-/// Where each provider's copy is below a sandbox.
+/// Where each provider's copy is below a sandbox: Claude, Codex, Antigravity.
+#[rustfmt::skip]
 const COPIES: [(&[&str], &str); 3] = [
-    (CLAUDE, claude_config::CREDENTIALS),
-    (CODEX, codex_home::AUTH),
-    (AGY, agy_home::TOKEN),
+    (&[SCRATCH_NAME, claude_config::DIR_NAME], claude_config::CREDENTIALS),
+    (&[SCRATCH_NAME, codex_home::DIR_NAME], codex_home::AUTH),
+    (&[SCRATCH_NAME, agy_home::DIR_NAME, agy_home::GEMINI_DIR, agy_home::CLI_DIR], agy_home::TOKEN),
 ];
 
 impl Source {
@@ -130,14 +118,12 @@ pub(crate) fn add_launch_home(session: Option<Uuid>, home: &Path) {
     }
 }
 
-/// Remove the copy, a half-written one and the seed marker from the directory
+/// Remove the copy, half-written ones and the seed marker from the directory
 /// `names` below `root`, never through a symlink.
 fn remove_in(root: &Path, names: &[&str], copy: &str) -> Result<(), String> {
     let Some(dir) = fs::open_existing(root, names)? else {
         return Ok(());
     };
-    dir.remove(copy)?;
-    dir.remove(SEEDED_MARKER)?;
     // Listed by path; each removal goes through the descriptor above.
     let path = names
         .iter()
@@ -146,7 +132,7 @@ fn remove_in(root: &Path, names: &[&str], copy: &str) -> Result<(), String> {
     for entry in std::fs::read_dir(&path).map_err(|error| format!("{}: {error}", path.display()))? {
         let entry = entry.map_err(|error| format!("{}: {error}", path.display()))?;
         if let Some(name) = entry.file_name().to_str()
-            && name.starts_with(&staged)
+            && (name == copy || name == SEEDED_MARKER || name.starts_with(&staged))
         {
             dir.remove(name)?;
         }
@@ -205,20 +191,16 @@ fn renew() {
 /// launch homes, whatever their session's state. Called at start-up, before
 /// any run of this daemon exists.
 pub fn remove_left_copies(sandboxes: &Path) {
-    let remove = |root: &Path, names: &[&str], copy: &str| {
+    let remove = |root: PathBuf, names: &[&str], copy: &str| {
+        let root = root.as_path();
         if let Err(detail) = remove_in(root, names, copy) {
             tracing::warn!(root = %root.display(), %detail, "a login copy was not removed");
         }
     };
-    let entries = |dir: &Path| {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-    };
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
     for sandbox in entries(sandboxes) {
         for (names, copy) in COPIES {
-            remove(&sandbox.path(), names, copy);
+            remove(sandbox.path(), names, copy);
         }
     }
     let Some(anchors) = super::anchors() else {
@@ -231,10 +213,10 @@ pub fn remove_left_copies(sandboxes: &Path) {
         for home in entries(&state.join("turns")) {
             let name = home.file_name();
             if name
-                .to_str()
-                .is_some_and(|name| name.starts_with(codex_home::LAUNCH_PREFIX))
+                .to_string_lossy()
+                .starts_with(codex_home::LAUNCH_PREFIX)
             {
-                remove(&home.path(), &[], codex_home::AUTH);
+                remove(home.path(), &[], codex_home::AUTH);
             }
         }
     }

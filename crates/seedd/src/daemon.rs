@@ -433,22 +433,12 @@ impl Daemon {
 const LOGIN_SWEEP_INTERVAL_ENV: &str = "SEED_LOGIN_SWEEP_INTERVAL_SECS";
 
 fn login_sweep_interval() -> Res<Duration> {
-    let limit = rsid_providers::worker_isolation::SWEEP_INTERVAL;
-    let Some(value) = std::env::var_os(LOGIN_SWEEP_INTERVAL_ENV) else {
-        return Ok(limit);
-    };
-    value
-        .to_str()
-        .and_then(|text| text.parse().ok())
-        .filter(|secs| (1..=limit.as_secs()).contains(secs))
-        .map(Duration::from_secs)
-        .ok_or_else(|| {
-            format!(
-                "{LOGIN_SWEEP_INTERVAL_ENV} must be a number of seconds from 1 to {}",
-                limit.as_secs()
-            )
-            .into()
-        })
+    let max = rsid_providers::worker_isolation::SWEEP_INTERVAL.as_secs();
+    let value = std::env::var(LOGIN_SWEEP_INTERVAL_ENV).unwrap_or_else(|_| max.to_string());
+    match value.parse() {
+        Ok(secs) if (1..=max).contains(&secs) => Ok(Duration::from_secs(secs)),
+        _ => Err(format!("{LOGIN_SWEEP_INTERVAL_ENV} must be 1 to {max} seconds").into()),
+    }
 }
 
 /// Start, run start-up recovery before binding the socket, serve until a

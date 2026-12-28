@@ -5,11 +5,10 @@
 //! daemon only reads it, with Apple's `security`; the secret stays in a pipe
 //! and in memory, never in an argument, a log or an error.
 
-use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::claude_config::{Login, Master, access_only};
 
@@ -53,41 +52,26 @@ fn read_item(
     account: &str,
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
-    let mut child = Command::new(program)
+    let child = Command::new(program)
         .args(["find-generic-password", "-s", service, "-a", account, "-w"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("security did not start: {error}"))?;
-    let (send, output) = mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let read = stdout.read_to_end(&mut bytes).map(|_| bytes);
-            let _ = send.send(read);
-        });
-    }
-    let end = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("security did not answer within {timeout:?}"));
-            }
-        }
+    let pid = nix::unistd::Pid::from_raw(child.id().cast_signed());
+    let (send, answer) = mpsc::channel();
+    let waiter = std::thread::spawn(move || send.send(child.wait_with_output()));
+    let Ok(output) = answer.recv_timeout(timeout) else {
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        let _ = waiter.join();
+        return Err(format!("security did not answer within {timeout:?}"));
     };
-    match status.code() {
-        Some(0) => match output.recv_timeout(Duration::from_secs(1)) {
-            Ok(Ok(bytes)) => Ok(Some(bytes)),
-            _ => Err("security's answer could not be read".into()),
-        },
+    let output = output.map_err(|error| format!("security's answer: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(output.stdout)),
         Some(NOT_FOUND) => Ok(None),
-        Some(code) => Err(format!("security was refused (exit status {code})")),
-        None => Err("security was stopped by a signal".into()),
+        code => Err(format!("security was refused (exit status {code:?})")),
     }
 }
 
@@ -208,7 +192,7 @@ mod tests {
     fn a_refusal_a_time_out_or_broken_content_leaves_the_file_and_says_why() {
         let old = login("file-access", 1_000);
         for (body, why) in [
-            ("exit 36", "exit status 36"),
+            ("exit 36", "exit status Some(36)"),
             ("exec sleep 30", "did not answer"),
             ("echo 'secret-but-not-a-login'", "not JSON"),
             ("echo '{}'", "no Claude login"),
