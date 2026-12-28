@@ -251,6 +251,21 @@ pub fn claude_fallback_chain_for(model: Option<&str>, chain: &[String]) -> Vec<S
         .collect()
 }
 
+/// The Seed tool server's arguments, the same under every provider. A session
+/// with a scratch directory names the file there that keeps why the server
+/// refused to start.
+pub(crate) fn seed_agent_mcp_args(config: &LaunchConfig) -> Vec<String> {
+    use rsi_common::identity;
+
+    let mut args = vec!["--seed".to_string()];
+    if let Some(scratch) = &config.execution_scratch {
+        let record = scratch.temp().join(identity::REFUSAL_RECORD_FILENAME);
+        args.push(identity::REFUSAL_RECORD_ARG.to_string());
+        args.push(record.to_string_lossy().into_owned());
+    }
+    args
+}
+
 /// The `seed-agent-mcp` binary installed next to the running daemon.
 fn daemon_sibling_agent_mcp_path() -> Option<PathBuf> {
     std::env::current_exe()
@@ -977,12 +992,12 @@ impl ClaudeClient {
         // #8739: the CLI exits at start unless its permission prompt tool is listed, so the launch asks for it by argument.
         // #9635: Seed launches register under `identity::MCP_SERVER_NAME` ("seed-agent") with `args: ["--seed"]`.
         let server_name = mcp_server_name(config);
-        let args: &[&str] = if config.seed_agent_tools {
-            &["--seed"]
+        let args = if config.seed_agent_tools {
+            seed_agent_mcp_args(config)
         } else if hook_ask_tool {
-            &[rsi_common::hook_ask::GATEWAY_ARG]
+            vec![rsi_common::hook_ask::GATEWAY_ARG.to_string()]
         } else {
-            &[]
+            Vec::new()
         };
         Some(
             serde_json::json!({

@@ -2112,6 +2112,36 @@ async fn run_turn(
         MonitorBreakReason::StreamClosed
     };
 
+    // The provider has stopped, so a tool server that refused has said why.
+    if let Some(line) = session
+        .sandbox_root
+        .as_deref()
+        .and_then(|root| crate::tool_server::take_refusal(Path::new(root)))
+    {
+        sequence += 1;
+        let _ = daemon
+            .persistence
+            .insert_event(ConversationEvent {
+                id: 0,
+                session_id,
+                sequence,
+                event_type: EventType::System,
+                role: None,
+                content: format!(
+                    "[{}] tool server {}: {line}",
+                    rsi_common::identity::DAEMON_BINARY,
+                    rsi_common::identity::MCP_SERVER_NAME,
+                ),
+                tool_name: None,
+                tool_input: None,
+                created_at: chrono::Utc::now(),
+                offload_id: None,
+                tool_use_id: None,
+                metadata: None,
+            })
+            .await;
+    }
+
     if let Err(error) = daemon.persistence.barrier().await {
         unc(daemon, msg_id).await;
         let _ = preserve(daemon, session_id, inv, error.to_string()).await;

@@ -675,7 +675,10 @@ impl CodexClient {
                     cmd.arg("-c")
                         .arg(format!("mcp_servers.{server}.command={mcp_path:?}"))
                         .arg("-c")
-                        .arg(format!("mcp_servers.{server}.args=[\"--seed\"]"))
+                        .arg(format!(
+                            "mcp_servers.{server}.args={}",
+                            serde_json::json!(crate::claude::seed_agent_mcp_args(config))
+                        ))
                         .arg("-c")
                         .arg(format!(
                             "mcp_servers.{server}.default_tools_approval_mode=\"approve\""
