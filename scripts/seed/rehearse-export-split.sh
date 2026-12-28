@@ -402,9 +402,10 @@ clear_owned_marker() {
 }
 
 # #1649: private scratch directory, optional sibling staging dir, and publish-owned dir; always cleaned on exit.
-# #1654: create scratch and cargo verification staging under physical /tmp (never caller TMPDIR) with strict symlink checks.
-[ -d /tmp ] || die "system temp directory /tmp does not exist"
-sys_tmp_root=$(cd /tmp && pwd -P)
+# Create scratch under the physical temporary directory with strict symlink checks.
+temp_base=${TMPDIR:-/tmp}
+[ -d "$temp_base" ] || die "temporary directory does not exist: $temp_base"
+sys_tmp_root=$(cd "$temp_base" && pwd -P)
 [ -n "$sys_tmp_root" ] && [ ! -L "$sys_tmp_root" ] && [ -d "$sys_tmp_root" ] \
     || die "system temp root is not a valid non-symlink directory: $sys_tmp_root"
 is_strict_symlink_free_path "$sys_tmp_root" \

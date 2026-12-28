@@ -400,9 +400,10 @@ clear_owned_marker() {
 }
 
 # #9592: private scratch directory and optional same-filesystem sibling staging dir; always removed on exit.
-# #1653: create scratch and cargo verification staging under physical /tmp (never caller TMPDIR) and validate raw mktemp output before resolution or stamping.
-[ -d /tmp ] || die "system temp directory /tmp does not exist"
-sys_tmp_root=$(cd /tmp && pwd -P)
+# Create scratch under the physical temporary directory and validate mktemp output.
+temp_base=${TMPDIR:-/tmp}
+[ -d "$temp_base" ] || die "temporary directory does not exist: $temp_base"
+sys_tmp_root=$(cd "$temp_base" && pwd -P)
 [ -n "$sys_tmp_root" ] && [ ! -L "$sys_tmp_root" ] && [ -d "$sys_tmp_root" ] \
     || die "system temp root is not a valid non-symlink directory: $sys_tmp_root"
 is_strict_symlink_free_path "$sys_tmp_root" \
@@ -1685,7 +1686,7 @@ run_verify_cargo_check() {
         || die "refusing to run cargo check: workspace ownership marker mismatch: $check_ws"
     # #1654: refuse staged cargo check if any ancestor up to / carries .cargo/config.toml or .cargo/config.
     verify_no_ancestor_cargo_config "$check_ws"
-    # #1653: run cargo inside the staged workspace under physical /tmp with ./Cargo.toml so no caller config leaks in.
+    # Run cargo in the staged workspace with ./Cargo.toml so no caller config leaks in.
     (cd "$check_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$check_target" cargo check \
         --workspace --all-targets --offline --locked \
         --manifest-path ./Cargo.toml) \
@@ -1710,7 +1711,7 @@ run_verify_cargo_test() {
         || die "refusing to run cargo test: workspace ownership marker mismatch: $test_ws"
     # #1654: refuse staged cargo test if any ancestor up to / carries .cargo/config.toml or .cargo/config.
     verify_no_ancestor_cargo_config "$test_ws"
-    # #1653: run cargo inside the staged workspace under physical /tmp with ./Cargo.toml so no caller config leaks in.
+    # Run cargo in the staged workspace with ./Cargo.toml so no caller config leaks in.
     (cd "$test_ws" && env -u GIT_PAGER -u PAGER CARGO_TARGET_DIR="$test_target" cargo test \
         --workspace --lib --offline --locked \
         --manifest-path ./Cargo.toml) \
