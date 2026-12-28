@@ -128,8 +128,10 @@ seed goal run
 seed goal show --out goals.html
 ```
 
-Open the file locally and select a node to inspect its checks. Run
-`seed goal answer L2 --text "Your response"` to approve, or add `--reject`.
+Open the file locally and select a node to inspect its checks. Copy the full
+commit ID from the page or status output. To approve, run
+`seed goal answer L2 --commit <full-id> --text "Your response"`. Add `--reject`
+to reject. If HEAD has moved, review the new commit before answering.
 Use `--question` with the exact wording if a leaf asks several questions.
 All checks, including approvals, apply to the current commit. Commit a
 repair, run the checks again and regenerate the page to see the new results.

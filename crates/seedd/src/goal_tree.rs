@@ -376,7 +376,19 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
     let _guard = lock.lock().await;
 
     let (project, project_dir) = resolve_project(daemon, params.project_id).await?;
-    let (commit, tree) = jobs::read_tree(daemon, &project_dir).await?;
+    if !jobs::object_id(&params.commit) {
+        return Err(DaemonError::InvalidParam(
+            "expected the full displayed commit ID".into(),
+        ));
+    }
+    let commit = jobs::head(daemon, &project_dir).await?;
+    if commit != params.commit {
+        return Err(DaemonError::InvalidParam(format!(
+            "answer is for {}, project HEAD is {commit}. Review the new commit before answering",
+            params.commit
+        )));
+    }
+    let tree = jobs::read_tree_at(daemon, &project_dir, &commit).await?;
     let Some(leaf) = tree.find_leaf(&params.leaf_id) else {
         return Err(refusal(
             ERR_GOAL_TREE_LEAF_NOT_FOUND,
@@ -438,7 +450,11 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
     let entry = stored.leaves.entry(leaf.id.clone()).or_default();
     let mut regressed = Vec::new();
     if !recorded.approved
-        && let Some(old) = entry.human_answers.get(matched_question)
+        && let Some(old) = entry
+            .human_answers
+            .iter()
+            .rev()
+            .find(|a| a.question == matched_question)
         && old.approved
     {
         regressed.push(regression(
@@ -450,9 +466,7 @@ async fn handle_answer(daemon: &Daemon, params: GoalTreeAnswerParams) -> Result<
             vec![matched_question.to_string()],
         ));
     }
-    entry
-        .human_answers
-        .insert(matched_question.to_string(), recorded.clone());
+    entry.human_answers.push(recorded.clone());
     for ev in &regressed {
         stored.push_event(ev.clone());
     }

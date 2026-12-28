@@ -40,7 +40,7 @@ usage:
       Read and validate the project's .seed/goal-tree.json and show derived node status.
   seed goal run [--project <name-or-id>]
       Run every leaf's machine checks as bounded jobs at the project's current commit.
-  seed goal answer [--project <name-or-id>] <leaf-id> --text <TEXT|-> [--question <TEXT>] [--reject]
+  seed goal answer [--project <name-or-id>] <leaf-id> --commit <full-id> --text <TEXT|-> [--question <TEXT>] [--reject]
       Operator-only: record your answer to a human question leaf with your words and time.
   seed goal show [--project <name-or-id>] [--out <PATH>]
       Produce one self-contained offline HTML page for the tree and latest results.

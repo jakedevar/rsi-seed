@@ -81,17 +81,22 @@ pub(super) async fn head(daemon: &Daemon, dir: &Path) -> Result<String> {
     Ok(id.to_owned())
 }
 
-fn object_id(id: &str) -> bool {
+pub(super) fn object_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(super) async fn read_tree(daemon: &Daemon, dir: &Path) -> Result<(String, GoalTree)> {
     let commit = head(daemon, dir).await?;
+    let tree = read_tree_at(daemon, dir, &commit).await?;
+    Ok((commit, tree))
+}
+
+pub(super) async fn read_tree_at(daemon: &Daemon, dir: &Path, commit: &str) -> Result<GoalTree> {
     let path = &POLICY.tree_path;
     let listing = git(
         daemon,
         dir,
-        &["ls-tree", "-z", "--full-tree", &commit, "--", path],
+        &["ls-tree", "-z", "--full-tree", commit, "--", path],
         None,
         POLICY.tail_bytes,
     )
@@ -116,7 +121,7 @@ pub(super) async fn read_tree(daemon: &Daemon, dir: &Path) -> Result<(String, Go
     let raw = std::str::from_utf8(&bytes).map_err(|_| invalid(format!("{path} must be UTF-8")))?;
     let tree =
         parse_and_validate_goal_tree(raw).map_err(|err| invalid_tree_refusal(err.problems))?;
-    Ok((commit, tree))
+    Ok(tree)
 }
 
 fn private_dir() -> Result<TempDir> {

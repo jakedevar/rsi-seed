@@ -34,6 +34,7 @@ pub enum GoalCommand {
     Answer {
         project: Option<String>,
         leaf_id: String,
+        commit: String,
         text: AnswerText,
         approved: bool,
         question: Option<String>,
@@ -115,6 +116,7 @@ fn parse_show(args: &[String]) -> Result<GoalCommand, String> {
 fn parse_answer(args: &[String]) -> Result<GoalCommand, String> {
     let mut project = None;
     let mut leaf_id = None;
+    let mut commit = None;
     let mut text = None;
     let mut approved = true;
     let mut question = None;
@@ -123,6 +125,8 @@ fn parse_answer(args: &[String]) -> Result<GoalCommand, String> {
         match arg.as_str() {
             "--project" if project.is_some() => return Err("`--project` is given twice".into()),
             "--project" => project = Some(value_of("--project", &mut rest)?.to_string()),
+            "--commit" if commit.is_some() => return Err("`--commit` is given twice".into()),
+            "--commit" => commit = Some(value_of("--commit", &mut rest)?.to_owned()),
             "--text" if text.is_some() => return Err("`--text` is given twice".into()),
             "--text" => {
                 text = Some(match value_of("--text", &mut rest)? {
@@ -149,6 +153,7 @@ fn parse_answer(args: &[String]) -> Result<GoalCommand, String> {
     Ok(GoalCommand::Answer {
         project,
         leaf_id,
+        commit: commit.ok_or("missing `--commit <full-id>` from goal status or show")?,
         text,
         approved,
         question,
@@ -240,13 +245,13 @@ fn printable(text: &str) -> String {
 }
 
 fn print_snapshot_summary(snap: &GoalTreeSnapshot) {
-    let short = &snap.commit[..snap.commit.len().min(10)];
+    let commit = &snap.commit;
     let root_status = snap
         .nodes
         .get(&snap.tree.goal.id)
         .map_or("unknown", |n| n.status.label());
     println!(
-        "{} ({}) · commit {short} · {} ({} passing, {} failing, {} not run, {} waiting for you)",
+        "{} ({}) · commit {commit} · {} ({} passing, {} failing, {} not run, {} waiting for you)",
         printable(&snap.tree.project),
         snap.tree.goal.id,
         root_status,
@@ -330,6 +335,7 @@ async fn run_in(
         }
         GoalCommand::Answer {
             leaf_id,
+            commit,
             text,
             approved,
             question,
@@ -350,6 +356,7 @@ async fn run_in(
                 .goal_tree_answer(&GoalTreeAnswerParams {
                     project_id,
                     leaf_id,
+                    commit,
                     answer,
                     approved,
                     question,
@@ -411,6 +418,11 @@ mod tests {
     #[test]
     fn parses_all_goal_subcommands() {
         assert!(parse(&s(&["other"])).is_none());
+        assert!(
+            parse(&s(&["goal", "answer", "L2.1", "--text", "yes"]))
+                .unwrap()
+                .is_err()
+        );
         assert_eq!(
             parse(&s(&["goal", "run", "--project", "Lantern"]))
                 .unwrap()
@@ -429,12 +441,21 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(&s(&["goal", "answer", "L2.1", "--text", "Looks great"]))
-                .unwrap()
-                .unwrap(),
+            parse(&s(&[
+                "goal",
+                "answer",
+                "L2.1",
+                "--commit",
+                "abc",
+                "--text",
+                "Looks great"
+            ]))
+            .unwrap()
+            .unwrap(),
             GoalCommand::Answer {
                 project: None,
                 leaf_id: "L2.1".into(),
+                commit: "abc".into(),
                 text: AnswerText::Given("Looks great".into()),
                 approved: true,
                 question: None,
@@ -458,6 +479,7 @@ mod tests {
         let cmd = GoalCommand::Answer {
             project: Some("Lantern".into()),
             leaf_id: "L2.1".into(),
+            commit: "abc".into(),
             text: AnswerText::Given("Bypass".into()),
             approved: true,
             question: None,

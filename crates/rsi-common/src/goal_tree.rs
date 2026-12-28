@@ -707,7 +707,7 @@ pub struct StoredLeafState {
     #[serde(default)]
     pub machine_checks: BTreeMap<String, MachineCheckResult>,
     #[serde(default)]
-    pub human_answers: BTreeMap<String, HumanCheckAnswer>,
+    pub human_answers: Vec<HumanCheckAnswer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,8 +895,12 @@ pub fn derive_leaf_checks(
             }
             GoalCheck::Human(h) => {
                 let answer = stored_leaf
-                    .and_then(|s| s.human_answers.get(&h.question))
-                    .filter(|a| a.commit == current_commit)
+                    .and_then(|s| {
+                        s.human_answers
+                            .iter()
+                            .rev()
+                            .find(|a| a.question == h.question && a.commit == current_commit)
+                    })
                     .cloned();
                 let status = match &answer {
                     Some(ans) if ans.approved => GoalStatus::Passing,
@@ -1045,6 +1049,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalTreeAnswerParams {
+    pub commit: String,
     pub project_id: Uuid,
     pub leaf_id: String,
     pub answer: String,
@@ -1193,16 +1198,13 @@ mod tests {
             .entry("L1.2".into())
             .or_default()
             .human_answers
-            .insert(
-                "Does the greeting read well?".into(),
-                HumanCheckAnswer {
-                    question: "Does the greeting read well?".into(),
-                    approved: true,
-                    answer: "Yes".into(),
-                    answered_at: Utc::now(),
-                    commit: "c1".into(),
-                },
-            );
+            .push(HumanCheckAnswer {
+                question: "Does the greeting read well?".into(),
+                approved: true,
+                answer: "Yes".into(),
+                answered_at: Utc::now(),
+                commit: "c1".into(),
+            });
         let s2 = derive_snapshot(
             pid,
             "Lantern".into(),

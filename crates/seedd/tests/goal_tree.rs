@@ -571,6 +571,7 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
             json!({
                 "project_id": project_id,
                 "leaf_id": "L2.1",
+                "commit": commit2,
                 "answer": "Looks clear."
             }),
         )
@@ -632,6 +633,69 @@ fn s3_done_is_derived_never_typed_in_and_regression_emits_event() {
     assert!(instance.stop().success());
 }
 
+#[test]
+fn answer_must_name_the_commit_the_operator_saw() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "seen");
+    let mut client = instance.client();
+    let (repo, seen) = make_lantern_repo(&instance.work, "Lantern", None);
+    let Some(id) = register_project(&mut client, "seen", "Lantern", &repo) else {
+        return;
+    };
+    fs::write(repo.join("greeting"), "Changed").unwrap();
+    let now = commit_all(&repo, "change the greeting");
+    let mut params = json!({"project_id":id, "leaf_id":"L2.1", "answer":"Yes", "commit":seen});
+    let err = client.call("GoalTreeAnswer", params.clone()).unwrap_err();
+    assert!(
+        err.message.contains(&seen) && err.message.contains(&now),
+        "{err:?}"
+    );
+    params.as_object_mut().unwrap().remove("commit");
+    assert!(client.call("GoalTreeAnswer", params).is_err());
+    let snap = client
+        .call("GoalTreeGet", json!({"project_id":id}))
+        .unwrap();
+    assert_eq!(snap["nodes"]["L2.1"]["status"], "waiting");
+    assert!(instance.stop().success());
+}
+
+#[test]
+fn newer_answers_keep_the_operators_words_and_time() {
+    let tmp = disk_scratch();
+    let mut instance = Instance::start(&tmp.path().canonicalize().unwrap(), "history");
+    let mut client = instance.client();
+    let (repo, first) = make_lantern_repo(&instance.work, "Lantern", None);
+    let Some(id) = register_project(&mut client, "history", "Lantern", &repo) else {
+        return;
+    };
+    let mut history = Vec::new();
+    for (words, approved) in [("Good", true), ("Too short", false), ("Much better", true)] {
+        if history.len() == 2 {
+            fs::write(repo.join("greeting"), "Hello there").unwrap();
+            commit_all(&repo, "revise greeting");
+        }
+        let response = client
+            .call(
+                "GoalTreeAnswer",
+                json!({
+                    "project_id":id, "leaf_id":"L2.1", "answer":words, "approved":approved,
+                    "commit":git(&repo, &["rev-parse","HEAD"])
+                }),
+            )
+            .unwrap();
+        let check = &response["snapshot"]["nodes"]["L2.1"]["checks"][0];
+        assert_eq!(check["answer"]["answer"], words);
+        assert_eq!(check["done"], approved);
+        history.push(response["answer"].clone());
+    }
+    assert_eq!(history[0]["commit"], first);
+    assert_ne!(history[2]["commit"], first);
+    assert!(instance.stop().success());
+    let path = instance.home.join("goal-trees").join(format!("{id}.json"));
+    let state: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(state["leaves"]["L2.1"]["human_answers"], json!(history));
+}
+
 /// Statement 4: A leaf whose check is a question to the user is settled only by
 /// the operator's answer, through an operator-only call, and the answer is
 /// recorded with his words and the time.
@@ -646,7 +710,7 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
     let mut instance = Instance::start(&base, "s4");
 
     let mut client = instance.client();
-    let (repo, _commit) = make_lantern_repo(&instance.work.join("lantern"), "Lantern", None);
+    let (repo, commit) = make_lantern_repo(&instance.work.join("lantern"), "Lantern", None);
     let Some(project_id) = register_project(
         &mut client,
         "s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time",
@@ -664,7 +728,7 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
 
     let answer_params = json!({
         "project_id": project_id,
-        "leaf_id": "L2.1",
+        "commit":commit, "leaf_id": "L2.1",
         "answer": "Attempted unauthorized settlement"
     });
 
@@ -812,7 +876,7 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
     let blank_err = client
         .call(
             "GoalTreeAnswer",
-            json!({ "project_id": project_id, "leaf_id": "L2.1", "answer": "   " }),
+            json!({ "project_id": project_id, "commit":commit, "leaf_id": "L2.1", "answer": "   " }),
         )
         .expect_err("blank answer must be refused");
     assert_eq!(blank_err.code, INVALID_PARAMS);
@@ -820,7 +884,7 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
     let wrong_leaf_err = client
         .call(
             "GoalTreeAnswer",
-            json!({ "project_id": project_id, "leaf_id": "L1.1", "answer": "Looks good" }),
+            json!({ "project_id": project_id, "commit":commit, "leaf_id": "L1.1", "answer": "Looks good" }),
         )
         .expect_err("machine-only leaf cannot be answered as human question");
     assert_eq!(
@@ -836,7 +900,7 @@ fn s4_question_leaf_is_settled_only_by_operator_call_recording_words_and_time() 
             "GoalTreeAnswer",
             json!({
                 "project_id": project_id,
-                "leaf_id": "L2.1",
+                "commit":commit, "leaf_id": "L2.1",
                 "answer": operator_words
             }),
         )
@@ -889,7 +953,7 @@ fn s5_produces_self_contained_offline_ipad_page_with_statuses_zoom_and_labels() 
     let mut instance = Instance::start(&base, "s5");
     let mut client = instance.client();
 
-    let (repo, _commit) = make_lantern_repo(&instance.work.join("lantern"), "Lantern", None);
+    let (repo, commit) = make_lantern_repo(&instance.work.join("lantern"), "Lantern", None);
     let Some(project_id) = register_project(
         &mut client,
         "s5_produces_self_contained_offline_ipad_page_with_statuses_zoom_and_labels",
@@ -966,7 +1030,7 @@ fn s5_produces_self_contained_offline_ipad_page_with_statuses_zoom_and_labels() 
             "GoalTreeAnswer",
             json!({
                 "project_id": project_id,
-                "leaf_id": "L2.1",
+                "commit":commit, "leaf_id": "L2.1",
                 "answer": hostile
             }),
         )

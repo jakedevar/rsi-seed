@@ -207,7 +207,7 @@ const GT=(()=>{
     const t=snap.tally;
     $("title").textContent=data.project+": goal tree";
     const subParts=[];
-    if(snap.commit)subParts.push("commit "+shortSha(snap.commit));
+    if(snap.commit)subParts.push("commit "+snap.commit);
     if(snap.last_run&&snap.last_run.finished_at)subParts.push("last run "+snap.last_run.finished_at);
     if(data.as_of)subParts.push(data.as_of);
     $("sub").textContent=subParts.join(" · ");
@@ -561,16 +561,13 @@ mod tests {
             .entry("L1.1".into())
             .or_default()
             .human_answers
-            .insert(
-                "Good?".into(),
-                HumanCheckAnswer {
-                    question: "Good?".into(),
-                    approved: true,
-                    answer: hostile.into(),
-                    answered_at: Utc::now(),
-                    commit: "abc123".into(),
-                },
-            );
+            .push(HumanCheckAnswer {
+                question: "Good?".into(),
+                approved: true,
+                answer: hostile.into(),
+                answered_at: Utc::now(),
+                commit: "abc123".into(),
+            });
         let snap = derive_snapshot(pid, "Lantern".into(), tree, &stored, "abc123".into(), &[]);
         let html = render_goal_tree_html(&snap);
         assert!(html.starts_with("<!doctype html>"));
