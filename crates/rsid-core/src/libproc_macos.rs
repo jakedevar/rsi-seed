@@ -617,7 +617,22 @@ pub struct ProcessSnapshot {
 /// # Errors
 /// The `errno` of `proc_pidinfo` (`ESRCH` exited, `EPERM` another user's).
 pub fn process_snapshot(pid: libc::pid_t) -> Result<ProcessSnapshot, i32> {
-    let info = pid_info::<libc::proc_bsdinfo>(pid)?;
+    snapshot_at(pid, 0)
+}
+
+/// [`process_snapshot`], but an exited process that nobody has reaped yet
+/// still answers, with `zombie` set (#9737). For a parent reading its own
+/// child: the pid cannot name another process until it is reaped.
+///
+/// # Errors
+/// As [`process_snapshot`]; `ESRCH` only once the pid is reaped.
+pub fn process_snapshot_including_zombie(pid: libc::pid_t) -> Result<ProcessSnapshot, i32> {
+    // `proc_pidinfo` searches the zombie list too when the argument is 1.
+    snapshot_at(pid, 1)
+}
+
+fn snapshot_at(pid: libc::pid_t, argument: u64) -> Result<ProcessSnapshot, i32> {
+    let info = pid_info_at::<libc::proc_bsdinfo>(pid, argument)?;
     Ok(ProcessSnapshot {
         ppid: libc::pid_t::try_from(info.pbi_ppid).unwrap_or(0),
         pgid: libc::pid_t::try_from(info.pbi_pgid).unwrap_or(0),
@@ -803,6 +818,26 @@ pub fn procargs_environment(record: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_zombie_inclusive_snapshot_answers_for_an_unreaped_child() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .process_group(0)
+            .spawn()
+            .expect("spawn child");
+        let pid = libc::pid_t::try_from(child.id()).expect("pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while process_snapshot(pid).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let zombie = process_snapshot_including_zombie(pid).expect("unreaped child");
+        assert!(zombie.zombie && zombie.started_micros > 0, "{zombie:?}");
+        assert_eq!(zombie.pgid, pid);
+        child.wait().expect("reap");
+        assert!(process_snapshot_including_zombie(pid).is_err_and(exited));
+    }
 
     #[test]
     fn pidpath_names_no_path_only_for_an_exit_or_an_unlinked_executable() {
