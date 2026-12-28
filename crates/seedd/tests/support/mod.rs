@@ -635,7 +635,7 @@ pub fn repository(dir: &Path) -> PathBuf {
 pub fn disk_scratch() -> tempfile::TempDir {
     let scratch = tempfile::Builder::new()
         .prefix("seedd-t-")
-        .tempdir_in("/var/tmp")
+        .tempdir_in(env!("CARGO_TARGET_DIR"))
         .expect("a scratch directory under /var/tmp");
     assert!(
         !on_memory_filesystem(scratch.path()),

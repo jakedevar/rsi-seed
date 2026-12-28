@@ -756,3 +756,111 @@ fn a_gitfile_names_the_directory_git_resolves() {
     let checkout = daemon_git::sync_scope(domain, || admission::check(&root, |_| Ok(()))).unwrap();
     assert_eq!(checkout.unwrap().0, root);
 }
+
+fn check_borrowed_objects(name: &str, quoted: bool, indirect: bool) {
+    if support::skip_if_already_seatbelt_confined("object alternates") {
+        return;
+    }
+    install_config_reader();
+    let scratch = disk_scratch();
+    let base = scratch.path().canonicalize().unwrap();
+    let dir = repository(&base.join("checkout"));
+    let domain = daemon_git::Domain::for_repository(&dir).unwrap();
+    let check = || daemon_git::sync_scope(domain.clone(), || admission::check(&dir, |_| Ok(())));
+    assert_eq!(check().unwrap().unwrap().0, dir);
+
+    // The only copy of HEAD is now in a stand-in old home.
+    let objects = dir.join(".git/objects");
+    let old = base.join(name);
+    std::fs::rename(&objects, &old).unwrap();
+    std::fs::write(old.join(["rsi", ".db"].concat()), "").unwrap();
+    std::fs::create_dir_all(objects.join("info")).unwrap();
+    let line = if quoted {
+        format!("\"{}\"", old.display())
+    } else {
+        old.display().to_string()
+    };
+    let source = if indirect {
+        let middle = dir.join(".git/middle/objects");
+        std::fs::create_dir_all(middle.join("info")).unwrap();
+        std::fs::write(objects.join("info/alternates"), "../middle/objects\n").unwrap();
+        middle
+    } else {
+        objects
+    };
+    // The old parser took the quotes literally and stripped trailing spaces.
+    std::fs::create_dir_all(source.join(line.trim_end())).unwrap();
+    std::fs::write(source.join("info/alternates"), format!("{line}\n")).unwrap();
+    let read = ["cat-file", "-e", "HEAD^{commit}"];
+    git(&dir, &read);
+    let confined = daemon_git::sync_scope(domain.clone(), || {
+        rsid_store::sandbox::git_worktree::git_command()
+            .current_dir(&dir)
+            .args(read)
+            .output()
+            .unwrap()
+    });
+    assert!(
+        !confined.status.success(),
+        "confined Git read the borrowed commit"
+    );
+    let denial = if cfg!(target_os = "linux") {
+        "Permission denied"
+    } else {
+        "Operation not permitted"
+    };
+    assert!(text(&confined.stderr).contains(denial), "{confined:?}");
+
+    let error = check().unwrap_err().to_string();
+    assert!(
+        error.contains("working_dir_is_old_harness_property"),
+        "{error}"
+    );
+}
+
+#[test]
+fn quoted_alternate() {
+    check_borrowed_objects("old", true, false);
+}
+
+#[test]
+fn trailing_space_alternate() {
+    check_borrowed_objects("old ", false, false);
+}
+
+#[test]
+fn plain_alternate() {
+    check_borrowed_objects("old", false, false);
+}
+
+#[test]
+fn indirect_alternate() {
+    check_borrowed_objects("old", true, true);
+}
+
+#[test]
+fn alternate_must_stay_in_the_repository() {
+    if support::skip_if_already_seatbelt_confined("external alternate") {
+        return;
+    }
+    install_config_reader();
+    let scratch = disk_scratch();
+    let dir = repository(&scratch.path().join("checkout"));
+    let domain = daemon_git::Domain::for_repository(&dir).unwrap();
+    let check = || daemon_git::sync_scope(domain.clone(), || admission::check(&dir, |_| Ok(())));
+    let file = dir.join(".git/objects/info/alternates");
+    let inside = dir.join(".git/other/objects");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::write(&file, "../other/objects\n").unwrap();
+    assert_eq!(check().unwrap().unwrap().0, dir);
+
+    let outside = scratch.path().join("outside");
+    std::fs::write(&file, format!("{}\n", outside.display())).unwrap();
+    for exists in [false, true] {
+        if exists {
+            std::fs::create_dir(&outside).unwrap();
+        }
+        let error = check().unwrap_err().to_string();
+        assert!(error.contains("repository_shape_refused"), "{error}");
+    }
+}
