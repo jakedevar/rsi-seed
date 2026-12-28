@@ -128,7 +128,6 @@ pub(super) async fn retry(
         sequence,
         wall_ms,
     } = ended;
-    tracing::warn!(?result, stop = ?session.stop_reason, provider = ?session.provider, "LOCAL entry");
     if !refused(session, result) || process.is_in_process() {
         return Retry::No;
     }

@@ -647,8 +647,11 @@ pub fn disk_scratch() -> tempfile::TempDir {
 // #1623: use canonical /private/var/tmp on macOS so scratch paths match canonical sandbox roots.
 #[cfg(not(target_os = "linux"))]
 pub fn disk_scratch() -> tempfile::TempDir {
-    let base = std::env::temp_dir().canonicalize().expect("TMPDIR"); // LOCAL ONLY, do not commit
-    let base = base.to_str().expect("utf-8");
+    let base = if cfg!(target_os = "macos") {
+        "/private/var/tmp"
+    } else {
+        "/var/tmp"
+    };
     let scratch = tempfile::Builder::new()
         .prefix("seedd-t-")
         .tempdir_in(base)

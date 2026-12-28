@@ -589,7 +589,7 @@ impl LandlockFence {
     }
 
     fn require_seatbelt() -> Result<(), FenceError> {
-        if cfg!(unix) || crate::seatbelt::available() { // LOCAL ONLY
+        if crate::seatbelt::available() {
             return Ok(());
         }
         Err(FenceError::Unsupported(seatbelt_unsupported(

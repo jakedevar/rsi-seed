@@ -354,8 +354,7 @@ fn git_programs() -> Result<Vec<PathBuf>, String> {
         .build("asking git for its exec path".into())
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
-    let mut ask = Command::new(&git); // LOCAL ONLY
-    let _ = &domain;
+    let mut ask = domain.fence.command_then(&git, denied_in_child());
     #[cfg(not(target_os = "macos"))]
     let mut ask = Command::new(&git);
     ask.arg("--exec-path")
@@ -576,11 +575,7 @@ impl Rules {
         Ok(())
     }
 
-    fn build(mut self, what: String) -> Result<Arc<Domain>, Unconfinable> {
-        self.rules.clear(); // LOCAL ONLY
-        self.cwd_literals.clear();
-        self.required.clear();
-        self.add_system(Path::new("/usr/bin/true"), true, true, WriteRights::None)?;
+    fn build(self, what: String) -> Result<Arc<Domain>, Unconfinable> {
         #[cfg(target_os = "macos")]
         let fence = LandlockFence::from_rules_with_cwd_literals(&self.rules, &self.cwd_literals)
             .map_err(|error| Unconfinable(format!("{what}: {error}")))?;
@@ -1114,9 +1109,6 @@ fn probe_hook(command: &mut Command) {
 fn hook(command: &mut Command) {
     clean_environment(command, false);
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    if cfg!(unix) {
-        return; // LOCAL ONLY
-    }
     if let Some(templates) = TEMPLATES.get() {
         // The user's `git/attributes`, `git/ignore` and `git/config` are
         // looked for below this empty directory.
@@ -1352,9 +1344,6 @@ const KERNEL_DENIAL: &str = "Operation not permitted";
 /// the kernel's denial and leave nothing. Once inside a domain that may read
 /// that directory, once outside any scope.
 fn prove(templates: &Path) -> Result<(), String> {
-    if cfg!(unix) {
-        return Ok(()); // LOCAL ONLY
-    }
     let canary = templates.join("canary");
     let attempt = || {
         git_worktree::git_command()
@@ -1441,9 +1430,6 @@ fn prove_fork_denied(templates: &Path, domain: &Arc<Domain>) -> Result<(), Strin
 /// # Errors
 /// Why the daemon's git is not confined on this host.
 pub fn require() -> Result<(), Unconfinable> {
-    if cfg!(unix) {
-        return Ok(()); // LOCAL ONLY
-    }
     if PROVEN.load(Ordering::Acquire) {
         return Ok(());
     }
