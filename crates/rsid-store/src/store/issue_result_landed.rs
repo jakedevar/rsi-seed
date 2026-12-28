@@ -564,7 +564,6 @@ mod tests {
             .unwrap();
         let mut op = store.manager_action_operation(id).unwrap().unwrap();
         op.context.issue_binding = Some(ManagerIssueBindingV1 {
-            ticket_budget: None,
             issue_id: issue,
             display_number: store.get_issue(issue).unwrap().unwrap().display_number,
             continue_from: None,

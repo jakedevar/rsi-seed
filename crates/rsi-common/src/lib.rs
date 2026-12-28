@@ -221,7 +221,6 @@ pub mod supervisor_restarts;
 pub mod systemd_run_compat;
 pub mod tag;
 pub mod target_pool;
-pub mod ticket_budget;
 pub mod todo_command_plan;
 pub mod todo_rpc_command;
 pub mod topology_agent;

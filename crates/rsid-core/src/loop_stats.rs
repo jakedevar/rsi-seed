@@ -771,18 +771,10 @@ static WARN_LIMIT: RateLimit = RateLimit::new();
 pub(crate) fn note_lock_hold(
     label: Label,
     held: Duration,
-    slowest_query: Option<crate::store_query::QueryTime>,
     mark: &crate::hold_usage::ThreadMark,
 ) {
     let usage = (held > DETAIL_HOLD).then(|| mark.usage_since());
-    report_hold(
-        &WARN_LIMIT,
-        process_clock_ms(),
-        label,
-        held,
-        slowest_query,
-        usage,
-    );
+    report_hold(&WARN_LIMIT, process_clock_ms(), label, held, usage);
 }
 
 pub const DETAIL_HOLD: Duration = Duration::from_secs(2);
@@ -796,7 +788,6 @@ fn report_hold(
     now_ms: u64,
     label: Label,
     held: Duration,
-    slowest_query: Option<crate::store_query::QueryTime>,
     usage: Option<crate::hold_usage::HoldUsage>,
 ) -> bool {
     let looped = current();
@@ -836,8 +827,6 @@ fn report_hold(
         held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
         pass_loop = looped.map_or("other", Loop::name),
         suppressed_since_last = suppressed,
-        query = slowest_query.map_or("none", |query| query.id.name()),
-        query_ms = slowest_query.map_or(0, |query| query.ms),
         thread_usage = usage.map(crate::hold_usage::HoldUsage::name),
         major_faults = usage.and_then(crate::hold_usage::HoldUsage::major_faults),
         blocks_read = usage.and_then(crate::hold_usage::HoldUsage::blocks_read),
@@ -1055,10 +1044,6 @@ mod tests {
             .finish();
         let limit = RateLimit::new();
         let slow = Duration::from_millis(1_500);
-        let query = Some(crate::store_query::QueryTime {
-            id: crate::store_query::QueryId::Q02TicketBudgetAncestry,
-            ms: 1_400,
-        });
         let (first, fast, second, later) = crate::test_tracing::with_default(subscriber, || {
             (
                 report_hold(
@@ -1066,7 +1051,6 @@ mod tests {
                     10,
                     Label::Explicit("test::slow_holder"),
                     slow,
-                    query,
                     None,
                 ),
                 report_hold(
@@ -1075,7 +1059,6 @@ mod tests {
                     Label::Explicit("test::fast_holder"),
                     Duration::from_millis(900),
                     None,
-                    None,
                 ),
                 report_hold(
                     &limit,
@@ -1083,14 +1066,12 @@ mod tests {
                     Label::Explicit("test::slow_holder"),
                     slow,
                     None,
-                    None,
                 ),
                 report_hold(
                     &limit,
                     60_100,
                     Label::Explicit("test::slow_holder"),
                     slow,
-                    None,
                     None,
                 ),
             )
@@ -1103,10 +1084,6 @@ mod tests {
         assert_eq!(captured.matches("store lock held over 1 s").count(), 2);
         assert!(captured.contains("holder=test::slow_holder"));
         assert!(captured.contains("suppressed_since_last=1"));
-        // The statement that dominated the hold is named by id and time only.
-        assert!(captured.contains("query=\"Q02\""), "{captured}");
-        assert!(captured.contains("query_ms=1400"), "{captured}");
-        assert!(captured.contains("query=\"none\""), "{captured}");
     }
 
     fn capture<R>(run: impl FnOnce() -> R) -> (R, String) {
@@ -1137,7 +1114,6 @@ mod tests {
                 10,
                 Label::Explicit("test::slow_holder"),
                 Duration::from_millis(3_000),
-                None,
                 Some(usage),
             )
         });
@@ -1162,7 +1138,6 @@ mod tests {
                 Label::Explicit("test::first"),
                 Duration::from_millis(1_500),
                 None,
-                None,
             );
             let short = report_hold(
                 &limit,
@@ -1170,14 +1145,12 @@ mod tests {
                 Label::Explicit("test::short"),
                 Duration::from_millis(1_500),
                 None,
-                None,
             );
             let long = report_hold(
                 &limit,
                 30,
                 Label::Explicit("test::very_slow"),
                 Duration::from_millis(8_100),
-                None,
                 None,
             );
             (first, short, long)

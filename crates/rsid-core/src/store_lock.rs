@@ -253,12 +253,7 @@ fn forget_holder(mutex: usize) {
     };
     // Charged after the table lock is released: the hold report may log.
     if let Some(entry) = released {
-        crate::loop_stats::note_lock_hold(
-            entry.label,
-            entry.since.elapsed(),
-            crate::store_query::end_hold(),
-            &entry.mark,
-        );
+        crate::loop_stats::note_lock_hold(entry.label, entry.since.elapsed(), &entry.mark);
     }
 }
 
@@ -300,10 +295,8 @@ fn table() -> std::sync::MutexGuard<'static, Vec<Held>> {
     HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Record a new hold; the statements of the previous hold are forgotten.
 fn push_held(held: Held) {
     table().push(held);
-    crate::store_query::begin_hold();
 }
 
 fn addr<T>(mutex: &Mutex<T>) -> usize {
@@ -319,34 +312,28 @@ fn holder_of(mutex: usize) -> Option<Holder> {
     })
 }
 
-/// Current labelled holder and its live age for watchdog trip evidence, plus
-/// the statement running now and its age when one reported itself (#5835).
+/// Current labelled holder and its live age for watchdog trip evidence.
 /// Never waits for either the Store or the bookkeeping table: the watchdog
 /// must still reach its restart when an executor thread is stuck.
 pub fn holder_snapshot<T>(mutex: &Mutex<T>) -> String {
-    snapshot_of(addr(mutex), &HELD, crate::store_query::active())
+    snapshot_of(addr(mutex), &HELD)
 }
 
-fn snapshot_of(
-    mutex: usize,
-    table: &StdMutex<Vec<Held>>,
-    query: Option<crate::store_query::QueryTime>,
-) -> String {
-    let query = crate::store_query::describe(query);
+fn snapshot_of(mutex: usize, table: &StdMutex<Vec<Held>>) -> String {
     let held = match table.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            return format!("<holder table busy>{query}");
+            return "<holder table busy>".into();
         }
     };
     match held.iter().find(|entry| entry.mutex == mutex) {
         Some(entry) => format!(
-            "label={} held_ms={}{query}",
+            "label={} held_ms={}",
             entry.label,
             entry.since.elapsed().as_millis()
         ),
-        None => format!("<no labelled holder: unlocked or unlabelled>{query}"),
+        None => "<no labelled holder: unlocked or unlabelled>".into(),
     }
 }
 
@@ -785,7 +772,7 @@ mod tests {
             since: Instant::now() - Duration::from_secs(104),
             mark: crate::hold_usage::ThreadMark::now(),
         }]);
-        let snapshot = snapshot_of(1, &held, None);
+        let snapshot = snapshot_of(1, &held);
         assert!(
             snapshot.starts_with("label=test::watchdog_holder held_ms="),
             "{snapshot}"
@@ -794,45 +781,8 @@ mod tests {
         assert!(age >= 104_000, "{snapshot}");
         held.lock().unwrap().clear();
         assert_eq!(
-            snapshot_of(1, &held, None),
+            snapshot_of(1, &held),
             "<no labelled holder: unlocked or unlabelled>"
-        );
-    }
-
-    /// #5835: a query killed mid-run is still named, with its age, by the
-    /// holder snapshot; only the fixed id name and numbers appear.
-    #[test]
-    fn watchdog_snapshot_names_the_active_query_and_its_age() {
-        use crate::store_query::{QueryId, QueryTime};
-        let held = StdMutex::new(vec![Held {
-            mutex: 1,
-            label: Label::Explicit("test::watchdog_holder"),
-            since: Instant::now(),
-            mark: crate::hold_usage::ThreadMark::now(),
-        }]);
-        let query = Some(QueryTime {
-            id: QueryId::Q02TicketBudgetAncestry,
-            ms: 91_000,
-        });
-        let snapshot = snapshot_of(1, &held, query);
-        assert!(
-            snapshot.ends_with(" query=Q02 query_age_ms=91000"),
-            "{snapshot}"
-        );
-        assert!(
-            snapshot.starts_with("label=test::watchdog_holder held_ms="),
-            "{snapshot}"
-        );
-        // Named even when the label is gone or the table is busy.
-        held.lock().unwrap().clear();
-        assert_eq!(
-            snapshot_of(1, &held, query),
-            "<no labelled holder: unlocked or unlabelled> query=Q02 query_age_ms=91000"
-        );
-        let _locked = held.lock().unwrap();
-        assert_eq!(
-            snapshot_of(1, &held, query),
-            "<holder table busy> query=Q02 query_age_ms=91000"
         );
     }
 
@@ -840,7 +790,7 @@ mod tests {
     fn watchdog_snapshot_does_not_wait_for_holder_table() {
         let held = StdMutex::new(Vec::new());
         let _locked = held.lock().unwrap();
-        assert_eq!(snapshot_of(1, &held, None), "<holder table busy>");
+        assert_eq!(snapshot_of(1, &held), "<holder table busy>");
     }
 }
 

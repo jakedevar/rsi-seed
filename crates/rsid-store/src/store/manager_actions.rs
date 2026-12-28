@@ -537,8 +537,6 @@ fn is_false(value: &bool) -> bool {
 /// public action wire type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerIssueBindingV1 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket_budget: Option<rsi_common::ticket_budget::TicketBudget>,
     /// Manager-supplied bounded QA delegation; old bindings default to false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub qa_lane: bool,
@@ -3186,7 +3184,6 @@ impl Store {
                     .filter(|issue| issue.archived_at.is_none())
                     .ok_or_else(|| refused("manager_issue_worker_issue_unavailable"))?;
                 Some(ManagerIssueBindingV1 {
-                    ticket_budget: None,
                     qa_lane: false,
                     capacity_override: None,
                     cap_exempt: None,

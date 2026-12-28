@@ -1501,9 +1501,6 @@ pub async fn run_loop(
                 Ok(call) => call,
                 Err(fault)
                     if (retry_budget.attempts() > 0 || context_retry_spent || fallback_restart)
-                        && !fault
-                            .policy_denied_reason()
-                            .is_some_and(|r| r.starts_with("ticket_budget_"))
                         && fault.policy_denied_reason().is_some() =>
                 {
                     let reason = fault.policy_denied_reason().unwrap_or_default().to_owned();
