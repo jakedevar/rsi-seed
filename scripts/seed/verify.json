@@ -119,7 +119,7 @@
     {"name":"rsi-common-tests", "package":"rsi-common", "kind":"test", "features":[],
       "targets":[
         "command_validator_portability", "contract_validator", "export_rehearsal",
-        "handoff_cli", "handoff_corpus", "handoff_skill_blocker", "known_failure_cli",
+        "handoff_cli", "handoff_corpus", "handoff_skill_blocker", "known_failure_cli", "land_cli",
         "manifest_corpus", "manifest_dir_guard", "prove_upgrade_cleanup", "research_cli",
         "research_consumer_fallback", "research_corpus", "rpc_cli", "rpc_snapshots",
         "run_session_driver_repairs", "seed_names", "split_export_rehearsal",
