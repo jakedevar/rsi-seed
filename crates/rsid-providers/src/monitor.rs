@@ -94,8 +94,18 @@ impl TokenCounter {
     }
 }
 
+/// Keep presence separate from the zero-filled values used for arithmetic.
+#[derive(Default)]
+pub struct ReportedTokens {
+    pub prompt: bool,
+    pub output: bool,
+    pub cache_creation: bool,
+    pub cache_read: bool,
+}
+
 /// Parsed token usage from an assistant stream event.
 pub struct TokenUsage {
+    pub reported: ReportedTokens,
     pub input: u64,
     pub cache_creation: u64,
     pub cache_read: u64,
@@ -447,29 +457,18 @@ fn usage_from_fields(
     stop_reason_value: Option<&serde_json::Value>,
     message_id: Option<String>,
 ) -> TokenUsage {
-    let (input, cache_creation, cache_read, output, confidence) = if let Some(usage) = usage {
-        let inp = usage
-            .get("input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cc = usage
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64());
-        let cr = usage
-            .get("cache_read_input_tokens")
-            .and_then(|v| v.as_u64());
-        let out = usage
-            .get("output_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let conf = if cc.is_some() || cr.is_some() {
-            ContextUsageConfidence::Full
-        } else {
-            ContextUsageConfidence::Partial
-        };
-        (inp, cc.unwrap_or(0), cr.unwrap_or(0), out, conf)
+    let counter = |key: &str| usage.and_then(|u| u.get(key)).and_then(|v| v.as_u64());
+    let input = counter("input_tokens");
+    let output = counter("output_tokens");
+    let cache_creation = counter("cache_creation_input_tokens");
+    let cache_read = counter("cache_read_input_tokens");
+    let prompt_tokens_total = counter("prompt_tokens_total");
+    let confidence = if cache_creation.is_some() || cache_read.is_some() {
+        ContextUsageConfidence::Full
+    } else if usage.is_some() {
+        ContextUsageConfidence::Partial
     } else {
-        (0, 0, 0, 0, ContextUsageConfidence::Missing)
+        ContextUsageConfidence::Missing
     };
 
     let stop_reason = stop_reason_value.and_then(|v| v.as_str()).map(String::from);
@@ -498,18 +497,20 @@ fn usage_from_fields(
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    let prompt_tokens_total = usage
-        .and_then(|u| u.get("prompt_tokens_total"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-
+    let total_input = input.unwrap_or(0) + cache_creation.unwrap_or(0) + cache_read.unwrap_or(0);
     TokenUsage {
-        input,
-        cache_creation,
-        cache_read,
-        output,
-        total_input: input + cache_creation + cache_read,
-        prompt_tokens_total,
+        reported: ReportedTokens {
+            prompt: input.is_some() || prompt_tokens_total.is_some() || total_input > 0,
+            output: output.is_some(),
+            cache_creation: cache_creation.is_some(),
+            cache_read: cache_read.is_some(),
+        },
+        input: input.unwrap_or(0),
+        cache_creation: cache_creation.unwrap_or(0),
+        cache_read: cache_read.unwrap_or(0),
+        output: output.unwrap_or(0),
+        total_input,
+        prompt_tokens_total: prompt_tokens_total.unwrap_or(0),
         prompt_tokens_cumulative: usage
             .and_then(|u| u.get("prompt_tokens_cumulative"))
             .and_then(|v| v.as_bool())
@@ -960,20 +961,16 @@ pub fn extract_result_metadata(
 
     let (final_input_tokens, final_output_tokens) =
         if let Some(usage) = stream_event.data.get("usage") {
-            let input = usage
-                .get("input_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let input = usage.get("input_tokens").and_then(|v| v.as_u64());
             let cache_creation = effective_cache_writes(usage);
             let cache_read = usage
                 .get("cache_read_input_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let output = usage
-                .get("output_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            (Some(input + cache_creation + cache_read), Some(output))
+            let cached = cache_creation + cache_read;
+            let prompt = (input.is_some() || cached > 0).then(|| input.unwrap_or(0) + cached);
+            let output = usage.get("output_tokens").and_then(|v| v.as_u64());
+            (prompt, output)
         } else {
             (None, None)
         };
@@ -1250,6 +1247,7 @@ mod tests {
         };
 
         let usage = extract_token_usage(&event).unwrap();
+        assert!(!usage.reported.prompt && !usage.reported.output);
         assert_eq!(usage.confidence, ContextUsageConfidence::Missing);
         assert_eq!(usage.total_input, 0);
     }
@@ -1354,6 +1352,7 @@ mod tests {
     fn test_build_turn_metric() {
         let session_id = Uuid::new_v4();
         let usage = TokenUsage {
+            reported: ReportedTokens::default(),
             input: 1000,
             cache_creation: 200,
             cache_read: 300,
@@ -1395,6 +1394,7 @@ mod tests {
     #[test]
     fn test_build_turn_metric_no_tools() {
         let usage = TokenUsage {
+            reported: ReportedTokens::default(),
             input: 100,
             cache_creation: 0,
             cache_read: 0,
@@ -2430,6 +2430,17 @@ mod tests {
         assert_eq!(meta.subagent_stats_json, None);
         assert_eq!(meta.queued_turn_count, None);
         assert_eq!(meta.terminal_reason, None);
+    }
+
+    #[test]
+    fn extract_result_metadata_preserves_partial_usage() {
+        let event = StreamEvent {
+            event_type: "result".into(),
+            data: serde_json::json!({"usage": {"input_tokens": 0}}),
+        };
+        let meta = extract_result_metadata(&event, None);
+        assert_eq!(meta.final_input_tokens, Some(0));
+        assert_eq!(meta.final_output_tokens, None);
     }
 
     /// The denial count is the array LENGTH; the element shape is unobserved

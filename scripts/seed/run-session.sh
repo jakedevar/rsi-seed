@@ -458,10 +458,11 @@ if [[ $mode == stand-in && ${SEED_RUN_INNER:-0} == 1 ]]; then
         done
     else
         [[ $HOME == "$root/user" && ! -e $runtime/bus ]] || die "Missing stand-in mask"
-        for mount in "$account/.rsi" "$account/rsi" "$account/.cargo" /srv/rsi-build; do
+        for mount in "$account/.rsi" "$account/rsi" "$account/.cargo"; do
             [[ $(stat -f -c %T "$mount") == tmpfs ]] || die "Not tmpfs: $mount"
             mountpoint -q "$mount" || die "Missing mask on $mount"
         done
+        seed_check_optional_mask /srv/rsi-build
     fi
     run_with_own_daemon "$root" "$home" "$root/user" "$tools:/usr/bin:/bin" ""
 fi
@@ -597,10 +598,12 @@ if [[ $mode == stand-in ]]; then
     fi
 
     # F5: Run bwrap in background and wait so SIGTERM to this PID stops immediately.
+    seed_optional_mask=()
+    seed_optional_mask_args /srv/rsi-build
     rc=0
     bwrap --dev-bind / / --die-with-parent --unshare-net --unshare-pid --proc /proc \
         --tmpfs "$account" --tmpfs "$account/.rsi" --tmpfs "$account/rsi" \
-        --tmpfs "$account/.cargo" --tmpfs /srv/rsi-build --tmpfs "$runtime" --tmpfs /tmp \
+        --tmpfs "$account/.cargo" ${seed_optional_mask[@]+"${seed_optional_mask[@]}"} --tmpfs "$runtime" --tmpfs /tmp \
         --ro-bind "$tools/systemctl" /usr/bin/systemctl \
         --ro-bind "$tools/systemd-run" /usr/bin/systemd-run \
         --ro-bind "$tools/view" "$manager" \

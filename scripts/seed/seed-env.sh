@@ -5,6 +5,23 @@
 # Single shared list of executables required in a staged Seed bundle (F7).
 SEED_BUNDLE_PROGRAMS=(seed seedd seed-agent-mcp seed-rpc seed-turn-shim)
 
+seed_optional_mask_args() {
+    local path=$1
+    seed_optional_mask=()
+    if [[ -e $path || -L $path ]]; then
+        [[ -d $path && ! -L $path ]] || seed_env_die "Expected a directory: $path"
+        seed_optional_mask=(--tmpfs "$path")
+    fi
+}
+
+seed_check_optional_mask() {
+    local path=$1
+    [[ -e $path || -L $path ]] || return 0
+    [[ -d $path && ! -L $path ]] || seed_env_die "Expected a directory: $path"
+    [[ $(stat -f -c %T "$path") == tmpfs ]] || seed_env_die "Not tmpfs: $path"
+    mountpoint -q "$path" || seed_env_die "Missing mask on $path"
+}
+
 seed_env_die() {
     printf '%s: %s\n' "${SEED_ENV_PROG:-seed-env}" "$*" >&2
     exit 1

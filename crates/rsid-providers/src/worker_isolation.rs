@@ -81,6 +81,26 @@ pub fn fenced_codex_home(sandbox_root: &Path) -> PathBuf {
         .join(claude_config::SCRATCH_NAME)
         .join(codex_home::DIR_NAME)
 }
+
+/// Open and unlink the tool server's refusal record through the same directory
+/// descriptor. A session can replace its temporary directory before settlement.
+#[cfg(unix)]
+pub fn take_tool_server_refusal(root: &Path) -> Option<std::fs::File> {
+    use claude_config::fs::open_existing;
+    use rsi_common::identity;
+
+    let dir = if identity::SESSION_TEMP_IS_EXTERNAL {
+        open_existing(&identity::session_temp_root(root), &[])
+    } else {
+        open_existing(root, &[identity::SESSION_TEMP_DIR_NAME])
+    }
+    .ok()??;
+    let record = dir.open_regular(identity::REFUSAL_RECORD_FILENAME);
+    let _ = dir.remove(identity::REFUSAL_RECORD_FILENAME);
+    let (file, _) = record.ok()??;
+    Some(file)
+}
+
 pub use login_copy::{
     LoginCopySweep, SWEEP_INTERVAL, WITHDRAW_AFTER_FAILED_PASSES, run_login_copy_loop,
     sweep_login_copies,
@@ -1326,6 +1346,8 @@ pub(crate) fn enforce_agy(
         resume: config.resume_session_id.as_deref(),
         agent_mcp: agent_mcp.as_deref(),
         seed_agent_tools: config.seed_agent_tools,
+        server_args: &crate::claude::seed_agent_mcp_args(config),
+        operator_home: &anchors.home,
     });
     match seeded {
         Ok(()) => {}

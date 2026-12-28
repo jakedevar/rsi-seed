@@ -130,6 +130,21 @@ fn assert_no_process_matching(needle: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn assert_no_process_matching(_needle: &Path) {}
 
+// The host cache cleanup keeps a whole build directory when it does not know
+// one of its top-level entries, so the plain programs go below Cargo's `tmp/`.
+// Judge the directory this build returns: what older builds left beside it
+// says nothing about this one.
+#[test]
+fn plain_programs_leave_only_cargo_entries_in_the_build_directory() {
+    let programs = support::bundle::plain_programs(Path::new(env!("CARGO_BIN_EXE_seedd")));
+    let tmp = env!("CARGO_TARGET_TMPDIR");
+    assert!(
+        programs.starts_with(tmp),
+        "plain programs built outside {tmp}: {}",
+        programs.display()
+    );
+}
+
 #[test]
 fn bundle_probe_rejects_a_test_seam_before_staging() {
     let scratch = disk_scratch();
@@ -250,6 +265,46 @@ fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn standin_run_session_reports_usage_and_null_for_unreported_counters() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    let repo = repository(&scratch.path().join("repo"));
+    let provider = make_provider_script(
+        scratch.path(),
+        "usage-claude",
+        r#"#!/bin/sh
+case "$1" in
+    auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
+    --version) echo "0.0.0 (stand-in)"; exit 0 ;;
+esac
+id=11111111-2222-4333-8444-555555555555
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
+printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.125,"usage":{"input_tokens":41,"output_tokens":9},"result":"done","session_id":"%s"}\n' "$id"
+"#,
+    );
+    let out = base_command(Some(scratch.path()))
+        .args(["--stand-in", "--stand-in-provider"])
+        .arg(provider)
+        .arg("--bundle")
+        .arg(bundle)
+        .arg("--project-dir")
+        .arg(repo)
+        .args(["--prompt", "Report usage.", "--timeout", "45"])
+        .output()
+        .expect("run usage stand-in");
+    let result = parse_single_json_object(&out);
+    assert_eq!(out.status.code(), Some(EXIT_COMPLETED), "{result}");
+    assert_eq!(result["num_turns"], 3);
+    assert_eq!(result["input_tokens"], 41);
+    assert_eq!(result["output_tokens"], 9);
+    assert_eq!(result.get("cache_creation_tokens"), Some(&Value::Null));
+    assert_eq!(result.get("cache_read_tokens"), Some(&Value::Null));
+    assert_eq!(result["cost_usd"], 0.125);
+    assert!(result["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
+}
+
+#[test]
 fn standin_run_session_failed_exits_with_failed_code_and_named_reason() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
@@ -266,7 +321,7 @@ case "$1" in
 esac
 id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "11111111-2222-4333-8444-555555555555")
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in","claude_code_version":"0.0.0-stand-in"}\n' "$id"
-printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"result":"synthetic provider failure","session_id":"%s"}\n' "$id"
+printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"cache_read_input_tokens":0},"result":"synthetic provider failure","session_id":"%s"}\n' "$id"
 exit 1
 "#,
     );
@@ -300,6 +355,10 @@ exit 1
     let json = parse_single_json_object(&out);
     Uuid::parse_str(json["session_id"].as_str().expect("session_id")).expect("valid uuid");
     assert_eq!(json["status"], "Failed", "json: {json}");
+    assert_eq!(json["input_tokens"], 0);
+    assert_eq!(json.get("output_tokens"), Some(&Value::Null));
+    assert_eq!(json["cache_read_tokens"], 0);
+    assert_eq!(json.get("cache_creation_tokens"), Some(&Value::Null));
     assert_eq!(json["timed_out"], false, "json: {json}");
     let reason = json["reason"].as_str().expect("named reason string");
     assert!(
@@ -416,10 +475,12 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         "operator key leaked into output"
     );
     let json = parse_single_json_object(&out);
-    let first_sid = json["session_id"]
-        .as_str()
-        .expect("session_id")
-        .to_string();
+    assert_eq!(json["num_turns"], 2, "json: {json}");
+    assert_eq!(json["cost_usd"], 0.0125);
+    assert_eq!(json.get("input_tokens"), Some(&Value::Null));
+    assert_eq!(json.get("output_tokens"), Some(&Value::Null));
+    assert!(json["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
+    let first_sid = json["session_id"].as_str().expect("session_id").to_string();
     Uuid::parse_str(&first_sid).expect("valid uuid");
     assert_eq!(json["status"], "Completed", "json: {json}");
     assert_eq!(json["reason"], "completed", "json: {json}");
