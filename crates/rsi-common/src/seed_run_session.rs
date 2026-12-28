@@ -67,6 +67,25 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 
+/// `owner_stop_secs`, a bound of an own-daemon run.
+///
+/// It is how long `seedd` may take to exit once it has to stop, and how long past
+/// the run's time limit it leaves this driver to interrupt and report before it
+/// ends the run itself.
+pub const DEFAULT_OWNER_STOP_SECS: u64 = 30;
+pub const MIN_OWNER_STOP_SECS: u64 = 5;
+pub const MAX_OWNER_STOP_SECS: u64 = 300;
+
+/// `reconnect_secs`: how long a run without `--expect-daemon-pid` keeps trying
+/// while nothing listens on the socket, as a restarting daemon needs.
+pub const DEFAULT_RECONNECT_SECS: u64 = 60;
+pub const MIN_RECONNECT_SECS: u64 = 1;
+pub const MAX_RECONNECT_SECS: u64 = 3_600;
+
+/// A pinned daemon cannot be replaced, so once nothing listens it is gone. The
+/// wait only rides out a connect refused by a full accept queue (macOS).
+const PINNED_DAEMON_GONE_AFTER: Duration = Duration::from_secs(2);
+
 pub const DEFAULT_POLL_MS: u64 = 200;
 pub const MIN_POLL_MS: u64 = 20;
 pub const MAX_POLL_MS: u64 = 5_000;
@@ -103,7 +122,8 @@ session to completion or timeout, prints one JSON object on stdout, and exits:
   10 Failed
   11 Interrupted
   12 Time limit exceeded
-  1  Invalid arguments, config, or transport error before launch
+  1  Invalid arguments, config, or transport error before launch; or the
+     daemon went away before the session settled
   2  Daemon RPC refusal before launch
   78 Refused socket or project path";
 
@@ -136,6 +156,8 @@ pub struct RunSessionConfigFile {
     pub poll_ms: Option<u64>,
     pub tag: Option<String>,
     pub expect_daemon_pid: Option<u32>,
+    pub owner_stop_secs: Option<u64>,
+    pub reconnect_secs: Option<u64>,
 }
 
 /// Raw parsed CLI flags prior to merging with `--config` and typed validation.
@@ -171,6 +193,7 @@ pub struct ValidatedRunSession {
     pub poll_interval: Duration,
     pub tag: String,
     pub expect_daemon_pid: Option<u32>,
+    pub reconnect: Duration,
 }
 
 /// Single JSON object printed on stdout when a session has been launched.
@@ -194,6 +217,16 @@ pub struct RunSessionOutput {
     pub cache_read_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub wall_time_ms: u64,
+}
+
+/// What `--describe-provider` prints: everything an own-daemon run needs to know
+/// before it starts its daemon.
+#[derive(Debug, Serialize)]
+struct OwnRunDescription {
+    #[serde(flatten)]
+    provider: ProviderDescription,
+    daemon_run_limit_secs: u64,
+    daemon_stop_within_secs: u64,
 }
 
 /// Offline provider metadata emitted by `--describe-provider`.
@@ -229,6 +262,11 @@ impl RunSessionError {
 /// Transport abstraction so unit tests exercise the entire driver offline.
 pub trait RpcTransport {
     fn call(&mut self, method: &str, params: Value, timeout: Duration) -> std::io::Result<RpcResponse>;
+
+    /// Whether anything accepts connections for the daemon.
+    fn daemon_listening(&mut self) -> bool {
+        true
+    }
 }
 
 #[cfg(unix)]
@@ -246,6 +284,16 @@ impl RpcTransport for UnixOperatorTransport {
             params,
             timeout,
             &self.key,
+        )
+    }
+
+    /// One connect, nothing sent. Only "no socket" and "refused" say that
+    /// nobody listens; any other failure is left to the calls to report.
+    fn daemon_listening(&mut self) -> bool {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        !matches!(
+            std::os::unix::net::UnixStream::connect(&self.socket),
+            Err(err) if matches!(err.kind(), NotFound | ConnectionRefused)
         )
     }
 }
@@ -436,9 +484,34 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
 
 fn load_config_file(path: &Path) -> Result<RunSessionConfigFile, RunSessionError> {
     let text = read_bounded_utf8(path, MAX_CONFIG_BYTES, "config file")?;
-    serde_json::from_str::<RunSessionConfigFile>(&text).map_err(|err| {
+    let config = serde_json::from_str::<RunSessionConfigFile>(&text).map_err(|err| {
         RunSessionError::Usage(format!("invalid config file `{}`: {err}", path.display()))
-    })
+    })?;
+    if let Some(secs) = config.owner_stop_secs
+        && !(MIN_OWNER_STOP_SECS..=MAX_OWNER_STOP_SECS).contains(&secs)
+    {
+        return Err(RunSessionError::Usage(format!(
+            "`owner_stop_secs` must be between {MIN_OWNER_STOP_SECS} and {MAX_OWNER_STOP_SECS}"
+        )));
+    }
+    if let Some(secs) = config.reconnect_secs
+        && !(MIN_RECONNECT_SECS..=MAX_RECONNECT_SECS).contains(&secs)
+    {
+        return Err(RunSessionError::Usage(format!(
+            "`reconnect_secs` must be between {MIN_RECONNECT_SECS} and {MAX_RECONNECT_SECS}"
+        )));
+    }
+    Ok(config)
+}
+
+fn resolve_timeout_secs(raw: Option<u64>) -> Result<u64, RunSessionError> {
+    let secs = raw.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs) {
+        return Err(RunSessionError::Usage(format!(
+            "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds"
+        )));
+    }
+    Ok(secs)
 }
 
 fn resolve_provider(raw: Option<String>) -> Result<SessionProvider, RunSessionError> {
@@ -618,15 +691,7 @@ fn validate_flags(flags: CliFlags) -> Result<ValidatedRunSession, RunSessionErro
         None => None,
     };
 
-    let timeout_secs = flags
-        .timeout_secs
-        .or(config.timeout_secs)
-        .unwrap_or(DEFAULT_TIMEOUT_SECS);
-    if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
-        return Err(RunSessionError::Usage(format!(
-            "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds"
-        )));
-    }
+    let timeout_secs = resolve_timeout_secs(flags.timeout_secs.or(config.timeout_secs))?;
 
     let poll_ms = flags.poll_ms.or(config.poll_ms).unwrap_or(DEFAULT_POLL_MS);
     if !(MIN_POLL_MS..=MAX_POLL_MS).contains(&poll_ms) {
@@ -658,6 +723,7 @@ fn validate_flags(flags: CliFlags) -> Result<ValidatedRunSession, RunSessionErro
         poll_interval: Duration::from_millis(poll_ms),
         tag,
         expect_daemon_pid,
+        reconnect: Duration::from_secs(config.reconnect_secs.unwrap_or(DEFAULT_RECONNECT_SECS)),
     })
 }
 
@@ -926,11 +992,14 @@ enum StopOutcome {
     Settled,
     TimedOut,
     SignalInterrupted,
+    DaemonGone,
 }
 
 fn classify_outcome(observed: &ObservedSession, stop: StopOutcome) -> (u8, String, bool) {
     match stop {
         StopOutcome::TimedOut => (EXIT_TIMEOUT, "time_limit_exceeded".to_string(), true),
+        // The session's state is unknown, so none of the session codes fits.
+        StopOutcome::DaemonGone => (EXIT_ERROR, "daemon_gone".to_string(), false),
         StopOutcome::SignalInterrupted => (
             EXIT_INTERRUPTED,
             observed
@@ -1102,8 +1171,9 @@ pub fn execute(
 /// Run one validated session with an optional external stop flag (e.g. `SIGTERM`
 /// / `SIGINT`) and diagnostic writer. Once `LaunchSession` succeeds, transient
 /// poll errors are retried until the time limit or signal, an interrupt is
-/// always attempted at the limit/signal, and a JSON result object is always
-/// produced.
+/// attempted at the limit/signal, and a JSON result object is always produced.
+/// The retries also end once nothing has listened on the daemon's socket for
+/// `PINNED_DAEMON_GONE_AFTER` (pinned daemon) or `reconnect` (any other).
 pub fn execute_with_stop_flag(
     req: &ValidatedRunSession,
     transport: &mut dyn RpcTransport,
@@ -1158,6 +1228,13 @@ pub fn execute_with_stop_flag(
         model: req.model.clone(),
     };
     let mut logged_poll_error = false;
+    let pinned = req.expect_daemon_pid.is_some();
+    let gone_after = if pinned {
+        PINNED_DAEMON_GONE_AFTER
+    } else {
+        req.reconnect
+    };
+    let mut gone_since = None;
 
     let stop_outcome = loop {
         if stop_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -1165,6 +1242,22 @@ pub fn execute_with_stop_flag(
             break StopOutcome::SignalInterrupted;
         }
         let now = Instant::now();
+        if transport.daemon_listening() {
+            gone_since = None;
+        } else if pinned || now < deadline {
+            // Past the limit, an unpinned run still tries to interrupt below.
+            if gone_since.get_or_insert(now).elapsed() >= gone_after {
+                let _ = writeln!(
+                    stderr,
+                    "seed-rpc run-session: nothing has listened on the daemon socket for {} s; giving up",
+                    gone_after.as_secs()
+                );
+                break StopOutcome::DaemonGone;
+            }
+            let pause = Duration::from_millis(DEFAULT_POLL_MS);
+            sleep_interruptible(req.poll_interval.min(pause), stop_flag);
+            continue;
+        }
         let remaining = deadline.saturating_duration_since(now);
         let call_budget = remaining
             .min(POLL_RPC_MAX_TIMEOUT)
@@ -1213,7 +1306,15 @@ pub fn execute_with_stop_flag(
     };
 
     let wall_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (last_reply, reply_status, reply_detail) = fetch_last_reply_outcome(transport, session_id);
+    let (last_reply, reply_status, reply_detail) = if stop_outcome == StopOutcome::DaemonGone {
+        (
+            None,
+            ReplyStatus::Unavailable,
+            Some("daemon_gone".to_string()),
+        )
+    } else {
+        fetch_last_reply_outcome(transport, session_id)
+    };
     let (exit_code, reason, timed_out) = classify_outcome(&observed, stop_outcome);
     let usage = observed.usage;
     let output = RunSessionOutput {
@@ -1318,7 +1419,16 @@ fn run_describe_provider(
         Ok(provider) => provider,
         Err(error) => return report_error(error, stderr),
     };
-    let desc = describe_provider(provider);
+    let timeout_secs = match resolve_timeout_secs(flags.timeout_secs.or(config.timeout_secs)) {
+        Ok(secs) => secs,
+        Err(error) => return report_error(error, stderr),
+    };
+    let stop_secs = config.owner_stop_secs.unwrap_or(DEFAULT_OWNER_STOP_SECS);
+    let desc = OwnRunDescription {
+        provider: describe_provider(provider),
+        daemon_run_limit_secs: timeout_secs + stop_secs,
+        daemon_stop_within_secs: stop_secs,
+    };
     match serde_json::to_string(&desc) {
         Ok(line) => {
             if let Err(err) = writeln!(stdout, "{line}") {
@@ -1527,6 +1637,37 @@ mod tests {
     }
 
     #[test]
+    fn describe_gives_an_own_daemon_its_bounds() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let path = config.path().to_str().unwrap();
+        let describe = |json: &str, extra: &[&str]| {
+            std::fs::write(path, json).unwrap();
+            let mut args = words(&["--describe-provider", "--config", path]);
+            args.extend(words(extra));
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let code = cli_main(&args, std::io::empty(), &mut stdout, &mut stderr);
+            let out: Value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
+            let bounds = (
+                out["daemon_run_limit_secs"].as_u64(),
+                out["daemon_stop_within_secs"].as_u64(),
+            );
+            (code, bounds)
+        };
+
+        assert_eq!(describe("{}", &[]), (EXIT_COMPLETED, (Some(150), Some(30))));
+        let set = r#"{"timeout_secs": 100, "owner_stop_secs": 7}"#;
+        assert_eq!(describe(set, &[]), (EXIT_COMPLETED, (Some(107), Some(7))));
+        assert_eq!(
+            describe(set, &["--timeout", "3"]),
+            (EXIT_COMPLETED, (Some(10), Some(7)))
+        );
+        for refused in [r#"{"owner_stop_secs": 4}"#, r#"{"owner_stop_secs": 301}"#] {
+            assert_eq!(describe(refused, &[]).0, EXIT_ERROR, "{refused}");
+        }
+        assert_eq!(describe("{}", &["--timeout", "0"]).0, EXIT_ERROR);
+    }
+
+    #[test]
     fn completed_session_extracts_last_agent_reply_skipping_provider_diagnostics() {
         let dir = temp_project();
         let sid = Uuid::new_v4();
@@ -1542,6 +1683,7 @@ mod tests {
             poll_interval: Duration::from_millis(20),
             tag: "cli".into(),
             expect_daemon_pid: Some(4242),
+            reconnect: Duration::from_secs(DEFAULT_RECONNECT_SECS),
         };
         let mut mock = MockTransport::new(vec![
             healthy_reply("provider_antigravity_available"),
@@ -1641,6 +1783,7 @@ mod tests {
             poll_interval: Duration::from_millis(20),
             tag: "cli".into(),
             expect_daemon_pid: None,
+            reconnect: Duration::from_secs(DEFAULT_RECONNECT_SECS),
         };
         let pid = Uuid::new_v4();
 

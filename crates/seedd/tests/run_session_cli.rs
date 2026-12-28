@@ -8,9 +8,12 @@ mod support;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use serde_json::{Value, json};
 use support::bundle::stage_bundle;
 use support::{Instance, disk_scratch, repository, runs_scratch};
@@ -573,6 +576,247 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         .call("GetHealthStatus", Value::Null)
         .expect("attached daemon still alive after interrupt");
     inst.stop();
+}
+
+// A killed script cannot stop its daemon, so the daemon has to notice. These
+// look processes up with `ps`, which Linux and macOS both have.
+
+/// Every process as `(pid, command line)`.
+fn processes() -> Vec<(i32, String)> {
+    let out = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,args="])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, args) = line.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, args.trim_start().to_string()))
+        })
+        .collect()
+}
+
+fn pids(matches: impl Fn(&str) -> bool) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter_map(|(pid, args)| matches(&args).then_some(pid))
+        .collect()
+}
+
+fn signal(targets: &[i32], sig: Signal) {
+    for &pid in targets {
+        // Gone already is fine.
+        let _ = kill(Pid::from_raw(pid), sig);
+    }
+}
+
+fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} (waited {limit:?})");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// An own-daemon run, started as a caller starts it, whose provider waits.
+struct HeldRun {
+    scratch: tempfile::TempDir,
+    runs_dir: PathBuf,
+    bundle: PathBuf,
+    /// The provider's `sleep`, a command line no other run has.
+    sleep: String,
+    script: Child,
+}
+
+impl HeldRun {
+    fn start(timeout_secs: &str, config: Option<&str>) -> Self {
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        let sleep = format!(
+            "sleep {}{}",
+            std::process::id(),
+            700 + RUNS.fetch_add(1, Ordering::Relaxed)
+        );
+        let scratch = disk_scratch();
+        let bundle = stage_bundle(scratch.path());
+        let repo = repository(&scratch.path().join("repo"));
+        let runs_dir = make_runs_dir(scratch.path(), "runs-held");
+        let provider = make_provider_script(
+            scratch.path(),
+            "held-claude",
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+    auth) echo '{{"loggedIn":true,"authMethod":"stand-in"}}'; exit 0 ;;
+    --version) echo "0.0.0 (stand-in-held)"; exit 0 ;;
+esac
+printf '{{"type":"system","subtype":"init","session_id":"33333333-4444-4555-8666-777777777777","model":"stand-in","claude_code_version":"0.0.0-stand-in"}}\n'
+{sleep}
+"#
+            ),
+        );
+        // Files, not pipes: a process that outlives the script would hold a
+        // pipe open and hang the test instead of failing it.
+        let log = |name: &str| fs::File::create(scratch.path().join(name)).expect("output file");
+        let mut command = base_command(Some(&runs_dir));
+        command
+            .args(["--stand-in", "--stand-in-provider"])
+            .arg(provider)
+            .arg("--bundle")
+            .arg(&bundle)
+            .arg("--project-dir")
+            .arg(repo)
+            .args(["--prompt", "wait", "--provider", "Claude"])
+            .args(["--timeout", timeout_secs])
+            .stdin(Stdio::null())
+            .stdout(log("script.out"))
+            .stderr(log("script.err"));
+        if let Some(config) = config {
+            let path = scratch.path().join("run.json");
+            fs::write(&path, config).expect("write config");
+            command.arg("--config").arg(path);
+        }
+        let script = command.spawn().expect("spawn run-session.sh");
+        let mut run = Self {
+            scratch,
+            runs_dir,
+            bundle,
+            sleep,
+            script,
+        };
+        wait_until("the provider never started", support::DAEMON_WAIT, || {
+            if let Some(status) = run.script.try_wait().expect("poll script") {
+                let stderr = fs::read_to_string(run.scratch.path().join("script.err"));
+                panic!("run-session.sh ended early ({status}):\n{stderr:?}");
+            }
+            !pids(|args| args == run.sleep).is_empty()
+        });
+        run
+    }
+
+    fn daemon(&self) -> Vec<i32> {
+        let seedd = format!("{}/seedd ", self.bundle.display());
+        pids(|args| args.starts_with(&seedd))
+    }
+
+    fn driver(&self) -> Vec<i32> {
+        let driver = format!("{}/seed-rpc run-session ", self.bundle.display());
+        pids(|args| args.starts_with(&driver))
+    }
+
+    /// The provider and its `sleep`.
+    fn provider(&self) -> Vec<i32> {
+        let runs = self.runs_dir.to_string_lossy();
+        pids(|args| {
+            args == self.sleep || (args.contains("/tools/claude ") && args.contains(runs.as_ref()))
+        })
+    }
+
+    /// Every shell of the script: the one the caller started and, with the
+    /// stand-in, the one inside its sandbox.
+    fn scripts(&self) -> Vec<i32> {
+        let bundle = self.bundle.to_string_lossy();
+        pids(|args| {
+            args.starts_with("/bin/bash -p ")
+                && args.contains("run-session.sh ")
+                && args.contains(bundle.as_ref())
+        })
+    }
+
+    fn root(&self) -> PathBuf {
+        fs::read_dir(&self.runs_dir)
+            .expect("read runs dir")
+            .map(|entry| entry.expect("dir entry").path())
+            .next()
+            .expect("the run's temporary root")
+    }
+
+    /// The daemon and the provider are gone within `bound`, the daemon says why
+    /// and the home says the session was interrupted.
+    fn assert_daemon_ends_the_run(&self, bound: Duration, why: &str) {
+        let deadline = Instant::now() + bound;
+        loop {
+            let daemon = self.daemon();
+            let provider = self.provider();
+            if daemon.is_empty() && provider.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "after {bound:?}: seedd={daemon:?} provider={provider:?} still running"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let root = self.root();
+        let log = fs::read_to_string(root.join("logs/seedd.log")).expect("daemon log");
+        let db = rusqlite::Connection::open(root.join("home/seed.db")).expect("open seed.db");
+        let status: String = db
+            .query_row("SELECT status FROM sessions", [], |row| row.get(0))
+            .expect("the run's one session");
+        assert_eq!(status, "Interrupted", "daemon log:\n{log}");
+        assert!(log.contains(why), "daemon log lacks {why:?}:\n{log}");
+        assert!(log.contains("socket removed"), "daemon log:\n{log}");
+    }
+}
+
+impl Drop for HeldRun {
+    fn drop(&mut self) {
+        let scratch = self.scratch.path().to_string_lossy().into_owned();
+        let left = pids(|args| args.contains(&scratch) || args == self.sleep);
+        signal(&left, Signal::SIGKILL);
+        let _ = self.script.wait();
+    }
+}
+
+#[test]
+fn killed_script_and_driver_leave_no_daemon_or_provider() {
+    let mut run = HeldRun::start("600", None);
+    let mut targets = run.scripts();
+    let driver = run.driver();
+    assert!(
+        !targets.is_empty() && !driver.is_empty(),
+        "{targets:?} {driver:?}"
+    );
+    targets.extend(driver);
+    signal(&targets, Signal::SIGKILL);
+    run.script.wait().expect("reap script");
+    run.assert_daemon_ends_the_run(Duration::from_secs(30), "seedd stopping: owner gone");
+}
+
+// Only the caller's process dies: the driver and the stand-in's inner shell go
+// on. None of them may keep the daemon's owner alive, and every process that
+// names the run's root is gone within `owner_stop_secs`.
+#[test]
+fn killed_script_alone_ends_the_whole_run() {
+    let mut run = HeldRun::start("600", Some(r#"{"owner_stop_secs": 15}"#));
+    let root = run.root().to_string_lossy().into_owned();
+    run.script.kill().expect("SIGKILL run-session.sh");
+    run.script.wait().expect("reap script");
+    wait_until(
+        "processes of the run are left",
+        Duration::from_secs(15),
+        || pids(|args| args.contains(&root)).is_empty(),
+    );
+    run.assert_daemon_ends_the_run(Duration::from_secs(1), "seedd stopping: owner gone");
+}
+
+// The script is alive but its driver is stuck, so only the daemon can enforce
+// the time limit: the run's 8 s plus the configured 5 s, then at most 5 s to exit.
+#[test]
+fn daemon_enforces_the_time_limit_when_the_driver_cannot() {
+    let mut run = HeldRun::start("8", Some(r#"{"owner_stop_secs": 5}"#));
+    signal(&run.driver(), Signal::SIGSTOP);
+    run.assert_daemon_ends_the_run(
+        Duration::from_secs(8 + 5 + 5),
+        "seedd stopping: run time limit",
+    );
+    // The script then ends and cleans up as usual.
+    signal(&run.driver(), Signal::SIGKILL);
+    wait_until(
+        "run-session.sh did not end",
+        Duration::from_secs(30),
+        || run.script.try_wait().expect("poll script").is_some(),
+    );
+    assert_dir_empty(&run.runs_dir);
 }
 
 // #1678: the macOS CLI finds its login only when USER is set, so the scrubbed

@@ -119,6 +119,17 @@ takes the session's sandbox and file edits with it. To keep a session's file
 edits, either pass `--home DIR`, pass `--keep-root`, or use `--attach` against
 a daemon that is already running.
 
+If an own-daemon script is killed, its daemon interrupts the session and exits
+by itself; the throwaway root then stays, with the home and `logs/seedd.log`.
+The daemon also ends a run that is still going `owner_stop_secs` after its
+`--timeout`. That key of the `--config` file (30 by default, 5 to 300) also
+bounds how long the daemon may take to exit.
+
+The run's client (`seed-rpc run-session`) gives up once nothing listens on the
+daemon's socket, and exits 1 with reason `daemon_gone`. It waits 2 s when the
+run started its own daemon. With `--attach`, a daemon may be restarting, so it
+waits for `reconnect_secs` from the `--config` file (60 by default, 1 to 3600).
+
 ## Check a project's goals
 
 In a registered Git project, commit `.seed/goal-tree.json` and the executable

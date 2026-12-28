@@ -27,8 +27,11 @@ Usage:
 Own-daemon mode starts seedd with try-it.sh environment rules, passes the
 operator key to seed-rpc on stdin, waits for the session, prints one JSON
 object on stdout, stops seedd cleanly and removes its temporary root unless
---keep-root or --home is given. Attach mode leaves the running daemon alone.
-Exit codes: 0 Completed, 10 Failed, 11 Interrupted, 12 Time limit exceeded.
+--keep-root or --home is given. If this script is killed, seedd interrupts the
+session and exits by itself (config key owner_stop_secs); the temporary root
+then stays. Attach mode leaves the running daemon alone.
+Exit codes: 0 Completed, 10 Failed, 11 Interrupted, 12 Time limit exceeded,
+1 error, including a daemon that went away before the session settled.
 USAGE
 }
 
@@ -228,6 +231,7 @@ fi
 describe_args=(run-session --describe-provider)
 [[ -z $config_file ]] || describe_args+=(--config "$config_file")
 [[ -z $provider ]] || describe_args+=(--provider "$provider")
+[[ -z $timeout_secs ]] || describe_args+=(--timeout "$timeout_secs")
 provider_desc=$(/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 "$bins/seed-rpc" "${describe_args[@]}") || exit $?
 effective_provider=$(jq -er '.provider' <<<"$provider_desc") || die "Invalid provider description"
 primary_cli=$(jq -r '.primary_cli // empty' <<<"$provider_desc")
@@ -235,6 +239,9 @@ mask_clis=()
 while IFS= read -r _cli; do
     [[ -n $_cli ]] && mask_clis+=("$_cli")
 done < <(jq -r '.mask_clis[]' <<<"$provider_desc")
+# What the daemon needs to stop on its own when this script is gone.
+daemon_run_limit=$(jq -er '.daemon_run_limit_secs' <<<"$provider_desc") || die "Invalid provider description"
+daemon_stop_within=$(jq -er '.daemon_stop_within_secs' <<<"$provider_desc") || die "Invalid provider description"
 
 # Shared own-daemon runner used identically by stand-in and real provider modes.
 run_with_own_daemon() {
@@ -376,13 +383,16 @@ run_with_own_daemon() {
     trap 'inner_signal 131' QUIT
     trap 'inner_signal 143' TERM
 
+    # The daemon reads the owner's pipe (fd 8, see below) as its standard input.
+    local -a daemon_cmd=("$bins/seedd" --home "$home" --owner-stdin
+        --run-limit-secs "$daemon_run_limit" --stop-within-secs "$daemon_stop_within")
     if [[ $os == Darwin ]]; then
         set -m
-        "${clean[@]}" "$bins/seedd" --home "$home" </dev/null >>"$log" 2>&1 &
+        "${clean[@]}" "${daemon_cmd[@]}" <&8 8<&- >>"$log" 2>&1 &
         daemon=$!
         set +m
     else
-        setsid "${clean[@]}" "$bins/seedd" --home "$home" </dev/null >>"$log" 2>&1 &
+        setsid "${clean[@]}" "${daemon_cmd[@]}" <&8 8<&- >>"$log" 2>&1 &
         daemon=$!
     fi
 
@@ -493,18 +503,24 @@ seed_assert_on_disk "$os" "$root_base"
 root=$(mktemp -d "$root_base/seed-run.XXXXXXXX")
 chmod 700 "$root"
 child_pid=
+child_is_sandbox=no
 
 # R1: Outer stop budget must exceed inner total (12s client + 30s daemon = 42s)
 # so a slow daemon stop in real mode is never orphaned by an early outer SIGKILL.
 outer_stop_timeout=55
 
+stop_run_child() {
+    [[ -n ${child_pid:-} ]] && kill -0 "$child_pid" 2>/dev/null || return 0
+    # The stand-in sandbox outlives its bwrap, so end its pid 1 first.
+    [[ $child_is_sandbox != yes ]] || pkill -KILL -P "$child_pid" 2>/dev/null || :
+    kill -TERM "$child_pid" 2>/dev/null || :
+    seed_stop_child "$os" "$child_pid" "$outer_stop_timeout" || :
+}
+
 outer_signal() {
     local sig=$1
     trap '' HUP INT QUIT TERM
-    if [[ -n ${child_pid:-} ]] && kill -0 "$child_pid" 2>/dev/null; then
-        kill -TERM "$child_pid" 2>/dev/null || :
-        seed_stop_child "$os" "$child_pid" "$outer_stop_timeout" || :
-    fi
+    stop_run_child
     exit "$sig"
 }
 
@@ -513,10 +529,7 @@ outer_cleanup() {
     trap - EXIT
     trap '' HUP INT QUIT TERM
     set +e
-    if [[ -n ${child_pid:-} ]] && kill -0 "$child_pid" 2>/dev/null; then
-        kill -TERM "$child_pid" 2>/dev/null || :
-        seed_stop_child "$os" "$child_pid" "$outer_stop_timeout" || :
-    fi
+    stop_run_child
     if [[ $keep_root == yes ]]; then
         printf 'run-session: kept root %s\n' "$root" >&2
     else
@@ -534,6 +547,14 @@ trap 'outer_signal 131' QUIT
 trap 'outer_signal 143' TERM
 
 home=${home_arg:-$root/home}
+
+# A killed script cannot stop its daemon, so the daemon watches this pipe. Only
+# this shell holds the write end (fd 9): every run is started with 9>&-, and end
+# of file on fd 8 means that this shell is gone, however it died.
+# Written for bash 3.2 and the BSD tools too, but not yet run on macOS.
+mkfifo -m 600 "$root/owner"
+exec 9<>"$root/owner" 8<"$root/owner"
+rm -f -- "$root/owner"
 
 if [[ $mode == stand-in ]]; then
     tools=$root/tools
@@ -566,7 +587,7 @@ if [[ $mode == stand-in ]]; then
         rc=0
         /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/user" LANG=C.UTF-8 \
             SEED_RUN_INNER=1 SEED_RUN_ROOT="$root" SEED_RUN_TOOLS="$tools" SEED_RUN_HOME="$home" \
-            /bin/bash -p "$tools/run-session.sh" "${inner_args[@]}" &
+            /bin/bash -p "$tools/run-session.sh" "${inner_args[@]}" 9>&- &
         child_pid=$!
         wait "$child_pid" || rc=$?
         child_pid=
@@ -598,10 +619,14 @@ if [[ $mode == stand-in ]]; then
     fi
 
     # F5: Run bwrap in background and wait so SIGTERM to this PID stops immediately.
+    # No --die-with-parent: as in real mode, a killed script leaves the run
+    # behind and the daemon has to notice. setsid: a signal to the script's
+    # process group reaches the sandbox only through the handlers above.
     seed_optional_mask=()
     seed_optional_mask_args /srv/rsi-build
     rc=0
-    bwrap --dev-bind / / --die-with-parent --unshare-net --unshare-pid --proc /proc \
+    child_is_sandbox=yes
+    setsid bwrap --dev-bind / / --unshare-net --unshare-pid --proc /proc \
         --tmpfs "$account" --tmpfs "$account/.rsi" --tmpfs "$account/rsi" \
         --tmpfs "$account/.cargo" ${seed_optional_mask[@]+"${seed_optional_mask[@]}"} --tmpfs "$runtime" --tmpfs /tmp \
         --ro-bind "$tools/systemctl" /usr/bin/systemctl \
@@ -613,7 +638,7 @@ if [[ $mode == stand-in ]]; then
         --chdir "$root" /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/user" \
         LANG=C.UTF-8 SEED_RUN_INNER=1 SEED_RUN_ROOT="$root" \
         SEED_RUN_TOOLS="$tools" SEED_RUN_HOME="$home" \
-        /bin/bash -p "$runtime/run-session.sh" "${inner_args[@]}" &
+        /bin/bash -p "$runtime/run-session.sh" "${inner_args[@]}" 9>&- &
     child_pid=$!
     wait "$child_pid" || rc=$?
     child_pid=
@@ -642,7 +667,7 @@ if [[ -n $cli_path ]]; then
 fi
 
 rc=0
-( run_with_own_daemon "$root" "$home" "$HOME" "$real_path" "$cli_auth_check" ) &
+( run_with_own_daemon "$root" "$home" "$HOME" "$real_path" "$cli_auth_check" ) 9>&- &
 child_pid=$!
 wait "$child_pid" || rc=$?
 child_pid=
