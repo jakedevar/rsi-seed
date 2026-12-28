@@ -199,6 +199,22 @@ mod tests {
         crate::landlock::kernel_abi().unwrap_or(0) >= 3
     }
 
+    #[test]
+    fn a_session_refuses_a_redirected_tmp_before_starting_any_child() {
+        if !landlock_ready() {
+            return;
+        }
+        let fixture = fixture();
+        let scratch = fixture.sandbox.join(".rsi-tmp");
+        std::fs::create_dir(&scratch).unwrap();
+        std::os::unix::fs::symlink(&fixture.home, scratch.join("tmp")).unwrap();
+        let result = HostToolFence::new(fixture.policy, ScopedChildren::PreExec);
+        assert!(
+            matches!(result, Err(FenceError::Construction(ref message)) if message.contains("tmp")),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_confined_thread_reads_and_writes_its_sandbox_and_no_credential_file() {
         if !landlock_ready() {
