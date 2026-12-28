@@ -20,6 +20,14 @@ programs=(seed seedd seed-agent-mcp seed-rpc seed-turn-shim)
 for name in "${programs[@]}"; do cp "target/debug/$name" "$bins/"; done
 ```
 
+## Pinned toolchains
+
+When a project has a `rust-toolchain.toml`, its jobs and session shells use
+the `cargo` proxy beside `rustup`, found on the daemon's `PATH` or in
+`~/.cargo/bin`. Set `SEED_TOOLCHAIN_RESOLVER` to another program name or an
+absolute path to change that. A job fails if the pinned toolchain cannot be
+resolved.
+
 ## Verify the line
 
 From the root, run `scripts/seed/verify.sh` with jq and the build tools

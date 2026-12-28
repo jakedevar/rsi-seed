@@ -33,5 +33,6 @@ pub mod sccache_owner; // #5502: one sccache server owns the shared agent cache 
 pub mod shared_reading; // #4946: a slow reading on its own thread, shared by concurrent callers.
 pub mod shell_read_only;
 pub mod structured_handoff;
+pub mod toolchain; // The toolchain a project pins and the program that resolves it.
 pub mod turn_controller;
 pub mod worker_fs_isolation; // hub #6613: worker provider filesystem fence (Landlock), canary and status.
