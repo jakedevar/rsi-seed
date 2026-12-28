@@ -1679,7 +1679,10 @@ fn check_build_output(external: bool) {
         set_floor(u64::from(u32::MAX));
         let launch = instance
             .client()
-            .call("LaunchSession", json!({"query":"low","working_dir":repo}))
+            .call(
+                "LaunchSession",
+                json!({"query":"low","working_dir":repo,"tags":["s4a-fence"]}),
+            )
             .unwrap_err();
         let job = call_as_worker(
             &instance,
