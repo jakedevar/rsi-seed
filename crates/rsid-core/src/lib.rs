@@ -48,7 +48,6 @@ pub mod satellite_hub;
 pub mod sleep_assertion;
 pub mod sleep_hold_controller;
 pub mod store_lock;
-pub mod store_query;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod target_reclaim;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
