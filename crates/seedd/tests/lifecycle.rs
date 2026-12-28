@@ -1204,40 +1204,7 @@ exit 0
     // namespace so restarted `seedd` shares the exact user namespace with its
     // dead predecessor's children.
     let ctl_script = base.join("controller.sh");
-    let ctl_body = format!(
-        r#"#!/bin/sh
-set -u
-while IFS=' ' read -r cmd name; do
-  case "$cmd" in
-    start)
-      dir="{base}/$name"
-      PATH="$dir/bin:/usr/bin:/bin" "{seedd}" --home "$dir/home" >> "$dir/seedd.stderr" 2>&1 &
-      echo "$!" > "$dir/daemon.pid"
-      echo "STARTED $name $!"
-      ;;
-    kill9)
-      dir="{base}/$name"
-      pid=$(cat "$dir/daemon.pid")
-      kill -9 "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      echo "KILLED $name $pid"
-      ;;
-    stop)
-      dir="{base}/$name"
-      pid=$(cat "$dir/daemon.pid")
-      kill -TERM "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      echo "STOPPED $name $pid"
-      ;;
-    quit)
-      exit 0
-      ;;
-  esac
-done
-"#,
-        base = base.display(),
-        seedd = seedd_bin.display()
-    );
+    let ctl_body = controller_script(&base, &seedd_bin);
     std::fs::write(&ctl_script, ctl_body).expect("controller");
 
     let mut bwrap = Command::new("/usr/bin/bwrap");
@@ -1505,6 +1472,27 @@ done
     let _ = ctl_in.flush();
     drop(ctl_in);
     let _ = host.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holding_stand_in_ends_with_its_directory_9732() {
+    for (prompt, present) in [
+        ("FAKE_CLAUDE_HOLD", &[] as &[&str]),
+        ("FAKE_CLAUDE_TOOL_HOLD", &[]),
+        ("FAKE_CLAUDE_TOOL_UNTRACKED_RESULT", &[]),
+        ("FAKE_CLAUDE_TWO_STAGE", &[]),
+        ("FAKE_CLAUDE_TWO_STAGE", &["release1"]),
+        ("FAKE_CLAUDE_CHATTER", &[]),
+    ] {
+        support::assert_hold_ends_with_its_directory("claude", FAKE_CLAUDE, &[prompt], present);
+    }
+    support::assert_hold_ends_with_its_directory(
+        "claude",
+        support::FENCED_CLAUDE,
+        &["FAKE_CLAUDE_HOLD"],
+        &[],
+    );
 }
 
 /// Outcome 6B: the 6 live-turn result-output tests ported from
@@ -2101,6 +2089,100 @@ fn continued_turn_is_admitted_once_per_key_across_daemon_restart() {
     assert!(one.stop().success());
 }
 
+/// The controller two tests run inside one `bwrap`: it starts and stops the
+/// daemons of `<base>/<name>` as its standard input says.
+#[cfg(target_os = "linux")]
+fn controller_script(base: &Path, seedd: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+set -u
+while IFS=' ' read -r cmd name; do
+  case "$cmd" in
+    start)
+      dir="{base}/$name"
+      PATH="$dir/bin:/usr/bin:/bin" "{seedd}" --home "$dir/home" >> "$dir/seedd.stderr" 2>&1 &
+      echo "$!" > "$dir/daemon.pid"
+      echo "STARTED $name $!"
+      ;;
+    kill9)
+      dir="{base}/$name"
+      pid=$(cat "$dir/daemon.pid")
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      echo "KILLED $name $pid"
+      ;;
+    run_expect_fail)
+      dir="{base}/$name"
+      PATH="$dir/bin:/usr/bin:/bin" "{seedd}" --home "$dir/home" >> "$dir/seedd.stderr" 2>&1
+      echo "EXITED $name $?"
+      ;;
+    stop)
+      dir="{base}/$name"
+      pid=$(cat "$dir/daemon.pid")
+      kill -TERM "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      echo "STOPPED $name $pid"
+      ;;
+    quit)
+      exit 0
+      ;;
+  esac
+done
+"#,
+        base = base.display(),
+        seedd = seedd.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_controller_that_loses_its_test_stops_its_daemons_9732() {
+    let scratch = scratch();
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(base.join(name).join("home")).expect("home");
+    }
+    let ctl_script = base.join("controller.sh");
+    let seedd = Path::new(env!("CARGO_BIN_EXE_seedd"));
+    std::fs::write(&ctl_script, controller_script(&base, seedd)).expect("controller");
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg(&ctl_script)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env(rsi_common::identity::ENV_TEST_SEAM_BINARY, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    support::isolate::isolate(&mut command, &base, true).expect("isolate");
+    let mut host = command.spawn().expect("spawn controller");
+    let mut ctl_in = host.stdin.take().expect("stdin");
+    for name in ["a", "b"] {
+        writeln!(ctl_in, "start {name}").expect("write ctl");
+        wait_for("the socket", || {
+            std::os::unix::net::UnixStream::connect(base.join(name).join("home/daemon.sock")).ok()
+        });
+    }
+    // What a failed test does: its end of the pipe closes before any `stop`.
+    drop(ctl_in);
+    host.wait().expect("controller");
+    let left: Vec<i32> = ["a", "b"]
+        .iter()
+        .flat_map(|name| {
+            let home = base.join(name).join("home");
+            let left = support::left_on_home(&home);
+            // What stayed is this test's own daemon.
+            for pid in &left {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(*pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            left
+        })
+        .collect();
+    assert!(left.is_empty(), "daemons outlived the controller: {left:?}");
+}
+
 /// #9522 review BLOCKER (`startup_scope_kill_crosses_copied_home`) & W2
 /// (`recovery_error_serves_anyway` + `invocation == None`):
 /// 1. Daemon C started on a COPY of live Daemon A's home (same invocation UUIDs!)
@@ -2230,38 +2312,7 @@ exit 0
         rsid_ops::process_scope::user_manager_cgroup_root(&cgroup_text, uid).expect("manager");
 
     let ctl_script = base.join("controller.sh");
-    let ctl_body = format!(
-        r#"#!/bin/sh
-set -u
-while IFS=' ' read -r cmd name; do
-  case "$cmd" in
-    start)
-      dir="{base}/$name"
-      PATH="$dir/bin:/usr/bin:/bin" "{seedd}" --home "$dir/home" >> "$dir/seedd.stderr" 2>&1 &
-      echo "$!" > "$dir/daemon.pid"
-      echo "STARTED $name $!"
-      ;;
-    run_expect_fail)
-      dir="{base}/$name"
-      PATH="$dir/bin:/usr/bin:/bin" "{seedd}" --home "$dir/home" >> "$dir/seedd.stderr" 2>&1
-      echo "EXITED $name $?"
-      ;;
-    stop)
-      dir="{base}/$name"
-      pid=$(cat "$dir/daemon.pid")
-      kill -TERM "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      echo "STOPPED $name $pid"
-      ;;
-    quit)
-      exit 0
-      ;;
-  esac
-done
-"#,
-        base = base.display(),
-        seedd = seedd_bin.display()
-    );
+    let ctl_body = controller_script(&base, &seedd_bin);
     std::fs::write(&ctl_script, ctl_body).expect("ctl");
 
     let mut bwrap = Command::new("/usr/bin/bwrap");

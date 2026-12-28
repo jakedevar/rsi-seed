@@ -987,3 +987,9 @@ fn restricted_peer_frame_cap_refuses_too_large_while_operator_succeeds() {
 
     assert!(instance.stop().success());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_live_stand_in_ends_with_its_directory_9732() {
+    support::assert_hold_ends_with_its_directory("claude", PROVIDER, &["hold"], &[]);
+}

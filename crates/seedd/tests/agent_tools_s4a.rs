@@ -2732,3 +2732,13 @@ fn an_unfenced_job_that_outlives_its_daemon_refuses_a_key_9680() {
         set_harness_key(&instance, &view).ok()
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_s4a_stand_ins_end_with_their_directory_9732() {
+    let hold = support::assert_hold_ends_with_its_directory;
+    hold("claude", S4A_PROVIDER, &["hold"], &[]);
+    hold("claude", S4A_FENCED_PROVIDER, &["hold"], &[]);
+    hold("cargo", S4A_CARGO, &["test", "-p", "hold_x"], &[]);
+    hold("cargo", S4A_CARGO, &["test", "-p", "grandchild_x"], &[]);
+}

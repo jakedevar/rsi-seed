@@ -2606,3 +2606,11 @@ fn queue_operator_message_exact_retry_idempotency_across_redaction_and_token_rev
 
     assert!(instance.stop().success());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_s6c_stand_in_ends_with_its_directory_9732() {
+    let hold = support::assert_hold_ends_with_its_directory;
+    hold("claude", S6C_PROVIDER, &["hold"], &[]);
+    hold("claude", S6C_PROVIDER, &["HOLD_ASK_QUESTION"], &[]);
+}

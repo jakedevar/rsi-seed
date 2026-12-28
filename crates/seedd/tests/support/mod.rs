@@ -1584,3 +1584,128 @@ fn stand_in_reap_state(recorded: RecordedStandIn) -> StandInState {
 fn stand_in_reap_state(_recorded: RecordedStandIn) -> StandInState {
     StandInState::Recycled
 }
+
+/// #9732: every process whose command line carries exactly `--home <home>`.
+#[cfg(target_os = "linux")]
+fn processes_on_home(home: &Path) -> Vec<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    let home = home.as_os_str().as_bytes();
+    all_pids()
+        .filter(|pid| {
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let args: Vec<&[u8]> = line.split(|byte| *byte == 0).collect();
+            args.windows(2)
+                .any(|pair| pair[0] == b"--home" && pair[1] == home)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> impl Iterator<Item = i32> {
+    std::fs::read_dir("/proc")
+        .expect("/proc")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+}
+
+/// #9732: wait, within a bound, until no process serves `home`, and return
+/// the ones that stayed.
+#[cfg(target_os = "linux")]
+pub fn left_on_home(home: &Path) -> Vec<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = processes_on_home(home);
+        if left.is_empty() || Instant::now() >= deadline {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// #9732: nothing serves `home` any more. `home` must be a directory this
+/// test made: what stayed is its own daemon and is killed before the failure.
+#[cfg(target_os = "linux")]
+pub fn assert_no_process_on_home(home: &Path) {
+    let left = left_on_home(home);
+    for pid in &left {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(*pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    assert!(left.is_empty(), "still on {}: {left:?}", home.display());
+}
+
+/// The state and parent of a process, from `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn stat_of(pid: i32) -> Option<(String, String, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (head, tail) = stat.rsplit_once(") ")?;
+    let comm = head.split_once(" (")?.1.to_owned();
+    let mut fields = tail.split_ascii_whitespace();
+    Some((
+        comm,
+        fields.next()?.to_owned(),
+        fields.next()?.parse().ok()?,
+    ))
+}
+
+/// #9732: run a stand-in provider from a directory of its own until it waits
+/// in a loop (it has a `sleep` child), delete that directory, and require it
+/// to exit within a bounded wait. `name` is the file the script reads from
+/// `$0`; `args` and the files in `present` choose the loop that holds it.
+#[cfg(target_os = "linux")]
+pub fn assert_hold_ends_with_its_directory(
+    name: &str,
+    script: &str,
+    args: &[&str],
+    present: &[&str],
+) {
+    use std::os::unix::process::CommandExt;
+    let scratch = disk_scratch();
+    let dir = scratch.path().join("stand-in");
+    std::fs::create_dir(&dir).expect("stand-in directory");
+    std::fs::write(dir.join(name), script).expect("stand-in script");
+    for file in present {
+        std::fs::write(dir.join(file), "").expect("file the script expects");
+    }
+    let mut child = Command::new("/bin/sh")
+        .arg(dir.join(name))
+        .args(args)
+        .current_dir(&dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("run the stand-in");
+    let pid = i32::try_from(child.id()).expect("pid");
+    // An unreaped leader keeps its group number, so the group signalled below
+    // is still the one this check started.
+    let within = |limit: Duration, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + limit;
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    };
+    let exited = || stat_of(pid).is_none_or(|(_, state, _)| state == "Z");
+    let waiting = || {
+        all_pids().any(|other| {
+            stat_of(other).is_some_and(|(comm, _, parent)| parent == pid && comm == "sleep")
+        })
+    };
+    let held = within(DAEMON_WAIT, &mut || waiting() || exited()) && !exited();
+    std::fs::remove_dir_all(&dir).expect("delete the stand-in directory");
+    let ended = within(Duration::from_secs(10), &mut || exited());
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    child.wait().expect("reap the stand-in");
+    assert!(held, "{name} {args:?} never waited in a loop");
+    assert!(ended, "{name} {args:?} still waits with its directory gone");
+}

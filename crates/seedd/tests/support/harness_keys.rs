@@ -574,6 +574,36 @@ fn run_daemon(prefix: &[&str], home: &Path, env: &[(String, String)]) -> std::pr
         .unwrap()
 }
 
+const READ_ONLY_PROC: [&str; 7] = [
+    "/usr/bin/bwrap",
+    "--dev-bind",
+    "/",
+    "/",
+    "--ro-bind",
+    "/proc",
+    "/proc",
+];
+
+fn stop_daemon(mut daemon: std::process::Child) {
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+}
+
+#[test]
+fn stopping_a_wrapped_daemon_leaves_no_process_9732() {
+    let tmp = disk_scratch();
+    let server = ModelServer::start();
+    let mut one = Instance::start_with_env(tmp.path(), "wrapped", keyed(&server));
+    assert!(one.stop().success());
+    let mut daemon = run_daemon(&READ_ONLY_PROC, &one.home, &one.env);
+    wait_for("the socket", || {
+        support::check_launcher(&mut daemon);
+        std::os::unix::net::UnixStream::connect(&one.socket).ok()
+    });
+    stop_daemon(daemon);
+    support::assert_no_process_on_home(&one.home);
+}
+
 #[test]
 fn a_daemon_that_cannot_filter_core_dumps_refuses_keys_9680() {
     let tmp = disk_scratch();
@@ -583,16 +613,7 @@ fn a_daemon_that_cannot_filter_core_dumps_refuses_keys_9680() {
     set_key(&mut one.client(), FAKE);
     assert!(one.stop().success());
     // The same home, with `/proc` read-only: the filter cannot be written.
-    let bwrap = [
-        "/usr/bin/bwrap",
-        "--dev-bind",
-        "/",
-        "/",
-        "--ro-bind",
-        "/proc",
-        "/proc",
-    ];
-    let mut daemon = run_daemon(&bwrap, &one.home, &one.env);
+    let mut daemon = run_daemon(&READ_ONLY_PROC, &one.home, &one.env);
     wait_for("the socket", || {
         support::check_launcher(&mut daemon);
         std::os::unix::net::UnixStream::connect(&one.socket).ok()
@@ -613,8 +634,7 @@ fn a_daemon_that_cannot_filter_core_dumps_refuses_keys_9680() {
     // Removing the key stays possible.
     clear(&mut op);
     assert_eq!(server.connections(), 0);
-    daemon.kill().unwrap();
-    daemon.wait().unwrap();
+    stop_daemon(daemon);
 }
 
 #[test]
