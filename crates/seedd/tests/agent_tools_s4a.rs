@@ -470,6 +470,52 @@ fn launch_root_worker(
     wait_for_worker_turn(instance, sid, 1)
 }
 
+/// Launch [`S4A_FENCED_PROVIDER`] in `repo`. Returns it with its sandbox.
+#[cfg(target_os = "linux")]
+fn launch_fenced_worker(instance: &Instance, view: &Path, repo: &Path) -> (LiveWorker, PathBuf) {
+    set_peer_cgroup(view, "0::/\n");
+    let launched = instance
+        .client()
+        .call(
+            "LaunchSession",
+            json!({
+                "query": "s4a fenced root",
+                "working_dir": repo.to_string_lossy(),
+                "tags": ["s4a-fence"],
+            }),
+        )
+        .expect("fenced LaunchSession");
+    let session_id: Uuid = launched["session_id"]
+        .as_str()
+        .expect("session_id")
+        .parse()
+        .expect("uuid");
+    let sandbox_root: PathBuf = wait_for("allocated sandbox_root", || {
+        set_peer_cgroup(view, "0::/\n");
+        let s: Session = instance
+            .client()
+            .read("GetSession", json!({ "session_id": session_id }));
+        s.sandbox_root
+    });
+    wait_for("fenced provider ready", || {
+        sandbox_root.join(".s4a-ready").is_file().then_some(())
+    });
+    let token = fs::read_to_string(sandbox_root.join(".s4a-token.txt")).expect("read token");
+    let inv: Uuid = fs::read_to_string(sandbox_root.join(".s4a-inv.txt"))
+        .expect("read inv")
+        .trim()
+        .parse()
+        .expect("parse inv");
+    let unit = minted_worker_unit_from_stderr(instance, inv);
+    let worker = LiveWorker {
+        session_id,
+        turn: 1,
+        token,
+        cgroup: format!("0::/{}/{}\n", rsi_common::identity::SLICE_WORKERS, unit),
+    };
+    (worker, sandbox_root)
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_child_via_agent(
     instance: &Instance,
@@ -1569,45 +1615,8 @@ fn s4a_i4_landlock_enforce_confinement_denies_seed_home_and_daemon_sock() {
     let health: Value = instance.client().read("GetHealthStatus", Value::Null);
     assert_eq!(health["worker_fs_isolation"]["mode"], "enforce");
 
-    let launched = instance
-        .client()
-        .call(
-            "LaunchSession",
-            json!({
-                "query": "s4a fenced root",
-                "working_dir": repo.to_string_lossy(),
-                "tags": ["s4a-fence"],
-            }),
-        )
-        .expect("fenced LaunchSession");
-    let sid: Uuid = launched["session_id"]
-        .as_str()
-        .expect("session_id")
-        .parse()
-        .expect("uuid");
-    let sandbox_root: PathBuf = wait_for("allocated sandbox_root", || {
-        set_peer_cgroup(&view, "0::/\n");
-        let s: Session = instance
-            .client()
-            .read("GetSession", json!({ "session_id": sid }));
-        s.sandbox_root
-    });
-    wait_for("fenced provider ready", || {
-        sandbox_root.join(".s4a-ready").is_file().then_some(())
-    });
-    let token = fs::read_to_string(sandbox_root.join(".s4a-token.txt")).expect("read token");
-    let inv: Uuid = fs::read_to_string(sandbox_root.join(".s4a-inv.txt"))
-        .expect("read inv")
-        .trim()
-        .parse()
-        .expect("parse inv");
-    let unit = minted_worker_unit_from_stderr(&instance, inv);
-    let worker = LiveWorker {
-        session_id: sid,
-        turn: 1,
-        token,
-        cgroup: format!("0::/{}/{}\n", rsi_common::identity::SLICE_WORKERS, unit),
-    };
+    let (worker, sandbox_root) = launch_fenced_worker(&instance, &view, &repo);
+    let sid = worker.session_id;
 
     let submitted = call_as_worker(
         &instance,
@@ -2733,16 +2742,20 @@ fn an_unfenced_job_that_outlives_its_daemon_refuses_a_key_9680() {
     });
 }
 
-// A stand-in rustup. As `rustup` it answers `which --toolchain <channel> rustc`
-// for the channels marked installed. Its `cargo` proxy, a link to it as rustup
-// installs one, records how it was called.
+// A stand-in rustup. As `rustup` it records its directories and answers `which
+// --toolchain <channel> rustc` for the channels marked installed. Its `cargo`
+// proxy, a link to it as rustup installs one, records and prints the toolchain
+// it was asked for and its arguments. Under a fence it can only print.
 #[cfg(target_os = "linux")]
 const PIN_RUSTUP: &str = r#"#!/bin/sh
 dir="$(dirname "$0")"
 if [ "${0##*/}" = cargo ]; then
-  printf '%s\n' "$*" >> "$dir/proxy-calls"
+  printf 'proxy %s %s\n' "${RUSTUP_TOOLCHAIN-unset}" "$*"
+  { printf '%s %s\n' "${RUSTUP_TOOLCHAIN-unset}" "$*" >> "$dir/proxy-calls"; } 2>/dev/null
+  # probe
   exit 0
 fi
+{ printf '%s %s %s\n' "$PWD" "$HOME" "$TMPDIR" >> "$dir/asked"; } 2>/dev/null
 if [ "$1 $2 $4" = "which --toolchain rustc" ] && [ -e "$dir/installed-$3" ]; then exit 0; fi
 printf "error: toolchain '%s' is not installed\n" "$3" >&2
 exit 1
@@ -2750,6 +2763,22 @@ exit 1
 
 #[cfg(target_os = "linux")]
 const PIN_CHANNEL: &str = "nightly-2001-02-03";
+
+#[cfg(target_os = "linux")]
+fn write_program(path: &Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(path);
+}
+
+/// The stand-in rustup and its proxy in `dir`, with [`PIN_CHANNEL`] installed.
+#[cfg(target_os = "linux")]
+fn install_rustup(dir: &Path, body: &str) {
+    write_program(&dir.join("rustup"), body);
+    std::os::unix::fs::symlink("rustup", dir.join("cargo")).unwrap();
+    fs::write(dir.join(format!("installed-{PIN_CHANNEL}")), "").unwrap();
+}
 
 /// A daemon whose PATH starts with a `cargo` that records that it ran, with the
 /// stand-in rustup where rustup installs itself (off PATH), and a provider that
@@ -2762,21 +2791,12 @@ fn pin_daemon(root: &Path, name: &str) -> (Instance, PathBuf, PathBuf) {
         "\nprintf '%s %s' \"$(command -v cargo)\" \"${RUSTUP_TOOLCHAIN-unset}\" > \"$(dirname \"$0\")/shell-$SEED_SESSION_ID\"\n",
         1,
     ));
-    let first = instance.bin.join("cargo");
-    fs::write(
-        &first,
+    write_program(
+        &instance.bin.join("cargo"),
         "#!/bin/sh\n: > \"$(dirname \"$0\")/first-cargo-ran\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&first, fs::Permissions::from_mode(0o755)).unwrap();
-    support::staged::ready(&first);
+    );
     let proxies = instance.user_home.join(".cargo/bin");
-    fs::create_dir_all(&proxies).unwrap();
-    let rustup = proxies.join("rustup");
-    fs::write(&rustup, PIN_RUSTUP).unwrap();
-    fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
-    support::staged::ready(&rustup);
-    std::os::unix::fs::symlink("rustup", proxies.join("cargo")).unwrap();
+    install_rustup(&proxies, PIN_RUSTUP);
     // A stale override in the daemon's own environment must not beat a pin.
     instance.stop();
     instance
@@ -2789,28 +2809,31 @@ fn pin_daemon(root: &Path, name: &str) -> (Instance, PathBuf, PathBuf) {
 
 #[cfg(target_os = "linux")]
 fn pinned_repository(dir: &Path) -> PathBuf {
+    repository_pinning(dir, &format!("channel = \"{PIN_CHANNEL}\""))
+}
+
+/// A repository whose toolchain file says `pin`, with a link `linked` to `/`.
+#[cfg(target_os = "linux")]
+fn repository_pinning(dir: &Path, pin: &str) -> PathBuf {
     let repo = repository(dir);
     fs::write(
         repo.join("rust-toolchain.toml"),
-        format!("[toolchain]\nchannel = \"{PIN_CHANNEL}\"\n"),
+        format!("[toolchain]\n{pin}\n"),
     )
     .unwrap();
-    support::git(&repo, &["add", "rust-toolchain.toml"]);
+    std::os::unix::fs::symlink("/", repo.join("linked")).unwrap();
+    support::git(&repo, &["add", "rust-toolchain.toml", "linked"]);
     support::git(&repo, &["commit", "-q", "-m", "pin"]);
     repo
 }
 
-/// Launch a session in `repo` and run one check job in its sandbox. Returns the
-/// terminal job and what the session's shell saw.
+/// Run one check job of `worker` to its end.
 #[cfg(target_os = "linux")]
-fn check_job(instance: &Instance, view: &Path, repo: &Path, key: &str) -> (Value, String) {
-    let worker = launch_root_worker(instance, view, repo, key);
-    let shell = fs::read_to_string(instance.bin.join(format!("shell-{}", worker.session_id)))
-        .expect("what the provider's shell runs");
+fn run_check(instance: &Instance, view: &Path, worker: &LiveWorker, key: &str) -> Value {
     let submitted = call_as_worker(
         instance,
         view,
-        &worker,
+        worker,
         "AgentSubmitJob",
         json!({
             "kind": "build",
@@ -2821,7 +2844,17 @@ fn check_job(instance: &Instance, view: &Path, repo: &Path, key: &str) -> (Value
     .result
     .expect("submit the check job");
     let id = submitted["id"].as_str().expect("job id");
-    let job = wait_for_job_terminal(instance, view, &worker, id);
+    wait_for_job_terminal(instance, view, worker, id)
+}
+
+/// Launch a session in `repo` and run one check job in its sandbox. Returns the
+/// terminal job and what the session's shell saw.
+#[cfg(target_os = "linux")]
+fn check_job(instance: &Instance, view: &Path, repo: &Path, key: &str) -> (Value, String) {
+    let worker = launch_root_worker(instance, view, repo, key);
+    let shell = fs::read_to_string(instance.bin.join(format!("shell-{}", worker.session_id)))
+        .expect("what the provider's shell runs");
+    let job = run_check(instance, view, &worker, key);
     release_worker(instance, view, &worker);
     (job, shell)
 }
@@ -2833,15 +2866,19 @@ fn a_pinned_project_builds_through_the_resolver_proxy_not_the_first_cargo_on_pat
     let pinned = pinned_repository(&root.path().join("repo-pinned"));
     let plain = repository(&root.path().join("repo-plain"));
     let (instance, view, proxies) = pin_daemon(root.path(), "daemon-pin");
-    fs::write(proxies.join(format!("installed-{PIN_CHANNEL}")), "").unwrap();
     let first_ran = instance.bin.join("first-cargo-ran");
 
     let (job, shell) = check_job(&instance, &view, &pinned, "pin-ok");
     assert_eq!(job["state"], json!("succeeded"), "{job}");
     assert_eq!(
         fs::read_to_string(proxies.join("proxy-calls")).unwrap_or_default(),
-        "check -p pinned\n",
-        "{job}"
+        format!("{PIN_CHANNEL} check -p pinned\n"),
+        "the toolchain that was checked is the one the proxy is asked for: {job}"
+    );
+    // The resolver runs outside the job's scratch, which the session can write.
+    assert_eq!(
+        fs::read_to_string(proxies.join("asked")).unwrap_or_default(),
+        "/ / /\n"
     );
     assert!(!first_ran.exists(), "the first cargo on PATH ran");
     assert_eq!(shell, format!("{} unset", proxies.join("cargo").display()));
@@ -2878,6 +2915,8 @@ fn a_pin_that_cannot_be_resolved_fails_the_job_and_runs_no_other_compiler() {
     };
 
     // The toolchain is not installed.
+    let installed = proxies.join(format!("installed-{PIN_CHANNEL}"));
+    fs::remove_file(&installed).unwrap();
     let (job, _) = check_job(&instance, &view, &pinned, "pin-missing");
     let asked = format!(
         "{} which --toolchain {PIN_CHANNEL} rustc",
@@ -2886,7 +2925,7 @@ fn a_pin_that_cannot_be_resolved_fails_the_job_and_runs_no_other_compiler() {
     assert_failed_naming(&instance, &job, &asked);
 
     // The configured resolver does not exist: no other one is looked for.
-    fs::write(proxies.join(format!("installed-{PIN_CHANNEL}")), "").unwrap();
+    fs::write(&installed, "").unwrap();
     let absent = root.path().join("no-such-rustup");
     instance.stop();
     instance.env.push((
@@ -2896,4 +2935,154 @@ fn a_pin_that_cannot_be_resolved_fails_the_job_and_runs_no_other_compiler() {
     instance.spawn();
     let (job, _) = check_job(&instance, &view, &pinned, "pin-no-resolver");
     assert_failed_naming(&instance, &job, &absent.display().to_string());
+}
+
+// The daemon reads the toolchain file outside the fence, and an agent writes it:
+// a path in it is neither looked at nor repeated.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_pin_fails_the_job_and_nothing_of_it_is_repeated() {
+    let root = disk_scratch();
+    let outside = root.path().join("unrepeated-toolchain");
+    write_program(&outside.join("bin/rustc"), "#!/bin/sh\n");
+    let outside = outside.display();
+    let (instance, view, proxies) = pin_daemon(root.path(), "daemon-path-pin");
+    for (key, path) in [
+        ("link", format!("linked{outside}")),
+        ("outside", outside.to_string()),
+        ("lines", "unrepeated\\nERROR forged line\\n".to_owned()),
+    ] {
+        let repo = repository_pinning(
+            &root.path().join(format!("repo-{key}")),
+            &format!("path = \"{path}\""),
+        );
+        let (job, _) = check_job(&instance, &view, &repo, key);
+        assert_eq!(job["state"], json!("failed"), "{job}");
+        let error = job["result"]["error"].as_str().unwrap_or_default();
+        for part in [
+            "toolchain_pin_unresolved",
+            "rust-toolchain.toml",
+            "path pins are not supported in jobs",
+        ] {
+            assert!(error.contains(part), "no {part:?} in {job}");
+        }
+        assert!(!job.to_string().contains("unrepeated"), "{job}");
+    }
+    assert!(
+        !instance.stderr().contains("unrepeated"),
+        "a path in the log"
+    );
+    assert!(!instance.bin.join("first-cargo-ran").exists());
+    assert!(!proxies.join("asked").exists() && !proxies.join("proxy-calls").exists());
+}
+
+// An agent writes the pin, so it must widen nothing: neither what a session or
+// a job reads, nor which program the daemon runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn under_the_fence_a_pin_changes_no_grant_and_a_resolver_agents_can_write_never_runs() {
+    if rsi_worker_fence::landlock::kernel_abi().unwrap_or(0) < 9 {
+        return;
+    }
+    let root = disk_scratch();
+    let pinned = pinned_repository(&root.path().join("repo-fence-pinned"));
+    let plain = repository(&root.path().join("repo-fence-plain"));
+    let (instance, view) = with_peer_cgroup(root.path(), "daemon-pin-fence");
+    write_master_login(&instance);
+    // The fence shows `~/.cargo/bin` to every launch and `~/.local/bin`, where a
+    // resolver is looked for as well, to none.
+    let shown = instance.user_home.join(".cargo/bin");
+    let hidden = instance.user_home.join(".local/bin");
+    let mut probe = String::from("for file in");
+    for dir in [&shown, &hidden, &instance.bin] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("beside"), "beside\n").unwrap();
+        probe.push_str(&format!(" '{}'", dir.join("beside").display()));
+    }
+    probe.push_str(
+        "; do cat \"$file\" >/dev/null 2>&1 && echo \"reads $file\" || echo \"denied $file\"; done",
+    );
+    instance.install_provider(&S4A_FENCED_PROVIDER.replacen(
+        '\n',
+        &format!("\n{{ {probe}; }} > \"$PWD/.s4a-probe\"\n"),
+        1,
+    ));
+    write_program(
+        &instance.bin.join("cargo"),
+        &format!("#!/bin/sh\necho first\n{probe}\n"),
+    );
+    let rustup = PIN_RUSTUP.replace("# probe", &probe);
+    install_rustup(&shown, &rustup);
+
+    let run = |repo: &Path, key: &str| {
+        let (worker, sandbox) = launch_fenced_worker(&instance, &view, repo);
+        let session = fs::read_to_string(sandbox.join(".s4a-probe")).expect("session probe");
+        let job = run_check(&instance, &view, &worker, key);
+        fs::write(sandbox.join(".s4a-release"), "go\n").expect("release fenced worker");
+        wait_for_status(
+            &instance,
+            &view,
+            worker.session_id,
+            SessionStatus::Completed,
+        );
+        (job, session)
+    };
+    // What the job printed: which `cargo` ran, then what it could read.
+    let printed = |job: &Value| {
+        assert_eq!(job["state"], json!("succeeded"), "{job}");
+        let log = job["log_tail"].as_str().expect("log tail").to_owned();
+        let (cargo, reads) = log.split_once('\n').expect("a probe");
+        (cargo.to_owned(), reads.to_owned())
+    };
+    let refused = |job: &Value, why: &str| {
+        assert_eq!(job["state"], json!("failed"), "{job}");
+        let error = job["result"]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("toolchain_pin_unresolved") && error.contains(why),
+            "no {why:?} in {job}"
+        );
+    };
+
+    let (job, unpinned_session) = run(&plain, "fence-plain");
+    let (cargo, unpinned_job) = printed(&job);
+    assert_eq!(cargo, "first");
+    for reads in [&unpinned_session, &unpinned_job] {
+        assert!(
+            reads.contains(&format!("reads {}", shown.display()))
+                && reads.contains(&format!("denied {}", hidden.display())),
+            "{reads}"
+        );
+    }
+    let (job, session) = run(&pinned, "fence-pinned");
+    assert_eq!(session, unpinned_session);
+    assert_eq!(
+        printed(&job),
+        (format!("proxy {PIN_CHANNEL} check -p pinned"), unpinned_job)
+    );
+
+    // A resolver out of the fence's sight is not used, and not brought into it.
+    for name in ["rustup", "cargo"] {
+        fs::remove_file(shown.join(name)).unwrap();
+    }
+    install_rustup(&hidden, &rustup);
+    let (job, session) = run(&pinned, "fence-hidden");
+    assert_eq!(session, unpinned_session);
+    refused(&job, "does not let it read");
+
+    // One in a writable extra path is in sight, and may be an agent's by now.
+    set_peer_cgroup(&view, "0::/\n");
+    instance
+        .client()
+        .call(
+            "UpdateDaemonConfig",
+            json!({
+                "field": "worker_fs_isolation_extra_paths",
+                "value": [{ "path": hidden, "access": "rw" }],
+            }),
+        )
+        .expect("a writable extra path");
+    let (job, _) = run(&pinned, "fence-writable");
+    refused(&job, "can write");
+    assert!(!hidden.join("asked").exists(), "the daemon ran it: {job}");
+    assert!(!hidden.join("proxy-calls").exists(), "{job}");
 }

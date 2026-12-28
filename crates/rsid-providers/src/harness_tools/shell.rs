@@ -164,6 +164,9 @@ pub struct ShellLaunchIdentity {
     /// host command, on top of [`SAFE_ENV_VARS`].
     pub env_passthrough: std::sync::Arc<[String]>,
     pub host_tool_fence: Option<HostToolFence>,
+    /// The session's own directory, whose toolchain pin its host commands
+    /// follow. Never a directory the model named: the daemon reads it unfenced.
+    pub project_dir: Option<std::path::PathBuf>,
 }
 
 /// Per-launch transport, never inherited from the daemon environment or sent to containers.
@@ -193,6 +196,7 @@ impl ShellLaunchIdentity {
             tty: false,
             env_passthrough: std::sync::Arc::from([]),
             host_tool_fence: None,
+            project_dir: None,
         }
     }
 }
@@ -289,7 +293,14 @@ pub fn scoped_shell_command(
     // A pinned project's shell builds with the pinned toolchain.
     let path = env.iter().find(|(key, _)| key == "PATH");
     let path = path.map(|(_, value)| std::ffi::OsStr::new(value));
-    if let Some(path) = rsid_leaf::toolchain::session_path(working_dir, path) {
+    let fence = identity.host_tool_fence.as_ref();
+    if let Some(project) = &identity.project_dir
+        && let Some(path) = crate::worker_isolation::pinned_path(
+            project,
+            path,
+            fence.map(HostToolFence::children_policy),
+        )
+    {
         cmd.env("PATH", path).env_remove("RUSTUP_TOOLCHAIN");
     }
     if let (Some(session_id), Some(_)) = (identity.session_id, &identity.execution_scratch) {
@@ -541,6 +552,7 @@ impl ShellTool {
             tty: false,
             env_passthrough,
             host_tool_fence: self.host_tool_fence.clone(),
+            project_dir: Some(working_dir.to_path_buf()),
         };
         // A container target runs in its own workdir, never the host path.
         let container_dir = container.map(|target| std::path::PathBuf::from(&target.workdir));

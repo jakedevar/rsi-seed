@@ -49,6 +49,7 @@ use rsi_common::worker_fs_isolation::{
     ExtraPath, HostAnchors, LaunchRefusal, ProbeReport, REASON_LOGIN_EXPIRING, REASON_PROBE_FAILED,
     REASON_UNSUPPORTED, SessionFsPolicy, WorkerFsIsolationMode, WorkerIsolationStatus,
 };
+use rsid_leaf::toolchain::{self, Reach, ToolchainResolver};
 use rsid_leaf::worker_fs_isolation::{canary, host, landlock, state};
 use rsid_store::sandbox::target_unshare::privatize_target;
 use tokio::process::Command;
@@ -432,7 +433,26 @@ pub(crate) fn plan(
     binary: &Path,
     cmd: &mut Command,
 ) -> Result<FencePlan> {
-    plan_with(mode(), provider, config, binary, cmd)
+    let plan = plan_with(mode(), provider, config, binary, cmd)?;
+    plan.prefer_pinned_toolchain(&toolchain::installed(), config, cmd);
+    Ok(plan)
+}
+
+/// `PATH` for a command of the session whose project `project` is, when that
+/// pins a toolchain. `policy` is the fence the command runs in.
+pub(crate) fn pinned_path(
+    project: &Path,
+    base: Option<&std::ffi::OsStr>,
+    policy: Option<&SessionFsPolicy>,
+) -> Option<OsString> {
+    let pin = toolchain::project_pin(project)?;
+    let reach = Reach {
+        anchors: &anchors()?,
+        extra: &extra_paths(),
+        working_dir: project,
+        policy,
+    };
+    pin.session_path(&toolchain::installed(), base, &reach)
 }
 
 // #1624: capture OS and Seatbelt/Landlock availability separately so plan_with decision logic is testable without applying a profile.
@@ -1421,6 +1441,44 @@ fn refresh_sandbox_rolling(config: &LaunchConfig) {
 }
 
 impl FencePlan {
+    /// Put a pinned project's toolchain proxies first on the launch's `PATH`.
+    /// The grants were gathered from the `PATH` before this, so a pin, which an
+    /// agent writes, adds none.
+    fn prefer_pinned_toolchain(
+        &self,
+        resolver: &ToolchainResolver,
+        config: &LaunchConfig,
+        cmd: &mut Command,
+    ) {
+        let Some(project) = config.working_dir.as_deref() else {
+            return;
+        };
+        let Some(pin) = toolchain::project_pin(project) else {
+            return;
+        };
+        let (anchors, extra, policy) = match &self.0 {
+            Plan::Enforce(inputs) => (
+                Some(inputs.anchors.clone()),
+                Arc::clone(&inputs.extra),
+                Some(launch_policy(inputs, None)),
+            ),
+            Plan::Off | Plan::Probe => (anchors(), extra_paths(), None),
+        };
+        let Some(anchors) = anchors else {
+            return;
+        };
+        let reach = Reach {
+            anchors: &anchors,
+            extra: &extra,
+            working_dir: project,
+            policy: policy.as_ref(),
+        };
+        let base = lookup(&env_snapshot(cmd), "PATH");
+        if let Some(path) = pin.session_path(resolver, base.as_deref(), &reach) {
+            cmd.env("PATH", path).env_remove("RUSTUP_TOOLCHAIN");
+        }
+    }
+
     pub(crate) fn grant_codex_history(&mut self, home: PathBuf) {
         if let Plan::Enforce(inputs) = &mut self.0 {
             inputs.sandbox.daemon_rw_dirs.push(home);
@@ -2755,6 +2813,117 @@ mod tests {
         let after = state::status(WorkerFsIsolationMode::Enforce, Some(6));
         assert!(after.confined_launches > before);
         assert!(after.last_fence_build_us.is_some());
+    }
+
+    /// A launch of a session in a project, from its stamped environment to its
+    /// fence. `tools` holds the toolchain resolver.
+    #[cfg(target_os = "linux")]
+    fn toolchain_launch(
+        anchors: &HostAnchors,
+        sandbox: &Path,
+        tools: &Path,
+        extra: &[ExtraPath],
+    ) -> (FencePlan, Command, SessionFsPolicy) {
+        let mut config = crate::launch_config_fixture::launch_config_for_provider_test("q");
+        config.working_dir = Some(sandbox.to_path_buf());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("PATH", "/usr/bin:/bin")
+            .env("RUSTUP_TOOLCHAIN", "stale")
+            .env_remove("CARGO_HOME")
+            .env_remove("RUSTUP_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR");
+        crate::claude::stamp_execution_environment(&mut cmd, &config, uuid::Uuid::nil()).unwrap();
+        let env = env_snapshot(&cmd);
+        let host = host::gather_host(
+            anchors,
+            &|name| lookup(&env, name),
+            Some(Path::new("/bin/sh")),
+        );
+        let plan = FencePlan(Plan::Enforce(Box::new(EnforceInputs {
+            provider: FenceProvider::ClaudeCli,
+            anchors: anchors.clone(),
+            host,
+            sandbox: host::SandboxFsFacts {
+                working_dir: sandbox.to_path_buf(),
+                ..host::SandboxFsFacts::default()
+            },
+            env,
+            extra: Arc::new(extra.to_vec()),
+            session: None,
+        })));
+        let resolver = ToolchainResolver::Program(tools.join("rustup"));
+        plan.prefer_pinned_toolchain(&resolver, &config, &mut cmd);
+        let Plan::Enforce(inputs) = &plan.0 else {
+            unreachable!("built above");
+        };
+        let policy = launch_policy(inputs, None);
+        (plan, cmd, policy)
+    }
+
+    /// A pin puts the proxies on `PATH` when the fence shows them already, and
+    /// never changes the fence: an agent writes the pin.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pinned_session_gets_the_proxies_and_the_grants_of_an_unpinned_one() {
+        use std::os::unix::fs::PermissionsExt;
+        if landlock::kernel_abi().unwrap_or(0) < 3 {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("rsi-pin")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (home, sandbox) = (root.join("home"), root.join("sandbox"));
+        // The fence shows a launch `~/.cargo/bin`; nothing shows it `~/.local/bin`.
+        let (shown, hidden) = (home.join(".cargo/bin"), home.join(".local/bin"));
+        std::fs::create_dir_all(sandbox.join(".git")).unwrap();
+        for tools in [&shown, &hidden] {
+            std::fs::create_dir_all(tools).unwrap();
+            std::fs::write(tools.join("private"), "private\n").unwrap();
+            let rustup = tools.join("rustup");
+            std::fs::write(&rustup, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("rustup", tools.join("cargo")).unwrap();
+        }
+        let anchors = HostAnchors {
+            home: home.clone(),
+            data_dir: home.join(".rsi-seed"),
+            sandbox_base: home.join(".rsi-seed/sandboxes"),
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        let seen = async |tools: &Path, extra: &[ExtraPath]| {
+            let (plan, mut cmd, policy) = toolchain_launch(&anchors, &sandbox, tools, extra);
+            cmd.arg("-c").arg(
+                r#"echo "${PATH%%:*} ${RUSTUP_TOOLCHAIN-unset} $(cat "$1" 2>/dev/null || echo denied)""#,
+            );
+            cmd.arg("probe").arg(hidden.join("private"));
+            plan.apply(&mut cmd, None).unwrap();
+            let output = cmd.output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            (String::from_utf8(output.stdout).unwrap(), policy.grants)
+        };
+        let unchanged = "/usr/bin stale denied\n".to_owned();
+
+        let unpinned = seen(&shown, &[]).await;
+        assert_eq!(unpinned.0, unchanged);
+        std::fs::write(sandbox.join("rust-toolchain"), "stable\n").unwrap();
+        let first = format!("{} unset denied\n", shown.display());
+        assert_eq!(seen(&shown, &[]).await, (first, unpinned.1.clone()));
+        assert_eq!(seen(&hidden, &[]).await, (unchanged.clone(), unpinned.1));
+
+        // One the session could replace is never put first.
+        let writable = ExtraPath {
+            path: shown.display().to_string(),
+            access: rsi_common::worker_fs_isolation::FsAccess::Rw,
+        };
+        assert_eq!(seen(&shown, &[writable]).await.0, unchanged);
     }
 
     /// hub #6636: a `systemd-run --scope` launch is rebuilt so the exec helper

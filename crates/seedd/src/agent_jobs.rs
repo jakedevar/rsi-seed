@@ -5,7 +5,7 @@
 // #9664: `AgentSubmitJob` `IMMEDIATE` transaction while preserving the 40-table baseline.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -40,12 +40,13 @@ use rsi_common::session_token_redaction::{
 };
 use rsi_common::types::canonical_json_bounded;
 use rsi_common::worker_fs_isolation::{
-    HostAnchors, NeverGrantRule, REASON_UNSUPPORTED, SessionFsPolicy, SshInputs,
+    ExtraPath, HostAnchors, NeverGrantRule, REASON_UNSUPPORTED, SessionFsPolicy, SshInputs,
     WorkerFsIsolationMode, never_grant, never_grant_conflict, old_harness_conflict,
 };
+use rsi_worker_fence::landlock::LandlockFence;
 use rsid_core::error::{DaemonError, Result};
 use rsid_core::process_control::OwnedGroupLeader;
-use rsid_leaf::toolchain::{self, ProjectPin, Proxy};
+use rsid_leaf::toolchain::{self, ProjectPin, Proxy, Reach};
 use rsid_store::store::canonical_timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -1301,7 +1302,7 @@ fn build_cargo_args(spec: &SeedJobSpec) -> Vec<OsString> {
 // #9664: Resolve sanitized toolchain `PATH`, `cargo` executable, and optional read-only
 // #9664: `RUSTUP_HOME` / `CARGO_HOME` outside `<SEED_HOME>` and old-harness property.
 struct ResolvedToolchain {
-    cargo_bin: PathBuf,
+    cargo_bin: Option<PathBuf>,
     sanitized_path: OsString,
     rustup_home: Option<PathBuf>,
     cargo_home: Option<PathBuf>,
@@ -1311,17 +1312,12 @@ fn resolve_toolchain(
     seed_home: &Path,
     anchors: &HostAnchors,
     rules: &[NeverGrantRule],
-    pinned: Option<&PinnedProxy>,
 ) -> Result<ResolvedToolchain> {
     let canon_seed_home =
         std::fs::canonicalize(seed_home).unwrap_or_else(|_| seed_home.to_path_buf());
     let raw_path = identity::env_var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     let mut safe_dirs: Vec<PathBuf> = Vec::new();
-    let proxy_dir = pinned.map(|(_, proxy)| proxy.dir.clone());
-    for dir in proxy_dir
-        .into_iter()
-        .chain(std::env::split_paths(&raw_path))
-    {
+    for dir in std::env::split_paths(&raw_path) {
         if !dir.is_absolute() {
             continue;
         }
@@ -1354,25 +1350,6 @@ fn resolve_toolchain(
             break;
         }
     }
-    // A pinned project's `cargo` is the proxy or none, never a later one.
-    if let Some((pin, proxy)) = pinned
-        && cargo_bin
-            != std::fs::canonicalize(&proxy.dir)
-                .ok()
-                .map(|dir| dir.join("cargo"))
-    {
-        let proxy = proxy.dir.join("cargo");
-        return Err(toolchain_refusal(
-            pin,
-            &format!("`{}`: a confined job may not run it", proxy.display()),
-        ));
-    }
-    let Some(cargo_bin) = cargo_bin else {
-        return Err(structured_refusal(
-            REASON_UNSUPPORTED,
-            "could not locate a safe `cargo` executable on sanitized PATH",
-        ));
-    };
     let sanitized_path = std::env::join_paths(&safe_dirs).map_err(|err| {
         DaemonError::Process(format!("failed to join sanitized PATH for Seed job: {err}"))
     })?;
@@ -1420,26 +1397,19 @@ fn resolve_toolchain(
     })
 }
 
-// A pinned project's toolchain file and the proxy its job builds through.
-type PinnedProxy = (ProjectPin, Proxy);
-
 fn toolchain_refusal(pin: &ProjectPin, tried: &str) -> DaemonError {
     structured_refusal(REASON_TOOLCHAIN_PIN, pin.unresolved(tried))
 }
 
-// `None`: the project of `cwd` pins nothing.
-fn pinned_proxy(cwd: &Path) -> Result<Option<PinnedProxy>> {
-    let Some(pin) = toolchain::project_pin(cwd) else {
-        return Ok(None);
-    };
-    let found = match &pin.toolchain {
-        Ok(_) => toolchain::installed().locate(identity::env_var_os("PATH")),
-        Err(why) => Err(why.clone()),
-    };
-    match found {
-        Ok(proxy) => Ok(Some((pin, proxy))),
-        Err(tried) => Err(toolchain_refusal(&pin, &tried)),
-    }
+fn is_toolchain_refusal(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::StructuredRpc { data, .. } if data["code"] == REASON_TOOLCHAIN_PIN)
+}
+
+// A job's `cargo`, and for a pinned project the question whether the channel it
+// builds with is installed.
+struct JobCommand {
+    cargo: tokio::process::Command,
+    resolver: Option<(String, Proxy, tokio::process::Command)>,
 }
 
 // The command a job starts with. A pinned toolchain must be installed for the
@@ -1450,21 +1420,23 @@ async fn prepare_job_command(
     scratch: &JobScratchDirs,
     spec: &SeedJobSpec,
 ) -> Result<tokio::process::Command> {
-    let pinned = pinned_proxy(cwd)?;
-    let cmd = build_confined_cargo_command(daemon, cwd, scratch, spec, pinned.as_ref())?;
-    if let Some((pin, proxy)) = &pinned
-        && let Ok(wanted) = &pin.toolchain
-    {
-        let env = cmd
-            .as_std()
-            .get_envs()
-            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
-            .collect();
-        toolchain::check_installed(wanted, proxy, env)
+    let pin = toolchain::project_pin(cwd);
+    let job = build_confined_cargo_command(daemon, cwd, scratch, spec, pin.as_ref())?;
+    if let (Some(pin), Some((channel, proxy, command))) = (&pin, job.resolver) {
+        toolchain::check_installed(&channel, &proxy, command)
             .await
             .map_err(|tried| toolchain_refusal(pin, &tried))?;
     }
-    Ok(cmd)
+    Ok(job.cargo)
+}
+
+// What confines a job, made from the host and the sandbox alone: an agent
+// writes a project's pin, so the pin has no part in the grants.
+struct JobConfinement {
+    anchors: HostAnchors,
+    extra: Arc<Vec<ExtraPath>>,
+    toolchain: ResolvedToolchain,
+    fence: Option<(SessionFsPolicy, LandlockFence)>,
 }
 
 // #9664: Build the confined (under `Enforce`) or wiped-env (under `Off`/`Probe`) Cargo command.
@@ -1475,8 +1447,12 @@ fn build_confined_cargo_command(
     cwd: &Path,
     scratch: &JobScratchDirs,
     spec: &SeedJobSpec,
-    pinned: Option<&PinnedProxy>,
-) -> Result<tokio::process::Command> {
+    pin: Option<&ProjectPin>,
+) -> Result<JobCommand> {
+    job_command(&confine_job(daemon, cwd, scratch)?, cwd, scratch, spec, pin)
+}
+
+fn confine_job(daemon: &Daemon, cwd: &Path, scratch: &JobScratchDirs) -> Result<JobConfinement> {
     let status = rsid_providers::worker_isolation::status();
     fence_floor(RuntimeSandboxStatus::from_worker_status(&status))?;
 
@@ -1493,40 +1469,16 @@ fn build_confined_cargo_command(
     anchors.daemon_state_dir = Some(daemon.home.clone());
     let anchors = anchors.canonicalized();
     let rules = never_grant(&anchors);
-    let toolchain = resolve_toolchain(&daemon.home, &anchors, &rules, pinned)?;
-    let args = build_cargo_args(spec);
-
-    let configure_common = |cmd: &mut tokio::process::Command| {
-        cmd.args(&args)
-            .current_dir(cwd)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .env("PATH", &toolchain.sanitized_path)
-            .env("HOME", &scratch.home_dir)
-            .env("TMPDIR", &scratch.tmp_dir)
-            .env("CARGO_TARGET_DIR", &scratch.target_dir)
-            .env("LANG", "C.UTF-8")
-            .env("TERM", "dumb")
-            .env("RUST_BACKTRACE", "1");
-        if pinned.is_some() {
-            // A toolchain is never installed behind the operator's back.
-            cmd.env("RUSTUP_AUTO_INSTALL", "0");
-        }
-        if let Some(ref rustup) = toolchain.rustup_home {
-            cmd.env("RUSTUP_HOME", rustup);
-        }
-        if let Some(ref cargo_home) = toolchain.cargo_home {
-            cmd.env("CARGO_HOME", cargo_home);
-        }
-    };
+    let toolchain = resolve_toolchain(&daemon.home, &anchors, &rules)?;
+    let extra = daemon.runtime.worker_fs_isolation_extra_paths();
 
     if status.mode != WorkerFsIsolationMode::Enforce {
-        let mut cmd = tokio::process::Command::new(&toolchain.cargo_bin);
-        configure_common(&mut cmd);
-        return Ok(cmd);
+        return Ok(JobConfinement {
+            anchors,
+            extra,
+            toolchain,
+            fence: None,
+        });
     }
 
     // #9664: Build strict `SessionFsPolicy` for the confined Cargo tree with zero daemon socket
@@ -1543,7 +1495,7 @@ fn build_confined_cargo_command(
         }
     };
     let mut host =
-        rsi_worker_fence::host::gather_host(&anchors, &env_lookup, Some(&toolchain.cargo_bin));
+        rsi_worker_fence::host::gather_host(&anchors, &env_lookup, toolchain.cargo_bin.as_deref());
     host.install_dir = None;
     host.guard_tools = None;
     host.provider_config_dir = None;
@@ -1559,7 +1511,6 @@ fn build_confined_cargo_command(
         git_common_dir: None,
         daemon_rw_dirs: Vec::new(),
     };
-    let extra = daemon.runtime.worker_fs_isolation_extra_paths();
     let inputs = rsi_worker_fence::host::launch_inputs(&host, &sandbox, &|_| None, &extra);
     let mut policy = SessionFsPolicy::for_launch(&inputs, &anchors);
     // #9664: Confined Cargo jobs NEVER receive any pathname Unix socket grant (blocks `<SEED_HOME>/daemon.sock`).
@@ -1576,27 +1527,117 @@ fn build_confined_cargo_command(
 
     // #9664: Construct the OS-native kernel fence via `LandlockFence::from_policy` (Landlock on
     // #9664: Linux; Seatbelt with object-store + protected-path routing on macOS).
-    let fence = rsi_worker_fence::landlock::LandlockFence::from_policy(&policy).map_err(|err| {
+    let fence = LandlockFence::from_policy(&policy).map_err(|err| {
         structured_refusal(
             REASON_UNSUPPORTED,
             format!("cannot construct worker filesystem fence for Seed job: {err}"),
         )
     })?;
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let mut cmd = tokio::process::Command::new(&toolchain.cargo_bin);
-        configure_common(&mut cmd);
-        fence.confine_tokio(&mut cmd);
-        Ok(cmd)
-    }
+    Ok(JobConfinement {
+        anchors,
+        extra,
+        toolchain,
+        fence: Some((policy, fence)),
+    })
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = fence.tokio_command(&toolchain.cargo_bin);
-        configure_common(&mut cmd);
-        Ok(cmd)
-    }
+// The channel, the proxy and the `PATH` a pinned project's job builds with, or
+// what was tried: it builds through the proxy or not at all.
+fn pinned_proxy(
+    pin: &ProjectPin,
+    reach: &Reach,
+    path: &OsStr,
+) -> std::result::Result<(String, Proxy, OsString), String> {
+    let channel = pin.channel.clone()?;
+    let proxy = toolchain::installed().locate(identity::env_var_os("PATH"), reach)?;
+    let path = proxy
+        .first_on(path)
+        .map_err(|error| format!("`{}`: {error}", proxy.dir.display()))?;
+    Ok((channel, proxy, path))
+}
+
+fn job_command(
+    confined: &JobConfinement,
+    cwd: &Path,
+    scratch: &JobScratchDirs,
+    spec: &SeedJobSpec,
+    pin: Option<&ProjectPin>,
+) -> Result<JobCommand> {
+    let toolchain = &confined.toolchain;
+    let reach = Reach {
+        anchors: &confined.anchors,
+        extra: &confined.extra,
+        working_dir: cwd,
+        policy: confined.fence.as_ref().map(|(policy, _)| policy),
+    };
+    let pinned = pin
+        .map(|pin| {
+            pinned_proxy(pin, &reach, &toolchain.sanitized_path)
+                .map_err(|tried| toolchain_refusal(pin, &tried))
+        })
+        .transpose()?;
+    let (cargo_bin, path, pinned) = match (pinned, &toolchain.cargo_bin) {
+        (Some((channel, proxy, path)), _) => {
+            (proxy.dir.join("cargo"), path, Some((channel, proxy)))
+        }
+        (None, Some(cargo_bin)) => (cargo_bin.clone(), toolchain.sanitized_path.clone(), None),
+        (None, None) => {
+            return Err(structured_refusal(
+                REASON_UNSUPPORTED,
+                "could not locate a safe `cargo` executable on sanitized PATH",
+            ));
+        }
+    };
+
+    let command = |program: &Path| {
+        let fence = confined.fence.as_ref().map(|(_, fence)| fence);
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new(program);
+            if let Some(fence) = fence {
+                fence.confine_tokio(&mut cmd);
+            }
+            cmd
+        };
+        #[cfg(target_os = "macos")]
+        let mut cmd = fence.map_or_else(
+            || tokio::process::Command::new(program),
+            |fence| fence.tokio_command(program),
+        );
+        cmd.env_clear().env("PATH", &path).env("LANG", "C.UTF-8");
+        if let Some(ref rustup) = toolchain.rustup_home {
+            cmd.env("RUSTUP_HOME", rustup);
+        }
+        if let Some(ref cargo_home) = toolchain.cargo_home {
+            cmd.env("CARGO_HOME", cargo_home);
+        }
+        cmd
+    };
+    let mut cargo = command(&cargo_bin);
+    cargo
+        .args(build_cargo_args(spec))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .env("HOME", &scratch.home_dir)
+        .env("TMPDIR", &scratch.tmp_dir)
+        .env("CARGO_TARGET_DIR", &scratch.target_dir)
+        .env("TERM", "dumb")
+        .env("RUST_BACKTRACE", "1");
+    let resolver = pinned.map(|(channel, proxy)| {
+        // The proxy would choose again in the job's directory, by a file or an
+        // override that has changed since. A toolchain is never installed
+        // behind the operator's back.
+        cargo
+            .env("RUSTUP_TOOLCHAIN", &channel)
+            .env("RUSTUP_AUTO_INSTALL", "0");
+        let resolver = command(&proxy.program);
+        (channel, proxy, resolver)
+    });
+    Ok(JobCommand { cargo, resolver })
 }
 
 // #9664: Send a signal safely to an isolated job process group (`-pgid`), refusing `pgid <= 1`
@@ -2552,11 +2593,12 @@ async fn submit_job_inner(
     // #9664: symlinked scratch fails closed BEFORE creating `main.agent_jobs` or `<SEED_HOME>/jobs`.
     // A pin that does not resolve fails the job when it starts, on its record;
     // admission only refuses what could not be built at all.
-    let pinned = pinned_proxy(&cwd);
-    let proxy = pinned.as_ref().ok().and_then(Option::as_ref);
-    if let Err(err) = build_confined_cargo_command(daemon, &cwd, &scratch, &req.spec, proxy) {
+    let pin = toolchain::project_pin(&cwd);
+    if let Err(err) = build_confined_cargo_command(daemon, &cwd, &scratch, &req.spec, pin.as_ref())
+        && !is_toolchain_refusal(&err)
+    {
         cleanup_job_scratch_dirs(&cwd, job_id);
-        return Err(pinned.err().unwrap_or(err));
+        return Err(err);
     }
 
     let created_log = match create_job_log_file(&daemon.home, job_id) {

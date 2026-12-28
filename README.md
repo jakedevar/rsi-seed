@@ -25,8 +25,12 @@ for name in "${programs[@]}"; do cp "target/debug/$name" "$bins/"; done
 When a project has a `rust-toolchain.toml`, its jobs and session shells use
 the `cargo` proxy beside `rustup`, found on the daemon's `PATH` or in
 `~/.cargo/bin`. Set `SEED_TOOLCHAIN_RESOLVER` to another program name or an
-absolute path to change that. A job fails if the pinned toolchain cannot be
-resolved.
+absolute path to change that.
+
+A job fails if the pinned toolchain cannot be resolved. It also fails if the
+file pins a `path`, if the worker fence does not already let the job read the
+resolver, or if a session or a job can write to the resolver's directory, for
+example through `worker_fs_isolation_extra_paths`. A pin never adds a grant.
 
 ## Verify the line
 

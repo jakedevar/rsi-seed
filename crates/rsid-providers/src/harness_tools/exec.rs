@@ -1717,6 +1717,7 @@ impl HarnessTool for ExecCommandTool {
             egress: context.policy.egress.mode,
             tty: args.get("tty").and_then(Value::as_bool).unwrap_or(false),
             env_passthrough: context.policy.env_passthrough.clone(),
+            project_dir: Some(context.working_dir.clone()),
             ..self.identity.clone()
         };
         let session_id = match self

@@ -3,15 +3,23 @@
 //! A distribution's `cargo` ignores `rust-toolchain.toml`; rustup's proxies
 //! honor it. So a job and a session's shell of a project that pins a toolchain
 //! run the `cargo` proxy beside the configured resolver.
+//!
+//! The daemon reads the toolchain file outside any fence, and an agent writes
+//! it: of its text only a checked channel name is kept. A [`Proxy`] exists only
+//! for a resolver that no session or job can have replaced ([`Reach`]).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use nix::fcntl::OFlag;
+use rsi_common::worker_fs_isolation::{
+    ExtraPath, FsAccess, HostAnchors, SessionFsPolicy, never_grant, never_grant_conflict,
+    old_harness_conflict,
+};
 
 /// The resolver: a program name, searched like a provider CLI, or an absolute
 /// path to it.
@@ -22,6 +30,7 @@ const PIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
 const MAX_PIN_BYTES: u64 = 64 * 1024;
 const MAX_CHANNEL_BYTES: usize = 128;
 const MAX_ANSWER_CHARS: usize = 512;
+const MAX_LINKS: usize = 40;
 const RESOLVER_TIMEOUT: Duration = Duration::from_secs(30);
 
 static INSTALLED: OnceLock<ToolchainResolver> = OnceLock::new();
@@ -41,11 +50,143 @@ impl Default for ToolchainResolver {
     }
 }
 
-/// A found resolver and the directory its proxies are in.
+/// A resolver this launch may use and the real directory its proxies are in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proxy {
     pub program: PathBuf,
     pub dir: PathBuf,
+}
+
+/// What one launch may read, and what sessions and jobs may write.
+#[derive(Clone, Copy, Debug)]
+pub struct Reach<'a> {
+    pub anchors: &'a HostAnchors,
+    pub extra: &'a [ExtraPath],
+    pub working_dir: &'a Path,
+    /// The launch's grants, made without regard to its pin. `None`: the launch
+    /// is not fenced, and nothing here can hold it.
+    pub policy: Option<&'a SessionFsPolicy>,
+}
+
+impl Reach<'_> {
+    /// What this launch may write, and the roots that other launches get their
+    /// sandboxes, targets and spools from.
+    fn writable(&self) -> Vec<PathBuf> {
+        let anchors = self.anchors;
+        let roots = [
+            Some(crate::worker_fs_isolation::host::canonical_or_same(
+                self.working_dir,
+            )),
+            Some(anchors.sandbox_base.clone()),
+            Some(anchors.data_dir.clone()),
+            anchors
+                .daemon_state_dir
+                .as_ref()
+                .map(|dir| dir.join("turns")),
+            anchors.xdg_runtime_dir.clone(),
+            anchors.build_volume.clone(),
+            anchors.target_pool_root.clone(),
+        ];
+        let extra = self
+            .extra
+            .iter()
+            .filter(|extra| extra.access == FsAccess::Rw)
+            .map(|extra| PathBuf::from(&extra.path));
+        let granted = self
+            .policy
+            .iter()
+            .flat_map(|policy| &policy.grants)
+            .filter(|grant| grant.access == FsAccess::Rw)
+            .map(|grant| grant.path.clone());
+        roots
+            .into_iter()
+            .flatten()
+            .chain(extra)
+            .chain(granted)
+            .collect()
+    }
+
+    /// Why the launch may not use `files`, programs in the real directory
+    /// `dir`: something can replace one, or its fence does not show it one.
+    fn admit(&self, dir: &Path, files: [&Path; 2]) -> Result<(), String> {
+        let mut read = vec![dir.to_path_buf()];
+        let mut trusted = read.clone();
+        for file in files {
+            let places = places(file).map_err(|error| format!("`{}`: {error}", file.display()))?;
+            read.extend(places.last().cloned());
+            trusted.extend(places);
+        }
+        let writable = self.writable();
+        let rules = never_grant(self.anchors);
+        for place in &trusted {
+            let shown = place.display();
+            if let Some(root) = writable
+                .iter()
+                .find(|root| place.starts_with(root) || root.starts_with(place))
+            {
+                return Err(format!(
+                    "`{shown}`: a session or a job can write `{}`",
+                    root.display()
+                ));
+            }
+            if never_grant_conflict(place, &rules).is_some()
+                || old_harness_conflict(place, self.anchors).is_some()
+            {
+                return Err(format!("`{shown}`: no session or job may read it"));
+            }
+        }
+        let hidden = self.policy.and_then(|policy| {
+            read.iter()
+                .find(|place| !policy.allows(place, FsAccess::Ro))
+        });
+        hidden.map_or(Ok(()), |place| {
+            Err(format!(
+                "`{}`: the fence of this launch does not let it read that",
+                place.display()
+            ))
+        })
+    }
+}
+
+/// Every link on the way to the file `path` names, then that file: whoever can
+/// write one of them chooses the program.
+fn places(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let names = |path: &Path| -> Vec<OsString> {
+        let names = path.components().rev().filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        });
+        names.collect()
+    };
+    let mut places = Vec::new();
+    let mut at = PathBuf::from("/");
+    let mut rest = names(path);
+    while let Some(name) = rest.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        at.push(name);
+        match std::fs::read_link(&at) {
+            Ok(_) if places.len() == MAX_LINKS => {
+                return Err(std::io::Error::other("too many symbolic links"));
+            }
+            Ok(target) => {
+                places.push(at.clone());
+                at.pop();
+                if target.is_absolute() {
+                    at = PathBuf::from("/");
+                }
+                rest.extend(names(&target));
+            }
+            // Not a link.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
+        }
+    }
+    places.push(at);
+    Ok(places)
 }
 
 impl ToolchainResolver {
@@ -72,11 +213,12 @@ impl ToolchainResolver {
             .map_or_else(|_| Ok(Self::default()), |value| Self::parse(&value))
     }
 
-    /// Find the resolver and the `cargo` proxy beside it. Nothing is run.
+    /// Find the resolver and the `cargo` proxy beside it, for a launch with
+    /// this reach. Nothing is run.
     ///
     /// # Errors
     /// What was looked for and why it cannot be used.
-    pub fn locate(&self, path: Option<OsString>) -> Result<Proxy, String> {
+    pub fn locate(&self, path: Option<OsString>, reach: &Reach) -> Result<Proxy, String> {
         let program = match self {
             Self::Program(program) => program.clone(),
             Self::Named(name) => {
@@ -94,13 +236,16 @@ impl ToolchainResolver {
         let shown = program.display();
         let resolver =
             executable(&program).ok_or_else(|| format!("`{shown}`: not an executable program"))?;
-        let dir = program
+        // Used by its real directory, so that a link to that decides nothing later.
+        let (dir, name) = program
             .parent()
             .filter(|dir| dir.is_absolute())
-            .ok_or_else(|| format!("`{shown}`: not an absolute path"))?
-            .to_path_buf();
-        let cargo = executable(&dir.join("cargo"))
-            .ok_or_else(|| format!("`{shown}`: no `cargo` proxy beside it"))?;
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .zip(program.file_name())
+            .ok_or_else(|| format!("`{shown}`: not an absolute path"))?;
+        let proxy = dir.join("cargo");
+        let cargo =
+            executable(&proxy).ok_or_else(|| format!("`{shown}`: no `cargo` proxy beside it"))?;
         // A resolver found by name must be the `cargo` beside it, as rustup
         // installs its proxies, or that `cargo` is some other compiler.
         if matches!(self, Self::Named(_))
@@ -108,7 +253,20 @@ impl ToolchainResolver {
         {
             return Err(format!("`{shown}`: the `cargo` beside it is not its proxy"));
         }
+        let program = dir.join(name);
+        reach.admit(&dir, [&program, &proxy])?;
         Ok(Proxy { program, dir })
+    }
+}
+
+impl Proxy {
+    /// `base` as a `PATH` with the proxies first.
+    ///
+    /// # Errors
+    /// The directory cannot be named in a `PATH`.
+    pub fn first_on(&self, base: &OsStr) -> Result<OsString, std::env::JoinPathsError> {
+        let rest = std::env::split_paths(base).filter(|dir| *dir != self.dir);
+        std::env::join_paths(std::iter::once(self.dir.clone()).chain(rest))
     }
 }
 
@@ -122,19 +280,13 @@ pub fn installed() -> ToolchainResolver {
     INSTALLED.get().cloned().unwrap_or_default()
 }
 
-/// What a toolchain file pins.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PinnedToolchain {
-    Channel(String),
-    Path(PathBuf),
-}
-
 /// A project's toolchain file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectPin {
     pub file: PathBuf,
-    /// An error: the file is there and what it pins cannot be read.
-    pub toolchain: Result<PinnedToolchain, String>,
+    /// The channel it names. An error, which quotes nothing: it names none that
+    /// can be used.
+    pub channel: Result<String, String>,
 }
 
 /// The pin of the project `cwd` is in: the nearest toolchain file up to the
@@ -145,8 +297,8 @@ pub fn project_pin(cwd: &Path) -> Option<ProjectPin> {
         for name in PIN_FILES {
             let file = dir.join(name);
             if file.symlink_metadata().is_ok() {
-                let toolchain = read_pin(&file).transpose()?;
-                return Some(ProjectPin { file, toolchain });
+                let channel = read_pin(&file).transpose()?;
+                return Some(ProjectPin { file, channel });
             }
         }
         if dir.join(".git").symlink_metadata().is_ok() {
@@ -158,7 +310,7 @@ pub fn project_pin(cwd: &Path) -> Option<ProjectPin> {
 
 // The file is the agent's and the daemon reads it unfenced: follow no link,
 // block on no pipe and quote nothing from a file that does not parse.
-fn read_pin(file: &Path) -> Result<Option<PinnedToolchain>, String> {
+fn read_pin(file: &Path) -> Result<Option<String>, String> {
     let handle = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -185,23 +337,21 @@ fn read_pin(file: &Path) -> Result<Option<PinnedToolchain>, String> {
     let Some(toolchain) = table.get("toolchain") else {
         return Ok(None);
     };
-    match (toolchain.get("channel"), toolchain.get("path")) {
-        (None, None) => Ok(None),
-        (Some(name), None) => channel(name.as_str().unwrap_or_default()).map(Some),
-        (None, Some(path)) => {
-            let path = path
-                .as_str()
-                .filter(|path| !path.is_empty())
-                .ok_or("parsing it: `toolchain.path` is not a path")?;
-            let base = file.parent().unwrap_or_else(|| Path::new("/"));
-            Ok(Some(PinnedToolchain::Path(base.join(path))))
-        }
-        (Some(_), Some(_)) => Err("parsing it: both `channel` and `path`".to_owned()),
+    let toolchain = toolchain
+        .as_table()
+        .ok_or("parsing it: `toolchain` is not a table")?;
+    // The path is the agent's word: it is neither looked at nor repeated.
+    if toolchain.contains_key("path") {
+        return Err("reading it: path pins are not supported in jobs".to_owned());
     }
+    toolchain
+        .get("channel")
+        .map(|name| channel(name.as_str().unwrap_or_default()))
+        .transpose()
 }
 
 // A toolchain name, which the resolver can read as neither an option nor a path.
-fn channel(name: &str) -> Result<PinnedToolchain, String> {
+fn channel(name: &str) -> Result<String, String> {
     let named = !name.is_empty()
         && name.len() <= MAX_CHANNEL_BYTES
         && !name.starts_with('-')
@@ -209,7 +359,7 @@ fn channel(name: &str) -> Result<PinnedToolchain, String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte));
     if named {
-        Ok(PinnedToolchain::Channel(name.to_owned()))
+        Ok(name.to_owned())
     } else {
         Err("parsing it: the channel is not a toolchain name".to_owned())
     }
@@ -219,50 +369,59 @@ impl ProjectPin {
     /// Why this project cannot be built: the pin and what was tried.
     #[must_use]
     pub fn unresolved(&self, tried: &str) -> String {
-        let pins = match &self.toolchain {
-            Ok(PinnedToolchain::Channel(name)) => format!("toolchain `{name}`"),
-            Ok(PinnedToolchain::Path(path)) => format!("the toolchain at `{}`", path.display()),
-            Err(_) => "a toolchain".to_owned(),
-        };
+        let pins = self.channel.as_ref().map_or_else(
+            |_| "a toolchain".to_owned(),
+            |name| format!("toolchain `{name}`"),
+        );
         format!(
-            "{} pins {pins}; tried {tried}. No other compiler is used: install the \
-             toolchain, or set {RESOLVER_ENV} to the program that resolves it.",
-            self.file.display()
+            "{:?} pins {pins}; tried {tried}. No other compiler is used: pin an installed \
+             toolchain by name, or set {RESOLVER_ENV} to the program that resolves it.",
+            self.file
         )
+    }
+
+    /// `PATH` for the commands of a session in this project: the proxies first.
+    /// `None` leaves `PATH` as it is. The caller also drops an inherited
+    /// `RUSTUP_TOOLCHAIN`, which would beat the pin.
+    #[must_use]
+    pub fn session_path(
+        &self,
+        resolver: &ToolchainResolver,
+        base: Option<&OsStr>,
+        reach: &Reach,
+    ) -> Option<OsString> {
+        let proxy = resolver
+            .locate(base.map(OsStr::to_os_string), reach)
+            .inspect_err(|tried| tracing::warn!("{}", self.unresolved(tried)))
+            .ok()?;
+        proxy
+            .first_on(base.unwrap_or_else(|| OsStr::new("/usr/bin:/bin")))
+            .ok()
     }
 }
 
-/// Ask the resolver whether the pinned toolchain is installed. It is asked
-/// about a name, with `/` as its directory and home, so it reads nothing the
-/// project wrote and runs none of it outside a fence.
+/// Ask the resolver whether the toolchain `channel` is installed.
+///
+/// `command` runs [`Proxy::program`] in the environment, and the fence, of the
+/// build it is asked for. It is asked about a name, with `/` as its directory,
+/// home and temporary directory: no session can write there, and it reads
+/// nothing the project wrote.
 ///
 /// # Errors
 /// What was tried and what it answered.
 pub async fn check_installed(
-    toolchain: &PinnedToolchain,
+    channel: &str,
     proxy: &Proxy,
-    env: Vec<(OsString, OsString)>,
+    mut command: tokio::process::Command,
 ) -> Result<(), String> {
-    let name = match toolchain {
-        PinnedToolchain::Channel(name) => name,
-        PinnedToolchain::Path(path) => {
-            let rustc = path.join("bin/rustc");
-            return rustc
-                .is_file()
-                .then_some(())
-                .ok_or_else(|| format!("`{}`: no such file", rustc.display()));
-        }
-    };
     let tried = format!(
-        "`{} which --toolchain {name} rustc`",
+        "`{} which --toolchain {channel} rustc`",
         proxy.program.display()
     );
-    let mut command = tokio::process::Command::new(&proxy.program);
     command
-        .args(["which", "--toolchain", name.as_str(), "rustc"])
-        .env_clear()
-        .envs(env)
+        .args(["which", "--toolchain", channel, "rustc"])
         .env("HOME", "/")
+        .env("TMPDIR", "/")
         .env("RUSTUP_AUTO_INSTALL", "0")
         .current_dir("/")
         .stdin(std::process::Stdio::null())
@@ -285,27 +444,10 @@ pub async fn check_installed(
     }
 }
 
-/// `PATH` for a session's command in `cwd`: the proxies first when its project
-/// pins a toolchain. `None` leaves `PATH` as it is. The caller also drops an
-/// inherited `RUSTUP_TOOLCHAIN`, which would beat the pin.
-#[must_use]
-pub fn session_path(cwd: &Path, base: Option<&OsStr>) -> Option<OsString> {
-    let pin = project_pin(cwd)?;
-    let proxy = match installed().locate(base.map(OsStr::to_os_string)) {
-        Ok(proxy) => proxy,
-        Err(tried) => {
-            tracing::warn!("{}", pin.unresolved(&tried));
-            return None;
-        }
-    };
-    let base = base.unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
-    let rest = std::env::split_paths(base).filter(|dir| *dir != proxy.dir);
-    std::env::join_paths(std::iter::once(proxy.dir.clone()).chain(rest)).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsi_common::worker_fs_isolation::FsGrant;
 
     const CHANNEL: &str = "nightly-2001-02-03";
 
@@ -332,8 +474,85 @@ mod tests {
         project
     }
 
-    fn pinned(dir: &Path) -> Option<Result<PinnedToolchain, String>> {
-        project_pin(dir).map(|pin| pin.toolchain)
+    fn pinned(dir: &Path) -> Option<Result<String, String>> {
+        project_pin(dir).map(|pin| pin.channel)
+    }
+
+    // A host whose sessions work in `sandbox`, with the resolver in `tools`.
+    struct Host {
+        root: tempfile::TempDir,
+        anchors: HostAnchors,
+        sandbox: PathBuf,
+        tools: PathBuf,
+    }
+
+    fn host() -> Host {
+        let root = tempfile::tempdir().expect("host");
+        let base = root.path().canonicalize().expect("canonical root");
+        let home = base.join("home");
+        let sandbox = home.join(".rsi-seed/sandboxes/a");
+        let tools = base.join("tools");
+        for dir in [&sandbox, &tools] {
+            std::fs::create_dir_all(dir).expect("directory");
+        }
+        rustup(&tools);
+        let anchors = HostAnchors {
+            data_dir: home.join(".rsi-seed"),
+            sandbox_base: home.join(".rsi-seed/sandboxes"),
+            home,
+            xdg_runtime_dir: None,
+            build_volume: None,
+            target_pool_root: None,
+            claude_config_dir: None,
+            codex_home: None,
+            daemon_state_dir: None,
+        };
+        Host {
+            root,
+            anchors,
+            sandbox,
+            tools,
+        }
+    }
+
+    impl Host {
+        fn reach<'a>(
+            &'a self,
+            extra: &'a [ExtraPath],
+            policy: Option<&'a SessionFsPolicy>,
+        ) -> Reach<'a> {
+            Reach {
+                anchors: &self.anchors,
+                extra,
+                working_dir: &self.sandbox,
+                policy,
+            }
+        }
+
+        fn resolver(&self) -> ToolchainResolver {
+            ToolchainResolver::Program(self.tools.join("rustup"))
+        }
+    }
+
+    fn policy(grants: &[(&Path, FsAccess)]) -> SessionFsPolicy {
+        SessionFsPolicy {
+            grants: grants
+                .iter()
+                .map(|(path, access)| FsGrant {
+                    path: path.to_path_buf(),
+                    access: *access,
+                    source: "test".into(),
+                })
+                .collect(),
+            ..SessionFsPolicy::default()
+        }
+    }
+
+    fn rw(path: &Path) -> ExtraPath {
+        ExtraPath {
+            path: path.display().to_string(),
+            access: FsAccess::Rw,
+        }
     }
 
     #[test]
@@ -352,7 +571,7 @@ mod tests {
 
     #[test]
     fn a_pin_is_read_from_either_file_up_to_the_repository_root() {
-        let channel = Some(Ok(PinnedToolchain::Channel(CHANNEL.into())));
+        let channel = Some(Ok(CHANNEL.to_owned()));
         let toml = format!("[toolchain]\nchannel = \"{CHANNEL}\"\n");
         let project = pinning("rust-toolchain.toml", &toml);
         let below = project.path().join("a/b");
@@ -360,11 +579,33 @@ mod tests {
         assert_eq!(pinned(&below), channel);
         let legacy = pinning("rust-toolchain", &format!("{CHANNEL}\n"));
         assert_eq!(pinned(legacy.path()), channel);
-        let path = pinning("rust-toolchain.toml", "[toolchain]\npath = \"tools\"\n");
-        assert_eq!(
-            pinned(path.path()),
-            Some(Ok(PinnedToolchain::Path(path.path().join("tools"))))
-        );
+    }
+
+    #[test]
+    fn nothing_of_a_path_pin_is_kept() {
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::create_dir(outside.path().join("bin")).expect("bin");
+        program(&outside.path().join("bin/rustc"), "#!/bin/sh\n");
+        for (path, beside) in [
+            ("secret-link", ""),
+            ("../../secret", ""),
+            ("tools\\nsecret: line", ""),
+            ("secret", "channel = \"stable\"\n"),
+        ] {
+            let text = format!("[toolchain]\n{beside}path = \"{path}\"\n");
+            let project = pinning("rust-toolchain.toml", &text);
+            std::os::unix::fs::symlink(outside.path(), project.path().join("secret-link"))
+                .expect("link");
+            let pin = project_pin(project.path()).expect("a pin");
+            let why = pin.channel.clone().expect_err("no channel");
+            let said = format!("{pin:?} {}", pin.unresolved(&why));
+            assert!(
+                said.contains("path pins are not supported in jobs")
+                    && said.contains("rust-toolchain.toml"),
+                "{said}"
+            );
+            assert!(!said.contains("secret") && !said.contains('\n'), "{said}");
+        }
     }
 
     #[test]
@@ -388,6 +629,11 @@ mod tests {
         for (name, text) in [
             ("rust-toolchain", "--secret-option"),
             ("rust-toolchain.toml", "secret ="),
+            ("rust-toolchain.toml", "toolchain = \"secret\""),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = \"stable\\nsecret\"\n",
+            ),
             (
                 "rust-toolchain.toml",
                 "[toolchain]\nchannel = \"a/secret\"\n",
@@ -406,42 +652,103 @@ mod tests {
 
     #[test]
     fn a_resolver_found_by_name_must_be_the_cargo_beside_it() {
-        let tools = tempfile::tempdir().expect("tools");
-        let program_path = rustup(tools.path());
-        let path = Some(tools.path().as_os_str().to_owned());
+        let host = host();
+        let reach = host.reach(&[], None);
+        let path = Some(host.tools.as_os_str().to_owned());
         assert_eq!(
-            ToolchainResolver::default().locate(path.clone()),
+            ToolchainResolver::default().locate(path.clone(), &reach),
             Ok(Proxy {
-                program: program_path.clone(),
-                dir: tools.path().to_path_buf()
+                program: host.tools.join("rustup"),
+                dir: host.tools.clone()
             })
         );
-        std::fs::remove_file(tools.path().join("cargo")).expect("remove proxy");
-        program(&tools.path().join("cargo"), "#!/bin/sh\n");
+        std::fs::remove_file(host.tools.join("cargo")).expect("remove proxy");
+        program(&host.tools.join("cargo"), "#!/bin/sh\n");
         let refused = ToolchainResolver::default()
-            .locate(path)
+            .locate(path, &reach)
             .expect_err("another compiler");
         assert!(refused.contains("not its proxy"), "{refused}");
         // A configured path is the operator's own statement.
+        assert!(host.resolver().locate(None, &reach).is_ok());
+    }
+
+    #[test]
+    fn a_resolver_a_session_can_write_is_refused() {
+        let host = host();
+        let refused = |host: &Host, extra: &[ExtraPath], policy: Option<&SessionFsPolicy>| {
+            let refused = host.resolver().locate(None, &host.reach(extra, policy));
+            let refused = refused.expect_err("a session can replace it");
+            assert!(refused.contains("can write"), "{refused}");
+        };
+        // An extra path that is, holds or lies in its directory; fenced or not.
+        for extra in [
+            host.tools.clone(),
+            host.root.path().canonicalize().expect("root"),
+            host.tools.join("cargo-extra"),
+        ] {
+            refused(&host, &[rw(&extra)], None);
+        }
+        refused(&host, &[], Some(&policy(&[(&host.tools, FsAccess::Rw)])));
+        let read_only = ExtraPath {
+            access: FsAccess::Ro,
+            ..rw(&host.tools)
+        };
         assert!(
-            ToolchainResolver::Program(program_path)
-                .locate(None)
+            host.resolver()
+                .locate(None, &host.reach(&[read_only], None))
                 .is_ok()
         );
+        // Another session's sandbox, reached through a link that looks harmless.
+        let other = host.anchors.sandbox_base.join("b");
+        std::fs::rename(&host.tools, &other).expect("move into a sandbox");
+        std::os::unix::fs::symlink(&other, &host.tools).expect("link");
+        refused(&host, &[], None);
+    }
+
+    #[test]
+    fn a_link_a_session_can_write_on_the_way_to_the_resolver_is_refused() {
+        let host = host();
+        let base = host.root.path().canonicalize().expect("root");
+        let (open, real) = (base.join("open"), base.join("real"));
+        std::fs::create_dir(&open).expect("open");
+        std::fs::rename(&host.tools, &real).expect("move");
+        std::fs::create_dir(&host.tools).expect("tools");
+        // tools/rustup -> open/step/rustup, open/step -> real: each end is safe.
+        std::os::unix::fs::symlink(&real, open.join("step")).expect("step");
+        for name in ["rustup", "cargo"] {
+            std::os::unix::fs::symlink(open.join("step").join(name), host.tools.join(name))
+                .expect("link");
+        }
+        assert!(host.resolver().locate(None, &host.reach(&[], None)).is_ok());
+        let extra = [rw(&open)];
+        let refused = host
+            .resolver()
+            .locate(None, &host.reach(&extra, None))
+            .expect_err("the step can be changed");
+        assert!(refused.contains("open/step"), "{refused}");
+    }
+
+    #[test]
+    fn a_resolver_the_fence_does_not_show_is_refused() {
+        let host = host();
+        let shown = policy(&[(&host.tools, FsAccess::Ro)]);
+        let hidden = policy(&[(Path::new("/usr"), FsAccess::Ro)]);
+        let locate = |policy| host.resolver().locate(None, &host.reach(&[], Some(policy)));
+        assert!(locate(&shown).is_ok());
+        let refused = locate(&hidden).expect_err("out of sight");
+        assert!(refused.contains("does not let it read"), "{refused}");
     }
 
     #[tokio::test]
     async fn the_resolver_answers_whether_the_pinned_toolchain_is_installed() {
-        let tools = tempfile::tempdir().expect("tools");
-        let proxy = ToolchainResolver::Program(rustup(tools.path()))
-            .locate(None)
+        let host = host();
+        let proxy = host
+            .resolver()
+            .locate(None, &host.reach(&[], None))
             .expect("resolver");
-        let ask = |name: &str| PinnedToolchain::Channel(name.to_owned());
-        assert_eq!(
-            check_installed(&ask(CHANNEL), &proxy, Vec::new()).await,
-            Ok(())
-        );
-        let tried = check_installed(&ask("beta"), &proxy, Vec::new())
+        let command = || tokio::process::Command::new(&proxy.program);
+        assert_eq!(check_installed(CHANNEL, &proxy, command()).await, Ok(()));
+        let tried = check_installed("beta", &proxy, command())
             .await
             .expect_err("not installed");
         assert!(
@@ -450,20 +757,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_resolver_gets_no_directory_a_session_can_write() {
+        let host = host();
+        program(
+            &host.tools.join("rustup"),
+            "#!/bin/sh\necho \"$PWD $HOME $TMPDIR\" >&2\nexit 1\n",
+        );
+        let proxy = host
+            .resolver()
+            .locate(None, &host.reach(&[], None))
+            .expect("resolver");
+        let mut command = tokio::process::Command::new(&proxy.program);
+        for name in ["HOME", "TMPDIR"] {
+            command.env(name, &host.sandbox);
+        }
+        command.current_dir(&host.sandbox);
+        let answer = check_installed(CHANNEL, &proxy, command)
+            .await
+            .expect_err("it always fails");
+        assert!(answer.ends_with(": / / /"), "{answer}");
+    }
+
     #[test]
     fn a_session_in_a_pinned_project_gets_the_proxies_first() {
-        let tools = tempfile::tempdir().expect("tools");
-        rustup(tools.path());
-        let base = OsString::from(format!("/usr/bin:{}", tools.path().display()));
+        let host = host();
+        let base = OsString::from(format!("/usr/bin:{}", host.tools.display()));
         let project = pinning("rust-toolchain", "stable\n");
+        let pin = project_pin(project.path()).expect("a pin");
+        let path = |extra: &[ExtraPath]| {
+            pin.session_path(
+                &ToolchainResolver::default(),
+                Some(&base),
+                &host.reach(extra, None),
+            )
+        };
         assert_eq!(
-            session_path(project.path(), Some(&base)),
-            Some(OsString::from(format!(
-                "{}:/usr/bin",
-                tools.path().display()
-            )))
+            path(&[]),
+            Some(OsString::from(format!("{}:/usr/bin", host.tools.display())))
         );
-        let plain = pinning("README.md", "");
-        assert_eq!(session_path(plain.path(), Some(&base)), None);
+        assert_eq!(path(&[rw(&host.tools)]), None);
     }
 }

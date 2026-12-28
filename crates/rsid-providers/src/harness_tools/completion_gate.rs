@@ -33,6 +33,7 @@ pub async fn execute_completion_gate(
 ) -> CompletionGateOutcome {
     let identity = ShellLaunchIdentity {
         host_tool_fence: host_tool_fence.cloned(),
+        project_dir: Some(working_dir.to_path_buf()),
         ..ShellLaunchIdentity::host(
             session_id,
             invocation_id,

@@ -338,20 +338,6 @@ pub(crate) fn stamp_execution_environment(
         // configs; normal Slice 8 paths always carry a descriptor.
         cmd.env(identity::ENV_CARGO_TARGET_DIR, dir);
     }
-    // A pinned project's shell builds with the pinned toolchain.
-    if let Some(cwd) = &config.working_dir {
-        let base = cmd
-            .as_std()
-            .get_envs()
-            .find(|(name, _)| *name == "PATH")
-            .map_or_else(
-                || identity::env_var_os("PATH"),
-                |(_, value)| value.map(std::ffi::OsStr::to_os_string),
-            );
-        if let Some(path) = rsid_leaf::toolchain::session_path(cwd, base.as_deref()) {
-            cmd.env("PATH", path).env_remove("RUSTUP_TOOLCHAIN");
-        }
-    }
     // #694 K1: no provider API key reaches an agent-facing CLI by
     // inheritance. A route credential the launch explicitly injected (Codex
     // fallback only) survives; every other slot/generic var is removed.
