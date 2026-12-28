@@ -69,8 +69,8 @@ limited() {
 must() { limited "$tmp/log" "$@" || die "$* failed or timed out: $(tail -n 20 "$tmp/log")"; }
 step() { # NAME ARGV-AS-JSON: run one check and record it
     local word argv=() started=$SECONDS status=0 result=ok log=''
+    jq -e 'length > 0 and all(type == "string" and (contains("\n") | not))' <<<"$2" >/dev/null || die "no usable command for $1"
     while IFS= read -r word; do argv+=("$word"); done < <(jq -r '.[]' <<<"$2")
-    [ ${#argv[@]} -gt 0 ] || die "no command for $1"
     echo "land: $1" >&2
     limited "$tmp/log" "${argv[@]}" || status=$?
     if [ "$status" != 0 ]; then
@@ -80,7 +80,7 @@ step() { # NAME ARGV-AS-JSON: run one check and record it
         printf 'land: %s: %s\n%s\n' "$1" "$result" "$log" >&2
     fi
     jq -nc --arg name "$1" --argjson seconds $((SECONDS - started)) --arg result "$result" --arg log "$log" \
-        '{$name, $seconds, $result} + if $log == "" then {} else {$log} end' >>"$tmp/steps"
+        '{$name, $seconds, $result} + if $log == "" then {} else {$log} end' >>"$tmp/steps" || die "cannot record $1"
     [ "$result" = ok ]
 }
 step_line() { step "$(jq -r .name <<<"$1")" "$(jq -c .argv <<<"$1")"; } # a verify.sh line
@@ -129,7 +129,6 @@ short=$(sed -n 's/^verification *= *\(\[.*\]\) *$/\1/p' .rsi/project.toml | jq -
 [ -n "$short" ] || die 'no verification list in .rsi/project.toml'
 for name in $short; do
     command=$(awk -v section="[recipes.$name]" '$0 == section {f = 1; next} /^\[/ {f = 0} f && sub(/^argv *= */, "")' .rsi/project.toml)
-    jq -e 'length > 0 and all(type == "string")' <<<"$command" >/dev/null || die "no argv for recipe $name"
     step "$name" "$command" || finish red 1
 done
 while read -r line <&4; do

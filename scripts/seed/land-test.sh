@@ -98,6 +98,15 @@ commit note; land "$sha"
 check 'an empty list' 2 '.status == "error" and .steps == []'
 [ "$(tip)" = "$base" ]
 
+for argv in '[true]' '["sh","-c","true\nfalse"]'; do
+    fixture
+    jq -c --argjson argv "$argv" 'if .name == "b-lib" then .argv = $argv else . end' scripts/seed/steps >"$top/steps"
+    cp "$top/steps" scripts/seed/steps; git commit -qam broken; git push -q origin rolling; base=$(git rev-parse HEAD)
+    commit crates/b/new; land "$sha"
+    check "a broken command $argv" 2 '.status == "error" and all(.steps[]; .name != "b-lib")'
+    [ "$(tip)" = "$base" ]
+done
+
 fixture; commit crates/b/new; land --check-only "$sha"
 check 'check only' 0 '.status == "checked"'
 [ "$(tip)" = "$base" ]; ran 'check helpers b-lib'
