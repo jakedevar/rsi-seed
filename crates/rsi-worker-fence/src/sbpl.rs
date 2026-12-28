@@ -44,6 +44,7 @@ pub const SYSTEM_RW_FILES: &[&str] = &[
 pub const SYSTEM_RW_TREES: &[&str] = &["/dev/fd"];
 
 const PREFERENCES_SHM_PREFIX: &str = "apple.cfprefs.";
+const MANAGED_PREFERENCES_DOMAIN: &str = "com.openai.codex";
 
 pub const EXEC_DENIED: &[&str] = &[
     "/bin/launchctl",
@@ -403,9 +404,16 @@ pub fn render(
     }
     out.push_str(" (global-name-prefix \"com.apple.lsd.\"))\n");
     out.push_str("(deny appleevent-send)\n(deny ipc-posix-shm* ipc-posix-sem)\n");
-    // #9789: a provider CLI synchronizes preferences through cfprefsd's shared memory, and Codex
-    // will not load its configuration when it cannot. Read only; hardened daemon git needs none.
+    // #9789: Codex will not load its configuration unless it can synchronize preferences, which
+    // needs cfprefsd's shared memory. With that readable cfprefsd answers this process, so its
+    // values and writes are denied: only the provider's own managed domain is read. Hardened
+    // daemon git needs none of this and keeps the shared memory denied.
     if !hardened_git {
+        out.push_str("(deny user-preference-read user-preference-write)\n");
+        let _infallible = writeln!(
+            out,
+            "(allow user-preference-read (preference-domain \"{MANAGED_PREFERENCES_DOMAIN}\"))"
+        );
         let _infallible = writeln!(
             out,
             "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"{PREFERENCES_SHM_PREFIX}\"))"
@@ -513,6 +521,8 @@ mod tests {
 (deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd."))
 (deny appleevent-send)
 (deny ipc-posix-shm* ipc-posix-sem)
+(deny user-preference-read user-preference-write)
+(allow user-preference-read (preference-domain "com.openai.codex"))
 (allow ipc-posix-shm-read-data (ipc-posix-name-prefix "apple.cfprefs."))
 (deny job-creation)
 (deny mach-priv-task-port)
@@ -566,9 +576,13 @@ mod tests {
             .replace("(deny network-inbound (local ip))\n", "")
             .replace("(deny process-fork)\n", "");
         // #9789: daemon git keeps every POSIX shared memory operation denied.
-        let preferences =
-            "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))\n";
-        assert!(!hardened.contains(preferences), "{hardened}");
+        let preferences = concat!(
+            "(deny user-preference-read user-preference-write)\n",
+            "(allow user-preference-read (preference-domain \"com.openai.codex\"))\n",
+            "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))\n",
+        );
+        assert!(!hardened.contains("preference"), "{hardened}");
+        assert!(!hardened.contains("apple.cfprefs."), "{hardened}");
         assert_eq!(stripped, GOLDEN.replace(preferences, ""));
     }
 

@@ -396,6 +396,41 @@ deny read_other 'shm apple.shm.notification_center {read}'
     );
 }
 
+// #9789: with that shared memory readable, cfprefsd answers this process. It must still hand out no
+// preference value of another program, and take no write.
+#[test]
+fn preference_values_stay_refused_9789() {
+    let layout = layout();
+    let fence =
+        SeatbeltFence::from_policy(&policy(&layout, Vec::new()), &protected(&layout)).unwrap();
+    // A scratch domain: the write below is refused, so nothing is stored.
+    let scratch = format!("com.rsi.test9789.{}", std::process::id());
+    let control = configured(Command::new("/usr/bin/defaults"), &layout)
+        .args(["read", "-g"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(control.success(), "unconfined read of the global domain");
+    let body = format!(
+        "deny read_global '/usr/bin/defaults read -g'
+deny write_scratch '/usr/bin/defaults write {scratch} k v'
+"
+    );
+    let stdout = script(
+        "preference_values_stay_refused_9789",
+        &fence,
+        &layout,
+        &body,
+    );
+    // Only a failing fence leaves a value behind; remove it before reporting.
+    let _absent = Command::new("/usr/bin/defaults")
+        .args(["delete", &scratch])
+        .output();
+    if let Some(stdout) = stdout {
+        assert_cases(&stdout, &["read_global", "write_scratch"]);
+    }
+}
+
 fn git_log(dir: &Path) -> String {
     let output = Command::new("git")
         .args(["-C"])
