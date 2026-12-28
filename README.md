@@ -53,6 +53,13 @@ default of zero disables this check. The sandbox allocation limit still applies.
 
 ## Verify the line
 
+Run full verification outside a fenced session. Checks that need a
+pseudo-terminal or a nested sandbox cannot run reliably inside one.
+The fence denies writes to `/var/tmp`. On Linux, when the namespace probe
+succeeds and the mount would hide no required path, the session shares
+`<sandbox>/.rsi-tmp/tmp` at `/tmp`. Otherwise `/tmp` stays denied and
+the session record explains why. Use `$TMPDIR` for portable scratch space.
+
 From the root, run `scripts/seed/verify.sh` with jq and the build tools
 above. It runs [the verification list](scripts/seed/verify.json), including
 the export rehearsal against committed HEAD. It reports all failed steps
