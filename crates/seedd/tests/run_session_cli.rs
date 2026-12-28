@@ -771,7 +771,6 @@ EOF
             let (_, json, events) = run_stand_in(&inst, scratch.path(), provider, &script);
 
             assert_eq!(json["last_reply"], "reply", "json: {json}\n{events:#?}");
-            assert_eq!(json.get("provider_error"), Some(&Value::Null), "{json}");
             let named: Vec<_> = events
                 .iter()
                 .filter(|event| event.content.contains("unrecognized stream event"))
@@ -782,6 +781,7 @@ EOF
                 "{provider}: {:?}",
                 named[0].content
             );
+            assert_eq!(json.get("provider_error"), Some(&Value::Null), "{json}");
             inst.stop();
         }
     }
