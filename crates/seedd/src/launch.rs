@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use rsi_common::model_control::{ModelInvocationPurpose, ModelUsageConfidence};
 use rsi_common::rpc::{ContinueSessionParams, INVALID_PARAMS, LaunchSessionParams, SeedIssueRef};
+use rsi_common::session_profile::{SessionProfileId, resolve_profile};
 use rsi_common::types::{
     ContextUsageConfidence, ConversationEvent, EventType, Project, Role,
     SandboxCustodyTransitionV1, SandboxKind, SandboxSpec, Session, SessionKind, SessionProvider,
@@ -114,6 +115,62 @@ pub(crate) fn refusal(code: &'static str, detail: impl Into<String>) -> DaemonEr
         message: format!("{code}: {detail}"),
         data: json!({ "code": code, "detail": detail }),
     }
+}
+
+// #9764: Key prefix in `daemon_settings` storing per-session chosen launch profile (`default` | `lean`).
+pub const SEED_SESSION_PROFILE_PREFIX: &str = "seed_session_profile:";
+
+fn record_session_profile(
+    conn: &rusqlite::Connection,
+    session_id: Uuid,
+    profile: SessionProfileId,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            format!("{SEED_SESSION_PROFILE_PREFIX}{session_id}"),
+            profile.as_str(),
+            rsid_store::store::canonical_timestamp(chrono::Utc::now()),
+        ],
+    )?;
+    Ok(())
+}
+
+/// The row of a session without a sandbox and its profile, visible together
+/// or not at all, as `Sandboxes::insert_session` does for a sandboxed one.
+fn insert_unsandboxed(
+    store: &rsid_store::store::Store,
+    session: &Session,
+    invocation_id: Uuid,
+    profile: SessionProfileId,
+) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    store.insert_session_with_model_invocation(session, invocation_id)?;
+    record_session_profile(&tx, session.id, profile)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The profile stored for `session_id`, or a refusal when `provider`, the
+/// session's own or that of a helper it asks for, has no such profile.
+pub fn read_session_profile(
+    conn: &rusqlite::Connection,
+    session_id: Uuid,
+    provider: SessionProvider,
+) -> Result<SessionProfileId> {
+    use rusqlite::OptionalExtension as _;
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM daemon_settings WHERE key = ?1",
+            [format!("{SEED_SESSION_PROFILE_PREFIX}{session_id}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    resolve_profile(provider, stored.as_deref())
+        .map_err(|error| refusal("unknown_session_profile", error))
 }
 
 fn uncertain(inv: Uuid, replayed: bool, detail: impl Into<String>) -> DaemonError {
@@ -2415,6 +2472,8 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     refuse_unsupported_options(&params)?;
     let provider = params.provider.unwrap_or(SessionProvider::Claude);
     require_served_provider(provider)?;
+    let session_profile = resolve_profile(provider, params.profile.as_deref())
+        .map_err(|error| refusal("unknown_session_profile", error))?;
     require_harness_route(daemon, provider, params.model.as_deref())?;
     if provider == SessionProvider::Harness
         && let Some(refused) = rsid_providers::harness_loop::undurable_option(
@@ -2486,6 +2545,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         issue_identifier: bound_issue.map(|(_, display_number)| format!("#{display_number}")),
         tags,
         inject_harness_preamble: false,
+        session_profile,
         ..LaunchConfig::for_query(original_query.clone())
     };
     // #9603: Evaluate constrained turn policy before admission/sandbox allocation so a
@@ -2620,14 +2680,21 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         Some(sandbox) => {
             daemon
                 .sandboxes
-                .insert_session(&daemon.store, &session, sandbox, permit.invocation_id())
+                .insert_session(
+                    &daemon.store,
+                    &session,
+                    sandbox,
+                    permit.invocation_id(),
+                    |conn| record_session_profile(conn, session_id, session_profile),
+                )
                 .await
         }
-        None => daemon
-            .store
-            .lock()
-            .await
-            .insert_session_with_model_invocation(&session, permit.invocation_id()),
+        None => insert_unsandboxed(
+            &*daemon.store.lock().await,
+            &session,
+            permit.invocation_id(),
+            session_profile,
+        ),
     };
     if let Err(error) = inserted {
         drop(registration);
@@ -2816,6 +2883,7 @@ pub(crate) struct AgentChildLaunchSpec {
     pub query: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub session_profile: SessionProfileId,
     pub bound_issue: Option<(Uuid, i64)>,
     pub receipt_key: String,
     pub receipt_fingerprint: String,
@@ -2855,6 +2923,7 @@ pub(crate) async fn launch_child_session(
             .map(|(_, display_number)| format!("#{display_number}")),
         tags: Vec::new(),
         inject_harness_preamble: false,
+        session_profile: spec.session_profile,
         ..LaunchConfig::for_query(original_query.clone())
     };
     // #9646: Agent-supplied `model`/`effort` are never operator pins; keep both pin flags false.
@@ -2995,7 +3064,13 @@ pub(crate) async fn launch_child_session(
                 }
                 let res = daemon
                     .sandboxes
-                    .insert_session(&daemon.store, &session, sandbox, permit.invocation_id())
+                    .insert_session(
+                        &daemon.store,
+                        &session,
+                        sandbox,
+                        permit.invocation_id(),
+                        |conn| record_session_profile(conn, child_session_id, spec.session_profile),
+                    )
                     .await;
                 if res.is_ok() {
                     slot_guard.release();
@@ -3014,8 +3089,12 @@ pub(crate) async fn launch_child_session(
                     drop(registration);
                     return Err(unstart(daemon, permit, &reservation, error).await);
                 }
-                let res =
-                    store.insert_session_with_model_invocation(&session, permit.invocation_id());
+                let res = insert_unsandboxed(
+                    &store,
+                    &session,
+                    permit.invocation_id(),
+                    spec.session_profile,
+                );
                 if res.is_ok() {
                     slot_guard.release();
                 }
@@ -3303,6 +3382,7 @@ pub(crate) struct Resume {
     pub(crate) reservation: TurnReservation,
     cancel: CancellationToken,
     pub(crate) session: Session,
+    pub(crate) session_profile: SessionProfileId,
     prior_meaningful_output: bool,
     prior_turn_number: i32,
     prior_invocation_id: Option<Uuid>,
@@ -3331,7 +3411,7 @@ pub(crate) async fn reserve_resume(daemon: &Arc<Daemon>, session_id: Uuid) -> Re
             )
         })?;
     daemon.persistence.barrier().await?;
-    let (session, summary, prior_invocation_id, pause) = daemon
+    let (session, summary, prior_invocation_id, pause, session_profile) = daemon
         .read(move |store| {
             let session = store
                 .get_session(session_id)?
@@ -3339,7 +3419,8 @@ pub(crate) async fn reserve_resume(daemon: &Arc<Daemon>, session_id: Uuid) -> Re
             let summary = store.session_resume_summary(session_id)?;
             let prior_invocation = store.session_model_invocation_id(session_id)?;
             let pause = store.get_operator_pause(session_id)?;
-            Ok((session, summary, prior_invocation, pause))
+            let session_profile = read_session_profile(&store.conn, session_id, session.provider)?;
+            Ok((session, summary, prior_invocation, pause, session_profile))
         })
         .await?;
     // Preserve the status-specific refusals (including a still-running
@@ -3356,6 +3437,7 @@ pub(crate) async fn reserve_resume(daemon: &Arc<Daemon>, session_id: Uuid) -> Re
         reservation,
         cancel,
         session,
+        session_profile,
         prior_meaningful_output: summary.1,
         prior_turn_number: summary.2,
         prior_invocation_id,
@@ -3743,6 +3825,7 @@ async fn start_continued_turn(
         reservation,
         cancel,
         mut session,
+        session_profile,
         prior_meaningful_output,
         prior_turn_number,
         prior_invocation_id,
@@ -3838,6 +3921,7 @@ async fn start_continued_turn(
         model_invocation_purpose: purpose,
         model_invocation_dedup_key: Some(dedup_key),
         inject_harness_preamble: false,
+        session_profile,
         ..LaunchConfig::for_query(provider_prompt.clone())
     };
     // #9603, #9668: Evaluate constrained turn policy on continue/queued turns before admission

@@ -447,6 +447,7 @@ mod tests {
             loop_knobs: Default::default(),
             inject_harness_preamble: true,
             seed_agent_tools: false,
+            session_profile: rsi_common::session_profile::SessionProfileId::Default,
         };
         let error = check(
             &store,

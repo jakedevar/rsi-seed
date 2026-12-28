@@ -15,13 +15,13 @@ usage() {
 Usage:
   run-session.sh --bundle DIR --project-dir DIR (--prompt TEXT | --prompt-file FILE)
                  [--stand-in [--stand-in-provider EXE]]
-                 [--provider NAME] [--model MODEL] [--effort LEVEL]
+                 [--provider NAME] [--model MODEL] [--effort LEVEL] [--profile NAME]
                  [--timeout SECONDS] [--poll-ms MS] [--tag TAG] [--config FILE]
                  [--home DIR] [--keep-root]
 
   run-session.sh --attach (--socket PATH | --home DIR) (--bundle DIR | --seed-rpc BIN)
                  --project-dir DIR (--prompt TEXT | --prompt-file FILE)
-                 [--provider NAME] [--model MODEL] [--effort LEVEL]
+                 [--provider NAME] [--model MODEL] [--effort LEVEL] [--profile NAME]
                  [--timeout SECONDS] [--poll-ms MS] [--tag TAG] [--config FILE]
 
 Own-daemon mode starts seedd with try-it.sh environment rules, passes the
@@ -60,6 +60,7 @@ prompt_file=
 provider=
 model=
 effort=
+profile=
 timeout_secs=
 poll_ms=
 tag=
@@ -85,6 +86,7 @@ while (( $# > 0 )); do
         --provider) need_val "$@"; provider=$2; shift 2 ;;
         --model) need_val "$@"; model=$2; shift 2 ;;
         --effort) need_val "$@"; effort=$2; shift 2 ;;
+        --profile) need_val "$@"; profile=$2; shift 2 ;;
         --timeout) need_val "$@"; timeout_secs=$2; shift 2 ;;
         --poll-ms) need_val "$@"; poll_ms=$2; shift 2 ;;
         --tag) need_val "$@"; tag=$2; shift 2 ;;
@@ -126,6 +128,7 @@ build_rpc_args() {
     [[ -z $provider ]] || rpc_args+=(--provider "$provider")
     [[ -z $model ]] || rpc_args+=(--model "$model")
     [[ -z $effort ]] || rpc_args+=(--effort "$effort")
+    [[ -z $profile ]] || rpc_args+=(--profile "$profile")
     [[ -z $timeout_secs ]] || rpc_args+=(--timeout "$timeout_secs")
     [[ -z $poll_ms ]] || rpc_args+=(--poll-ms "$poll_ms")
     [[ -z $tag ]] || rpc_args+=(--tag "$tag")
@@ -232,6 +235,7 @@ describe_args=(run-session --describe-provider)
 [[ -z $config_file ]] || describe_args+=(--config "$config_file")
 [[ -z $provider ]] || describe_args+=(--provider "$provider")
 [[ -z $timeout_secs ]] || describe_args+=(--timeout "$timeout_secs")
+[[ -z $profile ]] || describe_args+=(--profile "$profile")
 provider_desc=$(/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 "$bins/seed-rpc" "${describe_args[@]}") || exit $?
 effective_provider=$(jq -er '.provider' <<<"$provider_desc") || die "Invalid provider description"
 primary_cli=$(jq -r '.primary_cli // empty' <<<"$provider_desc")
@@ -509,6 +513,22 @@ child_is_sandbox=no
 # so a slow daemon stop in real mode is never orphaned by an early outer SIGKILL.
 outer_stop_timeout=55
 
+# The stand-in sandbox lives as long as any process in it, also after its bwrap
+# and the inner script ended: a daemon that was killed left its provider behind.
+# So end its pid 1. The namespace proves that the pid is still this sandbox.
+end_sandbox() {
+    local pid ns i
+    read -r pid ns < <(jq -r '"\(."child-pid") \(."pid-namespace")"' "$root/sandbox.json") || return 1
+    [[ $pid =~ ^[0-9]+$ && $ns =~ ^[0-9]+$ ]] || { echo "run-session: bwrap did not name its sandbox" >&2; return 1; }
+    for ((i = 0; i < 50; i++)); do
+        [[ $(readlink "/proc/$pid/ns/pid") == "pid:[$ns]" ]] || return 0
+        kill -KILL "$pid" 2>/dev/null || :
+        sleep 0.1
+    done
+    echo "run-session: the stand-in sandbox (pid $pid) did not end" >&2
+    return 1
+}
+
 stop_run_child() {
     [[ -n ${child_pid:-} ]] && kill -0 "$child_pid" 2>/dev/null || return 0
     # The stand-in sandbox outlives its bwrap, so end its pid 1 first.
@@ -575,6 +595,7 @@ if [[ $mode == stand-in ]]; then
     [[ -z $provider ]] || inner_args+=(--provider "$provider")
     [[ -z $model ]] || inner_args+=(--model "$model")
     [[ -z $effort ]] || inner_args+=(--effort "$effort")
+    [[ -z $profile ]] || inner_args+=(--profile "$profile")
     [[ -z $timeout_secs ]] || inner_args+=(--timeout "$timeout_secs")
     [[ -z $poll_ms ]] || inner_args+=(--poll-ms "$poll_ms")
     [[ -z $tag ]] || inner_args+=(--tag "$tag")
@@ -626,7 +647,7 @@ if [[ $mode == stand-in ]]; then
     seed_optional_mask_args /srv/rsi-build
     rc=0
     child_is_sandbox=yes
-    setsid bwrap --dev-bind / / --unshare-net --unshare-pid --proc /proc \
+    setsid bwrap --info-fd 7 --dev-bind / / --unshare-net --unshare-pid --proc /proc \
         --tmpfs "$account" --tmpfs "$account/.rsi" --tmpfs "$account/rsi" \
         --tmpfs "$account/.cargo" ${seed_optional_mask[@]+"${seed_optional_mask[@]}"} --tmpfs "$runtime" --tmpfs /tmp \
         --ro-bind "$tools/systemctl" /usr/bin/systemctl \
@@ -638,10 +659,11 @@ if [[ $mode == stand-in ]]; then
         --chdir "$root" /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/user" \
         LANG=C.UTF-8 SEED_RUN_INNER=1 SEED_RUN_ROOT="$root" \
         SEED_RUN_TOOLS="$tools" SEED_RUN_HOME="$home" \
-        /bin/bash -p "$runtime/run-session.sh" "${inner_args[@]}" 9>&- &
+        /bin/bash -p "$runtime/run-session.sh" "${inner_args[@]}" 7>"$root/sandbox.json" 9>&- &
     child_pid=$!
     wait "$child_pid" || rc=$?
     child_pid=
+    end_sandbox || (( rc != 0 )) || rc=1
     exit "$rc"
 fi
 

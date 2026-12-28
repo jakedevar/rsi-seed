@@ -36,6 +36,7 @@ fn base_req(project_dir: PathBuf, timeout: Duration) -> ValidatedRunSession {
         provider: SessionProvider::Claude,
         model: None,
         effort: None,
+        profile: None,
         timeout,
         poll_interval: Duration::from_millis(20),
         tag: "cli".into(),

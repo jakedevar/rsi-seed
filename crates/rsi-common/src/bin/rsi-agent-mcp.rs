@@ -43,6 +43,8 @@ struct Listing {
     permission_tool: bool,
     // #9635: Serve strictly `SEED_VERBS` MCP tools with no manager probing or `rsi_hook_ask`.
     seed_mode: bool,
+    // #9764: In `--seed --on-demand` mode, list only the 2 compact discovery/call tools.
+    on_demand: bool,
 }
 
 /// The MCP `clientInfo.name` of Claude Code (`[observed]` in the claude 2.1.x
@@ -68,9 +70,44 @@ fn seed_tool_entries() -> Vec<Value> {
         .collect()
 }
 
+// #9764: Compact 2-tool catalog advertised when `--seed --on-demand` is active (~470 bytes vs 24,335 bytes).
+fn seed_on_demand_tool_entries() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "rsi_control_authority_catalog",
+            "description": "List Seed control verbs ({}) or load one verb's schema and example ({\"verb\":\"<name>\"}).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "fields": { "type": "string", "enum": ["summary", "full"] },
+                    "verb": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": rsi_common::session_profile::ON_DEMAND_CALL_TOOL,
+            "description": "Call a Seed control verb loaded from rsi_control_authority_catalog.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["verb"],
+                "properties": {
+                    "verb": { "type": "string" },
+                    "params": { "type": "object" }
+                }
+            }
+        }),
+    ]
+}
+
 fn tool_entries(listing: Listing) -> Vec<Value> {
     if listing.seed_mode {
-        return seed_tool_entries();
+        return if listing.on_demand {
+            seed_on_demand_tool_entries()
+        } else {
+            seed_tool_entries()
+        };
     }
     // #9279: only a manager seat is offered the main-promotion tool; a worker never sees it listed.
     agent_control_catalog_v1()
@@ -360,16 +397,71 @@ where
             };
             // #9635: In `--seed` mode forward strictly `SEED_VERBS` MCP tools (never `rsi_hook_ask` or legacy catalog).
             if listing.seed_mode {
-                let Some(verb) = rsi_common::seed_verbs::by_tool_name(name) else {
-                    return Some(response(
-                        id,
-                        tool_error("invalid_input", json!({"field":"name"})),
-                    ));
+                let (verb, arguments) = if listing.on_demand
+                    && name == rsi_common::session_profile::ON_DEMAND_CALL_TOOL
+                {
+                    let raw_args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let Some(arg_obj) = raw_args.as_object() else {
+                        return Some(response(
+                            id,
+                            tool_error("invalid_input", json!({"field":"arguments"})),
+                        ));
+                    };
+                    if arg_obj
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "verb" | "params"))
+                    {
+                        return Some(response(
+                            id,
+                            tool_error("invalid_input", json!({"field":"arguments"})),
+                        ));
+                    }
+                    let Some(verb_name) = arg_obj
+                        .get("verb")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Some(response(
+                            id,
+                            tool_error("invalid_input", json!({"field":"verb"})),
+                        ));
+                    };
+                    let Some(verb) = rsi_common::seed_verbs::by_method_or_tool(verb_name)
+                        .filter(|v| v.tool_name.is_some())
+                    else {
+                        return Some(response(
+                            id,
+                            tool_error("invalid_input", json!({"field":"verb"})),
+                        ));
+                    };
+                    let forwarded = match arg_obj.get("params") {
+                        None | Some(Value::Null) => json!({}),
+                        Some(v @ Value::Object(_)) => v.clone(),
+                        Some(_) => {
+                            return Some(response(
+                                id,
+                                tool_error("invalid_input", json!({"field":"params"})),
+                            ));
+                        }
+                    };
+                    (verb, forwarded)
+                } else {
+                    let Some(verb) = rsi_common::seed_verbs::by_tool_name(name) else {
+                        return Some(response(
+                            id,
+                            tool_error("invalid_input", json!({"field":"name"})),
+                        ));
+                    };
+                    let arguments = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    (verb, arguments)
                 };
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
                 if let Err((code, message)) = verb.validate_params(&arguments) {
                     return Some(response(
                         id,
@@ -473,6 +565,11 @@ fn seed_mode_requested(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|arg| arg == SEED_MODE_ARG)
 }
 
+// #9764: True when `--on-demand` was passed alongside `--seed`.
+fn on_demand_requested(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|arg| arg == rsi_common::session_profile::ON_DEMAND_MCP_ARG)
+}
+
 /// #8739: the launch that names the permission prompt tool asks for it by argument, so listing it never rests on a client's name.
 fn permission_tool_requested(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|arg| arg == rsi_common::hook_ask::GATEWAY_ARG)
@@ -488,9 +585,11 @@ fn listed_tool_names(args: &[String]) -> Option<String> {
         return None;
     }
     let seed_mode = seed_mode_requested(args.iter().cloned());
+    let on_demand = seed_mode && on_demand_requested(args.iter().cloned());
     let names: Vec<Value> = tool_entries(Listing {
         permission_tool: !seed_mode && permission_tool_requested(args.iter().cloned()),
         seed_mode,
+        on_demand,
         ..Listing::default()
     })
     .into_iter()
@@ -516,6 +615,7 @@ fn main() {
     }
     // #9635: Seed mode disables manager role-probing and `rsi_hook_ask`.
     let seed_mode = seed_mode_requested(args.iter().cloned());
+    let on_demand = seed_mode && on_demand_requested(args.iter().cloned());
     let permission_tool = !seed_mode && permission_tool_requested(args.into_iter());
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
@@ -571,6 +671,7 @@ fn main() {
                 abridge_preloaded: preload && claude_code_client,
                 permission_tool,
                 seed_mode,
+                on_demand,
             },
         );
         if let Some(reply) = reply
@@ -1380,6 +1481,7 @@ mod tests {
     fn seed_mode_lists_and_forwards_only_seed_verbs_mcp_tools() {
         let seed_listing = Listing {
             seed_mode: true,
+            on_demand: false,
             permission_tool: true,
             preload_manager_tools: true,
             abridge_preloaded: true,
@@ -1558,6 +1660,68 @@ mod tests {
             )
             .unwrap();
             assert_eq!(rejected["result"]["isError"], true);
+        }
+    }
+
+    #[test]
+    fn seed_on_demand_lists_two_compact_tools_and_dispatches_all_seed_mcp_verbs() {
+        let full_bytes: usize = seed_tool_entries()
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap().len())
+            .sum();
+        let on_demand_listing = Listing {
+            seed_mode: true,
+            on_demand: true,
+            ..Listing::default()
+        };
+        let compact = listed_as(on_demand_listing);
+        assert_eq!(compact.len(), 2);
+        let compact_bytes: usize = compact
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap().len())
+            .sum();
+        assert!(
+            compact_bytes < 750 && full_bytes > 20_000,
+            "compact={compact_bytes}, full={full_bytes}"
+        );
+
+        let ok_call = handle_request_for(
+            json!({
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "rsi_control_call",
+                    "arguments": {
+                        "verb": "AgentGetStatus",
+                        "params": {}
+                    }
+                }
+            }),
+            |method, forwarded| {
+                assert_eq!(method, "AgentGetStatus");
+                assert_eq!(forwarded, json!({}));
+                Ok(RpcResponse::success(Some(json!(10)), json!({"status": "Running"})))
+            },
+            on_demand_listing,
+        )
+        .unwrap();
+        assert_eq!(ok_call["result"]["isError"], false);
+
+        for forbidden_verb in ["ClaimBoundaryMail", "ConfirmBoundaryMail", "GetHealthStatus", "GetSession"] {
+            let denied = handle_request_for(
+                json!({
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rsi_control_call",
+                        "arguments": { "verb": forbidden_verb }
+                    }
+                }),
+                |_, _| unreachable!("non-MCP verb must be rejected before dispatch"),
+                on_demand_listing,
+            )
+            .unwrap();
+            assert_eq!(denied["result"]["isError"], true, "{forbidden_verb}");
         }
     }
 }

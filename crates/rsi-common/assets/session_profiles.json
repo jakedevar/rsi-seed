@@ -1,0 +1,29 @@
+[
+  {
+    "providers": ["Claude"],
+    "default": "default",
+    "profiles": [
+      { "id": "default" },
+      {
+        "id": "lean",
+        "prompt": "You are a coding agent working in a Git repository with Bash, Read, Edit and Write. Read relevant files before editing, make the smallest change that solves the task, and run targeted commands to verify your work. For Seed session, Issue or job controls, call rsi_control_authority_catalog to inspect verbs and schemas on demand, then rsi_control_call to invoke them.",
+        "builtin_tools": ["Bash", "Read", "Edit", "Write"],
+        "control_tools": "on_demand",
+        "trim_optional_tools": true
+      }
+    ]
+  },
+  {
+    "providers": ["Codex", "Antigravity"],
+    "default": "default",
+    "profiles": [
+      { "id": "default" },
+      { "id": "lean", "control_tools": "on_demand", "trim_optional_tools": true }
+    ]
+  },
+  {
+    "providers": ["Harness", "Pioneer", "OpenRouter", "Bedrock", "Local", "CodexAppServer"],
+    "default": "default",
+    "profiles": [{ "id": "default" }]
+  }
+]

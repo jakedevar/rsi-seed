@@ -327,6 +327,13 @@ impl AgyClient {
             "--print-timeout",
             "60m",
         ]);
+        let profile_spec = rsi_common::session_profile::profile_spec(
+            rsi_common::types::SessionProvider::Antigravity,
+            config.session_profile,
+        );
+        if profile_spec.trim_optional_tools {
+            cmd.arg("--disable-slash-commands");
+        }
         if let Some(model) = &config.model {
             cmd.args([format!("--model={model}")]);
         }

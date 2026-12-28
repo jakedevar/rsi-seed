@@ -466,13 +466,15 @@ impl Sandboxes {
 
     /// The `Starting` row of a sandboxed launch, its admitted invocation and
     /// its custody root, visible together or not at all (the kept direct
-    /// establishment). After it the sandbox is retained whatever happens.
+    /// establishment), with what `also` writes. After it the sandbox is
+    /// retained whatever happens.
     pub async fn insert_session(
         &self,
         store: &Arc<Mutex<Store>>,
         session: &Session,
         allocated: Allocated,
         invocation_id: Uuid,
+        also: impl FnOnce(&rusqlite::Connection) -> Result<()>,
     ) -> Result<()> {
         let (mut store, root) = lock_store_then_binding_root(store, &allocated.binding).await;
         store.insert_direct_session_with_custody_and_invocation_holding(
@@ -480,6 +482,7 @@ impl Sandboxes {
             allocated.binding,
             invocation_id,
             root,
+            also,
         )
     }
 

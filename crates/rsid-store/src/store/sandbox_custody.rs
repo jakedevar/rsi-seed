@@ -1763,6 +1763,7 @@ impl Store {
             binding,
             invocation_id,
             None,
+            |_| Ok(()),
         )
     }
 
@@ -1770,13 +1771,14 @@ impl Store {
     /// that already holds the binding's custody stripe (taken Store-first with
     /// `lock_store_then_binding_root`). `None` takes the stripe here, which
     /// blocks the calling thread while it holds the Store: only for callers
-    /// off the async path.
+    /// off the async path. What `also` writes commits with the session.
     pub fn insert_direct_session_with_custody_and_invocation_holding(
         &mut self,
         session: &Session,
         binding: SessionCustodyBinding,
         invocation_id: Uuid,
         held: Option<CustodyRootGuard>,
+        also: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
         if session.status != SessionStatus::Starting {
             return Err(DaemonError::Store(
@@ -1817,6 +1819,7 @@ impl Store {
             ));
         }
         bind_on(&tx, session.id, binding)?;
+        also(&tx)?;
         tx.commit()?;
         Ok(())
     }

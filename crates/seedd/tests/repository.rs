@@ -635,8 +635,17 @@ mod daemon_git;
 
 fn install_config_reader() {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    // A static is never dropped, so the directory goes when the process ends.
+    extern "C" fn remove_home() {
+        if let Some(home) = HOME.get() {
+            let _ = std::fs::remove_dir_all(home.path());
+        }
+    }
     HOME.get_or_init(|| {
-        let home = tempfile::tempdir().unwrap();
+        // Not TMPDIR: it can lie in the old harness's build directory.
+        let home = disk_scratch();
+        // SAFETY: the handler only reads the static and removes files.
+        assert_eq!(unsafe { nix::libc::atexit(remove_home) }, 0);
         daemon_git::install(home.path()).unwrap();
         daemon_git::require().unwrap();
         home
@@ -648,7 +657,7 @@ fn check_configs(configs: &[&str], refusal: Option<(&str, &str)>) {
         return;
     }
     install_config_reader();
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = disk_scratch();
     let base = scratch.path().canonicalize().unwrap();
     let old = base.join("old");
     std::fs::create_dir(&old).unwrap();
@@ -739,7 +748,7 @@ fn a_gitfile_names_the_directory_git_resolves() {
         return;
     }
     install_config_reader();
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = disk_scratch();
     let root = repository(&scratch.path().join("checkout"));
     std::fs::rename(root.join(".git"), root.join("git\ndata")).unwrap();
     std::fs::write(root.join(".git"), "gitdir: git\ndata\n").unwrap();

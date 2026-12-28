@@ -142,7 +142,7 @@
         "lifecycle", "live", "mail_part7", "memory_d2", "model_control", "policy_failures", "policy_p4",
         "policy_pins_restart", "projects", "questions_part13", "recovery_macos", "repository",
         "run_session_cli", "run_session_repairs", "run_session_round2_repairs", "seed_gate_probation",
-        "seed_schema_baseline", "session_edits", "smoke_session", "socket", "start_order",
+        "seed_schema_baseline", "session_edits", "session_profiles", "smoke_session", "socket", "start_order",
         "tool_server", "try_it_links_9680", "turns"
       ]},
     {"name":"harness_turn", "package":"seedd", "kind":"test", "features":["harness-fixture"],

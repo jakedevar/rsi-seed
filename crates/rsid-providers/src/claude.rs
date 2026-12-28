@@ -256,12 +256,19 @@ pub fn claude_fallback_chain_for(model: Option<&str>, chain: &[String]) -> Vec<S
 /// refused to start.
 pub(crate) fn seed_agent_mcp_args(config: &LaunchConfig) -> Vec<String> {
     use rsi_common::identity;
+    use rsi_common::session_profile::{ControlToolsMode, ON_DEMAND_MCP_ARG, profile_spec};
 
     let mut args = vec!["--seed".to_string()];
     if let Some(scratch) = &config.execution_scratch {
         let record = scratch.temp().join(identity::REFUSAL_RECORD_FILENAME);
         args.push(identity::REFUSAL_RECORD_ARG.to_string());
         args.push(record.to_string_lossy().into_owned());
+    }
+    let provider = config
+        .provider
+        .unwrap_or(rsi_common::types::SessionProvider::Claude);
+    if profile_spec(provider, config.session_profile).control_tools == ControlToolsMode::OnDemand {
+        args.push(ON_DEMAND_MCP_ARG.to_string());
     }
     args
 }
@@ -403,6 +410,15 @@ pub(crate) fn claude_launch_system_prompt_checked(
         config.system_prompt.clone()
     } else {
         claude_harness_system_prompt(config, session_start_hook)
+    };
+    let profile = rsi_common::session_profile::profile_spec(
+        rsi_common::types::SessionProvider::Claude,
+        config.session_profile,
+    );
+    let base = match (profile.prompt.as_deref(), base) {
+        (None, base) => base,
+        (Some(prompt), Some(base)) if !base.is_empty() => Some(format!("{prompt}\n\n{base}")),
+        (Some(prompt), _) => Some(prompt.to_string()),
     };
     Ok(rsid_ops::seed_instructions::merge_system_prompt(
         grown.as_ref(),
@@ -1164,6 +1180,10 @@ impl ClaudeClient {
             .as_ref()
             .and_then(|policy| policy.cli_access)
             == Some(rsi_common::harness_tool_policy::CliAccessMode::ReadOnly);
+        let profile_spec = rsi_common::session_profile::profile_spec(
+            rsi_common::types::SessionProvider::Claude,
+            config.session_profile,
+        );
         let managed_agent = managed_agent_dispatch(config.rsi_session_id);
         let disallowed_tools_arg = claude_disallowed_tools_arg(managed_agent);
         cmd.args([
@@ -1188,6 +1208,13 @@ impl ClaudeClient {
         ]);
         if read_only {
             cmd.args(claude_read_only_tool_args(mcp_server_name(config)));
+        } else if let Some(tools) = profile_spec.builtin_tools.as_deref() {
+            let joined = tools
+                .iter()
+                .map(|tool| tool.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.arg(format!("--tools={joined}"));
         }
 
         // RSI settles the entire CLI process group at each print-mode turn.
@@ -1222,7 +1249,7 @@ impl ClaudeClient {
         // `--mcp-config` server (`rsi-agent`) still connects, unlike
         // `--strict-mcp-config`, which would also drop the operator's own MCP
         // servers. A CLI that predates the variable ignores it.
-        if managed_agent {
+        if managed_agent || profile_spec.trim_optional_tools {
             cmd.env(
                 CLAUDE_CLAUDEAI_CONNECTORS_ENV,
                 CLAUDE_CLAUDEAI_CONNECTORS_OFF,
@@ -3328,6 +3355,7 @@ worker prompt body\n\
             loop_knobs: rsi_common::bench_profile::LoopKnobs::default(),
             inject_harness_preamble: true,
             seed_agent_tools: false,
+            session_profile: rsi_common::session_profile::SessionProfileId::Default,
         };
         assert_eq!(config.query, "Hello");
         assert_eq!(config.max_turns, Some(5));

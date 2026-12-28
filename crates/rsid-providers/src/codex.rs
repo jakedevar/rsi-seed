@@ -562,6 +562,24 @@ impl CodexClient {
         // #8985: never `--trust`: it saves trust and runs the worktree's MCP commands outside the sandbox.
         cmd.args(["--json", "--skip-git-repo-check"]);
 
+        // #9764: `lean` trims the optional tool/skill/memory surfaces the Codex CLI allows.
+        let profile_spec = rsi_common::session_profile::profile_spec(
+            rsi_common::types::SessionProvider::Codex,
+            config.session_profile,
+        );
+        if profile_spec.trim_optional_tools {
+            cmd.args(["--web-search", "disabled"]);
+            if !is_resume {
+                cmd.args(["--no-subagents", "--no-read-memories"]);
+            }
+            if !self.runtime_config.provider_skill_delivery().is_explicit() {
+                cmd.args([
+                    "-c",
+                    rsi_common::provider_skill_delivery::CODEX_BUNDLED_SKILLS_OFF,
+                ]);
+            }
+        }
+
         // #2759: a topology node's handoff turn has the harness constrain the
         // final message to the handoff schema and write it to a file. Both
         // files live in the session's execution scratch and are removed once
@@ -4482,6 +4500,7 @@ mod tests {
             loop_knobs: rsi_common::bench_profile::LoopKnobs::default(),
             inject_harness_preamble: true,
             seed_agent_tools: false,
+            session_profile: rsi_common::session_profile::SessionProfileId::Default,
         }
     }
 
