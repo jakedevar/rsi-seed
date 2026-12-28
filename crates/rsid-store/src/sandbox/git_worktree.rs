@@ -93,7 +93,7 @@ const QUARANTINE_TREE_DEADLINE: Duration = Duration::from_secs(10);
 const QUARANTINE_MOUNTINFO_MAX_BYTES: usize = 16 * 1024 * 1024;
 const QUARANTINE_MOUNTINFO_MAX_RECORDS: usize = 131_072;
 const WORKTREE_ADMIN_FILE_MAX_BYTES: usize = 16 * 1024;
-const MAX_SETTLEMENT_CONFIG_LISTING_BYTES: usize = 1024 * 1024;
+const MAX_CONFIG_LISTING_BYTES: usize = 1024 * 1024;
 const MAX_SETTLEMENT_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECOVERY_STATE_DISPATCHES: usize = 2;
 
@@ -7029,15 +7029,7 @@ fn capture_settlement_config_snapshot(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["config", "--list", "--show-scope", "--show-origin", "-z"])
         .current_dir(origin);
-    let output = capture_bounded_with_limits(
-        &mut command,
-        "snapshot settlement repository config",
-        None,
-        ProcessLimits {
-            max_stdout_bytes: MAX_SETTLEMENT_CONFIG_LISTING_BYTES,
-            ..ProcessLimits::default()
-        },
-    )?;
+    let output = capture_config_listing(command, "snapshot settlement repository config")?;
     if !output.status.success() {
         return Err(DaemonError::Process(
             "Git snapshot settlement repository config failed".into(),
@@ -7150,6 +7142,19 @@ fn inspect_index_visibility_with(mut command: Command) -> Result<(bool, String)>
 
 fn capture_bounded(mut command: Command, label: &str) -> Result<std::process::Output> {
     capture_bounded_with_limits(&mut command, label, None, ProcessLimits::default())
+}
+
+/// Capture a Git configuration listing, including Git's diagnostic on failure.
+pub fn capture_config_listing(mut command: Command, label: &str) -> Result<std::process::Output> {
+    capture_bounded_with_limits(
+        &mut command,
+        label,
+        None,
+        ProcessLimits {
+            max_stdout_bytes: MAX_CONFIG_LISTING_BYTES,
+            ..ProcessLimits::default()
+        },
+    )
 }
 
 /// Run one caller-built command (a networked Git call such as the archived

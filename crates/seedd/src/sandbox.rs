@@ -542,8 +542,9 @@ impl Sandboxes {
         let borrowing = confined.objects().is_some();
         let origin = session.working_dir.clone();
         tokio::task::spawn_blocking(move || {
-            crate::daemon_git::sync_scope(confined, || {
-                crate::repository::check_sandbox_root(&root)?;
+            crate::repository::check_sandbox_root(&root)?;
+            let reading = Domain::for_repository(&origin).map_err(unconfined)?;
+            crate::daemon_git::sync_scope(reading, || {
                 crate::repository::check(&origin, |_| Ok(())).map(drop)
             })
         })
