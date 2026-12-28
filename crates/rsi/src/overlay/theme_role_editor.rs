@@ -353,6 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn question_mark_routes_to_help_only_after_text_entry_commits() {
+        let _pinned = theme::pin_theme_state();
         let mut app = with_session_list(0);
         app.overlay = OverlayState::ThemeRoleEditor {
             role: ThemeRole::Accent,

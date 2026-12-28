@@ -1323,6 +1323,83 @@ mod tests {
         }
     }
 
+    /// A concurrent test that switches the process-wide theme under
+    /// `with_theme_state` between two row computations must not leak its
+    /// transient theme into a row built on another thread.
+    #[test]
+    fn a_concurrent_theme_switch_does_not_change_a_sessions_row() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (mut app, session_id) = one_session_app();
+        let state = app.sessions.get_mut(&session_id).expect("session");
+        state.session.status = SessionStatus::Starting;
+        state.is_stalled = false;
+        state.last_seen_events_generation = 1;
+        state.events_generation = 2;
+        let now = state.session.updated_at;
+
+        let without = compute_session_row_at(
+            &app.sessions[&session_id],
+            &app.sessions,
+            &app.projects,
+            &app.settings,
+            None,
+            now,
+        );
+        mutate_session(&mut app, session_id, |s| {
+            s.retry_attempt = Some(0);
+            s.max_retries = Some(3);
+        });
+        let sessions = std::mem::take(&mut app.sessions);
+        let projects = std::mem::take(&mut app.projects);
+        let settings = app.settings.clone();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let handle = theme::with_theme_state(|| {
+            let switched = if without.status_color == Color::Yellow {
+                "goth"
+            } else {
+                "truly-transparent"
+            };
+            assert!(theme::set_theme_by_name(switched));
+            assert_ne!(
+                theme::status_starting(),
+                without.status_color,
+                "the concurrent theme must differ in status_starting color"
+            );
+
+            let handle = std::thread::spawn(move || {
+                started_tx.send(()).expect("test receiver");
+                let with = compute_session_row_at(
+                    &sessions[&session_id],
+                    &sessions,
+                    &projects,
+                    &settings,
+                    None,
+                    now,
+                );
+                finished_tx.send(with).expect("test receiver");
+            });
+            started_rx.recv().expect("row computation started");
+            if let Ok(with) = finished_rx.recv_timeout(Duration::from_millis(25)) {
+                assert_eq!(
+                    with, without,
+                    "row computation observed the concurrent theme switch"
+                );
+                panic!("row computation must wait for the active theme test scope");
+            }
+            handle
+        });
+
+        let with = finished_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("row computation resumes after scope");
+        handle.join().expect("row computation thread");
+        assert_eq!(with, without);
+    }
+
     // ---- pin indicator ----
 
     #[test]
