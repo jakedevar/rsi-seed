@@ -629,7 +629,7 @@ fn validate_flags(flags: CliFlags) -> Result<ValidatedRunSession, RunSessionErro
     let profile = match flags.profile.or(config.profile) {
         Some(raw) => Some(
             session_profile::resolve_profile(provider, Some(&raw))
-                .map_err(|err| RunSessionError::Usage(err.to_string()))?,
+                .map_err(RunSessionError::Usage)?,
         ),
         None => None,
     };
@@ -863,8 +863,7 @@ fn fetch_session(
         .map(str::to_string);
     let profile = value
         .get("profile")
-        .and_then(Value::as_str)
-        .and_then(SessionProfileId::parse_exact);
+        .and_then(|raw| SessionProfileId::deserialize(raw).ok());
     Ok(ObservedSession {
         usage: serde_json::from_value(value)
             .map_err(|err| RunSessionError::Rpc(format!("GetSession returned invalid usage: {err}")))?,
@@ -1352,7 +1351,7 @@ fn run_describe_provider(
     if let Some(raw_profile) = flags.profile.or(config.profile)
         && let Err(err) = session_profile::resolve_profile(provider, Some(&raw_profile))
     {
-        return report_error(RunSessionError::Usage(err.to_string()), stderr);
+        return report_error(RunSessionError::Usage(err), stderr);
     }
     let desc = describe_provider(provider);
     match serde_json::to_string(&desc) {

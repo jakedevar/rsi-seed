@@ -617,6 +617,12 @@ async fn spawn_child_inner(
                 stale_pending_receipt = true;
             }
 
+            let session_profile = crate::launch::read_session_profile(
+                &store.conn,
+                caller_session_id,
+                child_provider,
+            )?;
+
             // #9646: Resolve child's `project_id` strictly from caller's current `sessions.project_id`
             // #9646: (consistent with S2 `Reach` after `UpdateSessionProject`). Inherit `working_dir`
             // #9646: from launch provenance only while its `launch_project_id` matches current project.
@@ -690,20 +696,12 @@ async fn spawn_child_inner(
                 ChildSpawnSlotGuard::new(Arc::clone(&d), caller_session_id)
             };
 
-            let caller_profile =
-                crate::launch::read_session_profile(&store.conn, caller_session_id, caller_provider)?;
-            let child_profile = rsi_common::session_profile::resolve_profile(
-                child_provider,
-                Some(caller_profile.as_str()),
-            )
-            .unwrap_or_else(|_| rsi_common::session_profile::default_profile_for(child_provider));
-
             Ok(SpawnPreflight::Proceed {
                 working_dir,
                 project,
                 project_id: inherited_project_id,
                 provider: child_provider,
-                session_profile: child_profile,
+                session_profile,
                 bound_issue,
                 fingerprint,
                 slot_guard,

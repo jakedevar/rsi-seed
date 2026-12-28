@@ -1,88 +1,29 @@
-{
-  "version": 1,
-  "prompts": {
-    "claude_lean": "You are a coding agent working in a Git repository with Bash, Read, Edit and Write. Read relevant files before editing, make the smallest change that solves the task, and run targeted commands to verify your work. For Seed session, Issue or job controls, call rsi_control_authority_catalog to inspect verbs and schemas on demand, then rsi_control_call to invoke them."
+[
+  {
+    "providers": ["Claude"],
+    "default": "default",
+    "profiles": [
+      { "id": "default" },
+      {
+        "id": "lean",
+        "prompt": "You are a coding agent working in a Git repository with Bash, Read, Edit and Write. Read relevant files before editing, make the smallest change that solves the task, and run targeted commands to verify your work. For Seed session, Issue or job controls, call rsi_control_authority_catalog to inspect verbs and schemas on demand, then rsi_control_call to invoke them.",
+        "builtin_tools": ["Bash", "Read", "Edit", "Write"],
+        "control_tools": "on_demand",
+        "trim_optional_tools": true
+      }
+    ]
   },
-  "providers": [
-    {
-      "provider": "Claude",
-      "default": "default",
-      "profiles": [
-        {
-          "id": "default",
-          "prompt": null,
-          "include_agents_md": false,
-          "builtin_tools": null,
-          "control_tools": "full",
-          "trim_optional_tools": false
-        },
-        {
-          "id": "lean",
-          "prompt": "claude_lean",
-          "include_agents_md": true,
-          "builtin_tools": ["Bash", "Read", "Edit", "Write"],
-          "control_tools": "on_demand",
-          "trim_optional_tools": true
-        }
-      ]
-    },
-    {
-      "provider": "Codex",
-      "default": "default",
-      "profiles": [
-        {
-          "id": "default",
-          "prompt": null,
-          "include_agents_md": false,
-          "builtin_tools": null,
-          "control_tools": "full",
-          "trim_optional_tools": false
-        },
-        {
-          "id": "lean",
-          "prompt": null,
-          "include_agents_md": false,
-          "builtin_tools": null,
-          "control_tools": "on_demand",
-          "trim_optional_tools": true
-        }
-      ]
-    },
-    {
-      "provider": "Antigravity",
-      "default": "default",
-      "profiles": [
-        {
-          "id": "default",
-          "prompt": null,
-          "include_agents_md": false,
-          "builtin_tools": null,
-          "control_tools": "full",
-          "trim_optional_tools": false
-        },
-        {
-          "id": "lean",
-          "prompt": null,
-          "include_agents_md": false,
-          "builtin_tools": null,
-          "control_tools": "on_demand",
-          "trim_optional_tools": true
-        }
-      ]
-    },
-    {
-      "provider": "Harness",
-      "default": "default",
-      "profiles": [
-        {
-          "id": "default",
-          "prompt": null,
-          "include_agents_md": false,
-          "builtin_tools": null,
-          "control_tools": "full",
-          "trim_optional_tools": false
-        }
-      ]
-    }
-  ]
-}
+  {
+    "providers": ["Codex", "Antigravity"],
+    "default": "default",
+    "profiles": [
+      { "id": "default" },
+      { "id": "lean", "control_tools": "on_demand", "trim_optional_tools": true }
+    ]
+  },
+  {
+    "providers": ["Harness", "Pioneer", "OpenRouter", "Bedrock", "Local", "CodexAppServer"],
+    "default": "default",
+    "profiles": [{ "id": "default" }]
+  }
+]

@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use rsi_common::model_control::{ModelInvocationPurpose, ModelUsageConfidence};
 use rsi_common::rpc::{ContinueSessionParams, INVALID_PARAMS, LaunchSessionParams, SeedIssueRef};
+use rsi_common::session_profile::{SessionProfileId, resolve_profile};
 use rsi_common::types::{
     ContextUsageConfidence, ConversationEvent, EventType, Project, Role,
     SandboxCustodyTransitionV1, SandboxKind, SandboxSpec, Session, SessionKind, SessionProvider,
@@ -119,47 +120,57 @@ pub(crate) fn refusal(code: &'static str, detail: impl Into<String>) -> DaemonEr
 // #9764: Key prefix in `daemon_settings` storing per-session chosen launch profile (`default` | `lean`).
 pub const SEED_SESSION_PROFILE_PREFIX: &str = "seed_session_profile:";
 
-#[must_use]
-pub fn session_profile_key(session_id: Uuid) -> String {
-    format!("{SEED_SESSION_PROFILE_PREFIX}{session_id}")
-}
-
-pub fn record_session_profile(
+fn record_session_profile(
     conn: &rusqlite::Connection,
     session_id: Uuid,
-    profile: rsi_common::session_profile::SessionProfileId,
+    profile: SessionProfileId,
 ) -> Result<()> {
-    let key = session_profile_key(session_id);
-    let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
     conn.execute(
-        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        rusqlite::params![key, profile.as_str(), now],
+        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            format!("{SEED_SESSION_PROFILE_PREFIX}{session_id}"),
+            profile.as_str(),
+            rsid_store::store::canonical_timestamp(chrono::Utc::now()),
+        ],
     )?;
     Ok(())
 }
 
+/// The row of a session without a sandbox and its profile, visible together
+/// or not at all, as `Sandboxes::insert_session` does for a sandboxed one.
+fn insert_unsandboxed(
+    store: &rsid_store::store::Store,
+    session: &Session,
+    invocation_id: Uuid,
+    profile: SessionProfileId,
+) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    store.insert_session_with_model_invocation(session, invocation_id)?;
+    record_session_profile(&tx, session.id, profile)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The profile stored for `session_id`, or a refusal when `provider`, the
+/// session's own or that of a helper it asks for, has no such profile.
 pub fn read_session_profile(
     conn: &rusqlite::Connection,
     session_id: Uuid,
     provider: SessionProvider,
-) -> Result<rsi_common::session_profile::SessionProfileId> {
+) -> Result<SessionProfileId> {
     use rusqlite::OptionalExtension as _;
-    let key = session_profile_key(session_id);
-    let raw: Option<String> = conn
+    let stored: Option<String> = conn
         .query_row(
             "SELECT value FROM daemon_settings WHERE key = ?1",
-            rusqlite::params![key],
+            [format!("{SEED_SESSION_PROFILE_PREFIX}{session_id}")],
             |row| row.get(0),
         )
         .optional()?;
-    match raw {
-        Some(val) => rsi_common::session_profile::resolve_profile(provider, Some(val.trim()))
-            .map_err(|err| {
-                DaemonError::Store(format!("corrupt stored session profile for {session_id}: {err}"))
-            }),
-        None => Ok(rsi_common::session_profile::default_profile_for(provider)),
-    }
+    resolve_profile(provider, stored.as_deref())
+        .map_err(|error| refusal("unknown_session_profile", error))
 }
 
 fn uncertain(inv: Uuid, replayed: bool, detail: impl Into<String>) -> DaemonError {
@@ -2331,9 +2342,8 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     refuse_unsupported_options(&params)?;
     let provider = params.provider.unwrap_or(SessionProvider::Claude);
     require_served_provider(provider)?;
-    let session_profile =
-        rsi_common::session_profile::resolve_profile(provider, params.profile.as_deref())
-            .map_err(|err| refusal("unknown_session_profile", err.to_string()))?;
+    let session_profile = resolve_profile(provider, params.profile.as_deref())
+        .map_err(|error| refusal("unknown_session_profile", error))?;
     require_harness_route(daemon, provider, params.model.as_deref())?;
     if provider == SessionProvider::Harness
         && let Some(refused) = rsid_providers::harness_loop::undurable_option(
@@ -2539,14 +2549,21 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         Some(sandbox) => {
             daemon
                 .sandboxes
-                .insert_session(&daemon.store, &session, sandbox, permit.invocation_id())
+                .insert_session(
+                    &daemon.store,
+                    &session,
+                    sandbox,
+                    permit.invocation_id(),
+                    |conn| record_session_profile(conn, session_id, session_profile),
+                )
                 .await
         }
-        None => daemon
-            .store
-            .lock()
-            .await
-            .insert_session_with_model_invocation(&session, permit.invocation_id()),
+        None => insert_unsandboxed(
+            &*daemon.store.lock().await,
+            &session,
+            permit.invocation_id(),
+            session_profile,
+        ),
     };
     if let Err(error) = inserted {
         drop(registration);
@@ -2567,7 +2584,6 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                 model_pinned_by_operator,
                 effort_pinned_by_operator,
             )?;
-            record_session_profile(&store.conn, session_id, session_profile)?;
             // #9639: Record `seed_issue_binding:<session_id> -> <issue_uuid>` in `daemon_settings`
             // #9639: atomically with launch provenance before spawning the provider.
             if let (Some(pid), Some((issue_id, _))) = (project_id, bound_issue) {
@@ -2734,7 +2750,7 @@ pub(crate) struct AgentChildLaunchSpec {
     pub query: String,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub session_profile: rsi_common::session_profile::SessionProfileId,
+    pub session_profile: SessionProfileId,
     pub bound_issue: Option<(Uuid, i64)>,
     pub receipt_key: String,
     pub receipt_fingerprint: String,
@@ -2914,7 +2930,13 @@ pub(crate) async fn launch_child_session(
                 }
                 let res = daemon
                     .sandboxes
-                    .insert_session(&daemon.store, &session, sandbox, permit.invocation_id())
+                    .insert_session(
+                        &daemon.store,
+                        &session,
+                        sandbox,
+                        permit.invocation_id(),
+                        |conn| record_session_profile(conn, child_session_id, spec.session_profile),
+                    )
                     .await;
                 if res.is_ok() {
                     slot_guard.release();
@@ -2933,8 +2955,12 @@ pub(crate) async fn launch_child_session(
                     drop(registration);
                     return Err(unstart(daemon, permit, &reservation, error).await);
                 }
-                let res =
-                    store.insert_session_with_model_invocation(&session, permit.invocation_id());
+                let res = insert_unsandboxed(
+                    &store,
+                    &session,
+                    permit.invocation_id(),
+                    spec.session_profile,
+                );
                 if res.is_ok() {
                     slot_guard.release();
                 }
@@ -3003,15 +3029,6 @@ pub(crate) async fn launch_child_session(
                 false,
                 false,
                 now_utc,
-            )?;
-            tx.execute(
-                "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                rusqlite::params![
-                    session_profile_key(child_session_id),
-                    spec.session_profile.as_str(),
-                    &now,
-                ],
             )?;
             if let (Some(pid), Some((issue_id, _))) = (spec.project_id, spec.bound_issue) {
                 if crate::agent_issues::resolve_unarchived_issue_in_project(
@@ -3229,7 +3246,7 @@ pub(crate) struct Resume {
     pub(crate) reservation: TurnReservation,
     cancel: CancellationToken,
     pub(crate) session: Session,
-    pub(crate) session_profile: rsi_common::session_profile::SessionProfileId,
+    pub(crate) session_profile: SessionProfileId,
     prior_meaningful_output: bool,
     prior_turn_number: i32,
     prior_invocation_id: Option<Uuid>,

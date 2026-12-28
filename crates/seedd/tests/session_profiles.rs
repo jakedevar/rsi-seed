@@ -1,19 +1,21 @@
-//! #9764 Statement 1 & 5: Fail-first end-to-end checks for typed session
-//! launch profiles (`default` and `lean`), stand-in provider argv recording,
-//! byte-for-byte `default` preservation, `lean` four-tool + short-prompt +
-//! project `AGENTS.md` delivery, compact on-demand Seed control tools, unknown
-//! profile refusal naming known profiles, `run-session.sh --profile`, and
-//! durable profile retention across daemon restart and `ContinueSession`.
+//! #9764: session launch profiles on the built daemon with stand-in provider
+//! CLIs: the arguments each profile sends, refusals that name the profiles a
+//! provider has, and a profile stored with its session row and kept across a
+//! restart. The stand-ins load no AGENTS.md; only a real session shows that.
 
 mod support;
 
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use rsi_common::rpc::INVALID_PARAMS;
+#[cfg(target_os = "linux")]
+use rsi_common::rpc::{RpcError, RpcRequest, RpcResponse};
 use rsi_common::types::{SessionProvider, SessionStatus};
 use serde_json::{Value, json};
 use support::bundle::stage_bundle;
@@ -34,7 +36,6 @@ count_file="$dir/calls-$name"
 n=$(($(cat "$count_file" 2>/dev/null || echo 0) + 1))
 echo "$n" > "$count_file"
 printf '%s\0' "$@" > "$dir/argv-$name-$n.bin"
-env | sort > "$dir/env-$name-$n.txt"
 
 case "$name" in
   claude)
@@ -215,136 +216,102 @@ fn unknown_profile_is_refused_with_known_names_at_launch() {
     assert_eq!(calls_count(&one, "agy"), 0);
 }
 
+/// The complete arguments of a first and a continued turn of each provider CLI,
+/// with this run's paths and ids named by what they are.
+fn default_arguments(base: &Path, name: &str, profile: Option<&str>) -> Value {
+    let bundle = base.join("bundle");
+    let mut one =
+        Instance::start_program(base, name, bundle.join(rsi_common::identity::DAEMON_BINARY));
+    install_all_stand_ins(&one);
+    let mut client = one.client();
+    run_unfenced(&mut client);
+    let mut recorded = serde_json::Map::new();
+    for (provider, cli, model) in [
+        (SessionProvider::Claude, "claude", "claude-sonnet-4-6"),
+        (SessionProvider::Codex, "codex", "gpt-5.4"),
+        (SessionProvider::Antigravity, "agy", "gemini-4-neon-medium"),
+    ] {
+        let mut request = json!({ "query": "hello default", "working_dir": one.work,
+            "provider": provider, "model": model, "tags": ["profile-default"] });
+        if let Some(profile) = profile {
+            request["profile"] = json!(profile);
+        }
+        let launched = client.call("LaunchSession", request).expect("launch");
+        let id: Uuid = serde_json::from_value(launched["session_id"].clone()).expect("uuid");
+        wait_settled(&mut client, id);
+        client
+            .call(
+                "ContinueSession",
+                json!({ "session_id": id, "query": "hello again" }),
+            )
+            .expect("continue");
+        wait_settled(&mut client, id);
+        for call in [1, 2] {
+            let argv: Vec<String> = read_argv(&one, cli, call)
+                .iter()
+                .map(|arg| {
+                    let mut arg = arg
+                        .replace(one.root.to_str().unwrap(), "<instance>")
+                        .replace(bundle.to_str().unwrap(), "<bundle>")
+                        .replace(&id.to_string(), "<session>");
+                    // Codex's trust hash covers the hook command, bundle path included.
+                    if let Some(at) = arg.find("sha256:") {
+                        arg.replace_range(at..at + "sha256:".len() + 64, "<hook hash>");
+                    }
+                    arg
+                })
+                .collect();
+            recorded.insert(format!("{cli} turn {call}"), json!(argv));
+        }
+    }
+    drop(client);
+    assert!(one.stop().success(), "{}", one.stderr());
+    Value::Object(recorded)
+}
+
+/// `default_arguments.json` holds what the commit before profiles (c62fa3b)
+/// recorded with this same function.
 #[test]
-fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_continue() {
+fn default_arguments_are_those_from_before_profiles() {
     if support::skip_if_already_seatbelt_confined(
-        "default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_continue",
+        "default_arguments_are_those_from_before_profiles",
     ) {
+        return;
+    }
+    let scratch = scratch();
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    stage_bundle(&base);
+    let before: Value =
+        serde_json::from_str(include_str!("fixtures/default_arguments.json")).expect("recording");
+    for (name, profile) in [("omitted", None), ("named", Some("default"))] {
+        let now = default_arguments(&base, name, profile);
+        assert_eq!(now, before, "{name}: {now:#}");
+    }
+}
+
+#[test]
+fn lean_persists_across_restart_and_continue() {
+    if support::skip_if_already_seatbelt_confined("lean_persists_across_restart_and_continue") {
         return;
     }
     let scratch = disk_scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
     let bundle = stage_bundle(&base);
-    let mut one =
-        Instance::start_program(&base, "prof-lifecycle", bundle.join(rsi_common::identity::DAEMON_BINARY));
+    let mut one = Instance::start_program(
+        &base,
+        "prof-lifecycle",
+        bundle.join(rsi_common::identity::DAEMON_BINARY),
+    );
     install_all_stand_ins(&one);
     let mut client = one.client();
     run_unfenced(&mut client);
 
-    // Put an AGENTS.md in `one.work` so we also prove `default` ignores it on `--system-prompt`.
-    fs::write(
-        one.work.join("AGENTS.md"),
-        "# Workdir Agents\nKeep default argv untouched.\n",
-    )
-    .expect("write workdir AGENTS.md");
-
-    // 1. Claude omitted profile vs explicit `"default"` must be byte-for-byte identical to today.
-    let claude_omitted_id: Uuid = serde_json::from_value(
-        client
-            .call(
-                "LaunchSession",
-                json!({
-                    "query": "hello default",
-                    "working_dir": one.work,
-                    "provider": SessionProvider::Claude,
-                    "model": "fake-model",
-                    "tags": ["profile-default"],
-                }),
-            )
-            .expect("launch claude omitted")["session_id"]
-            .clone(),
-    )
-    .expect("uuid");
-    let claude_omitted_row = wait_settled(&mut client, claude_omitted_id);
-    assert_eq!(claude_omitted_row["profile"], "default", "{claude_omitted_row}");
-    let claude_argv_1 = read_argv(&one, "claude", 1);
-    assert!(
-        !claude_argv_1.iter().any(|a| a.starts_with("--tools")),
-        "default Claude must not pass --tools: {claude_argv_1:?}"
-    );
-    assert!(
-        !claude_argv_1
-            .iter()
-            .any(|a| a.starts_with("--system-prompt")),
-        "default Claude must not pass --system-prompt: {claude_argv_1:?}"
-    );
-
-    let claude_default_id: Uuid = serde_json::from_value(
-        client
-            .call(
-                "LaunchSession",
-                json!({
-                    "query": "hello default",
-                    "working_dir": one.work,
-                    "provider": SessionProvider::Claude,
-                    "model": "fake-model",
-                    "profile": "default",
-                    "tags": ["profile-default"],
-                }),
-            )
-            .expect("launch claude explicit default")["session_id"]
-            .clone(),
-    )
-    .expect("uuid");
-    let claude_default_row = wait_settled(&mut client, claude_default_id);
-    assert_eq!(claude_default_row["profile"], "default", "{claude_default_row}");
-    let claude_argv_2 = read_argv(&one, "claude", 2);
-    assert_eq!(
-        claude_argv_1, claude_argv_2,
-        "explicit `default` profile must produce byte-for-byte identical Claude argv as omitted"
-    );
-
-    // 2. Codex and Antigravity omitted vs explicit `"default"` are also byte-for-byte identical,
-    //    and `lean` passes each official CLI's supported lean flags.
+    // 1. Codex and Antigravity `lean` pass each official CLI's supported lean flags.
     let mut codex_lean_id = None;
     for (provider, cli, model) in [
         (SessionProvider::Codex, "codex", "gpt-5.4"),
         (SessionProvider::Antigravity, "agy", "gemini-4-neon-medium"),
     ] {
-        let id_omit: Uuid = serde_json::from_value(
-            client
-                .call(
-                    "LaunchSession",
-                    json!({
-                        "query": "hello provider",
-                        "working_dir": one.work,
-                        "provider": provider,
-                        "model": model,
-                        "tags": ["profile-default"],
-                    }),
-                )
-                .expect("launch omitted")["session_id"]
-                .clone(),
-        )
-        .expect("uuid");
-        let row_omit = wait_settled(&mut client, id_omit);
-        assert_eq!(row_omit["profile"], "default");
-
-        let id_def: Uuid = serde_json::from_value(
-            client
-                .call(
-                    "LaunchSession",
-                    json!({
-                        "query": "hello provider",
-                        "working_dir": one.work,
-                        "provider": provider,
-                        "model": model,
-                        "profile": "default",
-                        "tags": ["profile-default"],
-                    }),
-                )
-                .expect("launch explicit default")["session_id"]
-                .clone(),
-        )
-        .expect("uuid");
-        let row_def = wait_settled(&mut client, id_def);
-        assert_eq!(row_def["profile"], "default");
-        assert_eq!(
-            read_argv(&one, cli, 1),
-            read_argv(&one, cli, 2),
-            "explicit `default` must match omitted byte-for-byte for {provider:?}"
-        );
-
         let id_lean: Uuid = serde_json::from_value(
             client
                 .call(
@@ -364,7 +331,7 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
         .expect("uuid");
         let row_lean = wait_settled(&mut client, id_lean);
         assert_eq!(row_lean["profile"], "lean");
-        let lean_argv = read_argv(&one, cli, 3);
+        let lean_argv = read_argv(&one, cli, 1);
         if cli == "codex" {
             codex_lean_id = Some(id_lean);
             assert!(
@@ -390,7 +357,8 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
             assert!(
                 lean_argv
                     .iter()
-                    .any(|a| a.starts_with("mcp_servers.seed-agent.args=") && a.contains("--on-demand")),
+                    .any(|a| a.starts_with("mcp_servers.seed-agent.args=")
+                        && a.contains("--on-demand")),
                 "Codex lean must use on-demand Seed MCP args: {lean_argv:?}"
             );
         } else {
@@ -401,8 +369,8 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
         }
     }
 
-    // 3. Claude `lean` inside a Git repository with `AGENTS.md`: sends exactly the four tools
-    //    and the short prompt + project's AGENTS.md, and keeps `lean` across restart + continue.
+    // 2. Claude `lean` sends exactly the four tools and the short prompt, leaves the project's
+    //    AGENTS.md to the CLI, and keeps `lean` across restart + continue.
     let repo_parent = base.join("lean-project");
     fs::create_dir_all(&repo_parent).expect("create repo_parent");
     let repo = repository(&repo_parent);
@@ -450,16 +418,12 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
             .find_map(|a| a.strip_prefix("--system-prompt="))
             .unwrap_or_else(|| panic!("{label}: missing --system-prompt= in {argv:?}"));
         assert!(
-            sys.contains("Bash, Read, Edit and Write"),
-            "{label}: short prompt missing from system prompt: {sys}"
+            sys.contains("Bash, Read, Edit and Write") && !sys.contains("Repo Agents Rules"),
+            "{label}: expected the short prompt alone, got: {sys}"
         );
         assert!(
-            sys.contains("# Repo Agents Rules\nRun focused checks before committing."),
-            "{label}: project AGENTS.md missing from system prompt: {sys}"
-        );
-        assert!(
-            argv.windows(2).any(|w| w == ["--setting-sources", ""]),
-            "{label}: lean Claude must suppress ambient setting sources: {argv:?}"
+            !argv.iter().any(|a| a.starts_with("--setting-sources")),
+            "{label}: lean Claude must keep the settings sources of `default`: {argv:?}"
         );
         let mcp_idx = argv
             .iter()
@@ -477,7 +441,7 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
         );
     };
 
-    let lean_turn1_argv = read_argv(&one, "claude", 3);
+    let lean_turn1_argv = read_argv(&one, "claude", 1);
     check_claude_lean_argv(&lean_turn1_argv, "turn 1");
 
     // Restart seedd on the same home and verify record + continued turn keep `lean`.
@@ -506,7 +470,7 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
     let after_continue = wait_settled(&mut client, lean_id);
     assert_eq!(after_continue["profile"], "lean");
 
-    let lean_turn2_argv = read_argv(&one, "claude", 4);
+    let lean_turn2_argv = read_argv(&one, "claude", 2);
     assert!(
         lean_turn2_argv.iter().any(|a| a.starts_with("--resume=")),
         "turn 2 must pass --resume: {lean_turn2_argv:?}"
@@ -526,8 +490,12 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
         .expect("ContinueSession codex lean after restart");
     let codex_after_continue = wait_settled(&mut client, codex_lean_id);
     assert_eq!(codex_after_continue["profile"], "lean");
-    let codex_turn2_argv = read_argv(&one, "codex", 4);
-    assert_eq!(&codex_turn2_argv[..2], ["exec", "resume"], "{codex_turn2_argv:?}");
+    let codex_turn2_argv = read_argv(&one, "codex", 2);
+    assert_eq!(
+        &codex_turn2_argv[..2],
+        ["exec", "resume"],
+        "{codex_turn2_argv:?}"
+    );
     assert!(
         codex_turn2_argv
             .windows(2)
@@ -547,7 +515,9 @@ fn default_is_byte_for_byte_unchanged_and_lean_persists_across_restart_and_conti
         "Codex lean resume must keep on-demand Seed MCP args: {codex_turn2_argv:?}"
     );
     assert!(
-        !codex_turn2_argv.iter().any(|a| a == "--no-subagents" || a == "--no-read-memories"),
+        !codex_turn2_argv
+            .iter()
+            .any(|a| a == "--no-subagents" || a == "--no-read-memories"),
         "Codex exec resume must omit fresh-only --no-subagents/--no-read-memories: {codex_turn2_argv:?}"
     );
 }
@@ -558,13 +528,6 @@ fn run_session_sh_selects_profile_refuses_unknown_and_exercises_on_demand_contro
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
-    fs::write(
-        repo.join("AGENTS.md"),
-        "# CLI Repo Rules\nPrefer small diffs.\n",
-    )
-    .expect("write AGENTS.md");
-    git(&repo, &["add", "AGENTS.md"]);
-    git(&repo, &["commit", "-q", "-m", "add AGENTS.md"]);
 
     let script = workspace_root().join("scripts/seed/run-session.sh");
     let runs_dir = scratch.path().join("runs");
@@ -619,7 +582,6 @@ case "${1:-}" in
   --version) echo '0.0.0 (stand-in)'; exit 0 ;;
 esac
 tools_arg=""
-sys_arg=""
 mcp_entry=""
 prev=""
 last=""
@@ -627,16 +589,11 @@ for arg in "$@"; do
   [ "$prev" != "--mcp-config" ] || mcp_entry=$(printf '%s' "$arg" | jq -c '.mcpServers["seed-agent"]')
   case "$arg" in
     --tools=*) tools_arg="${arg#--tools=}" ;;
-    --system-prompt=*) sys_arg="${arg#--system-prompt=}" ;;
   esac
   prev="$arg"
   last="$arg"
 done
 [ "$last" != "--" ] || cat >/dev/null
-has_agents="no"
-case "$sys_arg" in
-  *"# CLI Repo Rules"*"Prefer small diffs."*) has_agents="yes" ;;
-esac
 eval "set -- $(printf '%s' "$mcp_entry" | jq -r '[.command] + .args | @sh')"
 mcp_out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
@@ -645,7 +602,7 @@ mcp_out=$(printf '%s\n' \
 list_line=$(printf '%s\n' "$mcp_out" | jq -c 'select(.id == 2) | .result.tools')
 list_count=$(printf '%s' "$list_line" | jq 'length')
 list_bytes=$(printf '%s' "$list_line" | wc -c | tr -d '[:space:]')
-summary="tools=$tools_arg agents=$has_agents mcp_count=$list_count mcp_bytes=$list_bytes"
+summary="tools=$tools_arg mcp_count=$list_count mcp_bytes=$list_bytes"
 id="22222222-3333-4444-8555-666666666666"
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
 jq -nc --arg t "$summary" '{type:"assistant",message:{role:"assistant",content:[{type:"text",text:$t}]}}'
@@ -686,9 +643,249 @@ printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usa
     assert_eq!(lean_json["profile"], "lean", "{lean_json}");
     let reply = lean_json["last_reply"].as_str().expect("last_reply");
     assert!(
-        reply.contains("tools=Bash,Read,Edit,Write")
-            && reply.contains("agents=yes")
-            && reply.contains("mcp_count=2"),
+        reply.contains("tools=Bash,Read,Edit,Write") && reply.contains("mcp_count=2"),
         "unexpected lean probe reply: {reply}"
     );
+}
+
+/// Holds its first turn open so the test can speak as that session, then
+/// answers each later call at once.
+#[cfg(target_os = "linux")]
+const PARENT_STAND_IN: &str = r#"#!/bin/sh
+dir="$(dirname "$0")"
+case "${1:-}" in
+  auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
+esac
+printf '{"type":"system","subtype":"init","session_id":"native-%s","model":"fake-model","claude_code_version":"0.0.0-fake"}\n' "$SEED_SESSION_ID"
+if mkdir "$dir/held" 2>/dev/null; then
+  printf '%s' "$SEED_MODEL_INVOCATION_ID" > "$dir/parent-inv"
+  printf '%s' "$SEED_SESSION_TOKEN" > "$dir/parent-token.tmp"
+  mv "$dir/parent-token.tmp" "$dir/parent-token"
+  while [ ! -e "$dir/parent-release" ]; do sleep 0.05; done
+fi
+printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"total_cost_usd":0.001,"result":"done","session_id":"native-%s"}\n' "$SEED_SESSION_ID"
+"#;
+
+#[cfg(target_os = "linux")]
+const OPERATOR_CGROUP: &str = "0::/\n";
+
+/// A running `lean` root session the test can call the daemon as.
+#[cfg(target_os = "linux")]
+struct LeanParent {
+    one: Instance,
+    client: Client,
+    db: rusqlite::Connection,
+    view: PathBuf,
+    id: Uuid,
+    token: String,
+    cgroup: String,
+}
+
+#[cfg(target_os = "linux")]
+impl LeanParent {
+    fn start(base: &Path, name: &str, in_repository: bool) -> Self {
+        let view = base.join(name).join("peer-cgroup");
+        fs::create_dir_all(view.parent().unwrap()).expect("instance directory");
+        fs::write(&view, OPERATOR_CGROUP).expect("peer cgroup");
+        let one = Instance::start(base, name);
+        one.install_provider(PARENT_STAND_IN);
+        let work = if in_repository {
+            repository(&one.work.join("checkout"))
+        } else {
+            one.work.clone()
+        };
+        let mut client = one.client();
+        run_unfenced(&mut client);
+        let id = launch_lean(&mut client, &work, "parent").expect("launch the parent");
+        let token = wait_for("the parent's token", || {
+            fs::read_to_string(one.bin.join("parent-token")).ok()
+        });
+        let invocation = fs::read_to_string(one.bin.join("parent-inv")).expect("invocation");
+        let prefix = format!("{}{invocation}-", rsi_common::identity::WORKER_UNIT_PREFIX);
+        let unit = wait_for("the parent's unit", || {
+            one.stderr().lines().find_map(|line| {
+                let rest = &line[line.find(&prefix)?..];
+                Some(rest[..rest.find(".scope")? + ".scope".len()].to_string())
+            })
+        });
+        let cgroup = format!("0::/{}/{unit}\n", rsi_common::identity::SLICE_WORKERS);
+        let db = rusqlite::Connection::open(one.home.join("seed.db")).expect("seed.db");
+        db.busy_timeout(Duration::from_secs(10))
+            .expect("busy timeout");
+        Self {
+            one,
+            client,
+            db,
+            view,
+            id,
+            token,
+            cgroup,
+        }
+    }
+
+    fn spawn_helper(&self, query: &str) -> RpcResponse {
+        fs::write(&self.view, &self.cgroup).expect("worker cgroup");
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(&self.one.socket).expect("connect");
+        let request = RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "AgentSpawnChild".into(),
+            params: json!({ "query": query, "idempotency_key": query }),
+            session_token: Some(self.token.clone().into()),
+            operator_key: None,
+        };
+        writeln!(stream, "{}", serde_json::to_string(&request).expect("json")).expect("send");
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).expect("reply");
+        fs::write(&self.view, OPERATOR_CGROUP).expect("operator cgroup");
+        serde_json::from_str(reply.trim()).expect("response")
+    }
+
+    /// The stored profile of the session started with `query`: `None` without
+    /// a session row, `Some(None)` for a row whose profile is missing.
+    fn stored(&self, query: &str) -> Option<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        self.db
+            .query_row(
+                "SELECT (SELECT value FROM daemon_settings
+                          WHERE key = 'seed_session_profile:' || sessions.id)
+                   FROM sessions WHERE query = ?1",
+                [query],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("stored profile")
+    }
+
+    fn finish(mut self) {
+        fs::write(self.one.bin.join("parent-release"), "go\n").expect("release the parent");
+        wait_settled(&mut self.client, self.id);
+        drop(self.client);
+        assert!(self.one.stop().success(), "{}", self.one.stderr());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn launch_lean(client: &mut Client, dir: &Path, query: &str) -> Result<Uuid, RpcError> {
+    client
+        .call(
+            "LaunchSession",
+            json!({ "query": query, "working_dir": dir, "model": "fake-model",
+                "profile": "lean", "tags": ["profile-stored"] }),
+        )
+        .map(|reply| serde_json::from_value(reply["session_id"].clone()).expect("uuid"))
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(found) = probe() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// #9764: the daemon can die between any two commits of a launch. Failing the
+/// write of the profile, and then the first write after the session row, shows
+/// what each of those moments leaves behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_row_and_its_profile_are_stored_together_or_not_at_all() {
+    let scratch = disk_scratch();
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    let mut wrong = Vec::new();
+    for (name, in_repository) in [("plain", false), ("sandboxed", true)] {
+        let mut parent = LeanParent::start(&base, name, in_repository);
+        let work = if in_repository {
+            parent.one.work.join("checkout")
+        } else {
+            parent.one.work.clone()
+        };
+        for (moment, trigger, expected) in [
+            (
+                "the profile cannot be written",
+                "CREATE TRIGGER stop_launch BEFORE INSERT ON daemon_settings
+                 WHEN NEW.key LIKE 'seed_session_profile:%'
+                 BEGIN SELECT RAISE(ABORT, 'stopped by the test'); END;",
+                None,
+            ),
+            (
+                "the launch stops after its row",
+                "CREATE TRIGGER stop_launch BEFORE INSERT ON seed_session_launch_provenance
+                 BEGIN SELECT RAISE(ABORT, 'stopped by the test'); END;",
+                Some(Some("lean".to_string())),
+            ),
+        ] {
+            parent.db.execute_batch(trigger).expect("trigger");
+            let (root, helper) = (format!("{moment}: root"), format!("{moment}: helper"));
+            launch_lean(&mut parent.client, &work, &root).expect_err("the root cannot start");
+            let refused = parent.spawn_helper(&helper);
+            assert!(
+                refused.error.is_some(),
+                "the helper cannot start: {refused:?}"
+            );
+            parent
+                .db
+                .execute_batch("DROP TRIGGER stop_launch")
+                .expect("drop trigger");
+            for query in [root, helper] {
+                let stored = parent.stored(&query);
+                if stored != expected {
+                    wrong.push(format!(
+                        "{name}, {query}: {stored:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+        parent.finish();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #9764: `AgentSpawnChild` refuses `Harness` by name, so a helper only gets
+/// there from a caller whose own row says so, which the test writes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_is_refused_when_its_provider_lacks_the_callers_profile() {
+    let scratch = disk_scratch();
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    let parent = LeanParent::start(&base, "helper", true);
+    let made = || {
+        let rows: i64 = parent
+            .db
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .expect("count sessions");
+        let sandboxes = fs::read_dir(parent.one.home.join("sandboxes"))
+            .expect("sandboxes")
+            .count();
+        (rows, sandboxes)
+    };
+    let before = made();
+    let set_provider = |provider: &str| {
+        parent
+            .db
+            .execute(
+                "UPDATE sessions SET provider = ?1 WHERE id = ?2",
+                [provider, &parent.id.to_string()],
+            )
+            .expect("change the provider");
+    };
+    set_provider("Harness");
+    let refused = parent.spawn_helper("helper").error.expect("a refusal");
+    set_provider("Claude");
+    assert_eq!(
+        refused.data.as_ref().map(|data| &data["code"]),
+        Some(&json!("unknown_session_profile")),
+        "{refused:?}"
+    );
+    assert!(
+        refused.message.contains("`lean`") && refused.message.contains("known profiles: default"),
+        "{refused:?}"
+    );
+    assert_eq!(made(), before, "a refused helper left something behind");
+    parent.finish();
 }

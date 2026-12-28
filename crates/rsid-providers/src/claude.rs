@@ -406,24 +406,19 @@ pub(crate) fn claude_launch_system_prompt_checked(
     session_start_hook: bool,
 ) -> Result<Option<String>> {
     let grown = rsid_ops::seed_instructions::for_tokenless_seed_launch(config)?;
-    let profile_prompt = rsi_common::session_profile::compose_profile_system_prompt(
+    let base = if !config.inject_harness_preamble {
+        config.system_prompt.clone()
+    } else {
+        claude_harness_system_prompt(config, session_start_hook)
+    };
+    let profile = rsi_common::session_profile::profile_spec(
         rsi_common::types::SessionProvider::Claude,
         config.session_profile,
-        config.working_dir.as_deref(),
     );
-    let base = if !config.inject_harness_preamble {
-        match (profile_prompt, config.system_prompt.as_deref()) {
-            (None, explicit) => explicit.map(str::to_string),
-            (Some(p), None | Some("")) => Some(p),
-            (Some(p), Some(explicit)) => Some(format!("{p}\n\n{explicit}")),
-        }
-    } else {
-        let harness = claude_harness_system_prompt(config, session_start_hook);
-        match (profile_prompt, harness) {
-            (None, h) => h,
-            (Some(p), None) => Some(p),
-            (Some(p), Some(h)) => Some(format!("{p}\n\n{h}")),
-        }
+    let base = match (profile.prompt.as_deref(), base) {
+        (None, base) => base,
+        (Some(prompt), Some(base)) if !base.is_empty() => Some(format!("{prompt}\n\n{base}")),
+        (Some(prompt), _) => Some(prompt.to_string()),
     };
     Ok(rsid_ops::seed_instructions::merge_system_prompt(
         grown.as_ref(),
@@ -1391,8 +1386,6 @@ impl ClaudeClient {
             ) {
                 cmd.arg("--plugin-dir").arg(plugin_dir);
             }
-        } else if profile_spec.trim_optional_tools {
-            cmd.args(rsi_common::provider_skill_delivery::CLAUDE_AMBIENT_SUPPRESS_ARGS);
         } else if managed_agent {
             cmd.args(CLAUDE_MANAGED_AGENT_SETTING_SOURCES_ARGS);
         }
