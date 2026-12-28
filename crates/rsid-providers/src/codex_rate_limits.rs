@@ -1320,9 +1320,10 @@ mod tests {
         let waiting = login.home.path().join("waiting");
         let go = login.home.path().join("go");
         let pause = format!(
-            r#"touch "{}"; while [ ! -f "{}" ]; do sleep 0.02; done"#,
+            r#"touch "{}"; while [ ! -f "{}" ]; do [ -d "{}" ] || exit 1; sleep 0.02; done"#,
             waiting.display(),
-            go.display()
+            go.display(),
+            login.home.path().display()
         );
         let stub = scripted_stub("b@example.test", ":", &pause, &exhausted_reply());
         let (binary, reader) = (stub.path(), login.reader());

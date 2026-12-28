@@ -120,7 +120,7 @@ printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model"
 case "$prompt" in *FAKE_CLAUDE_TOOL_UNTRACKED_RESULT*)
   printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"running unnamed tool"},{"type":"tool_use","name":"Bash","input":{"command":"unnamed-build"}}]}}'
   printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_untracked","content":"unrelated result"}]}}'
-  while [ ! -e "$dir/release_tool" ]; do sleep 0.05; done
+  while [ ! -e "$dir/release_tool" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
   printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"unnamed build ok"}]}}'
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"unnamed tool done (call %s)"}]}}\n' "$n"
   printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":2,"total_cost_usd":0.0125,"result":"done","session_id":"%s"}\n' "$native"
@@ -128,7 +128,7 @@ case "$prompt" in *FAKE_CLAUDE_TOOL_UNTRACKED_RESULT*)
 esac
 case "$prompt" in *FAKE_CLAUDE_TOOL_HOLD*)
   printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"running long tool"},{"type":"tool_use","id":"toolu_long","name":"Bash","input":{"command":"long-build"}}]}}'
-  while [ ! -e "$dir/release_tool" ]; do sleep 0.05; done
+  while [ ! -e "$dir/release_tool" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
   printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_long","content":"build ok"}]}}'
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"tool done (call %s)"}]}}\n' "$n"
   printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":2,"total_cost_usd":0.0125,"result":"done","session_id":"%s"}\n' "$native"
@@ -137,18 +137,19 @@ esac
 printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"considering"},{"type":"text","text":"PONG from the stand-in provider"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"true"}}]}}'
 printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}'
 case "$prompt" in *FAKE_CLAUDE_TWO_STAGE*)
-  while [ ! -e "$dir/release1" ]; do sleep 0.05; done
+  while [ ! -e "$dir/release1" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"second stage (call %s)"}]}}\n' "$n"
-  while [ ! -e "$dir/release2" ]; do sleep 0.05; done;;
+  while [ ! -e "$dir/release2" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done;;
 esac
 case "$prompt" in *FAKE_CLAUDE_CHATTER*)
   while [ ! -e "$dir/release" ]; do
+    [ -d "$dir" ] || exit 1
     printf '%s\n' '{"type":"content_block_delta","delta":{"type":"text_delta","text":"."}}'
     sleep 0.35
   done;;
 esac
 case "$prompt" in *FAKE_CLAUDE_HOLD*)
-  while [ ! -e "$dir/release" ]; do sleep 0.1; done;;
+  while [ ! -e "$dir/release" ]; do [ -d "$dir" ] || exit 1; sleep 0.1; done;;
 esac
 safe_prompt=$(printf '%s' "$prompt" | tr '\r\n' '  ' | sed 's/\\/\\\\/g; s/"/\\"/g')
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done (call %s): %s"}]}}\n' "$n" "$safe_prompt"
@@ -565,7 +566,7 @@ if [ -r "$dir/probes" ]; then
   done < "$dir/probes"
 fi
 case "$prompt" in *FAKE_CLAUDE_HOLD*)
-  while [ ! -e "$dir/release" ]; do sleep 0.1; done;;
+  while [ ! -e "$dir/release" ]; do [ -d "$dir" ] || exit 1; sleep 0.1; done;;
 esac
 say "done: $prompt"
 printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":1,"total_cost_usd":0.01,"result":"done","session_id":"%s"}\n' "$native"

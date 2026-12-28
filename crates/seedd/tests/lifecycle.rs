@@ -2096,11 +2096,20 @@ fn controller_script(base: &Path, seedd: &Path) -> String {
     format!(
         r#"#!/bin/sh
 set -u
+# #9732: a test that fails closes this input before it stops its daemons.
+running=""
+trap 'for pid in $running; do kill -9 "$pid" 2>/dev/null || true; done' EXIT
+forget() {{
+  kept=""
+  for p in $running; do [ "$p" = "$1" ] || kept="$kept $p"; done
+  running=$kept
+}}
 while IFS=' ' read -r cmd name; do
   case "$cmd" in
     start)
       dir="{base}/$name"
       PATH="$dir/bin:/usr/bin:/bin" "{seedd}" --home "$dir/home" >> "$dir/seedd.stderr" 2>&1 &
+      running="$running $!"
       echo "$!" > "$dir/daemon.pid"
       echo "STARTED $name $!"
       ;;
@@ -2109,6 +2118,7 @@ while IFS=' ' read -r cmd name; do
       pid=$(cat "$dir/daemon.pid")
       kill -9 "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
+      forget "$pid"
       echo "KILLED $name $pid"
       ;;
     run_expect_fail)
@@ -2121,6 +2131,7 @@ while IFS=' ' read -r cmd name; do
       pid=$(cat "$dir/daemon.pid")
       kill -TERM "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
+      forget "$pid"
       echo "STOPPED $name $pid"
       ;;
     quit)
@@ -2922,7 +2933,7 @@ if [ -r "$dir/decoy_path" ]; then
   fi
 fi
 case "$prompt" in *FAKE_CLAUDE_HOLD*)
-  while [ ! -e "$dir/release" ]; do sleep 0.05; done;;
+  while [ ! -e "$dir/release" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done;;
 esac
 say "done (call $n): $prompt"
 printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":1,"total_cost_usd":0.01,"result":"done","session_id":"%s"}\n' "$native"

@@ -53,7 +53,7 @@ const PROVIDER: &str = r#"#!/bin/sh
 dir="$(dirname "$0")"
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"fake-live","model":"fake-model","claude_code_version":"0.0.0-fake"}'
 printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"before release"}]}}'
-while [ ! -e "$dir/release" ]; do sleep 0.05; done
+while [ ! -e "$dir/release" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done
 if [ -e "$dir/extra" ]; then cat "$dir/extra"; fi
 printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"after release"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_ms":7,"num_turns":1,"total_cost_usd":0.01,"result":"done","session_id":"fake-live"}'

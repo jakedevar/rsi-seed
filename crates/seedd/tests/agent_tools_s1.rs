@@ -68,7 +68,7 @@ printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model"
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"echo-token:%s"}]}}\n' "${SEED_SESSION_TOKEN:-}"
 printf 'ready\n' > "$dir/ready-$n.txt"
 case "$prompt" in *HOLD_TOKEN_TURN*)
-  while [ ! -e "$dir/release-$n" ]; do sleep 0.05; done;;
+  while [ ! -e "$dir/release-$n" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done;;
 esac
 printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"total_cost_usd":0.001,"result":"done","session_id":"%s"}\n' "$native"
 "#;

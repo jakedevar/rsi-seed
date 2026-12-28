@@ -95,7 +95,7 @@ printf '%s' "$prompt" > "$dir/prompt-$sid-$n.txt"
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model","claude_code_version":"0.0.0-s4a"}\n' "$native"
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"s4a-turn-%s-ready"}]}}\n' "$n"
 printf 'ready\n' > "$dir/ready-$sid-$n.txt"
-while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/drop-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do sleep 0.02; done
+while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/drop-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do [ -d "$dir" ] || exit 1; sleep 0.02; done
 if [ -e "$dir/drop-$sid-$n" ]; then
   printf 'exited\n' > "$dir/exited-$sid-$n.txt"
   exit 0
@@ -116,7 +116,7 @@ native="seed-s4a-fenced-$sid"
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake-model","claude_code_version":"0.0.0-s4a"}\n' "$native"
 printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"s4a-fenced-ready"}]}}\n'
 printf 'ready\n' > "$PWD/.s4a-ready"
-while [ ! -e "$PWD/.s4a-release" ]; do sleep 0.02; done
+while [ ! -e "$PWD/.s4a-release" ]; do [ -d "$PWD" ] || exit 1; sleep 0.02; done
 printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"total_cost_usd":0.001,"result":"fenced-done","session_id":"%s"}\n' "$native"
 "#;
 
@@ -145,7 +145,7 @@ case "$pkg" in
     tag="${pkg#hold_}"
     printf '%s\n' "$$" > "$PWD/.job-started-$tag"
     printf 'holding-job-%s\n' "$tag"
-    while [ ! -e "$dir/release-job-$tag" ] && [ ! -e "$dir/release-all-jobs" ]; do sleep 0.02; done
+    while [ ! -e "$dir/release-job-$tag" ] && [ ! -e "$dir/release-all-jobs" ]; do [ -d "$dir" ] || exit 1; sleep 0.02; done
     printf 'released-job-%s\n' "$tag"
     exit 0
     ;;
@@ -156,7 +156,7 @@ case "$pkg" in
     printf '%s\n' "$gpid" > "$PWD/.grandchild-pid-$tag"
     printf '%s\n' "$$" > "$PWD/.cargo-pid-$tag"
     printf 'grandchild-started-%s pid=%s gpid=%s\n' "$tag" "$$" "$gpid"
-    while true; do sleep 1; done
+    while true; do [ -d "$dir" ] || exit 1; sleep 1; done
     ;;
   biglog)
     chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
