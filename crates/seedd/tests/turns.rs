@@ -1638,7 +1638,7 @@ fn assert_stand_in_guard_refusals_1627(base: &Path) {
         let claude_script = bin.join("claude");
         std::fs::write(
             &claude_script,
-            "#!/bin/sh\nprintf '%s' \"$$\" > \"$1/pid-4.txt\"\nwhile [ ! -e \"$1/stop-helper\" ]; do sleep 0.05; done\n",
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$1/pid-4.txt\"\nwhile [ ! -e \"$1/stop-helper\" ]; do [ -d \"$1\" ] || exit 1; sleep 0.05; done\n",
         )
         .expect("write helper claude");
         std::fs::set_permissions(&claude_script, std::fs::Permissions::from_mode(0o755))

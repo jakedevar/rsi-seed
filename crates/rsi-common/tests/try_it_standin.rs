@@ -216,3 +216,53 @@ fn standin_provider_resume_cases() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn optional_build_mask_handles_path_types_and_checks_inner_mount() {
+    let Some(script) = require_standin_script() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(r#"
+            set -eu
+            source "$1"
+            path=$2/build
+            seed_optional_mask_args "$path"
+            [[ ${#seed_optional_mask[@]} == 0 ]]
+            seed_check_optional_mask "$path"
+            mkdir "$path"
+            seed_optional_mask_args "$path"
+            [[ ${#seed_optional_mask[@]} == 2 && ${seed_optional_mask[0]} == --tmpfs && ${seed_optional_mask[1]} == "$path" ]]
+            if ( seed_check_optional_mask "$path" ); then exit 1; fi
+            stat() { printf 'tmpfs\n'; }
+            mountpoint() { return 0; }
+            seed_check_optional_mask "$path"
+            mountpoint() { return 1; }
+            if ( seed_check_optional_mask "$path" ); then exit 1; fi
+            rmdir "$path"
+            touch "$path"
+            if ( seed_optional_mask_args "$path" ); then exit 1; fi
+            if ( seed_check_optional_mask "$path" ); then exit 1; fi
+            rm "$path"
+            ln -s nowhere "$path"
+            if ( seed_optional_mask_args "$path" ); then exit 1; fi
+            if ( seed_check_optional_mask "$path" ); then exit 1; fi
+            rm "$path"
+            ln -s "$2" "$path"
+            if ( seed_optional_mask_args "$path" ); then exit 1; fi
+            if ( seed_check_optional_mask "$path" ); then exit 1; fi
+        "#)
+        .arg("bash")
+        .arg(script)
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

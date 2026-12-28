@@ -27,7 +27,7 @@ echo '{"type":"system","subtype":"init","session_id":"native-test","claude_code_
 echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}'
 case "$prompt" in
   HOLD*) exec sleep 60 ;;
-  FINISH*) while [ ! -f .finish ]; do sleep 0.05; done ;;
+  FINISH*) while [ ! -f .finish ]; do [ -d "$PWD" ] || exit 1; sleep 0.05; done ;;
   BLOCK*) : > BLOCKER ;;
 esac
 echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"reply","session_id":"native-test"}'

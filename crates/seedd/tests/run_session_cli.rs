@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::bundle::stage_bundle;
-use support::{Instance, disk_scratch, repository};
+use support::{Instance, disk_scratch, repository, runs_scratch};
 use uuid::Uuid;
 
 const EXIT_COMPLETED: i32 = 0;
@@ -130,6 +130,21 @@ fn assert_no_process_matching(needle: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn assert_no_process_matching(_needle: &Path) {}
 
+// The host cache cleanup keeps a whole build directory when it does not know
+// one of its top-level entries, so the plain programs go below Cargo's `tmp/`.
+// Judge the directory this build returns: what older builds left beside it
+// says nothing about this one.
+#[test]
+fn plain_programs_leave_only_cargo_entries_in_the_build_directory() {
+    let programs = support::bundle::plain_programs(Path::new(env!("CARGO_BIN_EXE_seedd")));
+    let tmp = env!("CARGO_TARGET_TMPDIR");
+    assert!(
+        programs.starts_with(tmp),
+        "plain programs built outside {tmp}: {}",
+        programs.display()
+    );
+}
+
 #[test]
 fn bundle_probe_rejects_a_test_seam_before_staging() {
     let scratch = disk_scratch();
@@ -155,7 +170,8 @@ fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
-    let runs_dir = make_runs_dir(scratch.path(), "runs-ok");
+    let runs = runs_scratch();
+    let runs_dir = runs.path().to_path_buf();
 
     let out = base_command(Some(&runs_dir))
         .args([
@@ -205,7 +221,8 @@ fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
     assert_no_process_matching(&bundle);
 
     // Asking to keep the root retains the directory while still stopping seedd and removing the socket.
-    let kept_runs = make_runs_dir(scratch.path(), "runs-kept");
+    let kept = runs_scratch();
+    let kept_runs = kept.path().to_path_buf();
     let kept_out = base_command(Some(&kept_runs))
         .args([
             "--stand-in",
@@ -248,11 +265,52 @@ fn standin_run_session_completes_prints_json_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn standin_run_session_reports_usage_and_null_for_unreported_counters() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    let repo = repository(&scratch.path().join("repo"));
+    let provider = make_provider_script(
+        scratch.path(),
+        "usage-claude",
+        r#"#!/bin/sh
+case "$1" in
+    auth) echo '{"loggedIn":true,"authMethod":"stand-in"}'; exit 0 ;;
+    --version) echo "0.0.0 (stand-in)"; exit 0 ;;
+esac
+id=11111111-2222-4333-8444-555555555555
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
+printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.125,"usage":{"input_tokens":41,"output_tokens":9},"result":"done","session_id":"%s"}\n' "$id"
+"#,
+    );
+    let out = base_command(Some(scratch.path()))
+        .args(["--stand-in", "--stand-in-provider"])
+        .arg(provider)
+        .arg("--bundle")
+        .arg(bundle)
+        .arg("--project-dir")
+        .arg(repo)
+        .args(["--prompt", "Report usage.", "--timeout", "45"])
+        .output()
+        .expect("run usage stand-in");
+    let result = parse_single_json_object(&out);
+    assert_eq!(out.status.code(), Some(EXIT_COMPLETED), "{result}");
+    assert_eq!(result["num_turns"], 3);
+    assert_eq!(result["input_tokens"], 41);
+    assert_eq!(result["output_tokens"], 9);
+    assert_eq!(result.get("cache_creation_tokens"), Some(&Value::Null));
+    assert_eq!(result.get("cache_read_tokens"), Some(&Value::Null));
+    assert_eq!(result["cost_usd"], 0.125);
+    assert!(result["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
+}
+
+#[test]
 fn standin_run_session_failed_exits_with_failed_code_and_named_reason() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
-    let runs_dir = make_runs_dir(scratch.path(), "runs-fail");
+    let runs = runs_scratch();
+    let runs_dir = runs.path().to_path_buf();
     let fail_provider = make_provider_script(
         scratch.path(),
         "fail-claude",
@@ -263,7 +321,7 @@ case "$1" in
 esac
 id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "11111111-2222-4333-8444-555555555555")
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in","claude_code_version":"0.0.0-stand-in"}\n' "$id"
-printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"result":"synthetic provider failure","session_id":"%s"}\n' "$id"
+printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"cache_read_input_tokens":0},"result":"synthetic provider failure","session_id":"%s"}\n' "$id"
 exit 1
 "#,
     );
@@ -297,6 +355,10 @@ exit 1
     let json = parse_single_json_object(&out);
     Uuid::parse_str(json["session_id"].as_str().expect("session_id")).expect("valid uuid");
     assert_eq!(json["status"], "Failed", "json: {json}");
+    assert_eq!(json["input_tokens"], 0);
+    assert_eq!(json.get("output_tokens"), Some(&Value::Null));
+    assert_eq!(json["cache_read_tokens"], 0);
+    assert_eq!(json.get("cache_creation_tokens"), Some(&Value::Null));
     assert_eq!(json["timed_out"], false, "json: {json}");
     let reason = json["reason"].as_str().expect("named reason string");
     assert!(
@@ -314,7 +376,8 @@ fn standin_run_session_timeout_exits_with_timeout_code_and_named_reason() {
     let scratch = disk_scratch();
     let bundle = stage_bundle(scratch.path());
     let repo = repository(&scratch.path().join("repo"));
-    let runs_dir = make_runs_dir(scratch.path(), "runs-timeout");
+    let runs = runs_scratch();
+    let runs_dir = runs.path().to_path_buf();
     let slow_provider = make_provider_script(
         scratch.path(),
         "slow-claude",
@@ -412,10 +475,12 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         "operator key leaked into output"
     );
     let json = parse_single_json_object(&out);
-    let first_sid = json["session_id"]
-        .as_str()
-        .expect("session_id")
-        .to_string();
+    assert_eq!(json["num_turns"], 2, "json: {json}");
+    assert_eq!(json["cost_usd"], 0.0125);
+    assert_eq!(json.get("input_tokens"), Some(&Value::Null));
+    assert_eq!(json.get("output_tokens"), Some(&Value::Null));
+    assert!(json["wall_time_ms"].as_u64().is_some_and(|ms| ms > 0));
+    let first_sid = json["session_id"].as_str().expect("session_id").to_string();
     Uuid::parse_str(&first_sid).expect("valid uuid");
     assert_eq!(json["status"], "Completed", "json: {json}");
     assert_eq!(json["reason"], "completed", "json: {json}");
@@ -508,4 +573,116 @@ fn attach_mode_runs_session_leaves_daemon_running_and_handles_interrupt() {
         .call("GetHealthStatus", Value::Null)
         .expect("attached daemon still alive after interrupt");
     inst.stop();
+}
+
+// #1678: the macOS CLI finds its login only when USER is set, so the scrubbed
+// real-mode environment has to keep the caller's value. Both checks stop before
+// a provider launch, which would copy the operator's login into a sandbox.
+#[cfg(target_os = "macos")]
+mod macos_real_mode_login {
+    use super::*;
+
+    const CALLER_USER: &str = "seed-login-probe";
+    const UNAVAILABLE: &str = "Claude login unavailable";
+
+    fn login_tools(scratch: &Path) -> PathBuf {
+        let tools = make_runs_dir(scratch, "login-tools");
+        make_provider_script(
+            &tools,
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+logged_in=false
+[ "${{USER-}}" = {CALLER_USER} ] && logged_in=true
+case "$1" in
+    auth) printf '{{"loggedIn":%s}}\n' "$logged_in" ;;
+    --version) echo "0.0.0 (stand-in)" ;;
+    *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        tools
+    }
+
+    // Real mode insists on the login HOME. Nothing else is inherited.
+    fn real_mode(script: &str, tools: &Path, user: Option<&str>) -> Command {
+        let mut cmd = Command::new(workspace_root().join("scripts/seed").join(script));
+        cmd.env_clear()
+            .env("HOME", std::env::var_os("HOME").expect("HOME"))
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("LANG", "C.UTF-8");
+        if let Some(user) = user {
+            cmd.env("USER", user);
+        }
+        cmd
+    }
+
+    #[test]
+    fn try_it_preflight_keeps_the_callers_user() {
+        let scratch = disk_scratch();
+        let bundle = stage_bundle(scratch.path());
+        let tools = login_tools(scratch.path());
+        let preflight = |demo: &str, user: Option<&str>| {
+            real_mode("try-it.sh", &tools, user)
+                .env("SEED_DEMO_ROOT", make_runs_dir(scratch.path(), demo))
+                .arg("--preflight")
+                .arg(&bundle)
+                .output()
+                .expect("run try-it.sh --preflight")
+        };
+
+        let kept = preflight("demo-user", Some(CALLER_USER));
+        assert!(
+            kept.status.success(),
+            "preflight with USER failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&kept.stdout),
+            String::from_utf8_lossy(&kept.stderr)
+        );
+
+        // No value is made up for a caller that has none.
+        let unset = preflight("demo-no-user", None);
+        let stderr = String::from_utf8_lossy(&unset.stderr);
+        assert!(
+            !unset.status.success() && stderr.contains(UNAVAILABLE),
+            "preflight without USER: {:?}\nstderr:\n{stderr}",
+            unset.status
+        );
+    }
+
+    #[test]
+    fn run_session_probe_keeps_the_callers_user() {
+        let scratch = disk_scratch();
+        let bundle = stage_bundle(scratch.path());
+        let tools = login_tools(scratch.path());
+        let project = make_runs_dir(scratch.path(), "no-git-project");
+        let runs_dir = make_runs_dir(scratch.path(), "login-runs");
+        let run = |user: Option<&str>| {
+            let out = real_mode("run-session.sh", &tools, user)
+                .env("SEED_RUN_TMPDIR", &runs_dir)
+                .arg("--bundle")
+                .arg(&bundle)
+                .arg("--project-dir")
+                .arg(&project)
+                .args(["--prompt", "PONG", "--provider", "Claude"])
+                .args(["--timeout", "45"])
+                .output()
+                .expect("run run-session.sh");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+
+        // Past the probe, the daemon refuses a project without a Git tree.
+        let kept = run(Some(CALLER_USER));
+        assert!(
+            !kept.contains(UNAVAILABLE) && kept.contains("CreateProject refused"),
+            "run-session with USER did not pass the login probe\nstderr:\n{kept}"
+        );
+
+        let unset = run(None);
+        assert!(
+            unset.contains(UNAVAILABLE),
+            "run-session without USER\nstderr:\n{unset}"
+        );
+        assert_dir_empty(&runs_dir);
+    }
 }

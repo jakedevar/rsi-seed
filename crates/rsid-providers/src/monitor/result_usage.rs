@@ -257,9 +257,13 @@ pub fn reconcile_claude_result(
     prompt_totals: &mut PromptTotals,
     meta: &ResultMetadata,
 ) -> Option<ResultUsageShortfall> {
-    let output = meta.final_output_tokens?;
+    if meta.final_output_tokens.is_none() && meta.final_input_tokens.is_none() {
+        return None;
+    }
     Some(ResultUsageShortfall {
-        output: prompt_totals.reconcile_output(output),
+        output: meta
+            .final_output_tokens
+            .map_or(0, |output| prompt_totals.reconcile_output(output)),
         prompt: meta
             .final_input_tokens
             .map_or(0, |prompt| prompt_totals.reconcile_prompt(prompt)),
@@ -290,10 +294,10 @@ pub fn apply_result_usage(
         *live_prompt_tokens = live_prompt_tokens.saturating_add(added.prompt);
         session.total_prompt_tokens = Some(*live_prompt_tokens);
     }
-    if session.total_output_tokens.is_none() {
+    if session.total_output_tokens.is_none() && session.output_tokens.is_some() {
         session.total_output_tokens = Some(*live_output_tokens);
     }
-    if session_prompt_total(session).is_none() {
+    if session_prompt_total(session).is_none() && session.input_tokens.is_some() {
         session.total_prompt_tokens = Some(*live_prompt_tokens);
     }
     if added.cache_read > 0 {

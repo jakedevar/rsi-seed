@@ -585,3 +585,73 @@ fn seed_rpc_seed_mode_validates_and_runs_boundary_mail_hook() {
     assert!(ctx.contains("hello from hook test"));
     server.join().expect("mock daemon thread");
 }
+
+// A provider keeps none of its tool server's stderr, so a refusal also goes to the file the launch names.
+#[test]
+fn a_tool_server_that_refuses_to_start_records_why() {
+    use rsi_common::identity::{self, old_harness};
+    use std::process::Stdio;
+
+    const MCP_BIN: &str = env!("CARGO_BIN_EXE_seed-agent-mcp");
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let socket = dir.path().join("daemon.sock");
+    let _listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping refusal record test: Unix socket bind denied");
+            return;
+        }
+        Err(err) => panic!("bind daemon socket: {err}"),
+    };
+    // A directory with an old home's marker: no seed program may use it.
+    let old = dir.path().join("old");
+    std::fs::create_dir(&old).expect("old home");
+    std::fs::write(old.join(old_harness::HOME_MARKERS[0]), "").expect("marker");
+    let refused = |variable: &str, record: &std::path::Path| {
+        let mut child = Command::new(MCP_BIN)
+            .args(["--seed", identity::REFUSAL_RECORD_ARG])
+            .arg(record)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env(identity::ENV_TEST_SEAM_BINARY, "1")
+            .env(identity::ENV_DAEMON_SOCKET_PATH, &socket)
+            .env(variable, &old)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn seed-agent-mcp");
+        // A server that refused at entry has closed its input already.
+        let _ = writeln!(
+            child.stdin.take().expect("stdin"),
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"rsi_control_get_status","arguments":{{}}}}}}"#
+        );
+        let output = child.wait_with_output().expect("wait for seed-agent-mcp");
+        assert_eq!(
+            output.status.code(),
+            Some(identity::HOME_REFUSAL_EXIT_CODE),
+            "{variable}"
+        );
+        String::from_utf8(output.stderr).expect("utf-8 stderr")
+    };
+
+    // Refused at process entry, and at the first call.
+    for (variable, file) in [("HOME", "entry"), (identity::ENV_SESSION_TOKEN, "call")] {
+        let record = dir.path().join(file);
+        let stderr = refused(variable, &record);
+        assert!(stderr.contains("refusing to start"), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&record).expect("refusal record"),
+            stderr,
+            "{variable}"
+        );
+    }
+
+    // The session can write beside the record, so a planted link is not followed.
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, "kept").expect("victim");
+    let planted = dir.path().join("planted");
+    std::os::unix::fs::symlink(&victim, &planted).expect("link");
+    refused("HOME", &planted);
+    assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "kept");
+}

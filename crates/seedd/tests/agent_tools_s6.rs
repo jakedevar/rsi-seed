@@ -94,7 +94,7 @@ printf 'ready\n' > "$dir/ready-$sid-$n.txt"
 case "$prompt" in *AUTO_FINISH*)
   ;;
 *)
-  while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do sleep 0.05; done;;
+  while [ ! -e "$dir/release-$sid-$n" ] && [ ! -e "$dir/release-all" ]; do [ -d "$dir" ] || exit 1; sleep 0.05; done;;
 esac
 printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"total_cost_usd":0.001,"result":"done-turn-%s","session_id":"%s"}\n' "$n" "$native"
 "#;

@@ -527,6 +527,77 @@ fn f4_config_provider_is_honoured_and_unknown_provider_is_refused() {
     assert_dir_empty(&runs_dir);
 }
 
+/// #9737: the macOS stand-in stage still refuses any provider CLI but its own
+/// stand-in `claude` and the one the run stands in for, and refuses a provider
+/// it has no offline stand-in for. The stage is entered directly, with the
+/// layout the outer script hands it, so that a second CLI can be planted.
+#[cfg(target_os = "macos")]
+#[test]
+fn standin_stage_still_refuses_a_real_provider_cli_on_its_path() {
+    let scratch = disk_scratch();
+    let bundle = stage_bundle(scratch.path());
+    for (case, provider, planted, refusal) in [
+        (
+            "a",
+            "Codex",
+            Some("agy"),
+            "Refusing real provider CLI on stand-in PATH: agy",
+        ),
+        (
+            "b",
+            "Codex",
+            Some("gemini"),
+            "Refusing real provider CLI on stand-in PATH: gemini",
+        ),
+        (
+            "c",
+            "Claude",
+            Some("codex"),
+            "Refusing real provider CLI on stand-in PATH: codex",
+        ),
+        (
+            "d",
+            "Harness",
+            None,
+            "No offline stand-in on macOS for provider Harness",
+        ),
+    ] {
+        let root = make_private_dir(scratch.path(), case);
+        let tools = make_private_dir(&root, "tools");
+        let ran = root.join("ran");
+        let body = format!("#!/bin/sh\n: >'{}'\n", ran.display());
+        make_exec_script(&tools, "claude", &body);
+        if let Some(name) = planted {
+            make_exec_script(&tools, name, &body);
+        }
+        let out = Command::new(run_session_script())
+            .args([
+                "--stand-in",
+                "--provider",
+                provider,
+                "--bundle",
+                bundle.to_str().expect("utf-8 bundle"),
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .env("HOME", root.join("user"))
+            .env("SEED_RUN_INNER", "1")
+            .env("SEED_RUN_ROOT", &root)
+            .env("SEED_RUN_TOOLS", &tools)
+            .env("SEED_RUN_HOME", root.join("home"))
+            .output()
+            .expect("run the stand-in stage");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{provider}: {stderr}");
+        assert!(stderr.contains(refusal), "{provider}: {stderr}");
+        assert!(
+            !ran.exists() && !root.join("home").exists(),
+            "{provider}: the refusal must come before any CLI or daemon runs"
+        );
+    }
+}
+
 /// F5: Sending SIGTERM only to `run-session.sh`'s own PID must stop promptly
 /// (not wait out the session timeout) and leave no temp root or daemon behind.
 #[cfg(target_os = "linux")]

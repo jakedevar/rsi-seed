@@ -1761,19 +1761,24 @@ async fn run_turn(
                 usage.message_id.clone(),
                 &usage,
             );
-            live_prompt_tokens = step.prompt_total;
-            session.total_prompt_tokens = Some(live_prompt_tokens);
-            live_output_tokens = live_output_tokens.saturating_add(step.output);
-            session.total_output_tokens = Some(live_output_tokens);
-            session.total_input_tokens = Some(
-                session
-                    .total_input_tokens
-                    .unwrap_or(0)
-                    .max(usage.total_input),
-            );
+            if usage.reported.prompt {
+                session.context_usage_confidence = ContextUsageConfidence::Full;
+                live_prompt_tokens = step.prompt_total;
+                session.total_prompt_tokens = Some(live_prompt_tokens);
+                session.total_input_tokens = Some(
+                    session
+                        .total_input_tokens
+                        .unwrap_or(0)
+                        .max(usage.total_input),
+                );
+            }
+            if usage.reported.output {
+                live_output_tokens = live_output_tokens.saturating_add(step.output);
+                session.total_output_tokens = Some(live_output_tokens);
+            }
             add_cache_writes(
                 &mut session.total_cache_creation_tokens,
-                Some(step.cache_creation).filter(|n| *n > 0),
+                usage.reported.cache_creation.then_some(step.cache_creation),
             );
             let has_ttl_split = usage.cache_creation_5m > 0 || usage.cache_creation_1h > 0;
             if has_ttl_split {
@@ -1786,7 +1791,7 @@ async fn run_turn(
                     Some(step.cache_creation_1h),
                 );
             }
-            if step.cache_read > 0 {
+            if usage.reported.cache_read {
                 session.total_cache_read_tokens = Some(
                     session
                         .total_cache_read_tokens
@@ -1794,7 +1799,6 @@ async fn run_turn(
                         .saturating_add(step.cache_read),
                 );
             }
-            session.context_usage_confidence = ContextUsageConfidence::Full;
             let update = match ledger.observe_call(&usage) {
                 ProviderCall::New => {
                     turn_number += 1;
@@ -1827,6 +1831,12 @@ async fn run_turn(
             turn_num_turns = metadata.num_turns;
             session.input_tokens = metadata.final_input_tokens;
             session.output_tokens = metadata.final_output_tokens;
+            if metadata.cache_creation_tokens == Some(0) {
+                session.total_cache_creation_tokens.get_or_insert(0);
+            }
+            if metadata.cache_read_tokens == Some(0) {
+                session.total_cache_read_tokens.get_or_insert(0);
+            }
             session.stop_reason = metadata.stop_reason.clone();
             session.terminal_reason = metadata.terminal_reason.clone();
             if session.provider == SessionProvider::Claude
@@ -2102,6 +2112,36 @@ async fn run_turn(
     } else {
         MonitorBreakReason::StreamClosed
     };
+
+    // The provider has stopped, so a tool server that refused has said why.
+    if let Some(line) = session
+        .sandbox_root
+        .as_deref()
+        .and_then(|root| crate::tool_server::take_refusal(Path::new(root)))
+    {
+        sequence += 1;
+        let _ = daemon
+            .persistence
+            .insert_event(ConversationEvent {
+                id: 0,
+                session_id,
+                sequence,
+                event_type: EventType::System,
+                role: None,
+                content: format!(
+                    "[{}] tool server {}: {line}",
+                    rsi_common::identity::DAEMON_BINARY,
+                    rsi_common::identity::MCP_SERVER_NAME,
+                ),
+                tool_name: None,
+                tool_input: None,
+                created_at: chrono::Utc::now(),
+                offload_id: None,
+                tool_use_id: None,
+                metadata: None,
+            })
+            .await;
+    }
 
     if let Err(error) = daemon.persistence.barrier().await {
         unc(daemon, msg_id).await;

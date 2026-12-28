@@ -10,7 +10,10 @@ use rsi_common::identity::{
 };
 use sha2::{Digest, Sha256};
 
-const PROFILE: &str = "seed-plain";
+// A build directory of their own, nested under Cargo's `tmp/`: the programs stay
+// apart from the feature-unified `debug/`, and the host cache cleanup still
+// recognizes every top-level entry of the outer build directory.
+const NESTED_BUILD_DIR: &str = "tmp/seed-plain";
 // Offline probes. With no directory, export-scan prints usage before opening the terminal.
 const PROGRAMS: &[(&str, &[&str], i32)] = &[
     (CLI_BINARY, &["export-scan"], 2),
@@ -31,15 +34,16 @@ pub fn plain_programs(seedd: &Path) -> &'static Path {
 
 fn build_programs(seedd: &Path) -> Result<PathBuf, String> {
     let target = seedd.ancestors().nth(2).expect("Cargo target directory");
-    let dir = target.join(PROFILE);
+    let nested = target.join(NESTED_BUILD_DIR);
+    let dir = nested.join("debug");
     let mut cargo = Command::new(env!("CARGO"));
     cargo
         .current_dir(rsi_common::manifest_dir!("/../.."))
-        .args(["build", "--locked", "--workspace", "--profile", PROFILE])
-        .arg("--config")
-        .arg(format!("profile.{PROFILE}.inherits=\"dev\""))
-        .arg("--target-dir")
-        .arg(target);
+        .args(["build", "--locked", "--workspace", "--target-dir"])
+        .arg(&nested)
+        // The incremental cache was over 2 GB of this directory, for rebuilds
+        // only a few seconds faster.
+        .env("CARGO_INCREMENTAL", "0");
     for &(name, _, _) in PROGRAMS {
         cargo.args(["--bin", name]);
     }

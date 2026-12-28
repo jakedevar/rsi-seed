@@ -42,6 +42,7 @@ mod server;
 mod session_edits;
 mod startup_calls;
 mod tokens; // #9635: verifier-only in-memory session token registry and RAII guards.
+mod tool_server;
 mod unfenced; // #9680: what was started unfenced and may still run.
 // #9512: `crates/rsid-jobs/src/persistence.rs` lifted unchanged (it came here
 // from the spike, which #9520 removed); these three facades are the whole of

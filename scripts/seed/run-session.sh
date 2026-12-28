@@ -258,6 +258,8 @@ run_with_own_daemon() {
         clean=(/usr/bin/env -i HOME="$child_home" SEED_HOME="$home"
             SEED_DAEMON_SOCKET_PATH="$sock" SEED_SANDBOX_BASE="$home/sandboxes"
             LANG=C.UTF-8 PATH="$child_path" TMPDIR="$tmp")
+        # #1678: the macOS CLI finds its login under USER. Pass on the caller's, if any.
+        if [[ $mode == real && -n ${USER+x} ]]; then clean+=(USER="$USER"); fi
     else
         clean=(/usr/bin/env -i HOME="$child_home" SEED_HOME="$home"
             SEED_DAEMON_SOCKET_PATH="$sock" SEED_SANDBOX_BASE="$home/sandboxes"
@@ -443,17 +445,24 @@ if [[ $mode == stand-in && ${SEED_RUN_INNER:-0} == 1 ]]; then
     home=${SEED_RUN_HOME:?missing SEED_RUN_HOME}
     if [[ $os == Darwin ]]; then
         [[ $HOME == "$root/user" ]] || die "Missing stand-in isolation"
+        # macOS cannot unshare the network, so a provider with no CLI to stand
+        # in for (Local, Harness) could reach a real endpoint.
+        [[ -n $primary_cli ]] || die "No offline stand-in on macOS for provider $effective_provider"
         for prov in "${mask_clis[@]}"; do
-            if [[ $prov != "$primary_cli" ]] && PATH="$tools:/usr/bin:/bin" type -P "$prov" >/dev/null 2>&1; then
+            [[ $prov != "$primary_cli" ]] || continue
+            found=$(PATH="$tools:/usr/bin:/bin" type -P "$prov") || continue
+            # #9737: this script writes its own stand-in claude for every
+            # provider; any other provider CLI is a real one.
+            [[ $found == "$tools/claude" ]] ||
                 die "Refusing real provider CLI on stand-in PATH: $prov"
-            fi
         done
     else
         [[ $HOME == "$root/user" && ! -e $runtime/bus ]] || die "Missing stand-in mask"
-        for mount in "$account/.rsi" "$account/rsi" "$account/.cargo" /srv/rsi-build; do
+        for mount in "$account/.rsi" "$account/rsi" "$account/.cargo"; do
             [[ $(stat -f -c %T "$mount") == tmpfs ]] || die "Not tmpfs: $mount"
             mountpoint -q "$mount" || die "Missing mask on $mount"
         done
+        seed_check_optional_mask /srv/rsi-build
     fi
     run_with_own_daemon "$root" "$home" "$root/user" "$tools:/usr/bin:/bin" ""
 fi
@@ -589,10 +598,12 @@ if [[ $mode == stand-in ]]; then
     fi
 
     # F5: Run bwrap in background and wait so SIGTERM to this PID stops immediately.
+    seed_optional_mask=()
+    seed_optional_mask_args /srv/rsi-build
     rc=0
     bwrap --dev-bind / / --die-with-parent --unshare-net --unshare-pid --proc /proc \
         --tmpfs "$account" --tmpfs "$account/.rsi" --tmpfs "$account/rsi" \
-        --tmpfs "$account/.cargo" --tmpfs /srv/rsi-build --tmpfs "$runtime" --tmpfs /tmp \
+        --tmpfs "$account/.cargo" ${seed_optional_mask[@]+"${seed_optional_mask[@]}"} --tmpfs "$runtime" --tmpfs /tmp \
         --ro-bind "$tools/systemctl" /usr/bin/systemctl \
         --ro-bind "$tools/systemd-run" /usr/bin/systemd-run \
         --ro-bind "$tools/view" "$manager" \
