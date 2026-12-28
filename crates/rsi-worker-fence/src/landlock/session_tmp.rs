@@ -68,7 +68,7 @@ fn conflict(policy: &SessionFsPolicy) -> Option<String> {
 
 pub(crate) fn prepare(
     policy: &SessionFsPolicy,
-    job: bool,
+    process: super::SessionProcess,
 ) -> Result<Option<Arc<File>>, FenceError> {
     let Some(root) = policy
         .grants
@@ -80,7 +80,14 @@ pub(crate) fn prepare(
     let Some(record) = binding(&root.path) else {
         return Ok(None);
     };
-    prepare_at(&root.path, &record, policy, job).map_err(|error| {
+    prepare_at(
+        &root.path,
+        &record,
+        policy,
+        process == super::SessionProcess::Job,
+        |dir| Arc::new(super::mounts::PrivateMounts::new(None, Some(dir))).probe(),
+    )
+    .map_err(|error| {
         FenceError::Construction(format!(
             "cannot authenticate private /tmp for {}: {error}",
             root.path.display()
@@ -93,6 +100,7 @@ fn prepare_at(
     record: &Path,
     policy: &SessionFsPolicy,
     job: bool,
+    probe: impl FnOnce(Arc<File>) -> io::Result<()>,
 ) -> io::Result<Option<Arc<File>>> {
     let saved = match fs::read_to_string(record) {
         Ok(text) => Some(text),
@@ -137,6 +145,12 @@ fn prepare_at(
             return Err(io::Error::other("session /tmp directory changed"));
         }
     } else {
+        if let Err(error) = probe(dir.clone()) {
+            save(&format!(
+                "skip user and mount namespace probe failed ({error})"
+            ))?;
+            return Ok(None);
+        }
         save(&key)?;
     }
     Ok(Some(dir))
@@ -155,7 +169,7 @@ mod tests {
         let make = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         make(&scratch);
         let policy = SessionFsPolicy::default();
-        let start = |job| prepare_at(root.path(), &record, &policy, job);
+        let start = |job| prepare_at(root.path(), &record, &policy, job, |_| Ok(()));
         let pinned = start(false).unwrap().unwrap();
         let id = identity(&pinned).unwrap();
         assert_eq!(identity(&start(true).unwrap().unwrap()).unwrap(), id);
@@ -182,7 +196,7 @@ mod tests {
                 source: "daemon_socket".into(),
             });
         assert!(
-            prepare_at(root.path(), &record, &policy, false)
+            prepare_at(root.path(), &record, &policy, false, |_| Ok(()))
                 .unwrap()
                 .is_none()
         );
@@ -193,7 +207,7 @@ mod tests {
         );
         policy.unix_sockets.clear();
         assert!(
-            prepare_at(root.path(), &record, &policy, true)
+            prepare_at(root.path(), &record, &policy, true, |_| Ok(()))
                 .unwrap()
                 .is_none()
         );

@@ -106,7 +106,26 @@ pub struct LandlockFence {
     seatbelt: crate::seatbelt::SeatbeltFence,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionProcess {
+    Provider,
+    Job,
+}
+
 impl LandlockFence {
+    /// Build a provider or job fence only after its complete launch policy is known.
+    pub fn for_session(
+        policy: &SessionFsPolicy,
+        process: SessionProcess,
+    ) -> Result<Self, FenceError> {
+        let fence = Self::from_policy(policy)?;
+        #[cfg(target_os = "linux")]
+        let fence = fence.with_tmp(session_tmp::prepare(policy, process)?)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = process;
+        Ok(fence)
+    }
+
     /// Granted paths that were absent when the ruleset was built.
     #[must_use]
     pub fn missing(&self) -> &[PathBuf] {

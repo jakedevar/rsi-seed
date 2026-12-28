@@ -164,6 +164,8 @@ impl Sandboxes {
             )));
         }
         not_old_harness("the sandbox base", &resolved)?;
+        #[cfg(target_os = "linux")]
+        rsi_worker_fence::landlock::install_session_tmp(&resolved, home)?;
         crate::daemon_git::sandboxes_are_under(&resolved);
         let (settlements, worker) = CustodySettlementService::new(store)?;
         Ok(Self {

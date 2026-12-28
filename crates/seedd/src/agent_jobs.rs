@@ -1529,7 +1529,8 @@ fn build_confined_cargo_command(
 
     // #9664: Construct the OS-native kernel fence via `LandlockFence::from_policy` (Landlock on
     // #9664: Linux; Seatbelt with object-store + protected-path routing on macOS).
-    let fence = rsi_worker_fence::landlock::LandlockFence::from_policy(&policy).map_err(|err| {
+    use rsi_worker_fence::landlock::{LandlockFence, SessionProcess};
+    let fence = LandlockFence::for_session(&policy, SessionProcess::Job).map_err(|err| {
         structured_refusal(
             REASON_UNSUPPORTED,
             format!("cannot construct worker filesystem fence for Seed job: {err}"),

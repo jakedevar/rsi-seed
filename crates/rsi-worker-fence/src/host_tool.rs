@@ -52,7 +52,10 @@ impl HostToolFence {
         LandlockFence::from_policy(&in_process)?;
         Ok(Self(Arc::new(Inner {
             #[cfg(target_os = "linux")]
-            tmp: crate::landlock::session_tmp::prepare(&children, false)?,
+            tmp: crate::landlock::session_tmp::prepare(
+                &children,
+                crate::landlock::SessionProcess::Provider,
+            )?,
             children,
             in_process,
             scoped,

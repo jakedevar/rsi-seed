@@ -1525,8 +1525,9 @@ impl FencePlan {
                 ),
             ));
         }
-        let mut fence = landlock::LandlockFence::from_policy(&policy)
-            .map_err(|error| refuse(inputs.provider, REASON_UNSUPPORTED, error.to_string()))?;
+        let mut fence =
+            landlock::LandlockFence::for_session(&policy, landlock::SessionProcess::Provider)
+                .map_err(|error| refuse(inputs.provider, REASON_UNSUPPORTED, error.to_string()))?;
         // #9025: only agy opens its PTY slave by path; a host that refuses keeps the fence without it.
         if inputs.provider == FenceProvider::AgyCli
             && let Err(error) = fence.isolate_devpts()
