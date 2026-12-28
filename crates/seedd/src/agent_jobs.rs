@@ -202,6 +202,19 @@ impl SeedJobs {
         }
     }
 
+    // Operator checks share the daemon job budget. The bounded capture owns
+    // the child group and observes daemon shutdown directly.
+    pub(crate) async fn goal_permit(
+        &self,
+        shutdown: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit> {
+        tokio::select! {
+            _ = shutdown.cancelled() => Err(DaemonError::Process("daemon stopping".into())),
+            permit = Arc::clone(&self.semaphore).acquire_owned() =>
+                permit.map_err(|_| DaemonError::Process("job queue closed".into())),
+        }
+    }
+
     fn insert(&self, job_id: Uuid, handle: Arc<RunningJobHandle>) {
         self.running
             .lock()

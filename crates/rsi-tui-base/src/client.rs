@@ -649,6 +649,7 @@ const REPLAY_SAFE_READS: &[&str] = &[
     "GetWeeklyScorecard",
     "GetWorkflowDefinition",
     "GetWorkflowExecution",
+    "GoalTreeGet",
     "ListArchivedSessions",
     "ListCanvas",
     "ListDeletedSessions",
@@ -5533,6 +5534,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_goal_reads_are_replay_safe() {
+        assert!(is_replay_safe_read("GoalTreeGet"));
+        for write in ["GoalTreeRun", "GoalTreeAnswer"] {
+            assert!(!is_replay_safe_read(write), "{write}");
+        }
+    }
+
     #[tokio::test]
     async fn a_memory_note_is_sent_as_seed_memory_note_without_its_unset_fields() {
         use rsi_common::seed_memory as memory;
@@ -7478,5 +7487,40 @@ impl DaemonClient {
             None => ("ClearHarnessKey", serde_json::json!({"route":route})),
         };
         Ok(serde_json::from_value(self.request(method, params).await?)?)
+    }
+
+    /// `GoalTreeGet` (#9707): read and validate a project's goal tree and derived statuses.
+    pub async fn goal_tree_get(
+        &mut self,
+        project_id: uuid::Uuid,
+    ) -> Result<rsi_common::goal_tree::GoalTreeSnapshot> {
+        let params = rsi_common::goal_tree::GoalTreeProjectParams { project_id };
+        Ok(serde_json::from_value(
+            self.request("GoalTreeGet", serde_json::to_value(params)?)
+                .await?,
+        )?)
+    }
+
+    /// `GoalTreeRun` (#9707): run every leaf's machine checks as bounded jobs at current HEAD.
+    pub async fn goal_tree_run(
+        &mut self,
+        project_id: uuid::Uuid,
+    ) -> Result<rsi_common::goal_tree::GoalTreeRunResult> {
+        let params = rsi_common::goal_tree::GoalTreeProjectParams { project_id };
+        Ok(serde_json::from_value(
+            self.request("GoalTreeRun", serde_json::to_value(params)?)
+                .await?,
+        )?)
+    }
+
+    /// `GoalTreeAnswer` (#9707, operator-only): record the operator's answer to a human check.
+    pub async fn goal_tree_answer(
+        &mut self,
+        params: &rsi_common::goal_tree::GoalTreeAnswerParams,
+    ) -> Result<rsi_common::goal_tree::GoalTreeAnswerResult> {
+        Ok(serde_json::from_value(
+            self.request("GoalTreeAnswer", serde_json::to_value(params)?)
+                .await?,
+        )?)
     }
 }

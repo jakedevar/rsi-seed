@@ -1,0 +1,20 @@
+{
+  "tree_path": ".seed/goal-tree.json",
+  "state_dir": "goal-trees",
+  "scratch_parent": "/var/tmp",
+  "system_dirs": ["/usr/bin", "/bin", "/usr/lib", "/usr/lib64", "/lib", "/lib64"],
+  "max_tree_bytes": 1048576,
+  "max_label_bytes": 54,
+  "max_problems": 16,
+  "max_source_bytes": 134217728,
+  "max_files": 50000,
+  "max_checks": 128,
+  "default_seconds": 120,
+  "max_seconds": 600,
+  "git_seconds": 30,
+  "max_events": 256,
+  "tail_bytes": 4096,
+  "answer_bytes": 16384,
+  "max_args": 64,
+  "arg_bytes": 512
+}

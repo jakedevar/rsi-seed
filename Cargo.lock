@@ -4284,6 +4284,7 @@ dependencies = [
  "serde_ignored",
  "serde_jcs",
  "serde_json",
+ "serde_path_to_error",
  "serde_yaml_ng",
  "sha2 0.11.2",
  "syn 3.0.10",
