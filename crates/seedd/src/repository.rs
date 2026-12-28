@@ -175,12 +175,13 @@ fn parse_config(path: &Path, text: &str) -> Result<Vec<Setting>> {
     let mut settings = Vec::new();
     let mut section: Option<(String, Option<String>)> = None;
     let mut lines = text.lines();
-    while let Some(first) = lines.next() {
-        // A value continued over lines.
-        let mut line = first.to_string();
-        while line.ends_with('\\') {
+    while let Some(mut part) = lines.next() {
+        // Backslash pairs are literal. Only an unpaired one escapes the newline.
+        let mut line = part.to_string();
+        while part.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
             line.pop();
-            line.push_str(lines.next().unwrap_or_default());
+            part = lines.next().unwrap_or_default();
+            line.push_str(part);
         }
         let mut line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
