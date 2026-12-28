@@ -308,9 +308,17 @@ fn the_mount_is_fixed_and_nested_user_namespaces_still_obey_landlock() {
         return;
     }
     let mut fence = LandlockFence::from_policy(&policy).unwrap();
-    let mounted = Arc::new(PrivateMounts::new(None, Some(dir.clone())))
-        .probe()
-        .is_ok();
+    let probe = Arc::new(PrivateMounts::new(None, Some(dir.clone()))).probe();
+    let mounted = probe.is_ok();
+    // A broken bind must not decide whether its own assertions run.
+    if std::process::Command::new("unshare")
+        .args(["--user", "--map-current-user", "--mount", "true"])
+        .status()
+        .unwrap()
+        .success()
+    {
+        probe.expect("namespaces work but the session /tmp bind failed");
+    }
     if mounted {
         fence = fence.with_tmp(Some(dir)).unwrap();
     }

@@ -57,6 +57,13 @@ impl PrivateMounts {
         Ok(())
     }
 
+    fn with_tmp_source(&self, bind: impl FnOnce(&CStr) -> io::Result<()>) -> io::Result<()> {
+        if let Some(source) = &self.source {
+            bind(source)?;
+        }
+        Ok(())
+    }
+
     // #9025: `unshare` of a user namespace needs a single-threaded caller: a forked child or the helper.
     pub(super) fn enter(&self) -> io::Result<()> {
         // SAFETY: plain system calls with constant, NUL-terminated arguments.
@@ -72,15 +79,15 @@ impl PrivateMounts {
                 libc::MS_REC | libc::MS_PRIVATE,
                 std::ptr::null(),
             ))?;
-            if let Some(source) = &self.source {
+            self.with_tmp_source(|source| {
                 check(libc::mount(
                     source.as_ptr(),
                     c"/tmp".as_ptr(),
                     std::ptr::null(),
                     libc::MS_BIND,
                     std::ptr::null(),
-                ))?;
-            }
+                ))
+            })?;
             if self.rights.is_some() {
                 check(libc::mount(
                     c"devpts".as_ptr(),
@@ -162,6 +169,64 @@ pub(super) mod tests {
     use rsi_common::worker_fs_isolation::{FsAccess, FsGrant, SessionFsPolicy};
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn tmp_bind_source_belongs_to_the_new_mount_namespace() {
+        use super::*;
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = Arc::new(File::open(tmp.path()).unwrap());
+        let mounts = PrivateMounts::new(None, Some(pin));
+        let mut child = Command::new("/bin/true");
+        child.current_dir(tmp.path());
+        // SAFETY: compare the bind source with the kernel-remapped cwd using
+        // only syscalls. This works even where writing uid_map is denied.
+        unsafe {
+            child.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) < 0 {
+                    return match io::Error::last_os_error().raw_os_error() {
+                        Some(libc::EPERM | libc::ENOSYS | libc::EINVAL) => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    };
+                }
+                let location = |path: &CStr| {
+                    let mut stat = std::mem::zeroed::<libc::statx>();
+                    check(libc::statx(
+                        libc::AT_FDCWD,
+                        path.as_ptr(),
+                        0,
+                        libc::STATX_MNT_ID | libc::STATX_INO,
+                        &mut stat,
+                    ))?;
+                    Ok::<_, io::Error>((stat.stx_mnt_id, stat.stx_ino))
+                };
+                mounts.with_tmp_source(|source| {
+                    if location(source)? != location(c".")? {
+                        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                    }
+                    Ok(())
+                })
+            });
+        }
+        assert!(child.status().unwrap().success());
+    }
+
+    #[test]
+    fn a_swapped_directory_aborts_before_the_bind() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tmp");
+        std::fs::create_dir(&dir).unwrap();
+        let pin = Arc::new(File::open(&dir).unwrap());
+        let mounts = PrivateMounts::new(None, Some(pin));
+        std::fs::rename(&dir, root.path().join("old")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(
+            mounts
+                .with_tmp_source(|_| panic!("replaced directory reached bind"))
+                .is_err()
+        );
+    }
 
     // #9025: opens the slave by path, as Go's PTY allocator does; a new instance numbers it 0.
     pub(in crate::landlock) fn open_own_pty_slave_by_path() -> std::io::Result<()> {
