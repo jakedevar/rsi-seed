@@ -1,6 +1,4 @@
-//! A commit in a session's sandbox has the identity it would have in the
-//! project's checkout, and nothing else of the checkout's configuration
-//! comes with it.
+//! Only the checkout-local commit identity is copied into a sandbox.
 
 mod support;
 
@@ -106,35 +104,16 @@ fn a_sandbox_commit_has_the_identity_of_the_projects_checkout() {
     );
 }
 
-/// The identity comes through the user's `includeIf` on the checkout's path
-/// and a nested include; the checkout's configuration names programs, and an
-/// included file does too. Only the identity reaches the sandbox.
 #[test]
-fn includes_follow_the_checkout_and_only_the_identity_is_carried() {
+fn global_identity_and_checkout_programs_are_not_copied() {
     if support::skip_if_already_seatbelt_confined(
-        "includes_follow_the_checkout_and_only_the_identity_is_carried",
+        "global_identity_and_checkout_programs_are_not_copied",
     ) {
         return;
     }
     let scratch = disk_scratch();
     let base = scratch.path().canonicalize().expect("canonical scratch");
     let (daemon, checkout) = started(&base, Some(MACHINE_USER));
-    append(
-        &daemon.user_home.join(".gitconfig"),
-        &format!(
-            "[includeIf \"gitdir:{}/\"]\n\tpath = work.inc\n",
-            checkout.display()
-        ),
-    );
-    append(
-        &daemon.user_home.join("work.inc"),
-        "[user]\n\tname = Included Person\n[include]\n\tpath = ~/nested.inc\n\
-         [core]\n\thooksPath = /nonexistent/included-hooks\n",
-    );
-    append(
-        &daemon.user_home.join("nested.inc"),
-        "[user]\n\temail = included@example.invalid\n",
-    );
     let planted = base.join("planted");
     let program = planted.display();
     append(
@@ -152,9 +131,10 @@ fn includes_follow_the_checkout_and_only_the_identity_is_carried() {
 
     let (_, sandbox) = committed(&daemon, &checkout);
 
-    assert_commit_by(&sandbox, "Included Person <included@example.invalid>");
+    assert_commit_by(&sandbox, "Machine User <private@example.invalid>");
     let local = git(&sandbox, &["config", "--local", "--list"]).to_lowercase();
     for carried in [
+        "user.",
         "hookspath",
         "fsmonitor",
         "credential.",
@@ -173,14 +153,9 @@ fn includes_follow_the_checkout_and_only_the_identity_is_carried() {
     }
 }
 
-/// With no identity anywhere the worker's own fallback applies, as before;
-/// a configuration git cannot read refuses the launch, so that the user's
-/// global identity is never used in the project's place unnoticed.
 #[test]
-fn no_identity_keeps_the_fallback_and_an_unreadable_one_refuses_the_launch() {
-    if support::skip_if_already_seatbelt_confined(
-        "no_identity_keeps_the_fallback_and_an_unreadable_one_refuses_the_launch",
-    ) {
+fn no_identity_keeps_the_worker_fallback() {
+    if support::skip_if_already_seatbelt_confined("no_identity_keeps_the_worker_fallback") {
         return;
     }
     let scratch = disk_scratch();
@@ -196,15 +171,61 @@ fn no_identity_keeps_the_fallback_and_an_unreadable_one_refuses_the_launch() {
     );
     let local = git(&sandbox, &["config", "--local", "--list"]);
     assert!(!local.contains("user."), "{local}");
+}
 
-    append(&daemon.user_home.join("broken.inc"), "[user\n");
+#[test]
+fn a_linked_worktree_uses_the_shared_local_identity() {
+    if support::skip_if_already_seatbelt_confined(
+        "a_linked_worktree_uses_the_shared_local_identity",
+    ) {
+        return;
+    }
+    let scratch = disk_scratch();
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    let (daemon, checkout) = started(&base, Some(MACHINE_USER));
+    git(&checkout, &["worktree", "add", "--detach", "../linked"]);
     append(
-        &daemon.user_home.join(".gitconfig"),
-        &format!(
-            "{MACHINE_USER}[includeIf \"gitdir:{}/\"]\n\tpath = broken.inc\n",
-            checkout.display()
-        ),
+        &checkout.join(".git/config"),
+        "[user]\n name = Shared\n email = shared@example.invalid\n useConfigOnly\n",
     );
-    let refused = launch(&daemon, &checkout).expect_err("an unreadable identity");
-    assert!(refused.contains("commit identity"), "{refused}");
+
+    let (_, sandbox) = committed(&daemon, &base.join("linked"));
+    assert_commit_by(&sandbox, "Shared <shared@example.invalid>");
+    assert_eq!(
+        git(
+            &sandbox,
+            &["config", "--local", "--bool", "user.useConfigOnly"]
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn invalid_identity_refuses_launch_before_store_or_sandbox_creation() {
+    if support::skip_if_already_seatbelt_confined(
+        "invalid_identity_refuses_launch_before_store_or_sandbox_creation",
+    ) {
+        return;
+    }
+    let scratch = disk_scratch();
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    let (daemon, checkout) = started(&base, Some(MACHINE_USER));
+    let config = checkout.join(".git/config");
+    let original = std::fs::read_to_string(&config).expect("local config");
+    for (setting, reason) in [
+        ("name", "user.name"),
+        ("email", "user.email"),
+        ("useConfigOnly = maybe", "boolean"),
+    ] {
+        std::fs::write(&config, format!("{original}[user]\n {setting}\n")).unwrap();
+        let refused = launch(&daemon, &checkout).expect_err("invalid local identity");
+        assert!(refused.contains(reason), "{setting}: {refused}");
+        for dir in ["object-stores", "sandboxes"] {
+            assert_eq!(
+                std::fs::read_dir(daemon.home.join(dir)).unwrap().count(),
+                0,
+                "{dir}"
+            );
+        }
+    }
 }

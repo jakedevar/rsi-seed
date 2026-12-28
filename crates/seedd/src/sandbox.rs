@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::daemon_git::Domain;
+use crate::daemon_git::{Domain, checkout_identity};
 use rsi_common::identity;
 use rsi_common::rpc::INVALID_PARAMS;
 use rsi_common::types::{SandboxCustodyTransitionV1, SandboxKind, Session, SessionStatus};
@@ -201,7 +201,7 @@ impl Sandboxes {
     pub(crate) async fn checked_origin(
         working_dir: &Path,
         project: bool,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<(PathBuf, checkout_identity::Identity)>> {
         // Review 6d777bc2: the directory can be outside the old harness's
         // property while its repository is inside it. Everything the kept
         // allocator can be led to (the git and common directories, refs,
@@ -225,9 +225,18 @@ impl Sandboxes {
         let dir = working_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let check = || {
-                let top = crate::repository::check(&dir)?;
+                // Invalid identity settings also make rev-parse fail. Ask
+                // first so the work-tree probe cannot hide the reason.
+                let checkout = crate::repository::check(&dir, |origin| {
+                    checkout_identity::read(origin).map_err(|why| {
+                        refusal(
+                            "sandbox_allocation_failed",
+                            format!("cannot read commit identity at {}: {why}", origin.display()),
+                        )
+                    })
+                })?;
                 if project {
-                    let Some(origin) = &top else {
+                    let Some((origin, _)) = &checkout else {
                         return Err(refusal(
                             rsi_common::worker_fs_isolation::REASON_UNSUPPORTED,
                             format!(
@@ -266,7 +275,7 @@ impl Sandboxes {
                         )
                     })?;
                 }
-                Ok(top)
+                Ok(checkout)
             };
             match reading {
                 Some(reading) => crate::daemon_git::sync_scope(reading, check),
@@ -315,10 +324,16 @@ impl Sandboxes {
         working_dir: &Path,
         project_path: Option<&Path>,
     ) -> Result<Option<Allocated>> {
-        let top = Self::checked_origin(working_dir, project_path.is_some()).await?;
+        let Some((origin, commit_identity)) =
+            Self::checked_origin(working_dir, project_path.is_some()).await?
+        else {
+            return Ok(None);
+        };
         if let Some(path) = project_path
             && path != working_dir
-            && Self::checked_origin(path, true).await? != top
+            && Self::checked_origin(path, true)
+                .await?
+                .is_none_or(|(top, _)| top != origin)
         {
             return Err(refusal(
                 "project_repository_mismatch",
@@ -329,9 +344,6 @@ impl Sandboxes {
                 ),
             ));
         }
-        let Some(origin) = top else {
-            return Ok(None);
-        };
 
         // The kept execution scratch refuses a sandbox on a memory filesystem
         // (`reject_memory_filesystem`). Asked here, before anything is made,
@@ -356,24 +368,6 @@ impl Sandboxes {
             .map_err(|error| refusal("sandbox_allocation_failed", error.to_string()))?
             .ok_or_else(|| refusal("repository_store_preparing",
                 "The project's repository object store is being prepared. Retry this launch shortly."))?;
-        // Read before anything is made. An identity that cannot be read is
-        // not the same as none: the worker would commit under the user's
-        // global one.
-        let checkout = origin.clone();
-        let commit_identity = tokio::task::spawn_blocking(move || {
-            crate::daemon_git::checkout_identity::read(&checkout)
-        })
-        .await
-        .map_err(|error| DaemonError::Process(format!("sandbox identity task: {error}")))?
-        .map_err(|why| {
-            refusal(
-                "sandbox_allocation_failed",
-                format!(
-                    "the commit identity of {} cannot be read: {why}",
-                    origin.display()
-                ),
-            )
-        })?;
         let permit = self.capacity_permit(runtime).await?;
         // #9525: the daemon makes the root itself, empty, so that the domain
         // of the allocation's git can name it and nothing beside it: a rule
@@ -419,7 +413,7 @@ impl Sandboxes {
                     "HEAD",
                     None,
                 )?;
-                crate::daemon_git::checkout_identity::write(&allocation.root, &commit_identity)
+                checkout_identity::write(&allocation.root, &commit_identity)
                     .map_err(DaemonError::Process)?;
                 // What the custody row records is read from the allocation
                 // the allocator returned, never from the caller's path.
@@ -562,7 +556,7 @@ impl Sandboxes {
         tokio::task::spawn_blocking(move || {
             crate::daemon_git::sync_scope(confined, || {
                 crate::repository::check_sandbox_root(&root)?;
-                crate::repository::check(&origin).map(drop)
+                crate::repository::check(&origin, |_| Ok(())).map(drop)
             })
         })
         .await

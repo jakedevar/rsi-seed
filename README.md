@@ -4,10 +4,10 @@ Seed runs coding agents from a terminal. Its local daemon starts each session
 in a sandbox at a committed Git revision. Inspect the diff in the terminal
 and choose which changes to bring back to your checkout.
 
-A sandbox commits with the `user.name`, `user.email` and `user.useConfigOnly`
-that your checkout has when the sandbox is made. No hook, filter, credential or
-signing setting of the checkout comes with them, so hooks set with
-`core.hooksPath` do not run in a sandbox.
+When Seed creates a sandbox, it copies `user.name`, `user.email` and
+`user.useConfigOnly` from the checkout's local Git configuration. It leaves
+unset keys to the worker's usual Git settings. Hooks set with `core.hooksPath`
+in the checkout do not run in a sandbox.
 
 ## Build and stage the five programs
 

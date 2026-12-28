@@ -601,13 +601,17 @@ fn git_answer(dir: &Path, what: &str, args: &[&str]) -> Result<String> {
 
 /// The repository of a launch in `dir` (canonical, already outside the old
 /// harness's property): `None` when `dir` is in no working tree, else the
-/// top of its working tree. Refused, typed, when the repository is not of
+/// top of its working tree and the result of `before_probe`, run after the
+/// filesystem checks. Refused, typed, when the repository is not of
 /// the admitted kind or any place it keeps its git state belongs to the old
 /// harness. Blocking.
 ///
 /// Called before the allocator for a fresh launch, and again before a
 /// sandboxed session's repository is used for a later turn.
-pub fn check(dir: &Path) -> Result<Option<PathBuf>> {
+pub fn check<T>(
+    dir: &Path,
+    before_probe: impl FnOnce(&Path) -> Result<T>,
+) -> Result<Option<(PathBuf, T)>> {
     if dir
         .components()
         .any(|part| matches!(part, Component::ParentDir))
@@ -638,6 +642,7 @@ pub fn check(dir: &Path) -> Result<Option<PathBuf>> {
     }
 
     // Pass 2: git's own answer, which must name the same places.
+    let checked = before_probe(&holder)?;
     if !git_worktree::origin_admits_sandbox(dir) {
         return Ok(None);
     }
@@ -681,7 +686,7 @@ pub fn check(dir: &Path) -> Result<Option<PathBuf>> {
             holder.display()
         )));
     }
-    Ok(Some(top))
+    Ok(Some((top, checked)))
 }
 
 /// A sandbox this daemon made keeps its git state in a real directory of
