@@ -1,9 +1,15 @@
 #!/bin/sh
 set -efu
 CDPATH='' cd "$(dirname "$0")/../.."
+tier=''
+
+usage() {
+    echo "usage: $0 [--list] [--tier NAME]" >&2
+    exit 2
+}
 
 list() {
-    jq -ec '
+    jq -ec --arg tier "$tier" '
         def cargo($command): ["cargo", $command, "--locked", "-p", .package]
             + (if .features == [] then [] else ["--features", (.features | join(","))] end);
         def argv:
@@ -15,15 +21,35 @@ list() {
             elif .kind == "test" or .kind == "export" then
                 cargo("test") + ["--no-fail-fast"] + [.targets[] | "--test", .]
             else error("unknown step kind: " + .kind) end;
-        .steps[] | . + {argv: argv}
+        . as $plan
+        # A tier names steps of the list, or holds narrower ones of its own.
+        | (if $tier == "" then .steps
+           else (.tiers[$tier] // error("unknown tier: " + $tier)) | map(
+               if type != "string" then . else . as $name
+                   | ([$plan.steps[] | select(.name == $name)][0]
+                      // error("tier names no step: " + $name)) end)
+           end)[]
+        | . + {argv: argv}
     ' scripts/seed/verify.json
 }
 
-case "$#:${1-}" in
-    1:--list) list; exit ;;
-    0:) ;;
-    *) echo "usage: $0 [--list]" >&2; exit 2 ;;
-esac
+listing=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        --list) listing=1 ;;
+        --tier)
+            [ $# -ge 2 ] && [ -n "$2" ] || usage
+            tier=$2
+            shift
+            ;;
+        *) usage ;;
+    esac
+    shift
+done
+if [ -n "$listing" ]; then
+    list
+    exit
+fi
 
 steps=$(list)
 failed=''

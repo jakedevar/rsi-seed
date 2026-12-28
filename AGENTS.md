@@ -25,13 +25,14 @@ While you work, run the tests of the packages you changed and of their
 direct callers. Do not run the full list inside a session: it takes over an hour.
 Name what you did not run in your report.
 
-Whoever lands the change runs `scripts/seed/verify.sh` or its list as jobs
-for the full line. Until the merge gate runs the store's library suite
-again, a change that touches `crates/rsid-store`, which includes the
-migrations, lands only after all sixteen store steps of the verification
-list (`rsid-store-lib-1` to `rsid-store-lib-16`) ran green at the exact
-commit that lands. For a change to a crate that rsid-store depends on, the
-one who lands it should run those steps too.
+Whoever lands the change uses `scripts/seed/land.sh` (see the README). It
+runs the checks the change calls for and, after the push,
+`scripts/seed/verify.sh`'s whole list. A change that touches
+`crates/rsid-store`, which includes the migrations, lands only after all
+sixteen store steps of the verification list (`rsid-store-lib-1` to
+`rsid-store-lib-16`) ran green at the exact commit that lands; so should a
+change to a crate that rsid-store depends on. `land.sh` selects them from
+`land.dependents` in the list.
 
 The export rehearsal reads committed HEAD, so commit intended export
 files first. For bounded jobs,

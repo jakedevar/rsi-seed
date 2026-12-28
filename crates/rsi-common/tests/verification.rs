@@ -262,6 +262,108 @@ fn listed_commands_match_the_plan_and_collect_all_failures() {
     assert_eq!(String::from_utf8(run.stderr).unwrap().trim(), expected);
 }
 
+#[test]
+fn the_short_tier_is_the_one_list_of_landing_checks() {
+    use serde_json::Value;
+
+    let root = Path::new(rsi_common::manifest_dir!()).join("../..");
+    if !root.join("crates/seedd").exists() {
+        return;
+    }
+    let output = Command::new("scripts/seed/verify.sh")
+        .current_dir(&root)
+        .args(["--list", "--tier", "short"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let commands: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let step: Value = serde_json::from_str(line).unwrap();
+            let argv: Vec<&str> = step["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap())
+                .collect();
+            argv.join(" ")
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "cargo check --locked --workspace --all-targets",
+            "cargo test --locked -p rsi-common --no-fail-fast --test verification",
+            "cargo test --locked -p rsi --lib -- key_tables::",
+            "cargo test --locked -p rsi-tui-base --lib -- client::reconnect_tests::",
+            "cargo test --locked -p seedd --no-fail-fast --test run_session_cli --test smoke_session --test policy_failures",
+            "cargo test --locked -p rsid-store --lib -- store::model_control:: store::cold_archive::read_",
+        ]
+    );
+    let profile = fs::read_to_string(root.join(".rsi/project.toml")).unwrap_or_default();
+    assert!(
+        !profile.contains("[recipes") && !profile.contains("\nverification"),
+        "the landing checks are declared in scripts/seed/verify.json only"
+    );
+}
+
+#[test]
+fn every_direct_caller_is_a_declared_dependent() {
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    let root = Path::new(rsi_common::manifest_dir!()).join("../..");
+    if !root.join("crates/seedd").exists() {
+        return;
+    }
+    let data = fs::read(root.join("scripts/seed/verify.json")).unwrap();
+    let plan: Value = serde_json::from_slice(&data).unwrap();
+    let declared = plan["land"]["dependents"]
+        .as_object()
+        .expect("land.dependents");
+    let output = Command::new("cargo")
+        .current_dir(&root)
+        .args(["metadata", "--offline", "--no-deps", "--format-version=1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let names: BTreeSet<&str> = packages
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    let lists = |package: &str, dependent: &str| {
+        declared
+            .get(package)
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|name| name == dependent))
+    };
+    let mut missing = Vec::new();
+    for package in packages {
+        let caller = package["name"].as_str().unwrap();
+        for dependency in package["dependencies"].as_array().unwrap() {
+            let name = dependency["name"].as_str().unwrap();
+            let normal = dependency["kind"].is_null();
+            if normal && names.contains(name) && !lists(name, caller) {
+                missing.push(format!("{name} -> {caller}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "add to land.dependents: {missing:?}");
+    for (package, dependents) in declared {
+        assert!(names.contains(package.as_str()), "{package}");
+        for dependent in dependents.as_array().unwrap() {
+            assert!(names.contains(dependent.as_str().unwrap()), "{dependent}");
+        }
+    }
+}
+
 fn is_test_attribute(code: &str) -> bool {
     code.strip_prefix("#[")
         .and_then(|rest| rest.split(['(', ']']).next())

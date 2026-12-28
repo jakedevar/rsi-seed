@@ -26,7 +26,54 @@ From the root, run `scripts/seed/verify.sh` with jq and the build tools
 above. It runs [the verification list](scripts/seed/verify.json), including
 the export rehearsal against committed HEAD. It reports all failed steps
 at the end and exits nonzero even for known failures. Use `--list` to print
-the steps as JSON lines without running them.
+the steps as JSON lines without running them, and `--tier short` for the
+few checks that every change of code needs.
+
+## Land a change
+
+From a checkout of `rolling`, with jq and the build tools:
+
+```bash
+scripts/seed/land.sh --check-only COMMIT...   # everything but the push
+scripts/seed/land.sh COMMIT...
+```
+
+In a clone of its own it merges each commit onto the fetched `rolling` and
+runs the short tier, the tests of each package the change touches and of the
+packages declared to depend on it. It then pushes a fast-forward and runs
+the whole list, which takes over an hour. A change of documentation alone
+runs only the checks that read it. The `land` section of
+[the list](scripts/seed/verify.json) holds the branch, the time limits, the
+dependents and the security-sensitive paths.
+
+A failing test is run again, alone, at the head and at `rolling`. It holds
+the landing unless `known` names it with an Issue number, both on `rolling`
+and in the change. A command that hangs always holds, because whatever came
+after it never ran. Results are kept in `~/.seed-land`: run the same command
+again to skip what was green at the same commit, or to finish a full list
+that was interrupted.
+
+Progress goes to stderr and one JSON object to stdout. The exit status is 0
+when landed or checked, 1 when nothing landed (`status` says why), 2 on an
+error, and 3 when it landed but the full list is red. `full.reverts` then
+names the commit at fault and the command that reverts it.
+
+### Record a review
+
+A change to a security-sensitive path needs an accepted review by another
+model family. Whoever runs the review writes
+`~/.seed-reviews/<commit>.json`:
+
+```json
+{"commit": "<40 hex>", "verdict": "accepted",
+ "author_family": "anthropic", "reviewer_family": "openai"}
+```
+
+The families are those of `land.review.families`; the author may also be
+`human`. Name the commit you pass to `land.sh`. If the merge combines its sensitive
+files with other changes, `review.not_as_reviewed` lists them and the record
+must name the merged `head` instead. A fenced session cannot write to that
+directory. A session that runs unfenced can write whatever its operator can.
 
 ## Try it offline
 
