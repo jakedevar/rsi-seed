@@ -649,6 +649,8 @@ const REPLAY_SAFE_READS: &[&str] = &[
     "GetWeeklyScorecard",
     "GetWorkflowDefinition",
     "GetWorkflowExecution",
+    "GoalTreeGet",
+    "GoalTreeRender",
     "ListArchivedSessions",
     "ListCanvas",
     "ListDeletedSessions",
@@ -7478,5 +7480,63 @@ impl DaemonClient {
             None => ("ClearHarnessKey", serde_json::json!({"route":route})),
         };
         Ok(serde_json::from_value(self.request(method, params).await?)?)
+    }
+
+    /// `GoalTreeGet` (#9693): read and validate a project's goal tree and derived statuses.
+    pub async fn goal_tree_get(
+        &mut self,
+        project_id: uuid::Uuid,
+    ) -> Result<rsi_common::goal_tree::GoalTreeSnapshot> {
+        let params = rsi_common::goal_tree::GoalTreeProjectParams { project_id };
+        Ok(serde_json::from_value(
+            self.request("GoalTreeGet", serde_json::to_value(params)?)
+                .await?,
+        )?)
+    }
+
+    /// `GoalTreeRun` (#9693): run every leaf's machine checks as bounded jobs at current HEAD.
+    pub async fn goal_tree_run(
+        &mut self,
+        project_id: uuid::Uuid,
+    ) -> Result<rsi_common::goal_tree::GoalTreeRunResult> {
+        let params = rsi_common::goal_tree::GoalTreeProjectParams { project_id };
+        Ok(serde_json::from_value(
+            self.request("GoalTreeRun", serde_json::to_value(params)?)
+                .await?,
+        )?)
+    }
+
+    /// `GoalTreeAnswer` (#9693, operator-only): record the operator's answer to a human check.
+    pub async fn goal_tree_answer(
+        &mut self,
+        params: &rsi_common::goal_tree::GoalTreeAnswerParams,
+    ) -> Result<rsi_common::goal_tree::GoalTreeAnswerResult> {
+        Ok(serde_json::from_value(
+            self.request("GoalTreeAnswer", serde_json::to_value(params)?)
+                .await?,
+        )?)
+    }
+
+    /// `GoalTreeRender` (#9693): produce one self-contained offline HTML page for the goal tree.
+    pub async fn goal_tree_render(
+        &mut self,
+        project_id: uuid::Uuid,
+    ) -> Result<rsi_common::goal_tree::GoalTreeRenderResult> {
+        let params = rsi_common::goal_tree::GoalTreeProjectParams { project_id };
+        Ok(serde_json::from_value(
+            self.request("GoalTreeRender", serde_json::to_value(params)?)
+                .await?,
+        )?)
+    }
+
+    /// `GoalTreeLinkIssue` (#9693): attach `goal-leaf:<leaf_id>` to a project Issue.
+    pub async fn goal_tree_link_issue(
+        &mut self,
+        params: &rsi_common::goal_tree::GoalTreeLinkIssueParams,
+    ) -> Result<rsi_common::goal_tree::GoalTreeLinkIssueResult> {
+        Ok(serde_json::from_value(
+            self.request("GoalTreeLinkIssue", serde_json::to_value(params)?)
+                .await?,
+        )?)
     }
 }

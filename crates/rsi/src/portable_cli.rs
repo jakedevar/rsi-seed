@@ -35,7 +35,17 @@ usage:
       standard input). The old item is kept as superseded.
   seed memory delete <id> [--yes]
       Erase an item's text; a stub stays. Asks first; without an interactive
-      terminal it needs --yes.";
+      terminal it needs --yes.
+  seed goal status [--project <name-or-id>]
+      Read and validate the project's .seed/goal-tree.json and show derived node status.
+  seed goal run [--project <name-or-id>]
+      Run every leaf's machine checks as bounded jobs at the project's current commit.
+  seed goal answer [--project <name-or-id>] <leaf-id> --text <TEXT|-> [--reject]
+      Operator-only: record your answer to a human question leaf with your words and time.
+  seed goal show [--project <name-or-id>] [--out <PATH>]
+      Produce one self-contained offline HTML page for the tree and latest results.
+  seed goal link [--project <name-or-id>] <leaf-id> <issue-number>
+      Attach goal-leaf:<leaf-id> to the project Issue that works on that leaf.";
 
 /// One parsed portable subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]

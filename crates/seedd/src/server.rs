@@ -208,6 +208,15 @@ async fn respond(
             ),
         );
     }
+    if access != Access::Operator && crate::goal_tree::METHODS.contains(&request.method.as_str()) {
+        return daemon_error_response(
+            request,
+            &crate::launch::refusal(
+                "operator_key_required",
+                "goal tree calls require operator authority",
+            ),
+        );
+    }
     // Keep both operations operator-only even if the public read list grows.
     if access != Access::Operator
         && matches!(
@@ -231,6 +240,9 @@ async fn respond(
         // A store write may finish after a read timeout. Await its actual outcome.
         method if crate::harness_keys::METHODS.contains(&method) => Ok(Some(
             crate::harness_keys::handle(daemon, method, frame).await,
+        )),
+        method if crate::goal_tree::METHODS.contains(&method) => Ok(Some(
+            crate::goal_tree::handle(daemon, request, access).await,
         )),
         "UpdateModelControlPolicy" => Ok(Some(
             crate::model_policy::update(daemon, &request.params, frame).await,

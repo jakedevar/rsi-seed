@@ -340,7 +340,8 @@ impl Subscription {
             | ModelControlCircuitChanged { .. }
             | ProviderRateLimitUpdated { .. }
             | SystemMessage { .. }
-            | IssueBoardChanged { .. } => true,
+            | IssueBoardChanged { .. }
+            | GoalTreeLeafRegressed { .. } => true,
             _ => false,
         }
     }

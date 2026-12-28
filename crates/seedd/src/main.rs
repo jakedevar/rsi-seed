@@ -22,6 +22,7 @@ mod agent_wakes; // #9661: S4b Seed wakes runner & Agent{ScheduleWake,ListWakes,
 mod authority;
 mod daemon;
 mod daemon_git;
+mod goal_tree; // #9693: project goal tree validation, bounded check runner, operator answers, HTML render.
 mod harness_keys;
 mod issues;
 mod launch;

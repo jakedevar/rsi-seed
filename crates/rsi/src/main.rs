@@ -75,6 +75,18 @@ async fn run() -> color_eyre::Result<()> {
         }
         return Ok(());
     }
+    if let Some(parsed) = rsi::goal_tree_cli::parse(&args) {
+        let command = parsed.unwrap_or_else(|error| {
+            eprintln!("{bin}: {error}\n\n{}", rsi::portable_cli::USAGE);
+            std::process::exit(2);
+        });
+        let mut client = DaemonClient::for_operator_command();
+        if let Err(error) = rsi::goal_tree_cli::run(command, &mut client).await {
+            eprintln!("{bin}: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(parsed) = rsi::seed_memory_cli::parse(&args) {
         let command = parsed.unwrap_or_else(|error| {
             eprintln!("{bin}: {error}\n\n{}", rsi::portable_cli::USAGE);
