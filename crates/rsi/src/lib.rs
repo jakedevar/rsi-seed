@@ -89,7 +89,7 @@ pub use rsi_tui_base::notification_stream;
 pub mod overlay;
 pub use rsi_tui_base::poll_controller;
 pub mod portable_cli;
-pub mod goal_tree_cli; // #9693: `seed goal status|run|answer|show|link`.
+pub mod goal_tree_cli; // #9707: `seed goal status|run|answer|show|link`.
 pub mod seed_memory;
 pub mod seed_memory_cli;
 pub mod todo_run; // #6018: `seed todo run` / `seed todo commands`.

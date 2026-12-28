@@ -5535,6 +5535,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_goal_reads_are_replay_safe() {
+        for read in ["GoalTreeGet", "GoalTreeRender"] {
+            assert!(is_replay_safe_read(read), "{read}");
+        }
+        for write in ["GoalTreeRun", "GoalTreeAnswer", "GoalTreeLinkIssue"] {
+            assert!(!is_replay_safe_read(write), "{write}");
+        }
+    }
+
     #[tokio::test]
     async fn a_memory_note_is_sent_as_seed_memory_note_without_its_unset_fields() {
         use rsi_common::seed_memory as memory;
@@ -7482,7 +7492,7 @@ impl DaemonClient {
         Ok(serde_json::from_value(self.request(method, params).await?)?)
     }
 
-    /// `GoalTreeGet` (#9693): read and validate a project's goal tree and derived statuses.
+    /// `GoalTreeGet` (#9707): read and validate a project's goal tree and derived statuses.
     pub async fn goal_tree_get(
         &mut self,
         project_id: uuid::Uuid,
@@ -7494,7 +7504,7 @@ impl DaemonClient {
         )?)
     }
 
-    /// `GoalTreeRun` (#9693): run every leaf's machine checks as bounded jobs at current HEAD.
+    /// `GoalTreeRun` (#9707): run every leaf's machine checks as bounded jobs at current HEAD.
     pub async fn goal_tree_run(
         &mut self,
         project_id: uuid::Uuid,
@@ -7506,7 +7516,7 @@ impl DaemonClient {
         )?)
     }
 
-    /// `GoalTreeAnswer` (#9693, operator-only): record the operator's answer to a human check.
+    /// `GoalTreeAnswer` (#9707, operator-only): record the operator's answer to a human check.
     pub async fn goal_tree_answer(
         &mut self,
         params: &rsi_common::goal_tree::GoalTreeAnswerParams,
@@ -7517,7 +7527,7 @@ impl DaemonClient {
         )?)
     }
 
-    /// `GoalTreeRender` (#9693): produce one self-contained offline HTML page for the goal tree.
+    /// `GoalTreeRender` (#9707): produce one self-contained offline HTML page for the goal tree.
     pub async fn goal_tree_render(
         &mut self,
         project_id: uuid::Uuid,
@@ -7529,7 +7539,7 @@ impl DaemonClient {
         )?)
     }
 
-    /// `GoalTreeLinkIssue` (#9693): attach `goal-leaf:<leaf_id>` to a project Issue.
+    /// `GoalTreeLinkIssue` (#9707): attach `goal-leaf:<leaf_id>` to a project Issue.
     pub async fn goal_tree_link_issue(
         &mut self,
         params: &rsi_common::goal_tree::GoalTreeLinkIssueParams,

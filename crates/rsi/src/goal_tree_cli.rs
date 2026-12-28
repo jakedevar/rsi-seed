@@ -1,21 +1,19 @@
-//! #9693: `seed goal` operator CLI subcommands:
+//! #9707: `seed goal` operator CLI subcommands:
 //! `seed goal status|run|answer|show|link`.
 //! Thin operator client talking to `seedd`'s operator-only `GoalTree*` RPCs.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rsi_common::goal_tree::{
-    GoalTreeAnswerParams, GoalTreeLinkIssueParams, GoalTreeSnapshot,
-};
+use rsi_common::goal_tree::{GoalTreeAnswerParams, GoalTreeLinkIssueParams, GoalTreeSnapshot};
 use rsi_common::types::Project;
 use uuid::Uuid;
 
 use crate::client::DaemonClient;
 
-/// Message returned when an agent session attempts `seed goal answer`.
-pub const AGENT_ANSWER_REFUSAL: &str =
-    "`seed goal answer` is operator-only and is refused inside an agent session.";
+/// Message returned when an agent session attempts `seed goal`.
+pub const AGENT_REFUSAL: &str =
+    "`seed goal` is operator-only and is refused inside an agent session.";
 
 /// Where the operator's answer text comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +70,9 @@ fn parse_goal(args: &[String]) -> Result<GoalCommand, String> {
         .split_first()
         .ok_or("`seed goal` needs `status`, `run`, `answer`, `show`, or `link`")?;
     match sub.as_str() {
-        "status" => parse_project_only(rest, "status").map(|project| GoalCommand::Status { project }),
+        "status" => {
+            parse_project_only(rest, "status").map(|project| GoalCommand::Status { project })
+        }
         "run" => parse_project_only(rest, "run").map(|project| GoalCommand::Run { project }),
         "show" => parse_show(rest),
         "answer" => parse_answer(rest),
@@ -137,7 +137,11 @@ fn parse_answer(args: &[String]) -> Result<GoalCommand, String> {
                 return Err(format!("unknown flag `{flag}` to `seed goal answer`"));
             }
             val if leaf_id.is_none() => leaf_id = Some(val.to_string()),
-            extra => return Err(format!("unexpected argument `{extra}` to `seed goal answer`")),
+            extra => {
+                return Err(format!(
+                    "unexpected argument `{extra}` to `seed goal answer`"
+                ));
+            }
         }
     }
     let leaf_id = leaf_id.ok_or("`seed goal answer` needs `<leaf-id>`")?;
@@ -166,9 +170,9 @@ fn parse_link(args: &[String]) -> Result<GoalCommand, String> {
             val if leaf_id.is_none() => leaf_id = Some(val.to_string()),
             val if display_number.is_none() => {
                 let raw = val.strip_prefix('#').unwrap_or(val);
-                let num: u64 = raw.parse().map_err(|_| {
-                    format!("expected positive Issue number, got `{val}`")
-                })?;
+                let num: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("expected positive Issue number, got `{val}`"))?;
                 if num == 0 {
                     return Err("Issue number must be at least 1".into());
                 }
@@ -231,6 +235,10 @@ fn resolve_project_from_list(
     })
 }
 
+fn printable(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
 fn print_snapshot_summary(snap: &GoalTreeSnapshot) {
     let short = &snap.commit[..snap.commit.len().min(10)];
     let root_status = snap
@@ -239,7 +247,7 @@ fn print_snapshot_summary(snap: &GoalTreeSnapshot) {
         .map_or("unknown", |n| n.status.label());
     println!(
         "{} ({}) · commit {short} · {} ({} passing, {} failing, {} not run, {} waiting for you)",
-        snap.tree.project,
+        printable(&snap.tree.project),
         snap.tree.goal.id,
         root_status,
         snap.tally.passing,
@@ -256,7 +264,7 @@ fn print_snapshot_summary(snap: &GoalTreeSnapshot) {
                 "  {:<10} {:<16} {}{issue_note}",
                 leaf.id,
                 derived.status.label(),
-                leaf.intent
+                printable(&leaf.intent)
             );
         }
     }
@@ -273,10 +281,8 @@ async fn run_in(
     client: &mut DaemonClient,
     inside_agent_session: bool,
 ) -> Result<(), String> {
-    if matches!(command, GoalCommand::Answer { .. })
-        && (inside_agent_session || client.is_session_attributed())
-    {
-        return Err(AGENT_ANSWER_REFUSAL.to_string());
+    if inside_agent_session || client.is_session_attributed() {
+        return Err(AGENT_REFUSAL.to_string());
     }
     client.connect().await.map_err(|error| {
         format!(
@@ -334,9 +340,10 @@ async fn run_in(
                 AnswerText::StandardInput => {
                     let mut buf = String::new();
                     std::io::stdin()
+                        .take(rsi_common::goal_tree::POLICY.answer_bytes as u64 + 1)
                         .read_to_string(&mut buf)
                         .map_err(|e| format!("failed to read answer from stdin: {e}"))?;
-                    buf.trim_end_matches(['\r', '\n']).to_string()
+                    buf
                 }
             };
             let res = client
@@ -405,20 +412,26 @@ mod tests {
     fn parses_all_goal_subcommands() {
         assert!(parse(&s(&["other"])).is_none());
         assert_eq!(
-            parse(&s(&["goal", "run", "--project", "Lantern"])).unwrap().unwrap(),
+            parse(&s(&["goal", "run", "--project", "Lantern"]))
+                .unwrap()
+                .unwrap(),
             GoalCommand::Run {
                 project: Some("Lantern".into())
             }
         );
         assert_eq!(
-            parse(&s(&["goal", "show", "--out", "/tmp/tree.html"])).unwrap().unwrap(),
+            parse(&s(&["goal", "show", "--out", "/tmp/tree.html"]))
+                .unwrap()
+                .unwrap(),
             GoalCommand::Show {
                 project: None,
                 out: Some(PathBuf::from("/tmp/tree.html")),
             }
         );
         assert_eq!(
-            parse(&s(&["goal", "answer", "L2.1", "--text", "Looks great"])).unwrap().unwrap(),
+            parse(&s(&["goal", "answer", "L2.1", "--text", "Looks great"]))
+                .unwrap()
+                .unwrap(),
             GoalCommand::Answer {
                 project: None,
                 leaf_id: "L2.1".into(),
@@ -428,7 +441,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(&s(&["goal", "link", "L1.2", "#42"])).unwrap().unwrap(),
+            parse(&s(&["goal", "link", "L1.2", "#42"]))
+                .unwrap()
+                .unwrap(),
             GoalCommand::Link {
                 project: None,
                 leaf_id: "L1.2".into(),
@@ -448,6 +463,21 @@ mod tests {
             question: None,
         };
         let err = run_in(cmd, &mut client, true).await.unwrap_err();
-        assert_eq!(err, AGENT_ANSWER_REFUSAL);
+        assert_eq!(err, AGENT_REFUSAL);
+    }
+
+    #[tokio::test]
+    async fn all_goal_commands_refuse_agent_sessions_before_connecting() {
+        let mut client = DaemonClient::new(PathBuf::from("/nonexistent/seed.sock"));
+        for args in [
+            &["goal", "run"][..],
+            &["goal", "status"],
+            &["goal", "show"],
+            &["goal", "link", "L1", "1"],
+        ] {
+            let cmd = parse(&s(args)).unwrap().unwrap();
+            let err = run_in(cmd, &mut client, true).await.unwrap_err();
+            assert!(err.contains("operator-only"), "{err}");
+        }
     }
 }

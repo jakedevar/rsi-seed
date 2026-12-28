@@ -82,3 +82,63 @@ Own-daemon mode uses a throwaway home by default and removes it on exit, which
 takes the session's sandbox and file edits with it. To keep a session's file
 edits, either pass `--home DIR`, pass `--keep-root`, or use `--attach` against
 a daemon that is already running.
+
+## Check a project's goals
+
+In a registered Git project, commit `.seed/goal-tree.json` and the executable
+files it names. This example expects an executable `checks/welcome` that
+exits zero when the welcome line is present.
+
+```json
+{
+  "version": 1,
+  "project": "Welcome note",
+  "goal": {
+    "id": "G1",
+    "intent": "Welcome a reader",
+    "holds": "The greeting is present and friendly.",
+    "children": [
+      {
+        "id": "L1",
+        "intent": "Include the greeting",
+        "holds": "The welcome line is present.",
+        "checks": [{
+          "kind": "machine",
+          "name": "welcome",
+          "asserts": "The welcome line is present.",
+          "run": {"kind": "command", "program": "checks/welcome"}
+        }]
+      },
+      {
+        "id": "L2",
+        "intent": "Check the tone",
+        "holds": "The operator approves the greeting.",
+        "checks": [{"kind": "human", "question": "Does this sound friendly?"}]
+      }
+    ]
+  }
+}
+```
+
+With the daemon running, use these operator commands from the project.
+
+```bash
+seed goal status
+seed goal run
+seed goal show --out goals.html
+```
+
+Open the file locally and select a node to inspect its checks. Run
+`seed goal answer L2 --text "Your response"` to approve, or add `--reject`.
+Use `--question` with the exact wording if a leaf asks several questions.
+All checks, including approvals, apply to the current commit. Commit a
+repair, run the checks again and regenerate the page to see the new results.
+A leaf can name an Issue with `"issue": 42`. The command `seed goal link L1 42`
+adds the label `goal-leaf:L1` to Issue 42.
+
+Machine checks run project code. Review the commit before running it.
+Seed requires enforcing worker isolation and runs each executable with
+literal `args` in a read-only copy of the committed files. Each job has a
+private writable temporary directory and a clean environment. Only regular
+files with UTF-8 paths are supported. The [goal policy](crates/rsi-common/data/goal_tree.json)
+sets the system directories, timeouts and size limits.
