@@ -326,7 +326,7 @@ fn an_unlanded_private_commit_is_readable_from_the_hub_once_published() {
 
 #[cfg(any(not(feature = "test-shard-mode"), feature = "test-shard-other-02"))]
 #[test]
-fn a_private_clone_keeps_the_hub_hooks_path_and_remote_url() {
+fn a_private_clone_keeps_the_hub_remote_url_and_not_its_hooks_path() {
     let fixture = fixture();
     git(
         &fixture.hub,
@@ -341,10 +341,8 @@ fn a_private_clone_keeps_the_hub_hooks_path_and_remote_url() {
         ],
     );
     let allocation = allocate_private(&fixture, None).expect("private allocation");
-    assert_eq!(
-        git(&allocation.root, &["config", "--local", "core.hooksPath"]),
-        "tools/git-hooks"
-    );
+    let local = git(&allocation.root, &["config", "--local", "--list"]);
+    assert!(!local.to_lowercase().contains("core.hookspath"), "{local}");
     assert_eq!(
         git(
             &allocation.root,

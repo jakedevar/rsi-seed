@@ -138,7 +138,7 @@
         "agent_tools_s1", "agent_tools_s2", "agent_tools_s2b", "agent_tools_s3",
         "agent_tools_s4a", "agent_tools_s4b", "agent_tools_s6", "agent_tools_s6b",
         "agent_tools_s6c", "agent_tools_s6d", "attempt_part6", "budget", "custody_part5a",
-        "custody_part5b", "daemon_git", "fence", "git_sites", "interrupt_order", "issues",
+        "custody_part5b", "daemon_git", "fence", "git_identity", "git_sites", "interrupt_order", "issues",
         "lifecycle", "live", "mail_part7", "memory_d2", "model_control", "policy_failures", "policy_p4",
         "policy_pins_restart", "projects", "questions_part13", "recovery_macos", "repository",
         "run_session_cli", "run_session_repairs", "run_session_round2_repairs", "seed_gate_probation",

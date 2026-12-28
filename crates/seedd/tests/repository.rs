@@ -363,6 +363,18 @@ fn a_repository_of_a_kind_the_walk_does_not_know_is_refused_before_anything_is_w
         &[SHAPE, FOREIGN],
     ));
 
+    let escaped = repository(&base.join("escaped-backslash"));
+    std::fs::write(
+        escaped.join(".git/config"),
+        "[test]\n value = ends\\\\\n[include]\n path = extra.inc\n",
+    )
+    .expect("configuration ending a value with a literal backslash");
+    assert_eq!(
+        git(&escaped, &["config", "--local", "include.path"]),
+        "extra.inc"
+    );
+    cases.push(("an include after two backslashes", escaped, &[SHAPE]));
+
     // A hooks path and an origin in the old harness (the first of two URLs).
     let hooks = repository(&base.join("hooks"));
     git(

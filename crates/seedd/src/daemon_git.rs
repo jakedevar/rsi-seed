@@ -123,6 +123,8 @@ use rsid_leaf::worker_fs_isolation::landlock::{
 };
 use rsid_store::sandbox::git_worktree;
 
+#[path = "daemon_git/checkout_identity.rs"]
+pub mod checkout_identity;
 #[path = "daemon_git/store.rs"]
 mod store;
 pub use store::{STORES, prepare};
