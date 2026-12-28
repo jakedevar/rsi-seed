@@ -737,10 +737,11 @@ exit 1
 
     #[test]
     fn an_unknown_event_type_is_counted_and_named_once() {
-        let scratch = disk_scratch();
         for provider in ["Claude", "Codex"] {
-            let dir = make_runs_dir(scratch.path(), provider);
-            let mut inst = Instance::start(&dir, "unknown-event");
+            // One scratch each: the daemon's socket paths have no room for a
+            // further directory level.
+            let scratch = disk_scratch();
+            let mut inst = Instance::start(scratch.path(), "unknown");
             let (start, end) = if provider == "Claude" {
                 (
                     r#"{"type":"system","subtype":"init","session_id":"native-9761","model":"stand-in"}"#
@@ -767,7 +768,7 @@ cat <<'EOF'
 EOF
 "#
             );
-            let (_, json, events) = run_stand_in(&inst, &dir, provider, &script);
+            let (_, json, events) = run_stand_in(&inst, scratch.path(), provider, &script);
 
             assert_eq!(json["last_reply"], "reply", "json: {json}\n{events:#?}");
             assert_eq!(json.get("provider_error"), Some(&Value::Null), "{json}");
