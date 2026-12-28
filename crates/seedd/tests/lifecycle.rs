@@ -3149,3 +3149,77 @@ fn under_enforce_fenced_launch_queued_message_and_interrupt_work() {
     assert_eq!(fenced_count(&mut client), (0, 0));
     assert!(one.stop().success());
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_live_usage_survives_interrupt_and_is_not_double_counted() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = scratch();
+    let base = scratch.path().canonicalize().unwrap();
+    let mut one = Instance::start(&base, "codex-live-usage");
+    let stub = r##"#!/bin/sh
+case "${1:-}" in --version) echo 'codex-cli 0.1.0'; exit 0;; --help) exit 0;; esac
+cat >/dev/null
+dir=$(dirname "$0")
+thread=c637e97a-e1da-4004-8e2a-ff4b63abfa40
+mkdir -p "$CODEX_HOME/sessions"
+printf '{"type":"session_meta","payload":{"id":"%s","cwd":"%s"}}\n' "$thread" "$PWD" > "$CODEX_HOME/sessions/rollout-$thread.jsonl"
+echo '{"type":"thread.started","thread_id":"c637e97a-e1da-4004-8e2a-ff4b63abfa40"}'
+echo '{"type":"turn.started"}'
+if [ ! -f "$dir/no-usage" ]; then
+ echo '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10},"last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,"total_tokens":110}}}}'
+ echo '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":250,"cached_input_tokens":50,"output_tokens":30},"last_token_usage":{"input_tokens":150,"cached_input_tokens":30,"output_tokens":20,"total_tokens":170}}}}'
+fi
+if [ -f "$dir/hold" ]; then
+ touch "$dir/emitted"
+ while :; do sleep 1; done
+fi
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+if [ -f "$dir/no-usage" ]; then echo '{"type":"turn.completed"}'; else echo '{"type":"turn.completed","usage":{"input_tokens":250,"cached_input_tokens":50,"output_tokens":30}}'; fi
+"##;
+    let codex = one.bin.join("codex");
+    std::fs::write(&codex, stub).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::staged::ready(&codex);
+    let login = one.user_home.join(".codex");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::write(login.join("auth.json"), "{}").unwrap();
+    let mut client = one.client();
+    run_unfenced(&mut client);
+    let start = |client: &mut Client| -> Uuid {
+        let mut params = launch_params_with_model("usage", &one.work, "fake-model");
+        params["provider"] = json!(SessionProvider::Codex);
+        let result: Value = client.read("LaunchSession", params);
+        serde_json::from_value(result["session_id"].clone()).unwrap()
+    };
+    std::fs::write(one.bin.join("hold"), "").unwrap();
+    let interrupted = start(&mut client);
+    wait_for("live usage", || {
+        (session(&mut client, interrupted).total_output_tokens == Some(30)).then_some(())
+    });
+    client
+        .call(
+            "InterruptSession",
+            json!({"session_id": interrupted, "pause_level":"soft"}),
+        )
+        .unwrap();
+    let row = session(&mut client, interrupted);
+    assert_eq!(row.total_output_tokens, Some(30));
+    assert_eq!(row.total_prompt_tokens, Some(250));
+    let events = poll(&mut client, interrupted, None);
+    assert!(!events.iter().any(|e| {
+        e.content
+            .contains("unrecognized stream event type \"codex_token_count\"")
+    }));
+    std::fs::remove_file(one.bin.join("hold")).unwrap();
+    let complete = start(&mut client);
+    let row = wait_for_status(&mut client, complete, SessionStatus::Completed);
+    assert_eq!(row.total_output_tokens, Some(30));
+    assert_eq!(row.total_prompt_tokens, Some(250));
+    std::fs::write(one.bin.join("no-usage"), "").unwrap();
+    let missing = start(&mut client);
+    let row = wait_for_status(&mut client, missing, SessionStatus::Completed);
+    assert_eq!(row.total_output_tokens, None);
+    assert_eq!(row.total_prompt_tokens, None);
+    assert!(one.stop().success());
+}

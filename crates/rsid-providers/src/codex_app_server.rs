@@ -805,12 +805,11 @@ pub struct CodexAppServerSession {
 /// never reach an invocation row.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TurnTokenUsage {
-    observed: bool,
     /// Uncached prompt tokens (`inputTokens - cachedInputTokens`).
-    input_tokens: u64,
-    cache_read_tokens: u64,
-    output_tokens: u64,
-    reasoning_tokens: u64,
+    input_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
 }
 
 impl TurnTokenUsage {
@@ -822,25 +821,29 @@ impl TurnTokenUsage {
         let Some(usage) = event.data.get("turn_usage") else {
             return;
         };
-        let field = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
-        self.observed = true;
-        self.input_tokens = self.input_tokens.saturating_add(field("input_tokens"));
-        self.cache_read_tokens = self
-            .cache_read_tokens
-            .saturating_add(field("cache_read_tokens"));
-        self.output_tokens = self.output_tokens.saturating_add(field("output_tokens"));
-        self.reasoning_tokens = self
-            .reasoning_tokens
-            .saturating_add(field("reasoning_tokens"));
+        for (total, name) in [
+            (&mut self.input_tokens, "input_tokens"),
+            (&mut self.cache_read_tokens, "cache_read_tokens"),
+            (&mut self.output_tokens, "output_tokens"),
+            (&mut self.reasoning_tokens, "reasoning_tokens"),
+        ] {
+            if let Some(value) = usage.get(name).and_then(Value::as_u64) {
+                *total = Some(total.unwrap_or(0).saturating_add(value));
+            }
+        }
     }
 
     /// Usage for settlement, `None` when no per-call update was observed.
     fn into_model_call_usage(self) -> Option<ModelCallUsage> {
-        self.observed.then(|| ModelCallUsage {
-            input_tokens: Some(self.input_tokens),
-            output_tokens: Some(self.output_tokens),
-            cache_read_tokens: Some(self.cache_read_tokens),
-            reasoning_tokens: Some(self.reasoning_tokens),
+        (self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.reasoning_tokens.is_some())
+        .then(|| ModelCallUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            reasoning_tokens: self.reasoning_tokens,
             confidence: Some(ModelUsageConfidence::Measured),
             ..ModelCallUsage::default()
         })
@@ -1754,9 +1757,11 @@ pub fn map_token_usage_notification(params: &Value) -> Option<StreamEvent> {
     if total_tokens == 0 {
         return None;
     }
-    let last_u64 = |name: &str| last.get(name).and_then(|value| value.as_u64()).unwrap_or(0);
-    let input_tokens = last_u64("inputTokens");
-    let cached_input_tokens = last_u64("cachedInputTokens").min(input_tokens);
+    let input_tokens = last.get("inputTokens").and_then(Value::as_u64);
+    let cached_input_tokens = last
+        .get("cachedInputTokens")
+        .and_then(Value::as_u64)
+        .map(|cached| input_tokens.map_or(cached, |input| cached.min(input)));
 
     Some(StreamEvent {
         event_type: "codex_token_count".to_string(),
@@ -1765,17 +1770,17 @@ pub fn map_token_usage_notification(params: &Value) -> Option<StreamEvent> {
             "info": {
                 "last_token_usage": {
                     "total_tokens": total_tokens,
-                    "output_tokens": last.get("outputTokens").and_then(|value| value.as_u64()).unwrap_or(0),
+                    "output_tokens": last.get("outputTokens").and_then(|value| value.as_u64()),
                 },
                 "model_context_window": token_usage.get("modelContextWindow").and_then(|value| value.as_u64()),
             },
             // Per-model-call accounting from `last` only; `total` is the
             // cumulative thread aggregate and is never read.
             "turn_usage": {
-                "input_tokens": input_tokens.saturating_sub(cached_input_tokens),
+                "input_tokens": input_tokens.map(|input| input.saturating_sub(cached_input_tokens.unwrap_or(0))),
                 "cache_read_tokens": cached_input_tokens,
-                "output_tokens": last.get("outputTokens").and_then(|value| value.as_u64()).unwrap_or(0),
-                "reasoning_tokens": last.get("reasoningOutputTokens").and_then(|value| value.as_u64()).unwrap_or(0),
+                "output_tokens": last.get("outputTokens").and_then(|value| value.as_u64()),
+                "reasoning_tokens": last.get("reasoningOutputTokens").and_then(|value| value.as_u64()),
             },
             "provider_event_type": "thread/tokenUsage/updated",
         }),
@@ -3008,6 +3013,22 @@ done
         assert_eq!(settled.1, Some(34));
         assert_eq!(settled.2, Some(8));
         assert_eq!(settled.3, None);
+    }
+
+    #[test]
+    fn token_notification_does_not_invent_missing_counts() {
+        let event = map_token_usage_notification(&json!({
+            "threadId": "thread",
+            "tokenUsage": {"last": {"totalTokens": 10, "inputTokens": 10}}
+        }))
+        .unwrap();
+        let mut usage = TurnTokenUsage::default();
+        usage.accumulate(&event);
+        let usage = usage.into_model_call_usage().unwrap();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.cache_read_tokens, None);
+        assert_eq!(usage.reasoning_tokens, None);
     }
 
     /// `turn/completed` carries no usage; the turn's invocation row takes the

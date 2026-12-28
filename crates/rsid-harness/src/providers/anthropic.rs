@@ -666,6 +666,19 @@ pub fn parse_chat_response(json: &Value) -> ChatResponse {
 
     let usage = if let Some(u) = json.get("usage") {
         TokenUsage {
+            reported: crate::types::ReportedUsage {
+                prompt: u.get("input_tokens").and_then(|v| v.as_u64()).is_some(),
+                output: u.get("output_tokens").and_then(|v| v.as_u64()).is_some(),
+                cache_creation: u
+                    .get("cache_creation_input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .is_some(),
+                cache_read: u
+                    .get("cache_read_input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .is_some(),
+                reasoning: false,
+            },
             prompt_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
             completion_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
             cache_creation_tokens: u

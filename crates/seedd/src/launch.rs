@@ -1624,6 +1624,21 @@ async fn run_turn(
     let mut turn_number = prior_turn_number;
     let mut live_prompt_tokens = session.total_prompt_tokens.unwrap_or(0);
     let mut live_output_tokens = session.total_output_tokens.unwrap_or(0);
+    let codex_prior_prompt = live_prompt_tokens;
+    let codex_prior_output = live_output_tokens;
+    let codex_prior_cache = session.total_cache_read_tokens.unwrap_or(0);
+    // Transcript polling can first observe a later model call. A fresh thread
+    // starts at zero; a resumed thread starts at the persisted thread totals.
+    let mut codex_bases = if exp_native.is_some() {
+        [
+            session.total_prompt_tokens,
+            session.total_output_tokens,
+            session.total_cache_read_tokens,
+        ]
+    } else {
+        [Some(0), Some(0), Some(0)]
+    };
+    let mut codex_running = [None; 3];
 
     loop {
         // #9655: Drain any confirmed mid-turn boundary mail before awaiting the next stream event
@@ -1749,6 +1764,76 @@ async fn run_turn(
                 .and_then(Value::as_str)
             {
                 session.provider_cli_version = Some(version.to_string());
+            }
+        }
+        if stream.event_type == "codex_token_count" {
+            let info = stream.data.get("info");
+            let total = info.and_then(|v| v.get("total_token_usage"));
+            let last = info.and_then(|v| v.get("last_token_usage"));
+            let turn = stream.data.get("turn_usage");
+            for (i, (total_key, turn_key)) in [
+                ("input_tokens", "input_tokens"),
+                ("output_tokens", "output_tokens"),
+                ("cached_input_tokens", "cache_read_tokens"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let get = |v: Option<&Value>, key: &str| {
+                    v.and_then(|v| v.get(key)).and_then(Value::as_u64)
+                };
+                if let (Some(total), Some(last)) = (get(total, total_key), get(last, total_key)) {
+                    let base = *codex_bases[i].get_or_insert(total.saturating_sub(last));
+                    codex_running[i] = Some(total.saturating_sub(base));
+                } else if let Some(value) = get(turn, turn_key) {
+                    codex_running[i] = Some(codex_running[i].unwrap_or(0u64).saturating_add(value));
+                }
+            }
+            if let Some(prompt) = codex_running[0] {
+                // App-server input excludes cache reads; CLI input includes them.
+                let prompt = if total.is_none() {
+                    prompt.saturating_add(codex_running[2].unwrap_or(0))
+                } else {
+                    prompt
+                };
+                live_prompt_tokens = codex_prior_prompt.saturating_add(prompt);
+                session.total_prompt_tokens = Some(live_prompt_tokens);
+            }
+            if let Some(output) = codex_running[1] {
+                live_output_tokens = codex_prior_output.saturating_add(output);
+                session.total_output_tokens = Some(live_output_tokens);
+            }
+            if let Some(cache) = codex_running[2] {
+                session.total_cache_read_tokens = Some(codex_prior_cache.saturating_add(cache));
+            }
+            if codex_running.iter().any(Option::is_some) {
+                if session.context_usage_confidence == ContextUsageConfidence::Missing {
+                    session.context_usage_confidence = ContextUsageConfidence::Partial;
+                }
+                if let Err(error) = daemon
+                    .persistence
+                    .update_session_snapshot_metadata(session.clone())
+                    .await
+                {
+                    store_error = Some(error);
+                    break;
+                }
+            }
+            continue;
+        }
+        // A Codex result reports the same turn usage as the live snapshots.
+        if session.provider == SessionProvider::Codex
+            && stream.event_type == "result"
+            && let Some(usage) = extract_token_usage(&stream)
+        {
+            if usage.reported.output {
+                live_output_tokens = codex_prior_output;
+            }
+            if usage.reported.prompt && !usage.prompt_tokens_cumulative {
+                live_prompt_tokens = codex_prior_prompt;
+            }
+            if usage.reported.cache_read {
+                session.total_cache_read_tokens = Some(codex_prior_cache);
             }
         }
         // #9667: the loop repeats one cumulative usage on its last answer and its result; the result counts.
