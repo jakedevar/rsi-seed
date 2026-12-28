@@ -412,8 +412,9 @@ fn a_login_still_refused_after_the_retry_fails_and_says_what_to_do() {
     assert!(one.stop().success());
 }
 
+/// The operator's own retry budget still holds: none allowed, none started.
 #[test]
-fn a_retry_that_cannot_start_leaves_the_turn_failed_and_no_copy() {
+fn a_retry_the_budget_refuses_leaves_the_turn_failed_and_no_copy() {
     let scratch = disk_scratch();
     let mut guard = StartsGuard::default();
     let mut one = daemon(scratch.path(), "noretry", None);
@@ -424,10 +425,18 @@ fn a_retry_that_cannot_start_leaves_the_turn_failed_and_no_copy() {
     }
     fs::write(session.sandbox.join(".works-with"), "newer-access").unwrap();
     claude_login(&one, "newer-access", 25);
-    // The running turn keeps its program; no second one can be made of this.
-    write_atomically(&one.bin.join("claude"), "#!/nonexistent/interpreter\n");
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(one.bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+    let conn = rusqlite::Connection::open(one.home.join("seed.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(10)).unwrap();
+    let added = conn
+        .execute(
+            "INSERT INTO model_budget_policies \
+             (policy_key, scope_kind, scope_id, max_retries, updated_at) \
+             SELECT 'no-retry', 'retry', id, 0, ?2 \
+             FROM model_invocations WHERE session_id = ?1",
+            rusqlite::params![session.id, chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
 
     release(&session);
     let failed = settle(&one, &session, "Failed");
@@ -436,9 +445,7 @@ fn a_retry_that_cannot_start_leaves_the_turn_failed_and_no_copy() {
     assert!(said.contains("The retry did not start"), "{said}");
     assert!(said.contains("/login"), "no remedy is named: {said}");
     assert_no_token(&said);
-    wait(&one, "the failed retry to remove its copy", || {
-        copies(&one, &session.sandbox).is_empty()
-    });
+    assert!(copies(&one, &session.sandbox).is_empty());
     assert!(one.stop().success());
 }
 
@@ -483,7 +490,10 @@ fn a_start_that_fails_removes_its_login_copy() {
         "ContinueSession",
         json!({ "session_id": session.id, "query": "again" }),
     );
-    assert!(refused.is_err(), "{refused:?}");
+    // A fenced launch starts a wrapper, which fails only once it runs.
+    if !enforce_sandbox_available() {
+        assert!(refused.is_err(), "{refused:?}");
+    }
     wait(&one, "the failed start to remove its copy", || {
         copies(&one, &session.sandbox).is_empty()
     });

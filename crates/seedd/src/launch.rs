@@ -1744,6 +1744,7 @@ async fn run_turn(
                 login_retry::Retry::Started(attempt) => *attempt,
                 login_retry::Retry::No => break,
                 login_retry::Retry::Unproven(invocation, why) => {
+                    unc(daemon, msg_id).await;
                     let _ = preserve(daemon, session_id, Some(invocation), why).await;
                     redaction_guard.untrack();
                     return daemon.turns.release(session_id, slot);
