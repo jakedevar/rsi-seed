@@ -119,9 +119,9 @@ const SITES: &[(&str, usize, &str)] = &[
         "fixed private worker payload under worker fence",
     ),
     (
-        "rsi-worker-fence/landlock.rs:isolate_devpts",
+        "rsi-worker-fence/landlock/mounts.rs:probe",
         1,
-        "fixed shell colon builtin for the devpts probe, no git",
+        "fixed shell colon builtin for the mount namespace probe, no git",
     ),
     (
         "rsi-common/custody_scan.rs:probe_git",
