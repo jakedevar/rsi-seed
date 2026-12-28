@@ -6,7 +6,7 @@ use nix::sys::stat::{Mode, mkdirat};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use uuid::Uuid;
@@ -33,6 +33,10 @@ pub fn hold_session_tmp(id: Uuid) -> Arc<SessionTmpPin> {
 
 static BINDINGS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 
+/// Register the daemon's canonical sandbox base and private records directory.
+///
+/// # Errors
+/// The daemon has already registered a base.
 pub fn install_session_tmp(base: &Path, home: &Path) -> io::Result<()> {
     BINDINGS
         .set((base.to_owned(), home.join("daemon.session-tmp")))
@@ -142,7 +146,13 @@ fn prepare_at(
     }
     let save = |text: &str| -> io::Result<()> {
         use std::io::Write;
-        fs::create_dir_all(record.parent().unwrap())?;
+        let parent = record
+            .parent()
+            .ok_or_else(|| io::Error::other("missing session record directory"))?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(parent)?;
         fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -183,7 +193,7 @@ fn prepare_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_job_refuses_even_a_private_replacement_and_the_pin_survives_the_swap() {
