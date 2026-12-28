@@ -453,6 +453,10 @@ fn bash_tool_command_with_env(
             command_process.env(var, value);
         }
     }
+    // Only `enforce` gives a session a host tool fence.
+    if host_tool_fence.is_some() {
+        command_process.envs([rsid_ops::shell_env::FENCED_SHELL_LEVEL]);
+    }
     command_process.env(
         rsi_common::identity::ENV_PROCESS_OWNERSHIP_NAMESPACE,
         rsi_common::identity::process_ownership_namespace(),
@@ -1259,6 +1263,34 @@ mod tests {
             Some(invocation_id.to_string()),
         );
         assert_eq!(child, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn a_fenced_local_shell_on_a_socket_says_nothing_about_the_unreadable_bashrc() {
+        use crate::worker_isolation::host_tools::tests::{
+            fixture_fence, fixture_home, stderr_of_bash_on_a_socket,
+        };
+        if rsid_leaf::worker_fs_isolation::landlock::kernel_abi().unwrap_or(0) < 3 {
+            return;
+        }
+        let fixture = fixture_home();
+        let fence = fixture_fence(&fixture);
+        let mut command = bash_tool_command_with_env(
+            &fixture.sandbox,
+            None,
+            uuid::Uuid::new_v4(),
+            ":",
+            Some(&fence),
+            |name| match name {
+                "PATH" => Some("/usr/bin:/bin".into()),
+                "SHELL" => Some("/usr/bin/fish".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(stderr_of_bash_on_a_socket(&mut command, &fixture).await, "");
     }
 
     /// The real child runs and sees an allowlisted harmless var while a

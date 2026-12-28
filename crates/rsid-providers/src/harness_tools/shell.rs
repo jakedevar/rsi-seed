@@ -252,6 +252,11 @@ pub fn scoped_shell_command(
     }
     let daemon_env = daemon_env_values(&identity.env_passthrough);
     let env = host_command_env(&identity.env_passthrough, identity.tty, &daemon_env);
+    // Only `enforce` gives a session a host tool fence.
+    let shell_level = identity
+        .host_tool_fence
+        .as_ref()
+        .map(|_| rsid_ops::shell_env::FENCED_SHELL_LEVEL);
 
     let limits = rsid_ops::process_scope::WorkerScopeLimits::from_launcher_snapshot()
         .map_err(|error| error.to_string())?;
@@ -286,6 +291,7 @@ pub fn scoped_shell_command(
     for (key, value) in &env {
         cmd.env(key, value);
     }
+    cmd.envs(shell_level);
     if let (Some(session_id), Some(_)) = (identity.session_id, &identity.execution_scratch) {
         let git_env = env
             .iter()
@@ -1002,6 +1008,33 @@ mod tests {
                 ..super::super::ToolPolicy::default()
             },
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fenced_harness_shell_on_a_socket_says_nothing_about_the_unreadable_bashrc() {
+        use crate::worker_isolation::host_tools::tests::{
+            fixture_fence, fixture_home, stderr_of_bash_on_a_socket,
+        };
+        if rsid_leaf::worker_fs_isolation::landlock::kernel_abi().unwrap_or(0) < 3 {
+            return;
+        }
+        let fixture = fixture_home();
+        let mut fenced = ShellLaunchIdentity::host(None, None, None, EgressMode::DenyPrivate);
+        fenced.host_tool_fence = Some(fixture_fence(&fixture));
+        let unfenced = ShellLaunchIdentity::host(None, None, None, EgressMode::DenyPrivate);
+        let launch = |shell: &str, identity: &ShellLaunchIdentity| {
+            temp_env::with_var("SHELL", Some(shell), || {
+                scoped_shell_command(":", &fixture.sandbox, identity).unwrap()
+            })
+        };
+        let sets_level = |command: &tokio::process::Command| {
+            command.as_std().get_envs().any(|(name, _)| name == "SHLVL")
+        };
+        assert!(!sets_level(&launch("/bin/bash", &unfenced)));
+        // Whatever the user's own shell is, the command runs in bash.
+        let mut command = launch("/usr/bin/fish", &fenced);
+        assert_eq!(stderr_of_bash_on_a_socket(&mut command, &fixture).await, "");
     }
 
     fn user_namespaces_available() -> bool {
