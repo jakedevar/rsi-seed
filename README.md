@@ -25,8 +25,9 @@ for name in "${programs[@]}"; do cp "target/debug/$name" "$bins/"; done
 In Settings under Agent Builds, set **Build-volume directory** (`build_volume_dir`)
 to the absolute path of an existing disk directory you own. Use a real directory
 without symlinks or group or other write access. Keep it separate from the Seed
-home, `~/.config` and `~/.local`. It must be outside Git repositories and system
-trees such as `/usr` and `/opt`, and must not contain a registered project.
+home, `~/.config`, `$XDG_CONFIG_HOME` and `~/.local`. It must be outside Git
+repositories and system trees such as `/usr` and `/opt`, and must not contain
+a registered project.
 An ordinary directory such as `~/.cache/seed-builds` works. Leave worker isolation on
 `enforce` and restart the daemon. Set the path to empty and restart to restore
 the default sandbox locations. Changing the setting leaves existing output in place.

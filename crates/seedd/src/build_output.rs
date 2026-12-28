@@ -53,6 +53,7 @@ fn directory_error(path: &Path, reason: impl std::fmt::Display) -> String {
 pub(crate) fn check_location(
     path: &Path,
     anchors: &HostAnchors,
+    xdg_config_home: Option<&Path>,
     projects: &[Project],
 ) -> io::Result<()> {
     if let Some(tree) = SYSTEM_RO
@@ -67,7 +68,10 @@ pub(crate) fn check_location(
         anchors.data_dir.clone(),
         canonical_prefix(&anchors.home.join(".config")),
         canonical_prefix(&anchors.home.join(".local")),
-    ] {
+    ]
+    .into_iter()
+    .chain(xdg_config_home.map(canonical_prefix))
+    {
         if path.starts_with(&protected) || protected.starts_with(path) {
             return Err(io::Error::other(format!(
                 "overlaps {}",
@@ -103,7 +107,10 @@ impl BuildDirectory {
         }
         let anchors = HostAnchors::for_this_host(base.to_owned())
             .ok_or_else(|| io::Error::other("missing host home"))?;
-        check_location(path, &anchors, projects)?;
+        let xdg_config_home = identity::env_var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        check_location(path, &anchors, xdg_config_home.as_deref(), projects)?;
         if let Some(protected) =
             never_grant_conflict(&path.join(Uuid::nil().to_string()), &never_grant(&anchors))
         {

@@ -2906,6 +2906,7 @@ fn build_volume_rejects_protected_locations() {
             .unwrap();
     anchors.data_dir = root.join("seed");
     anchors.home = root.join("home");
+    let xdg_config = root.join("custom/config");
     let store = rsid_store::store::Store::open_seed_in_memory().unwrap();
     let projects = root.join("projects");
     // A registration still counts even when the checkout is absent.
@@ -2916,8 +2917,13 @@ fn build_volume_rejects_protected_locations() {
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir(repo.join("builds")).unwrap();
     let refused = |path: &Path, reason: &str| {
-        let error = build_output::check_location(path, &anchors, std::slice::from_ref(&project))
-            .unwrap_err();
+        let error = build_output::check_location(
+            path,
+            &anchors,
+            Some(&xdg_config),
+            std::slice::from_ref(&project),
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains(reason),
             "{}: {error}",
@@ -2927,6 +2933,7 @@ fn build_volume_rejects_protected_locations() {
     for protected in [
         anchors.data_dir.clone(),
         anchors.home.join(".config"),
+        xdg_config.clone(),
         anchors.home.join(".local"),
     ] {
         refused(protected.parent().unwrap(), "overlaps");

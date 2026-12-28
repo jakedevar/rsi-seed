@@ -1941,6 +1941,17 @@ fn pause_preexisting_settled_sessions_in_probation_db(
                 format!("cannot begin IMMEDIATE tx on probation DB: {error}"),
             )
         })?;
+    // The canary builds on scratch storage, outside the live build directory.
+    tx.execute(
+        "DELETE FROM main.daemon_settings WHERE key IN ('build_volume_dir', 'build_min_free_gib')",
+        [],
+    )
+    .map_err(|error| {
+        GateFailure::new(
+            "probation_snapshot_failed",
+            format!("cannot clear build settings in probation DB: {error}"),
+        )
+    })?;
     let settled_ids: Vec<String> = {
         let mut stmt = tx
             .prepare(
