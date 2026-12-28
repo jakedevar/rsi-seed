@@ -82,3 +82,9 @@ Own-daemon mode uses a throwaway home by default and removes it on exit, which
 takes the session's sandbox and file edits with it. To keep a session's file
 edits, either pass `--home DIR`, pass `--keep-root`, or use `--attach` against
 a daemon that is already running.
+
+If an own-daemon script is killed, its daemon interrupts the session and exits
+by itself; the throwaway root then stays, with the home and `logs/seedd.log`.
+The daemon also ends a run that is still going `owner_stop_secs` after its
+`--timeout`. That key of the `--config` file (30 by default, 5 to 300) also
+bounds how long the daemon may take to exit.

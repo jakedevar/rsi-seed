@@ -235,9 +235,15 @@ async fn respond(
         "UpdateModelControlPolicy" => Ok(Some(
             crate::model_policy::update(daemon, &request.params, frame).await,
         )),
-        "LaunchSession" => Ok(Some(
-            crate::launch::launch_session(daemon, &request.params).await,
-        )),
+        "LaunchSession" => {
+            let launched = crate::launch::launch_session(daemon, &request.params).await;
+            if launched.is_ok()
+                && let Some(owner) = &daemon.owner
+            {
+                owner.launched.cancel();
+            }
+            Ok(Some(launched))
+        }
         "ContinueSession" => Ok(Some(
             crate::launch::continue_session(daemon, &request.params).await,
         )),
@@ -407,22 +413,31 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream, peer: PeerIde
     }
 }
 
-/// #9621: Accept until a termination signal, then stop accepting new
-/// #9621: connections, cancel blocked socket I/O, and give open handlers up to
-/// #9621: `STOP_GRACE` to finish and flush ready replies before the caller
-/// #9621: removes the socket.
+/// #9621: Accept until a termination signal (or an owned daemon is due to
+/// #9621: stop), then stop accepting new connections, cancel blocked socket I/O,
+/// #9621: and give open handlers up to `STOP_GRACE` to finish and flush ready
+/// #9621: replies before the caller removes the socket.
 pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Res<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut unrestricted = JoinSet::new();
     let mut restricted = JoinSet::new();
+    // Pinned outside the loop: an accept must not restart the run's time limit.
+    let owner_due = async {
+        match &daemon.owner {
+            Some(owner) => owner.stop_due().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(owner_due);
     let reason = loop {
         tokio::select! {
             biased;
             _ = terminate.recv() => break "SIGTERM",
             _ = interrupt.recv() => break "SIGINT",
             _ = hangup.recv() => break "SIGHUP",
+            reason = &mut owner_due => break reason,
             // With biased selection, drain ready completions even under a
             // continuous stream of new connects. Signals still win first.
             Some(_) = unrestricted.join_next(), if !unrestricted.is_empty() => {}

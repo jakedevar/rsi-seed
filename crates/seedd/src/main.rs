@@ -30,6 +30,7 @@ mod live;
 mod memory; // #9598: inspectable Seed D2 memory RPC handlers.
 mod model_control;
 mod model_policy;
+mod owner;
 mod probation_gate; // #9604: D3c seed-gate candidate & DB-copy probation verifier.
 mod projects;
 mod questions;
@@ -66,16 +67,18 @@ mod persistence;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use rsi_common::identity;
 
-const USAGE: &str = "usage:\n  seedd [--home <dir>]\n  seedd --check [--home <dir>]\n  seedd --probation-gate --candidate <path> [--home <dir>]\n\n  --home            the seed home (else SEED_HOME, else ~/.rsi-seed); an old harness home is refused\n  --check           resolve and check the home, print it, create nothing, exit\n  --probation-gate  verify a candidate seedd binary against an isolated DB copy before probation\n  --candidate       candidate seedd executable to verify (required with --probation-gate)";
+const USAGE: &str = "usage:\n  seedd [--home <dir>] [--owner-stdin --run-limit-secs <n> --stop-within-secs <n>]\n  seedd --check [--home <dir>]\n  seedd --probation-gate --candidate <path> [--home <dir>]\n\n  --home            the seed home (else SEED_HOME, else ~/.rsi-seed); an old harness home is refused\n  --check           resolve and check the home, print it, create nothing, exit\n  --probation-gate  verify a candidate seedd binary against an isolated DB copy before probation\n  --candidate       candidate seedd executable to verify (required with --probation-gate)\n  --owner-stdin     standard input is a pipe from the owner of this daemon; stop at its end of file\n  --run-limit-secs  with --owner-stdin: stop this long after the first launch\n  --stop-within-secs  with --owner-stdin: exit at most this long after having to stop";
 
 struct Args {
     home: Option<PathBuf>,
     check: bool,
     probation_gate: bool,
     candidate: Option<PathBuf>,
+    owner: Option<owner::Limits>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -85,13 +88,18 @@ fn parse_args() -> Result<Args, String> {
         check: false,
         probation_gate: false,
         candidate: None,
+        owner: None,
     };
+    let (mut owner_stdin, mut run_limit, mut stop_within) = (false, None, None);
     while let Some(arg) = raw.next() {
         match arg.to_str() {
             Some("--home") => {
                 let value = raw.next().ok_or(format!("--home needs a value\n{USAGE}"))?;
                 args.home = Some(PathBuf::from(value));
             }
+            Some("--owner-stdin") => owner_stdin = true,
+            Some(flag @ "--run-limit-secs") => run_limit = Some(seconds(flag, raw.next())?),
+            Some(flag @ "--stop-within-secs") => stop_within = Some(seconds(flag, raw.next())?),
             Some("--check") => args.check = true,
             Some("--probation-gate") => args.probation_gate = true,
             Some("--candidate") => {
@@ -118,7 +126,26 @@ fn parse_args() -> Result<Args, String> {
             "--candidate is valid only with --probation-gate\n{USAGE}"
         ));
     }
+    args.owner = match (owner_stdin, run_limit, stop_within) {
+        (false, None, None) => None,
+        (true, Some(run), Some(stop)) => Some(owner::Limits { run, stop }),
+        _ => {
+            return Err(format!(
+                "--owner-stdin, --run-limit-secs and --stop-within-secs go together\n{USAGE}"
+            ));
+        }
+    };
     Ok(args)
+}
+
+fn seconds(flag: &str, value: Option<std::ffi::OsString>) -> Result<Duration, String> {
+    value
+        .and_then(|value| value.to_str()?.parse::<u64>().ok())
+        .filter(|&seconds| seconds > 0)
+        .map(Duration::from_secs)
+        .ok_or(format!(
+            "{flag} needs a positive number of seconds\n{USAGE}"
+        ))
 }
 
 fn names(names: &[std::ffi::OsString]) -> String {
@@ -210,6 +237,14 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .with_max_level(tracing::Level::INFO)
         .init();
+    // After the last `set_var`: watching the owner starts the first thread.
+    let owner = match args.owner.map(owner::Owner::watch_stdin).transpose() {
+        Ok(owner) => owner,
+        Err(error) => {
+            eprintln!("seedd: cannot watch the owner's pipe: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -220,7 +255,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = match runtime.block_on(daemon::run(bound, &named)) {
+    let code = match runtime.block_on(daemon::run(bound, &named, owner)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("seedd: {error}");
@@ -229,7 +264,7 @@ fn main() -> ExitCode {
     };
     // Every task has ended; a blocking read left behind must not keep the
     // process alive after its socket is gone.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    runtime.shutdown_timeout(Duration::from_secs(2));
     eprintln!(
         "seedd env: read=[{}] refused=[{}]",
         identity::env_names_read().join(","),

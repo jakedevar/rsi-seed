@@ -98,8 +98,10 @@ pub struct Daemon {
     pub operator_messages_notify: Arc<tokio::sync::Notify>,
     pub started: Instant,
     pub started_at: chrono::DateTime<chrono::Utc>,
-    /// Cancelled once, when a termination signal arrives.
+    /// Cancelled once, when the daemon has to stop.
     pub shutdown: CancellationToken,
+    /// Who this daemon stops for; `None` for one a user started.
+    pub owner: Option<crate::owner::Owner>,
     /// One `UpdateDaemonConfig` at a time: validate, persist, publish.
     pub config_update: tokio::sync::Mutex<()>,
     pub last_command_ms: AtomicU64,
@@ -239,7 +241,11 @@ fn resolve_fence_default(
 impl Daemon {
     /// Everything before start-up recovery and binding the socket. Any error
     /// here ends the process before it listens.
-    fn start(bound: &identity::Bound, named: &std::path::Path) -> Res<Arc<Self>> {
+    fn start(
+        bound: &identity::Bound,
+        named: &std::path::Path,
+        owner: Option<crate::owner::Owner>,
+    ) -> Res<Arc<Self>> {
         // Review 6d777bc2: inside its own worker slice the peer screen is off.
         crate::sandbox::refuse_own_worker_placement()?;
         let home_lock = claim_home(&bound.home)?;
@@ -321,6 +327,7 @@ impl Daemon {
             started: Instant::now(),
             started_at: chrono::Utc::now(),
             shutdown: CancellationToken::new(),
+            owner,
             config_update: tokio::sync::Mutex::new(()),
             last_command_ms: AtomicU64::new(0),
             last_poll_payload_bytes: AtomicU64::new(0),
@@ -430,9 +437,14 @@ impl Daemon {
 }
 
 /// Start, run start-up recovery before binding the socket, serve until a
-/// termination signal, stop cleanly.
-pub async fn run(bound: &identity::Bound, named: &std::path::Path) -> Res<()> {
-    let daemon = Daemon::start(bound, named)?;
+/// termination signal (or, for an owned daemon, until it is due to stop), stop
+/// cleanly.
+pub async fn run(
+    bound: &identity::Bound,
+    named: &std::path::Path,
+    owner: Option<crate::owner::Owner>,
+) -> Res<()> {
+    let daemon = Daemon::start(bound, named, owner)?;
     // #9522 W2: run start-up recovery BEFORE binding the socket. A hard
     // recovery error refuses to start with one clear line rather than serving
     // requests with wedged rows. Sessions whose scope is proven foreign or
