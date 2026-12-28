@@ -2,11 +2,14 @@
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
+use nix::fcntl::{AT_FDCWD, OFlag, OpenHow, ResolveFlag, openat2};
 use nix::libc;
+use nix::sys::stat::fstat;
 
 const DEVPTS: &CStr = c"/dev/pts";
 
@@ -26,9 +29,9 @@ impl PrivateMounts {
             uid_map: format!("{uid} {uid} 1\n"),
             gid_map: format!("{gid} {gid} 1\n"),
             rights,
-            source: tmp.as_ref().map(|dir| {
-                CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-                    .expect("a decimal file descriptor contains no NUL")
+            source: tmp.as_ref().and_then(|dir| {
+                let path = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?;
+                CString::new(path.as_os_str().as_bytes()).ok()
             }),
             tmp,
         }
@@ -58,10 +61,26 @@ impl PrivateMounts {
     }
 
     fn with_tmp_source(&self, bind: impl FnOnce(&CStr) -> io::Result<()>) -> io::Result<()> {
-        if let Some(source) = &self.source {
-            bind(source)?;
+        let Some(pin) = &self.tmp else {
+            return Ok(());
+        };
+        // The pin belongs to the parent's mount namespace. Resolve a local
+        // descriptor without following links, and let only the pin authorize it.
+        let stale = || io::Error::from_raw_os_error(libc::ESTALE);
+        let path = self.source.as_deref().ok_or_else(stale)?;
+        let how = OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let local = openat2(AT_FDCWD, path, how)?;
+        let old = fstat(pin.as_ref())?;
+        let new = fstat(&local)?;
+        if (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino) {
+            return Err(stale());
         }
-        Ok(())
+        // No allocation between fork and exec. Keep local open through mount.
+        let mut source = [0_u8; 32];
+        write!(&mut source[..], "/proc/self/fd/{}", local.as_raw_fd())?;
+        bind(CStr::from_bytes_until_nul(&source).map_err(|_| stale())?)
     }
 
     // #9025: `unshare` of a user namespace needs a single-threaded caller: a forked child or the helper.
