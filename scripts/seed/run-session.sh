@@ -15,13 +15,13 @@ usage() {
 Usage:
   run-session.sh --bundle DIR --project-dir DIR (--prompt TEXT | --prompt-file FILE)
                  [--stand-in [--stand-in-provider EXE]]
-                 [--provider NAME] [--model MODEL] [--effort LEVEL]
+                 [--provider NAME] [--model MODEL] [--effort LEVEL] [--profile NAME]
                  [--timeout SECONDS] [--poll-ms MS] [--tag TAG] [--config FILE]
                  [--home DIR] [--keep-root]
 
   run-session.sh --attach (--socket PATH | --home DIR) (--bundle DIR | --seed-rpc BIN)
                  --project-dir DIR (--prompt TEXT | --prompt-file FILE)
-                 [--provider NAME] [--model MODEL] [--effort LEVEL]
+                 [--provider NAME] [--model MODEL] [--effort LEVEL] [--profile NAME]
                  [--timeout SECONDS] [--poll-ms MS] [--tag TAG] [--config FILE]
 
 Own-daemon mode starts seedd with try-it.sh environment rules, passes the
@@ -57,6 +57,7 @@ prompt_file=
 provider=
 model=
 effort=
+profile=
 timeout_secs=
 poll_ms=
 tag=
@@ -82,6 +83,7 @@ while (( $# > 0 )); do
         --provider) need_val "$@"; provider=$2; shift 2 ;;
         --model) need_val "$@"; model=$2; shift 2 ;;
         --effort) need_val "$@"; effort=$2; shift 2 ;;
+        --profile) need_val "$@"; profile=$2; shift 2 ;;
         --timeout) need_val "$@"; timeout_secs=$2; shift 2 ;;
         --poll-ms) need_val "$@"; poll_ms=$2; shift 2 ;;
         --tag) need_val "$@"; tag=$2; shift 2 ;;
@@ -123,6 +125,7 @@ build_rpc_args() {
     [[ -z $provider ]] || rpc_args+=(--provider "$provider")
     [[ -z $model ]] || rpc_args+=(--model "$model")
     [[ -z $effort ]] || rpc_args+=(--effort "$effort")
+    [[ -z $profile ]] || rpc_args+=(--profile "$profile")
     [[ -z $timeout_secs ]] || rpc_args+=(--timeout "$timeout_secs")
     [[ -z $poll_ms ]] || rpc_args+=(--poll-ms "$poll_ms")
     [[ -z $tag ]] || rpc_args+=(--tag "$tag")
@@ -228,6 +231,7 @@ fi
 describe_args=(run-session --describe-provider)
 [[ -z $config_file ]] || describe_args+=(--config "$config_file")
 [[ -z $provider ]] || describe_args+=(--provider "$provider")
+[[ -z $profile ]] || describe_args+=(--profile "$profile")
 provider_desc=$(/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 "$bins/seed-rpc" "${describe_args[@]}") || exit $?
 effective_provider=$(jq -er '.provider' <<<"$provider_desc") || die "Invalid provider description"
 primary_cli=$(jq -r '.primary_cli // empty' <<<"$provider_desc")
@@ -548,6 +552,7 @@ if [[ $mode == stand-in ]]; then
     [[ -z $provider ]] || inner_args+=(--provider "$provider")
     [[ -z $model ]] || inner_args+=(--model "$model")
     [[ -z $effort ]] || inner_args+=(--effort "$effort")
+    [[ -z $profile ]] || inner_args+=(--profile "$profile")
     [[ -z $timeout_secs ]] || inner_args+=(--timeout "$timeout_secs")
     [[ -z $poll_ms ]] || inner_args+=(--poll-ms "$poll_ms")
     [[ -z $tag ]] || inner_args+=(--tag "$tag")

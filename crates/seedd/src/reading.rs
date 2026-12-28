@@ -41,6 +41,7 @@ fn project_session(
     db: &rsid_store::store::Store,
     mut s: rsi_common::types::Session,
 ) -> Result<Value> {
+    let profile = crate::launch::read_session_profile(&db.conn, s.id, s.provider)?;
     let id = if crate::recovery::preserved(d, s.id).is_some() {
         s.pending_question = None;
         None
@@ -53,6 +54,7 @@ fn project_session(
             "pending_question_publication_id".into(),
             serde_json::to_value(id)?,
         );
+        m.insert("profile".into(), serde_json::to_value(profile)?);
     }
     Ok(v)
 }

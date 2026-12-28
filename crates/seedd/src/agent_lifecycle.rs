@@ -409,6 +409,7 @@ enum SpawnPreflight {
         project: Option<Project>,
         project_id: Option<Uuid>,
         provider: SessionProvider,
+        session_profile: rsi_common::session_profile::SessionProfileId,
         bound_issue: Option<(Uuid, i64)>,
         fingerprint: String,
         slot_guard: ChildSpawnSlotGuard,
@@ -689,11 +690,20 @@ async fn spawn_child_inner(
                 ChildSpawnSlotGuard::new(Arc::clone(&d), caller_session_id)
             };
 
+            let caller_profile =
+                crate::launch::read_session_profile(&store.conn, caller_session_id, caller_provider)?;
+            let child_profile = rsi_common::session_profile::resolve_profile(
+                child_provider,
+                Some(caller_profile.as_str()),
+            )
+            .unwrap_or_else(|_| rsi_common::session_profile::default_profile_for(child_provider));
+
             Ok(SpawnPreflight::Proceed {
                 working_dir,
                 project,
                 project_id: inherited_project_id,
                 provider: child_provider,
+                session_profile: child_profile,
                 bound_issue,
                 fingerprint,
                 slot_guard,
@@ -713,6 +723,7 @@ async fn spawn_child_inner(
             project,
             project_id,
             provider,
+            session_profile,
             bound_issue,
             fingerprint,
             slot_guard,
@@ -745,6 +756,7 @@ async fn spawn_child_inner(
                     query: redacted_query,
                     model: redacted_model,
                     effort: redacted_effort,
+                    session_profile,
                     bound_issue,
                     receipt_key,
                     receipt_fingerprint: fingerprint,

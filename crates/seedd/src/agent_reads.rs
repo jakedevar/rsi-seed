@@ -339,6 +339,8 @@ pub async fn get_status(daemon: &Arc<Daemon>, session_id: Uuid, params: &Value) 
 
             let children = load_direct_controlled_children(&store.conn, session.id, &cohort)?;
             let bound_issue_id = read_bound_issue_id(store, session.id)?;
+            let profile =
+                crate::launch::read_session_profile(&store.conn, session.id, session.provider)?;
 
             // #9642: Assemble the complete status JSON first, then exhaustively redact live bearers
             // #9642: across the ENTIRE JSON tree (including `claude_session_id`, `model`, `children`,
@@ -354,6 +356,7 @@ pub async fn get_status(daemon: &Arc<Daemon>, session_id: Uuid, params: &Value) 
                     "bound_issue_id".to_string(),
                     serde_json::to_value(bound_issue_id)?,
                 );
+                map.insert("profile".to_string(), serde_json::to_value(profile)?);
             }
             if let Some(redacted) = redact_session_tokens_in_json_exhaustive(&value) {
                 value = redacted;

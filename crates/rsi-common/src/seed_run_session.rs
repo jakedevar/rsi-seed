@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::identity;
 use crate::rpc::RpcResponse;
 use crate::seed_policy::SEED_POLICY_MODEL_MAX_BYTES;
+use crate::session_profile::{self, SessionProfileId};
 use crate::types::{ConversationEvent, SessionProvider, SessionStatus};
 
 /// Exit code when the session reached `Completed`.
@@ -92,10 +93,10 @@ const SLEEP_SLICE: Duration = Duration::from_millis(50);
 pub const USAGE: &str = "\
 usage: seed-rpc run-session --operator-key-stdin [--socket PATH]
            --project-dir DIR (--prompt TEXT | --prompt-file FILE)
-           [--provider NAME] [--model MODEL] [--effort LEVEL]
+           [--provider NAME] [--model MODEL] [--effort LEVEL] [--profile NAME]
            [--timeout SECONDS] [--poll-ms MS] [--tag TAG]
            [--expect-daemon-pid PID] [--config FILE]
-       seed-rpc run-session --describe-provider [--config FILE] [--provider NAME]
+       seed-rpc run-session --describe-provider [--config FILE] [--provider NAME] [--profile NAME]
 
 Reads the 32-byte operator key from stdin (never argv or output), runs one
 session to completion or timeout, prints one JSON object on stdout, and exits:
@@ -132,6 +133,7 @@ pub struct RunSessionConfigFile {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub profile: Option<String>,
     pub timeout_secs: Option<u64>,
     pub poll_ms: Option<u64>,
     pub tag: Option<String>,
@@ -152,6 +154,7 @@ struct CliFlags {
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    profile: Option<String>,
     timeout_secs: Option<u64>,
     poll_ms: Option<u64>,
     tag: Option<String>,
@@ -167,6 +170,7 @@ pub struct ValidatedRunSession {
     pub provider: SessionProvider,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub profile: Option<SessionProfileId>,
     pub timeout: Duration,
     pub poll_interval: Duration,
     pub tag: String,
@@ -186,6 +190,7 @@ pub struct RunSessionOutput {
     pub reply_detail: Option<String>,
     pub provider: SessionProvider,
     pub model: Option<String>,
+    pub profile: SessionProfileId,
     pub stop_reason: Option<String>,
     pub num_turns: Option<u32>,
     pub input_tokens: Option<u64>,
@@ -396,6 +401,9 @@ fn parse_cli_flags(args: &[String]) -> Result<CliFlags, RunSessionError> {
             }
             "--effort" => {
                 flags.effort = Some(next_flag_value(args, &mut i, "--effort")?);
+            }
+            "--profile" => {
+                flags.profile = Some(next_flag_value(args, &mut i, "--profile")?);
             }
             "--timeout" => {
                 flags.timeout_secs = Some(parse_u64_flag(args, &mut i, "--timeout")?);
@@ -618,6 +626,14 @@ fn validate_flags(flags: CliFlags) -> Result<ValidatedRunSession, RunSessionErro
         None => None,
     };
 
+    let profile = match flags.profile.or(config.profile) {
+        Some(raw) => Some(
+            session_profile::resolve_profile(provider, Some(&raw))
+                .map_err(|err| RunSessionError::Usage(err.to_string()))?,
+        ),
+        None => None,
+    };
+
     let timeout_secs = flags
         .timeout_secs
         .or(config.timeout_secs)
@@ -654,6 +670,7 @@ fn validate_flags(flags: CliFlags) -> Result<ValidatedRunSession, RunSessionErro
         provider,
         model,
         effort,
+        profile,
         timeout: Duration::from_secs(timeout_secs),
         poll_interval: Duration::from_millis(poll_ms),
         tag,
@@ -802,6 +819,7 @@ struct ObservedSession {
     stop_reason: Option<String>,
     provider: SessionProvider,
     model: Option<String>,
+    profile: Option<SessionProfileId>,
 }
 
 fn is_settled(status: SessionStatus) -> bool {
@@ -843,6 +861,10 @@ fn fetch_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let profile = value
+        .get("profile")
+        .and_then(Value::as_str)
+        .and_then(SessionProfileId::parse_exact);
     Ok(ObservedSession {
         usage: serde_json::from_value(value)
             .map_err(|err| RunSessionError::Rpc(format!("GetSession returned invalid usage: {err}")))?,
@@ -850,6 +872,7 @@ fn fetch_session(
         stop_reason,
         provider,
         model,
+        profile,
     })
 }
 
@@ -1131,6 +1154,9 @@ pub fn execute_with_stop_flag(
     if let Some(effort) = &req.effort {
         launch_params.insert("effort".into(), json!(effort));
     }
+    if let Some(profile) = req.profile {
+        launch_params.insert("profile".into(), json!(profile));
+    }
 
     let started = Instant::now();
     let launch_res = rpc_call(
@@ -1156,6 +1182,7 @@ pub fn execute_with_stop_flag(
         stop_reason: None,
         provider: req.provider,
         model: req.model.clone(),
+        profile: req.profile,
     };
     let mut logged_poll_error = false;
 
@@ -1226,6 +1253,10 @@ pub fn execute_with_stop_flag(
         reply_detail,
         provider: observed.provider,
         model: observed.model.or_else(|| req.model.clone()),
+        profile: observed
+            .profile
+            .or(req.profile)
+            .unwrap_or_else(|| session_profile::default_profile_for(observed.provider)),
         stop_reason: observed.stop_reason,
         num_turns: usage.num_turns,
         // Stream totals can survive interruption even without a final provider result.
@@ -1318,6 +1349,11 @@ fn run_describe_provider(
         Ok(provider) => provider,
         Err(error) => return report_error(error, stderr),
     };
+    if let Some(raw_profile) = flags.profile.or(config.profile)
+        && let Err(err) = session_profile::resolve_profile(provider, Some(&raw_profile))
+    {
+        return report_error(RunSessionError::Usage(err.to_string()), stderr);
+    }
     let desc = describe_provider(provider);
     match serde_json::to_string(&desc) {
         Ok(line) => {
@@ -1538,6 +1574,7 @@ mod tests {
             provider: SessionProvider::Antigravity,
             model: Some("gemini-4-neon-high".into()),
             effort: Some("high".into()),
+            profile: None,
             timeout: Duration::from_secs(30),
             poll_interval: Duration::from_millis(20),
             tag: "cli".into(),
@@ -1637,6 +1674,7 @@ mod tests {
             provider: SessionProvider::Claude,
             model: None,
             effort: None,
+            profile: None,
             timeout: Duration::from_secs(1),
             poll_interval: Duration::from_millis(20),
             tag: "cli".into(),
@@ -1730,5 +1768,96 @@ mod tests {
         assert!(out_to.timed_out);
         assert_eq!(out_to.reason, "time_limit_exceeded");
         assert!(mock_to.interrupted, "timeout must call InterruptSession");
+    }
+
+    #[test]
+    fn profile_flag_and_config_validate_and_forward_to_launch_session() {
+        let dir = temp_project();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let sock = dir.path().join("seedd.sock");
+
+        // Unknown `--profile` is refused with known names for both parse_and_validate and --describe-provider.
+        let bad_err = parse_and_validate(&words(&[
+            "--operator-key-stdin",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--project-dir",
+            proj.to_str().unwrap(),
+            "--prompt",
+            "PONG",
+            "--provider",
+            "Claude",
+            "--profile",
+            "bogus",
+        ]))
+        .unwrap_err();
+        assert_eq!(bad_err.exit_code(), EXIT_ERROR);
+        assert!(
+            format!("{bad_err:?}").contains("known profiles: default, lean"),
+            "got: {bad_err:?}"
+        );
+
+        let desc_flags = parse_cli_flags(&words(&[
+            "--describe-provider",
+            "--provider",
+            "Harness",
+            "--profile",
+            "lean",
+        ]))
+        .expect("parse describe flags");
+        let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_describe_provider(desc_flags, &mut out_buf, &mut err_buf),
+            EXIT_ERROR
+        );
+        let desc_stderr = String::from_utf8(err_buf).unwrap();
+        assert!(
+            desc_stderr.contains("known profiles: default"),
+            "got: {desc_stderr}"
+        );
+
+        // Valid `--profile lean` forwards `"profile": "lean"` to LaunchSession and projects `profile`.
+        let req = parse_and_validate(&words(&[
+            "--operator-key-stdin",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--project-dir",
+            proj.to_str().unwrap(),
+            "--prompt",
+            "PONG",
+            "--provider",
+            "Claude",
+            "--profile",
+            "lean",
+        ]))
+        .expect("validate lean");
+        assert_eq!(req.profile, Some(session_profile::SessionProfileId::Lean));
+
+        let pid = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        let mut mock = MockTransport::new(vec![
+            healthy_reply("provider_claude_available"),
+            json!([{ "id": pid, "name": "proj", "path": req.project_dir }]),
+            json!({ "session_id": sid }),
+            json!({
+                "id": sid,
+                "status": "Completed",
+                "provider": "Claude",
+                "profile": "lean",
+                "total_prompt_tokens": 100,
+                "total_output_tokens": 4,
+            }),
+            json!([{ "id": 1, "event_type": "message", "role": "Assistant", "content": "PONG" }]),
+        ]);
+        let (code, out) = execute(&req, &mut mock).expect("execute lean");
+        assert_eq!(code, EXIT_COMPLETED);
+        assert_eq!(out.profile, session_profile::SessionProfileId::Lean);
+        let (_, launch_params) = mock
+            .calls
+            .iter()
+            .find(|(m, _)| m == "LaunchSession")
+            .expect("LaunchSession called");
+        assert_eq!(launch_params["profile"], "lean");
     }
 }

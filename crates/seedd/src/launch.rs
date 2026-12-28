@@ -116,6 +116,52 @@ pub(crate) fn refusal(code: &'static str, detail: impl Into<String>) -> DaemonEr
     }
 }
 
+// #9764: Key prefix in `daemon_settings` storing per-session chosen launch profile (`default` | `lean`).
+pub const SEED_SESSION_PROFILE_PREFIX: &str = "seed_session_profile:";
+
+#[must_use]
+pub fn session_profile_key(session_id: Uuid) -> String {
+    format!("{SEED_SESSION_PROFILE_PREFIX}{session_id}")
+}
+
+pub fn record_session_profile(
+    conn: &rusqlite::Connection,
+    session_id: Uuid,
+    profile: rsi_common::session_profile::SessionProfileId,
+) -> Result<()> {
+    let key = session_profile_key(session_id);
+    let now = rsid_store::store::canonical_timestamp(chrono::Utc::now());
+    conn.execute(
+        "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        rusqlite::params![key, profile.as_str(), now],
+    )?;
+    Ok(())
+}
+
+pub fn read_session_profile(
+    conn: &rusqlite::Connection,
+    session_id: Uuid,
+    provider: SessionProvider,
+) -> Result<rsi_common::session_profile::SessionProfileId> {
+    use rusqlite::OptionalExtension as _;
+    let key = session_profile_key(session_id);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM daemon_settings WHERE key = ?1",
+            rusqlite::params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(val) => rsi_common::session_profile::resolve_profile(provider, Some(val.trim()))
+            .map_err(|err| {
+                DaemonError::Store(format!("corrupt stored session profile for {session_id}: {err}"))
+            }),
+        None => Ok(rsi_common::session_profile::default_profile_for(provider)),
+    }
+}
+
 fn uncertain(inv: Uuid, replayed: bool, detail: impl Into<String>) -> DaemonError {
     let d = detail.into();
     let code = "turn_attempt_uncertain";
@@ -2285,6 +2331,9 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
     refuse_unsupported_options(&params)?;
     let provider = params.provider.unwrap_or(SessionProvider::Claude);
     require_served_provider(provider)?;
+    let session_profile =
+        rsi_common::session_profile::resolve_profile(provider, params.profile.as_deref())
+            .map_err(|err| refusal("unknown_session_profile", err.to_string()))?;
     require_harness_route(daemon, provider, params.model.as_deref())?;
     if provider == SessionProvider::Harness
         && let Some(refused) = rsid_providers::harness_loop::undurable_option(
@@ -2355,6 +2404,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
         issue_identifier: bound_issue.map(|(_, display_number)| format!("#{display_number}")),
         tags,
         inject_harness_preamble: false,
+        session_profile,
         ..LaunchConfig::for_query(original_query.clone())
     };
     // #9603: Evaluate constrained turn policy before admission/sandbox allocation so a
@@ -2517,6 +2567,7 @@ pub async fn launch_session(daemon: &Arc<Daemon>, params: &Value) -> Result<Valu
                 model_pinned_by_operator,
                 effort_pinned_by_operator,
             )?;
+            record_session_profile(&store.conn, session_id, session_profile)?;
             // #9639: Record `seed_issue_binding:<session_id> -> <issue_uuid>` in `daemon_settings`
             // #9639: atomically with launch provenance before spawning the provider.
             if let (Some(pid), Some((issue_id, _))) = (project_id, bound_issue) {
@@ -2683,6 +2734,7 @@ pub(crate) struct AgentChildLaunchSpec {
     pub query: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub session_profile: rsi_common::session_profile::SessionProfileId,
     pub bound_issue: Option<(Uuid, i64)>,
     pub receipt_key: String,
     pub receipt_fingerprint: String,
@@ -2721,6 +2773,7 @@ pub(crate) async fn launch_child_session(
             .map(|(_, display_number)| format!("#{display_number}")),
         tags: Vec::new(),
         inject_harness_preamble: false,
+        session_profile: spec.session_profile,
         ..LaunchConfig::for_query(original_query.clone())
     };
     // #9646: Agent-supplied `model`/`effort` are never operator pins; keep both pin flags false.
@@ -2951,6 +3004,15 @@ pub(crate) async fn launch_child_session(
                 false,
                 now_utc,
             )?;
+            tx.execute(
+                "INSERT INTO daemon_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![
+                    session_profile_key(child_session_id),
+                    spec.session_profile.as_str(),
+                    &now,
+                ],
+            )?;
             if let (Some(pid), Some((issue_id, _))) = (spec.project_id, spec.bound_issue) {
                 if crate::agent_issues::resolve_unarchived_issue_in_project(
                     &tx,
@@ -3167,6 +3229,7 @@ pub(crate) struct Resume {
     pub(crate) reservation: TurnReservation,
     cancel: CancellationToken,
     pub(crate) session: Session,
+    pub(crate) session_profile: rsi_common::session_profile::SessionProfileId,
     prior_meaningful_output: bool,
     prior_turn_number: i32,
     prior_invocation_id: Option<Uuid>,
@@ -3195,7 +3258,7 @@ pub(crate) async fn reserve_resume(daemon: &Arc<Daemon>, session_id: Uuid) -> Re
             )
         })?;
     daemon.persistence.barrier().await?;
-    let (session, summary, prior_invocation_id, pause) = daemon
+    let (session, summary, prior_invocation_id, pause, session_profile) = daemon
         .read(move |store| {
             let session = store
                 .get_session(session_id)?
@@ -3203,7 +3266,8 @@ pub(crate) async fn reserve_resume(daemon: &Arc<Daemon>, session_id: Uuid) -> Re
             let summary = store.session_resume_summary(session_id)?;
             let prior_invocation = store.session_model_invocation_id(session_id)?;
             let pause = store.get_operator_pause(session_id)?;
-            Ok((session, summary, prior_invocation, pause))
+            let session_profile = read_session_profile(&store.conn, session_id, session.provider)?;
+            Ok((session, summary, prior_invocation, pause, session_profile))
         })
         .await?;
     // Preserve the status-specific refusals (including a still-running
@@ -3220,6 +3284,7 @@ pub(crate) async fn reserve_resume(daemon: &Arc<Daemon>, session_id: Uuid) -> Re
         reservation,
         cancel,
         session,
+        session_profile,
         prior_meaningful_output: summary.1,
         prior_turn_number: summary.2,
         prior_invocation_id,
@@ -3607,6 +3672,7 @@ async fn start_continued_turn(
         reservation,
         cancel,
         mut session,
+        session_profile,
         prior_meaningful_output,
         prior_turn_number,
         prior_invocation_id,
@@ -3701,6 +3767,7 @@ async fn start_continued_turn(
         model_invocation_purpose: purpose,
         model_invocation_dedup_key: Some(dedup_key),
         inject_harness_preamble: false,
+        session_profile,
         ..LaunchConfig::for_query(provider_prompt.clone())
     };
     // #9603, #9668: Evaluate constrained turn policy on continue/queued turns before admission
