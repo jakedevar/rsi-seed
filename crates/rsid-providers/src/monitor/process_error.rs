@@ -1,63 +1,58 @@
-//! #9761: what a turn says about its own failure: the provider's
-//! `process_error` events and the event types the daemon does not know.
+//! #9761: what a turn says about its own failure, and the event types the
+//! daemon does not know.
+//!
+//! A reason is kept only from a failure that ends the turn: the provider's own
+//! terminal error, or else how it exited, with the last lines of its stderr
+//! when the model had produced nothing yet. The text is shown, never read to
+//! decide anything: the class comes from the event's typed fields.
 
 use std::collections::BTreeMap;
 
 use rsi_common::process_error::{metadata, redact};
 use rsi_common::types::{ConversationEvent, EventType};
 use rsid_core::terminal_cause::PROVIDER_ERROR_PREFIX;
-use rsid_store::store_support::provider_defaults::{
-    HARNESS_PROVIDER_STOP_REASON_PREFIX, classify_provider_auth_text, model_unavailable_in_text,
-    model_unavailable_stop_reason,
-};
+use rsid_store::store_support::provider_defaults::HARNESS_PROVIDER_STOP_REASON_PREFIX;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::claude::StreamEvent;
-use crate::codex::{CODEX_STORAGE_FULL_ERROR_CLASS, CODEX_USAGE_LIMIT_ERROR_CLASS};
 use crate::provider::UNRECOGNIZED_PROVIDER_EVENT;
 
-/// The most characters of one error text that are kept: its head and tail.
+/// The most characters of one reason that are kept: its head and tail.
 const TEXT_MAX_CHARS: usize = 4096;
+/// The most lines of stderr a reason keeps.
+const STDERR_LINES_MAX: usize = 20;
 /// The longest class, source or event type name that is kept.
 const NAME_MAX_CHARS: usize = 64;
 /// The most unknown event types one turn names; the rest are only counted.
 const UNKNOWN_TYPES_MAX: usize = 16;
 
-const SANDBOX_DENIED: &str = "sandbox_denied";
-const PROVIDER_CRASHED: &str = "provider_crashed";
+const PROVIDER_EXIT: &str = "provider_exit";
 const UNCLASSIFIED: &str = "unclassified";
-
-/// Lowercase text that names a failure no provider classifies itself.
-const SANDBOX_MARKERS: [&str; 7] = [
-    "operation not permitted",
-    "sandbox-exec",
-    "sandbox_apply",
-    "sandbox denied",
-    "denied by sandbox",
-    "seatbelt",
-    "landlock",
-];
-const CRASH_MARKERS: [&str; 4] = [
-    "panicked at",
-    "segmentation fault",
-    "fatal runtime error",
-    "stack overflow",
+/// Codex logs its tools' failures under this target. They are not its own.
+const TOOL_LOG_TARGET: &str = "codex_core::tools";
+/// Stream events that only a model's own output produces.
+const MODEL_OUTPUT_EVENTS: [&str; 6] = [
+    "assistant",
+    "user",
+    "tool_use",
+    "tool_result",
+    "thinking",
+    "stream_event",
 ];
 
-/// One `process_error`, redacted, bounded and classified.
+/// Why a turn failed, redacted and bounded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessError {
-    /// The `provider_error:<class>` stop reason this error gives a session.
+pub struct ProviderFailure {
+    /// The `provider_error:<class>` stop reason this failure gives a session.
     pub stop_reason: String,
     source: String,
-    terminal: bool,
     text: String,
 }
 
-impl ProcessError {
-    pub fn from_stream(event: &StreamEvent) -> Self {
-        let data = &event.data;
+impl ProviderFailure {
+    /// The provider's own terminal error.
+    fn reported(data: &Value) -> Self {
         let raw = match data.get("error").or_else(|| data.get("message")) {
             Some(Value::String(text)) => text.clone(),
             Some(value) => value
@@ -66,22 +61,14 @@ impl ProcessError {
                 .map_or_else(|| value.to_string(), str::to_string),
             None => String::new(),
         };
-        // Redact the whole text before it is classified or cut: a class may
-        // quote it, and a cut could leave part of a credential.
-        let text = redact(&printable(&raw));
         Self {
-            stop_reason: stop_reason_of(data, &text),
+            stop_reason: stop_reason_of(data),
             source: name(data, "source").unwrap_or_else(|| "provider".into()),
-            terminal: data.get("terminal").and_then(Value::as_bool) == Some(true),
-            text: bounded(&text),
+            text: bounded(redact(&raw).trim()),
         }
     }
 
-    fn is_classified(&self) -> bool {
-        self.stop_reason.strip_prefix(PROVIDER_ERROR_PREFIX) != Some(UNCLASSIFIED)
-    }
-
-    /// The `System` row that keeps this error in the session's record.
+    /// The `System` row that keeps this reason in the session's record.
     pub fn row(&self, session_id: Uuid, sequence: &mut i32) -> ConversationEvent {
         let class = self
             .stop_reason
@@ -97,16 +84,12 @@ impl ProcessError {
             sequence,
             format!("provider error {class} ({}): {text}", self.source),
         );
-        row.metadata = Some(Box::new(metadata(
-            &self.source,
-            self.terminal,
-            &self.stop_reason,
-        )));
+        row.metadata = Some(Box::new(metadata(&self.source, true, &self.stop_reason)));
         row
     }
 }
 
-/// A known credential-free, printable name from the event's `key`.
+/// A printable name from the event's `key`.
 fn name(data: &Value, key: &str) -> Option<String> {
     let name = data.get(key)?.as_str()?;
     let plain = !name.is_empty()
@@ -117,21 +100,9 @@ fn name(data: &Value, key: &str) -> Option<String> {
     (plain && redact(name) == name).then(|| name.to_string())
 }
 
-/// The class, most specific first: an identity the provider states, then what
-/// the text says of the login, the model or the sandbox, then the provider's
-/// broader class, then a crash.
-fn stop_reason_of(data: &Value, text: &str) -> String {
-    let typed = |class: &str| format!("{PROVIDER_ERROR_PREFIX}{class}");
+/// The class the provider's typed fields state.
+fn stop_reason_of(data: &Value) -> String {
     let class = name(data, "error_class");
-    if let Some(class) = class.as_deref()
-        && [
-            CODEX_USAGE_LIMIT_ERROR_CLASS,
-            CODEX_STORAGE_FULL_ERROR_CLASS,
-        ]
-        .contains(&class)
-    {
-        return typed(class);
-    }
     if let (Some("harness"), Some(class), Some(detail)) = (
         data.get("source").and_then(Value::as_str),
         class.as_deref(),
@@ -139,31 +110,33 @@ fn stop_reason_of(data: &Value, text: &str) -> String {
     ) {
         return format!("{HARNESS_PROVIDER_STOP_REASON_PREFIX}{class}:{detail}");
     }
-    if let Some(auth) = classify_provider_auth_text(text) {
-        return auth.stop_reason().to_string();
-    }
-    if let Some(model) = model_unavailable_in_text(text) {
-        return model_unavailable_stop_reason(&model);
-    }
-    let lower = text.to_ascii_lowercase();
-    let says = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
-    if says(&SANDBOX_MARKERS) {
-        typed(SANDBOX_DENIED)
-    } else if let Some(class) = class.as_deref() {
-        typed(class)
-    } else if says(&CRASH_MARKERS) {
-        typed(PROVIDER_CRASHED)
-    } else {
-        typed(UNCLASSIFIED)
-    }
+    format!(
+        "{PROVIDER_ERROR_PREFIX}{}",
+        class.as_deref().unwrap_or(UNCLASSIFIED)
+    )
 }
 
-fn printable(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect::<String>()
-        .trim()
-        .to_string()
+/// The last lines of `stderr` that are the provider's own: a tool's log record
+/// and the lines that continue it are left out.
+fn stderr_tail(stderr: &str) -> String {
+    let text = redact(stderr);
+    let mut in_tool_record = false;
+    let mut lines = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let starts_record = line.starts_with("Error")
+            || line.get(..5).is_some_and(|start| {
+                start.ends_with('-') && start[..4].bytes().all(|b| b.is_ascii_digit())
+            });
+        if line.contains(TOOL_LOG_TARGET) {
+            in_tool_record = true;
+        } else if starts_record {
+            in_tool_record = false;
+        }
+        if !in_tool_record {
+            lines.push(line);
+        }
+    }
+    lines[lines.len().saturating_sub(STDERR_LINES_MAX)..].join("\n")
 }
 
 fn bounded(text: &str) -> String {
@@ -201,35 +174,59 @@ fn system_row(session_id: Uuid, sequence: &mut i32, content: String) -> Conversa
 /// What one turn's stream has said so far about going wrong.
 #[derive(Debug, Default)]
 pub struct TurnDiagnostics {
-    failure: Option<ProcessError>,
+    reported: Option<ProviderFailure>,
+    stderr: String,
+    model_output: bool,
     unknown: BTreeMap<String, u64>,
     unnamed: u64,
 }
 
 impl TurnDiagnostics {
-    /// Keep the error that best explains the turn: a terminal one over a
-    /// warning, then a classified one, then the latest.
     pub fn observe(&mut self, event: &StreamEvent) {
+        if MODEL_OUTPUT_EVENTS.contains(&event.event_type.as_str()) {
+            self.model_output = true;
+        }
         if event.event_type != "process_error" {
             return;
         }
-        let next = ProcessError::from_stream(event);
-        let rank = |error: &ProcessError| (error.terminal, error.is_classified());
-        if self.failure.as_ref().is_none_or(|f| rank(&next) >= rank(f)) {
-            self.failure = Some(next);
+        if event.data.get("terminal").and_then(Value::as_bool) == Some(true) {
+            self.reported = Some(ProviderFailure::reported(&event.data));
+        } else if event.data.get("source").and_then(Value::as_str) == Some("stderr")
+            && let Some(text) = event.data.get("error").and_then(Value::as_str)
+        {
+            self.stderr.push_str(text);
+            self.stderr.push('\n');
         }
     }
 
-    /// The stop reason a failed turn takes from its provider's error, when the
-    /// provider's own result named nothing better than `current`.
-    pub fn stop_reason(&self, current: Option<&str>) -> Option<String> {
-        let failure = self.failure.as_ref()?;
-        let replaces = match current {
-            None | Some("success") => true,
-            Some("error_during_execution") => failure.is_classified(),
-            Some(_) => false,
+    /// Why the turn failed. Ask only for a turn that failed on its own: one
+    /// that was interrupted or ran out of time has no provider reason.
+    #[must_use]
+    pub fn failure(&self, exit_code: Option<i32>) -> Option<ProviderFailure> {
+        if let Some(reported) = &self.reported {
+            return Some(reported.clone());
+        }
+        let stderr = if self.model_output {
+            String::new()
+        } else {
+            stderr_tail(&self.stderr)
         };
-        replaces.then(|| failure.stop_reason.clone())
+        let exit = match exit_code {
+            Some(0) if stderr.is_empty() => return None,
+            None if stderr.is_empty() => return None,
+            Some(code) => format!("the provider exited with code {code}"),
+            None => "the provider ended with no exit code".to_string(),
+        };
+        let text = if stderr.is_empty() {
+            exit
+        } else {
+            format!("{exit}\n{stderr}")
+        };
+        Some(ProviderFailure {
+            stop_reason: format!("{PROVIDER_ERROR_PREFIX}{PROVIDER_EXIT}"),
+            source: "exit".into(),
+            text: bounded(&text),
+        })
     }
 
     /// Count one event whose type the daemon does not know.
@@ -239,10 +236,7 @@ impl TurnDiagnostics {
         } else {
             &event.event_type
         };
-        let name: String = redact(&printable(raw))
-            .chars()
-            .take(NAME_MAX_CHARS)
-            .collect();
+        let name: String = redact(raw).chars().take(NAME_MAX_CHARS).collect();
         if let Some(count) = self.unknown.get_mut(&name) {
             *count += 1;
         } else if self.unknown.len() < UNKNOWN_TYPES_MAX {

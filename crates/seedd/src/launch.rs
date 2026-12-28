@@ -2195,11 +2195,17 @@ async fn run_turn(
     if status != SessionStatus::WaitingApproval {
         session.pending_question = None;
     }
-    // #9761: a failed turn is named after its provider's own error.
+    // #9761: a turn that failed on its own keeps the provider's reason.
     if status == SessionStatus::Failed
-        && let Some(reason) = diagnostics.stop_reason(session.stop_reason.as_deref())
+        && stop_cause.is_none()
+        && !(interrupted || timed_out)
+        && let Some(failure) = diagnostics.failure(exit_code)
     {
-        session.stop_reason = Some(reason);
+        let row = failure.row(session_id, &mut sequence);
+        let _ = daemon.persistence.insert_event(row).await;
+        if matches!(session.stop_reason.as_deref(), None | Some("success")) {
+            session.stop_reason = Some(failure.stop_reason);
+        }
     }
     match stop_cause {
         Some(StopCause::DaemonStopping) => {

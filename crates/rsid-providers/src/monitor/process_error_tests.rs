@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::claude::{ClaudeClient, LaunchConfig, StreamEvent};
 use crate::codex::CodexClient;
 use crate::config::{Config, RuntimeConfig};
-use crate::monitor::process_error::{ProcessError, TurnDiagnostics};
+use crate::monitor::process_error::TurnDiagnostics;
 use crate::monitor::stream_rows::convert_recognized_stream_event;
 
 fn install(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -77,13 +77,24 @@ async fn claude_stream(script: &str) -> Vec<StreamEvent> {
     seen
 }
 
+/// The rows of a turn that failed with this stream and exit code.
 fn stored_rows(stream: &[StreamEvent]) -> Vec<ConversationEvent> {
     let (session_id, mut sequence) = (Uuid::new_v4(), 0);
-    stream
-        .iter()
-        .filter_map(|event| convert_recognized_stream_event(event, session_id, &mut sequence))
-        .flatten()
-        .collect()
+    let mut turn = TurnDiagnostics::default();
+    let mut rows = Vec::new();
+    for event in stream {
+        turn.observe(event);
+        rows.extend(
+            convert_recognized_stream_event(event, session_id, &mut sequence)
+                .into_iter()
+                .flatten(),
+        );
+    }
+    rows.extend(
+        turn.failure(Some(1))
+            .map(|failure| failure.row(session_id, &mut sequence)),
+    );
+    rows
 }
 
 fn error_event(data: Value) -> StreamEvent {
@@ -91,10 +102,6 @@ fn error_event(data: Value) -> StreamEvent {
         event_type: "process_error".into(),
         data,
     }
-}
-
-fn row(data: Value) -> ConversationEvent {
-    ProcessError::from_stream(&error_event(data)).row(Uuid::nil(), &mut 0)
 }
 
 const REFUSED: &str =
@@ -169,62 +176,68 @@ async fn a_key_in_a_stand_ins_error_reaches_neither_the_rows_nor_the_log() {
                 .contains("Incorrect API key provided: [REDACTED]")
         })
         .unwrap_or_else(|| panic!("no error row: {rows:#?}"));
-    assert!(
-        error
-            .content
-            .contains("provider error provider_auth_invalid")
-    );
+    assert!(error.content.contains("provider error provider_exit"));
 }
 
 #[test]
-fn each_failure_is_named_by_its_class() {
-    for (data, class) in [
-        (
-            json!({"error": "Not logged in · Please run /login"}),
-            "provider_login_required",
-        ),
-        (
-            json!({"error": "unexpected status 401 Unauthorized"}),
-            "provider_auth_invalid",
-        ),
-        (json!({"error": REFUSED}), "model_unavailable:gpt-6.3-astra"),
-        (
-            json!({"error": "sandbox-exec: sandbox_apply: Operation not permitted"}),
-            "sandbox_denied",
-        ),
-        (
-            json!({"error": "thread 'main' panicked at src/main.rs:1:1"}),
-            "provider_crashed",
-        ),
-        (
-            json!({"error": "limit", "error_class": "codex_usage_limit"}),
-            "codex_usage_limit",
-        ),
-        (
-            json!({"error": "pipe", "error_class": "provider_output_read_error"}),
-            "provider_output_read_error",
-        ),
-        (
-            json!({"error": "x", "source": "harness", "error_class": "transport",
-                "detail_code": "connect"}),
-            "harness:transport:connect",
-        ),
-        (json!({"message": "something else"}), "unclassified"),
-        (json!({}), "unclassified"),
-    ] {
-        assert_eq!(
-            ProcessError::from_stream(&error_event(data.clone())).stop_reason,
-            format!("provider_error:{class}"),
-            "{data}"
-        );
-    }
+fn only_a_failure_that_ends_the_turn_is_kept() {
+    let kept = |events: &[StreamEvent], exit_code| {
+        let mut turn = TurnDiagnostics::default();
+        events.iter().for_each(|event| turn.observe(event));
+        turn.failure(exit_code).map(|failure| {
+            (
+                failure.stop_reason.clone(),
+                failure.row(Uuid::nil(), &mut 0).content,
+            )
+        })
+    };
+    let warning =
+        error_event(json!({"error": "a warning", "source": "codex_event", "terminal": false}));
+    let parse = error_event(json!({"error": "bad line", "source": "codex_parse"}));
+    let stderr = error_event(json!({"source": "stderr", "error": concat!(
+        "Error: not logged in\n",
+        "2026-12-27T00:00:00Z ERROR codex_core::tools::router: 401\n",
+        "  tool output 401",
+    )}));
+    let reply = StreamEvent {
+        event_type: "assistant".into(),
+        data: json!({}),
+    };
+
+    // Warnings say nothing; a clean exit with no stderr gives no reason.
+    assert_eq!(kept(&[warning.clone(), parse.clone()], Some(0)), None);
+    let (reason, text) = kept(&[warning, parse, stderr.clone()], Some(2)).unwrap();
+    assert_eq!(reason, "provider_error:provider_exit");
+    assert!(
+        text.ends_with("exited with code 2\nError: not logged in"),
+        "{text}"
+    );
+    // Once the model has answered, stderr is not the reason.
+    let (_, text) = kept(&[reply, stderr.clone()], Some(2)).unwrap();
+    assert!(text.ends_with("exited with code 2"), "{text}");
+    // The provider's own terminal error wins, with its typed class only.
+    let refused = error_event(json!({"error": REFUSED, "terminal": true}));
+    let (reason, text) = kept(&[stderr, refused], Some(1)).unwrap();
+    assert_eq!(reason, "provider_error:unclassified");
+    assert!(text.ends_with(REFUSED), "{text}");
+    let limit = error_event(
+        json!({"error": "limit", "error_class": "codex_usage_limit", "terminal": true}),
+    );
+    assert_eq!(
+        kept(&[limit], None).unwrap().0,
+        "provider_error:codex_usage_limit"
+    );
 }
 
 #[test]
 fn the_row_is_a_bounded_visible_system_row_without_credentials() {
     let key = format!("sk-proj-{}", "FaKe0".repeat(8));
-    let long = format!("start {key}\u{1b} {} end", "word ".repeat(4000));
-    let row = row(json!({"error": long, "source": key, "error_class": key}));
+    let long = format!("start {key}\u{1b}[0m {} end", "word ".repeat(4000));
+    let mut turn = TurnDiagnostics::default();
+    turn.observe(&error_event(
+        json!({"error": long, "source": key, "error_class": key, "terminal": true}),
+    ));
+    let row = turn.failure(Some(1)).unwrap().row(Uuid::nil(), &mut 0);
 
     assert_eq!(row.event_type, EventType::System);
     assert!(row.role.is_none());
@@ -236,28 +249,6 @@ fn the_row_is_a_bounded_visible_system_row_without_credentials() {
     assert!(!row.content.contains('\u{1b}'));
     let stored = serde_json::to_string(&row).unwrap();
     assert!(!stored.contains(&key), "{stored}");
-}
-
-#[test]
-fn a_failed_turn_takes_the_class_of_the_error_that_ended_it() {
-    let mut turn = TurnDiagnostics::default();
-    assert_eq!(turn.stop_reason(None), None);
-    turn.observe(&error_event(
-        json!({"error": "a warning", "terminal": false}),
-    ));
-    turn.observe(&error_event(json!({"error": REFUSED, "terminal": true})));
-    turn.observe(&error_event(
-        json!({"error": "unexpected status 401 Unauthorized", "terminal": false}),
-    ));
-    turn.observe(&error_event(
-        json!({"error": "exit status 1", "terminal": true}),
-    ));
-
-    let refused = Some("provider_error:model_unavailable:gpt-6.3-astra".to_string());
-    assert_eq!(turn.stop_reason(None), refused);
-    assert_eq!(turn.stop_reason(Some("success")), refused);
-    assert_eq!(turn.stop_reason(Some("error_during_execution")), refused);
-    assert_eq!(turn.stop_reason(Some("provider_budget_exceeded")), None);
 }
 
 #[test]

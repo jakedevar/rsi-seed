@@ -892,25 +892,18 @@ fn fetch_events(
         .map_err(|err| format!("GetConversation returned invalid events: {err}"))
 }
 
-/// #9761: the text of the `process_error` row that names `stop_reason`, else of
-/// the last one that ended the turn, else of the last one.
-fn provider_error_text(events: &[ConversationEvent], stop_reason: Option<&str>) -> Option<String> {
+/// #9761: the text of the reason the daemon kept for this session's failure.
+fn provider_error_text(events: &[ConversationEvent]) -> Option<String> {
     events
         .iter()
-        .filter_map(|ev| {
-            let metadata = ev.metadata.as_deref()?;
-            if !is_provider_diagnostic_metadata(Some(metadata)) {
-                return None;
-            }
-            let named = metadata.get(STOP_REASON_METADATA_KEY)?.as_str();
-            let terminal = metadata.get("terminal").and_then(Value::as_bool);
-            Some((
-                (named == stop_reason, terminal == Some(true), ev.sequence),
-                ev,
-            ))
+        .filter(|ev| {
+            ev.metadata.as_deref().is_some_and(|metadata| {
+                is_provider_diagnostic_metadata(Some(metadata))
+                    && metadata.get(STOP_REASON_METADATA_KEY).is_some()
+            })
         })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, ev)| ev.content.clone())
+        .max_by_key(|ev| ev.sequence)
+        .map(|ev| ev.content.clone())
 }
 
 fn last_reply_outcome(
@@ -1239,8 +1232,8 @@ pub fn execute_with_stop_flag(
     };
     let provider_error = events
         .ok()
-        .filter(|_| observed.status != SessionStatus::Completed)
-        .and_then(|events| provider_error_text(&events, observed.stop_reason.as_deref()));
+        .filter(|_| observed.status == SessionStatus::Failed)
+        .and_then(|events| provider_error_text(&events));
     let (exit_code, reason, timed_out) = classify_outcome(&observed, stop_outcome);
     let usage = observed.usage;
     let output = RunSessionOutput {
@@ -1653,35 +1646,6 @@ mod tests {
         assert_eq!(launch_call.1["provider"], "Antigravity");
         assert_eq!(launch_call.1["model"], "gemini-4-neon-high");
         assert_eq!(launch_call.1["effort"], "high");
-    }
-
-    #[test]
-    fn the_provider_error_is_the_row_that_names_the_stop_reason() {
-        let row = |sequence: i32, content: &str, terminal: bool, stop_reason: &str| {
-            let mut event: ConversationEvent = serde_json::from_value(json!({
-                "id": 0, "session_id": Uuid::nil(), "sequence": sequence,
-                "event_type": "System", "role": null, "content": content,
-                "tool_name": null, "created_at": "2026-12-27T00:00:00Z"
-            }))
-            .unwrap();
-            event.metadata = Some(Box::new(crate::process_error::metadata(
-                "codex_event",
-                terminal,
-                stop_reason,
-            )));
-            event
-        };
-        let events = [
-            row(1, "named", true, "provider_error:a"),
-            row(2, "later warning", false, "provider_error:b"),
-        ];
-        for stop_reason in ["provider_error:a", "turn_wall_timeout"] {
-            let found = provider_error_text(&events, Some(stop_reason));
-            assert_eq!(found.as_deref(), Some("named"), "{stop_reason}");
-        }
-        let found = provider_error_text(&events, Some("provider_error:b"));
-        assert_eq!(found.as_deref(), Some("later warning"));
-        assert_eq!(provider_error_text(&[], None), None);
     }
 
     #[test]

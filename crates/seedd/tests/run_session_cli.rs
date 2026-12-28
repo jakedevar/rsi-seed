@@ -591,6 +591,16 @@ mod process_errors_9761 {
         provider: &str,
         script: &str,
     ) -> (Output, Value, Vec<ConversationEvent>) {
+        run_stand_in_for(inst, scratch, provider, script, "45")
+    }
+
+    fn run_stand_in_for(
+        inst: &Instance,
+        scratch: &Path,
+        provider: &str,
+        script: &str,
+        timeout: &str,
+    ) -> (Output, Value, Vec<ConversationEvent>) {
         let cli = inst.bin.join(provider.to_ascii_lowercase());
         fs::write(&cli, script).expect("stand-in provider");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -616,7 +626,7 @@ mod process_errors_9761 {
                 "--provider",
                 provider,
                 "--timeout",
-                "45",
+                timeout,
             ])
             .stdin(Stdio::from(
                 fs::File::open(&key_path).expect("operator key"),
@@ -652,7 +662,7 @@ exit 1
 
         assert_eq!(out.status.code(), Some(EXIT_FAILED), "json: {json}");
         assert_eq!(
-            json["reason"], "provider_error:model_unavailable:gpt-6.3-astra",
+            json["reason"], "provider_error:unclassified",
             "json: {json}\nevents: {events:#?}"
         );
         assert_eq!(json["stop_reason"], json["reason"], "json: {json}");
@@ -724,7 +734,7 @@ exit 1
             }
         }
         assert_eq!(
-            json["reason"], "provider_error:provider_auth_invalid",
+            json["reason"], "provider_error:provider_exit",
             "json: {json}\nevents: {events:#?}"
         );
         assert!(
@@ -733,6 +743,56 @@ exit 1
                 .is_some_and(|text| text.contains("Incorrect API key provided: [REDACTED]")),
             "json: {json}"
         );
+    }
+
+    #[test]
+    fn a_failed_tool_with_401_in_its_text_leaves_no_provider_reason() {
+        let scratch = disk_scratch();
+        let mut inst = Instance::start(scratch.path(), "tool-401");
+        let script = format!(
+            r#"#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{{"type":"thread.started","thread_id":"{THREAD}"}}
+{{"type":"item.completed","item":{{"type":"command_execution","command":"curl","aggregated_output":"401 Unauthorized","exit_code":1,"status":"failed"}}}}
+EOF
+echo '2026-12-27T00:00:00.000000Z ERROR codex_core::tools::router: error=401 Unauthorized' >&2
+exit 1
+"#
+        );
+        let (out, json, events) = run_stand_in(&inst, scratch.path(), "Codex", &script);
+
+        assert_eq!(out.status.code(), Some(EXIT_FAILED), "json: {json}");
+        assert_eq!(
+            json["reason"], "provider_error:provider_exit",
+            "{events:#?}"
+        );
+        let shown = json["provider_error"].as_str().unwrap_or_default();
+        assert!(shown.contains("exited with code 1"), "json: {json}");
+        assert!(!shown.contains("401"), "json: {json}");
+        inst.stop();
+    }
+
+    #[test]
+    fn a_run_stopped_by_the_time_limit_keeps_no_provider_reason() {
+        let scratch = disk_scratch();
+        let mut inst = Instance::start(scratch.path(), "time-limit");
+        let script = r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"turn.failed","error":{"message":"a late reason"}}'
+exec sleep 30
+"#;
+        let (_, json, events) = run_stand_in_for(&inst, scratch.path(), "Codex", script, "3");
+
+        assert_ne!(json["status"], "Failed", "json: {json}");
+        assert_eq!(json.get("provider_error"), Some(&Value::Null), "{json}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.content.contains("provider error")),
+            "{events:#?}"
+        );
+        inst.stop();
     }
 
     #[test]

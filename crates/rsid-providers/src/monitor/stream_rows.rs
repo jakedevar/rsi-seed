@@ -392,13 +392,10 @@ pub fn convert_recognized_stream_event(
         crate::harness_tools::utility::ROTATION_REQUEST_STREAM_EVENT => {
             return Some(Vec::new());
         }
-        // #9761: the provider's own error keeps its text.
-        "process_error" => {
-            let error = crate::monitor::process_error::ProcessError::from_stream(stream);
-            return Some(vec![error.row(session_id, sequence)]);
-        }
-        // The Codex adapter's own bookkeeping.
-        "turn.started"
+        // #9761: a turn keeps its failure once it has ended (`process_error`).
+        // The rest is the Codex adapter's own bookkeeping.
+        "process_error"
+        | "turn.started"
         | "turn_spool_checkpoint"
         | "codex_token_count"
         | rsi_common::seat_mcp::CODEX_MCP_EVIDENCE_EVENT => return Some(Vec::new()),
