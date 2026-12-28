@@ -347,15 +347,15 @@ for p in /bin/launchctl /usr/bin/open /usr/bin/osascript; do "$p" >/dev/null 2>&
     );
 }
 
-// #9761: a CLI that cannot read cfprefsd's shared memory cannot synchronize preferences (Codex
+// #9789: a CLI that cannot read cfprefsd's shared memory cannot synchronize preferences (Codex
 // then refuses to load its configuration). Raw shm_open (syscall 266) names the denied operation.
 #[test]
-fn preference_shared_memory_is_read_only_9761() {
+fn preference_shared_memory_is_read_only_9789() {
     let layout = layout();
     let fence =
         SeatbeltFence::from_policy(&policy(&layout, Vec::new()), &protected(&layout)).unwrap();
     let own = format!("apple.cfprefs.{}v1", nix::unistd::getuid());
-    let created = format!("apple.cfprefs.rsi9761.{}", std::process::id());
+    let created = format!("apple.cfprefs.rsi9789.{}", std::process::id());
     let (read, write, create) = (0, libc::O_RDWR, libc::O_CREAT | libc::O_RDWR);
     // Exit 0 when the open succeeds; a segment this run created is unlinked again (syscall 267).
     let shm = r#"shm() { /usr/bin/perl -e '($n, $f) = @ARGV; exit 1 if syscall(266, $n, $f + 0, 0600) < 0; syscall(267, $n) if $f & 0x200' "$1" "$2"; }
@@ -377,7 +377,7 @@ deny read_other 'shm apple.shm.notification_center {read}'
 "
     );
     let Some(stdout) = script(
-        "preference_shared_memory_is_read_only_9761",
+        "preference_shared_memory_is_read_only_9789",
         &fence,
         &layout,
         &body,

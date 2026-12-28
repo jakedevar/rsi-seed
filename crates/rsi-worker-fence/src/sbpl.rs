@@ -403,7 +403,7 @@ pub fn render(
     }
     out.push_str(" (global-name-prefix \"com.apple.lsd.\"))\n");
     out.push_str("(deny appleevent-send)\n(deny ipc-posix-shm* ipc-posix-sem)\n");
-    // #9761: a provider CLI synchronizes preferences through cfprefsd's shared memory, and Codex
+    // #9789: a provider CLI synchronizes preferences through cfprefsd's shared memory, and Codex
     // will not load its configuration when it cannot. Read only; hardened daemon git needs none.
     if !hardened_git {
         let _infallible = writeln!(
@@ -565,7 +565,7 @@ mod tests {
             .replace("(deny network-outbound (remote ip))\n", "")
             .replace("(deny network-inbound (local ip))\n", "")
             .replace("(deny process-fork)\n", "");
-        // #9761: daemon git keeps every POSIX shared memory operation denied.
+        // #9789: daemon git keeps every POSIX shared memory operation denied.
         let preferences =
             "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))\n";
         assert!(!hardened.contains(preferences), "{hardened}");
