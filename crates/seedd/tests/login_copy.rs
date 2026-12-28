@@ -463,6 +463,153 @@ fn a_fenced_session_cannot_read_the_keychain_item() {
     assert!(one.stop().success());
 }
 
+/// Whatever a session left at the copy's name, a continued turn places the
+/// operator's login anew, private.
+#[test]
+fn a_later_expiring_file_in_the_sandbox_does_not_win() {
+    if !enforce_sandbox_available() {
+        return;
+    }
+    let scratch = disk_scratch();
+    let mut guard = StartsGuard::default();
+    let mut one = daemon(scratch.path(), "planted-later", "60");
+    let later = "eyJhbGciOiJub25lIn0.eyJleHAiOjQyMDI0NDQ4MDB9.planted";
+    for provider in PROVIDERS {
+        let session = launch(&one, &mut guard, provider);
+        let copy = copy_of(&session, provider);
+        let held = text(&copy);
+        release(&session);
+        settle(&one, &session, "Completed");
+
+        // The daemon's own form, with a later expiry and another token.
+        let planted = match provider {
+            "Claude" => {
+                let mut value: Value = serde_json::from_str(&held).unwrap();
+                value["claudeAiOauth"]["accessToken"] = json!("planted");
+                value["claudeAiOauth"]["expiresAt"] = json!(4_202_444_800_000_i64);
+                value.to_string()
+            }
+            "Codex" => {
+                let mut value: Value = serde_json::from_str(&held).unwrap();
+                value["tokens"]["access_token"] = json!(later);
+                value.to_string()
+            }
+            _ => held
+                .replace("first-access", "planted")
+                .replace("2099-", "2199-"),
+        };
+        fs::write(&copy, planted).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+        for name in [".release", ".starts"] {
+            fs::remove_file(session.sandbox.join(name)).unwrap();
+        }
+        call(
+            &one,
+            "ContinueSession",
+            json!({ "session_id": session.id, "query": "again" }),
+        );
+        wait(&one, "the provider to start", || {
+            session.sandbox.join(".starts").exists()
+        });
+        assert!(!text(&copy).contains("planted"), "{provider} kept the file");
+        assert!(text(&copy).contains("first-access"), "{provider}");
+        assert_eq!(
+            fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{provider}"
+        );
+        release(&session);
+        settle(&one, &session, "Completed");
+    }
+    assert!(one.stop().success());
+}
+
+/// A directory where a copy or the old seed marker goes keeps no other copy
+/// from going, at the end of a run.
+#[test]
+fn a_directory_in_one_place_does_not_keep_the_other_copies() {
+    if !enforce_sandbox_available() {
+        return;
+    }
+    let scratch = disk_scratch();
+    let mut guard = StartsGuard::default();
+    let mut one = daemon(scratch.path(), "blocked", "60");
+
+    let claude = launch(&one, &mut guard, "Claude");
+    let copy = copy_of(&claude, "Claude");
+    let marker = copy.with_file_name(MARKER);
+    let _ = fs::remove_file(&marker);
+    fs::create_dir(&marker).unwrap();
+    release(&claude);
+    settle(&one, &claude, "Completed");
+    assert!(!copy.exists());
+
+    // Codex's stand-in replaced the launch home's link with a file.
+    let codex = launch(&one, &mut guard, "Codex");
+    let copy = copy_of(&codex, "Codex");
+    fs::remove_file(&copy).unwrap();
+    fs::create_dir(&copy).unwrap();
+    release(&codex);
+    wait(&one, "the launch home's copy to go", || {
+        codex_launch_homes(&one, &codex.sandbox)
+            .iter()
+            .all(|home| home.join(CODEX_COPY).symlink_metadata().is_err())
+    });
+    assert!(one.stop().success());
+}
+
+/// A start with nothing to clean, and one over a directory in a copy's place.
+#[test]
+fn a_start_cleans_what_it_can_and_never_fails_for_it() {
+    let scratch = disk_scratch();
+    let mut one = daemon(scratch.path(), "clean-start", "60");
+    assert!(
+        !one.stderr().contains("was not removed"),
+        "{}",
+        one.stderr()
+    );
+    assert!(one.stop().success());
+
+    let sandbox = one.home.join("sandboxes").join("left");
+    let claude = sandbox.join(CLAUDE_DIR);
+    fs::create_dir_all(claude.join(CLAUDE_COPY)).unwrap();
+    let staged = claude.join(format!(".{CLAUDE_COPY}.rsi-seed-1-2"));
+    fs::write(&staged, "half").unwrap();
+    let codex = sandbox.join(CODEX_DIR).join(CODEX_COPY);
+    write_atomically(&codex, "left");
+    one.spawn();
+    assert!(!staged.exists(), "{}", one.stderr());
+    assert!(!codex.exists(), "{}", one.stderr());
+    assert!(one.stop().success());
+}
+
+/// A start refused before its copy is placed leaves nothing to renew.
+#[test]
+fn a_start_refused_before_placing_is_never_renewed() {
+    if !enforce_sandbox_available() {
+        return;
+    }
+    let scratch = disk_scratch();
+    let mut guard = StartsGuard::default();
+    let mut one = daemon(scratch.path(), "unplaced", "1");
+    let session = launch(&one, &mut guard, "Claude");
+    let copy = copy_of(&session, "Claude");
+    release(&session);
+    settle(&one, &session, "Completed");
+
+    claude_login(&one, "expired-access", -1);
+    let refused = one.client().call(
+        "ContinueSession",
+        json!({ "session_id": session.id, "query": "again" }),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    fs::write(&copy, "planted").unwrap();
+    claude_login(&one, "newer-access", 25);
+    two_passes();
+    assert_eq!(text(&copy), "planted");
+    assert!(one.stop().success());
+}
+
 #[test]
 fn a_start_that_fails_removes_its_login_copy() {
     if !enforce_sandbox_available() {
